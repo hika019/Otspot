@@ -135,15 +135,14 @@ GIL release during `solve()`, pickling).
 ## Performance
 
 Solve-rate benchmark on standard public sets via the `otspot-dev` benchmark harness
-(shell scripts — **not** `cargo bench`). QP sets (Maros–Mészáros, QPLIB) measured 2026-11-11 at
-`07dad197` (v0.7.6); LP/MILP sets measured 2026-11-01 at `e6486511` (`lp`/`milp`/`conic` solver code
-is unchanged between the two commits): `jobs = 6`, `timeout = 1000s`, `eps ∈ {1e-6, 1e-8}`
+(shell scripts — **not** `cargo bench`). All sets measured 2026-11-28 at
+`59ee1b5d` (v0.7.7): `jobs = 6`, `timeout = 1000s`, `eps ∈ {1e-6, 1e-8}`
 (SOCP uses `jobs = 1`; see below).
 
 | Problem type | Set | # | @1e-6 | @1e-8 |
 |---|---|---:|---|---|
 | Feasible LP | Netlib | 109 | 109 optimal | 108 optimal, 1 suboptimal |
-| Convex QP | Maros–Mészáros | 138 | 131 optimal, 6 stalled, 1 maxiter | 115 optimal, 22 stalled, 1 timeout |
+| Convex QP | Maros–Mészáros | 138 | 131 optimal, 7 stalled | 115 optimal, 22 stalled, 1 timeout |
 | QCQP | QPLIB | 47 | 15 optimal, 7 stalled, 9 timeout, 11 not-supported, 5 skip | 15 optimal, 7 stalled, 9 timeout, 11 not-supported, 5 skip |
 | MILP | MIPLIB 2017 small | 20 | 7 optimal, 13 timeout, 0 error | 7 optimal, 13 timeout, 0 error |
 | Infeasible LP | Netlib | 29 | 29 certified | 29 certified |
@@ -153,7 +152,7 @@ is unchanged between the two commits): `jobs = 6`, `timeout = 1000s`, `eps ∈ {
 
 LP: the only miss is `greenbea` (Suboptimal at @1e-8).
 
-QP: at @1e-6 the misses are `AUG2DCQP`, `LISWET8`, `LISWET9`, `LISWET11`, `QPCBOEI2`, `STADAT1` (stalled) and `VALUES` (maxiter); at @1e-8, 22 problems stall (7 of them `LISWET*`) and `POWELL20` times out. `UBH1` and `LISWET7` are optimal at both eps. `VALUES` is reported as maxiter under jobs=6 load; run alone it stalls (iters=168).
+QP: at @1e-6 the misses are `AUG2DCQP`, `LISWET8`, `LISWET9`, `LISWET11`, `QPCBOEI2`, `STADAT1` and `VALUES` (stalled); at @1e-8, 22 problems stall (7 of them `LISWET*`) and `POWELL20` times out. `UBH1` and `LISWET7` are optimal at both eps. `VALUES` now stalls under jobs=6 load too (iters=168, same as solo); the earlier "maxiter under load" report is gone.
 The 2026-10 baseline migration to the certified c0-inclusive Maros–Mészáros CSV
 (`docs/baseline-certificate-contract.md`) removed the earlier `LISWET7`/`LISWET11` objective mismatches.
 Under the certificate contract the CSV now carries 88 of the 138 objective values as
@@ -191,14 +190,14 @@ done
 
 Otspot is run against Hans Mittelmann's [Large Second-Order Cone benchmark](https://plato.asu.edu/ftp/socp.html) (18 CBLIB instances), which publishes runtimes for MOSEK, ECOS and COPT under a 1-hour limit — those three columns below are Mittelmann's published values, not measured here, and CBLIB/Mittelmann publish no objective values so Otspot's results are not cross-checked against the commercial optima (`Optimal` here means KKT convergence at 1e-6 only). Otspot's own runs use **`jobs = 1`** — the large instances need up to ~18 GB RSS each, so running them in parallel exhausts memory — on a memory-constrained 19 GB VM (8 vCPU), not Mittelmann's 64 GB machine, so its absolute seconds are directional.
 
-All 18 rows below are this run's own measurement, taken 2026-08-08–09 at `eps = 1e-6`, `timeout = 1000s`, under a 14 GB memory cap.
+All 18 rows below are this run's own measurement, taken 2026-11-28 at `59ee1b5d` (v0.7.7), `eps = 1e-6`, `timeout = 1000s`, `jobs = 1`, no explicit memory cap.
 
 | Problem | nnz | Otspot | MOSEK | ECOS | COPT |
 |---|---:|---|---:|---:|---:|
-| chainsing-50000-1 | 0.9M | **5.8** | 3 | f | 3 |
-| chainsing-50000-2 | 0.75M | **7.0** | 4 | f | 3 |
+| chainsing-50000-1 | 0.9M | **5.7** | 3 | f | 3 |
+| chainsing-50000-2 | 0.75M | **7.1** | 4 | f | 3 |
 | chainsing-50000-3 | 0.6M | **4.9** | 3 | f | 2 |
-| beam7 | 15M | 434.5 | 17 | 206 | 18 |
+| beam7 | 15M | 428.5 | 17 | 206 | 18 |
 | db-plate-yield-line | 1.5M | timeout (>1000s) | 6 | f | 5 |
 | db-joint-soerensen | 6M | timeout (>1000s) | 29 | f | 46 |
 | firL2L1alph | 10M | timeout (>1000s) | 6 | 202 | 5 |
@@ -212,10 +211,10 @@ All 18 rows below are this run's own measurement, taken 2026-08-08–09 at `eps 
 | wbNRL | 39M | timeout (>1000s) | 9 | 1333 | 7 |
 | dsNRL | 67M | timeout (>1000s) | 56 | f | 27 |
 | beam30 | 64M | timeout (>1000s) | 99 | 2465 | 84 |
-| firL2Linfalph | 122M | OOM (>14 GB cap) | 27 | f | 25 |
+| firL2Linfalph | 122M | timeout (>1000s) | 27 | f | 25 |
 | **solved** | | **4/18** | 18/18 | 11/18 | 18/18 |
 
-Otspot solves the three `chainsing-50000` instances (rotated cones, ~1M nonzeros) in 5–7s, where ECOS fails all three; the large dense-Jacobian `fir`/`db`/`beam30`/`dsNRL` instances (6–122M nonzeros) time out or exhaust memory. Supported cone types are `F`/`L±`/`L=`/`Q`/`QR` plus MISOCP via branch-and-bound; `EXP` and PSD cones are rejected as unsupported.
+Otspot solves the three `chainsing-50000` instances (rotated cones, ~1M nonzeros) in 5–7s, where ECOS fails all three; the large dense-Jacobian `fir`/`db`/`beam30`/`dsNRL` instances (6–122M nonzeros) time out at the 1000s limit. Supported cone types are `F`/`L±`/`L=`/`Q`/`QR` plus MISOCP via branch-and-bound; `EXP` and PSD cones are rejected as unsupported.
 
 SOCP has no `bench_parallel.sh` harness yet (that script is `.mps`/`.qps`/`.qplib` only); run the `solve_cbf` example directly with an external timeout, one result file per problem. **Run strictly sequentially (jobs=1)** per the memory requirement above. Capture `timeout`'s real exit code directly (do **not** pipe `solve_cbf` through `grep` before reading `$?` — a pipeline's `$?` is grep's status, which masks the 124 timeout code):
 
