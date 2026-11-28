@@ -167,11 +167,56 @@ fn dynamic_base_tighten(user_eps: f64) -> f64 {
     10_f64.powf(pow.min(3.0))
 }
 
+/// 2-lane ladder の深い側の inner target 絶対床。
+///
+/// ladder の深さは base 相対 (`base × 100`) ではなくこの絶対床から導く:
+/// 最深 tighten = `max(user_eps / LADDER_DEEP_INNER_FLOOR, base × 100)`。
+/// 床を 1e-10 = REF_EPS (1e-8, `dynamic_base_tighten` 参照) / 100 に置くのは、
+/// これが 27e72910 で `user_eps ≤ 1e-6` の ladder が**既に到達している**最深
+/// inner target だから。より緩い user_eps の ladder を同じ床まで伸ばすと、
+/// inner target 集合の入れ子 (eps 単調性) が user_eps ≥ REF_EPS の領域で構成される:
+/// 10 のべき乗の eps 遷移は仮数と rung 構成を保つので、この領域で任意の
+/// user_eps に inner targets(user_eps) ⊇ inner targets(user_eps/10)。
+/// user_eps < REF_EPS では base=1 に飽和し、`max(base × 100)` 項が床より深く
+/// 掘る (inner target が user_eps と共に滑る別領域。入れ子は定義されない)。
+/// `max(base × 100)` 項は旧 ladder の rung をどの user_eps でも drop しない
+/// (rung drop は既存の収束事例を壊す)。
+///
+/// 実測根拠 (dfl001, lp_problems bench @1e-4): crossover 認証可能な
+/// complementarity (comp 5.06e-6 ≤ LP_CERT_TOL 1e-4) は inner target 1e-10 の
+/// attempt で初めて到達する (211 iters, @1e-6/1e-8 ladder で実測)。base 相対
+/// 深度では user_eps=1e-4 → base=1000 → 最深 inner 1e-9 に止まり、緩い eps ほど
+/// 深い床を持つ tighter eps より狭い探索域になって Stalled になる
+/// (eps 単調性逆転) を修正する。
+const LADDER_DEEP_INNER_FLOOR: f64 = 1e-10;
+
+/// 深さ境界 (`user_eps / floor`) と deepen ループ比較用相対スラック。
+/// tighten の 10 倍 rung 自体は f64 で厳密だが、mul/div は 10 乗境界で
+/// ~1e-16 の相対 jitter を持つ。スラックなしだと境界 (例 1e-4/1e-10) の rung
+/// 有無が丸めで反転し、ladder 形状が入力 eps のビットパターンに依存する。
+const DEPTH_COMPARE_SLACK: f64 = 1e-9;
+
 /// attempt loop の `(use_ruiz, tighten)` ladder を構築する。no-Ruiz only
 /// (`no_ruiz_only`) なのは presolve が既に Ruiz-scaled 済み (二重 scale は誤り) か、
 /// 呼び出し側が明示的に Ruiz を無効化した場合 (no-Ruiz fallback 経路など)。
+///
+/// ## eps 単調性不変条件 (use_ruiz_scaling=true の 2-lane ladder)
+///
+/// - 深い端は `LADDER_DEEP_INNER_FLOOR` まで (深さは絶対床から導く。const doc
+///   参照)。user_eps ≥ REF_EPS で inner targets(user_eps) ⊇
+///   inner targets(user_eps/10) が 10 乗刻みで入れ子に成立し、全 user_eps で
+///   旧実装の rung 集合の superset。
+/// - 順序はゆるい側受け start のまま: base (最も浅い tighten) から始め、
+///   まず受理確率の高い深い側へ ×10 ずつ (受理済み attempt で break するため
+///   成功経路は追加 rung のコストを払わない)、その後ゆるい側 base/10^j を
+///   j = base の 1 まで全 decade 末尾に続ける。
+///
+/// no-Ruiz 単一 lane 分岐は上記の深さ拡張を適用しない (同 lane の深い lane は
+/// lane death を介して same-lane の loose lane を skip させうる。below の
+/// LISWET7 実測注記。この分岐の深い eps 救済は注記が指示する独立機構で、未実装)。
 fn build_attempt_ladder(
     base_tighten: f64,
+    user_eps: f64,
     no_ruiz_only: bool,
     use_ruiz_scaling: bool,
 ) -> Vec<(bool, f64)> {
@@ -193,21 +238,26 @@ fn build_attempt_ladder(
         }
         v
     } else {
-        let mut v = vec![
-            (true, base_tighten),
-            (false, base_tighten),
-            (true, base_tighten * 10.0),
-            (false, base_tighten * 10.0),
-            (true, base_tighten * 100.0),
-            (false, base_tighten * 100.0),
-        ];
-        if base_tighten > 10.0 {
-            v.push((true, base_tighten / 10.0));
-            v.push((false, base_tighten / 10.0));
+        let mut v = Vec::new();
+        // 深い側: base から max(user_eps / LADDER_DEEP_INNER_FLOOR, base × 100)
+        // まで ×10 ずつ。×100 項は旧 ladder の深度保存 (rung の drop なし)。
+        let deep_limit = (user_eps / LADDER_DEEP_INNER_FLOOR).max(base_tighten * 100.0)
+            * (1.0 + DEPTH_COMPARE_SLACK);
+        let mut t = base_tighten;
+        while t <= deep_limit {
+            v.push((true, t));
+            v.push((false, t));
+            t *= 10.0;
         }
-        if base_tighten > 1.0 {
-            v.push((true, 1.0));
-            v.push((false, 1.0));
+        // ゆるい側: base/10 から 1 まで全 decade を降順で末尾に続ける。旧実装は
+        // base/10 と 1 のみで中間 decade を欠いており (例 user_eps=1e-5 で
+        // tighten=10 相当の inner target が無く)、1e-6 との inner 集合入れ子が
+        // 成立しなかった (eps 単調性逆転のもう一方の穴)。
+        let mut s = base_tighten;
+        while s > 1.0 + DEPTH_COMPARE_SLACK {
+            s /= 10.0;
+            v.push((true, s));
+            v.push((false, s));
         }
         v
     }
@@ -224,7 +274,9 @@ struct ProgressCandidate {
 /// `attempts` ladder ((use_ruiz, tighten) の並び) を順に試し、`prove_optimal` を
 /// 満たす最初の outcome で打ち切るか、決定的 stall (同一 lane 内で bit 同一な run が
 /// `CONSECUTIVE_IDENTICAL_ATTEMPTS_TO_BREAK` 回続く) と判定した lane の残り attempt を
-/// スキップする (反対 lane は継続。両 lane dead で終了)。
+/// スキップする (反対 lane は継続。両 lane dead で終了)。zero-Q (LP-forwarded)
+/// solve では `lp_mint` による最終 mint 同一 predicate ゲートも受理条件に加わる
+/// (`lp_mint_may_accept` の doc)。
 /// `best`/`progress`/`iter_used` を更新する。
 ///
 /// `best_src` は `best` を更新した直近 attempt の診断 id を保持する。実行した
@@ -243,6 +295,7 @@ fn run_attempt_ladder(
     user_max_iter: usize,
     total_deadline: Option<Instant>,
     attempts: &[(bool, f64)],
+    lp_mint: Option<&crate::problem::LpProblem>,
     best: &mut Option<IpmOutcome>,
     progress: &mut Option<ProgressCandidate>,
     iter_used: &mut usize,
@@ -306,7 +359,11 @@ fn run_attempt_ladder(
         );
         record_attempt(attempt_rec);
         let outcome_satisfies = outcome.satisfies_eps(user_eps);
-        let outcome_proven = outcome_satisfies && outcome_proves_optimal(&outcome, view, user_eps);
+        // 受理 = satisfies_eps + native prove_optimal + (zero-Q 経路なら) 最終
+        // mint と同一 predicate の LP ゲート (`lp_mint_may_accept` の doc)。
+        let outcome_proven = outcome_satisfies
+            && outcome_proves_optimal(&outcome, view, user_eps)
+            && lp_mint_may_accept(lp_mint, &outcome);
         *iter_used = iter_used.saturating_add(charged_iterations(&outcome, per_attempt_cap));
 
         // `best` とは独立に、延長可能な (cap で切られた) attempt を保持する。
@@ -405,6 +462,72 @@ fn outcome_proves_optimal(outcome: &IpmOutcome, view: &ProblemView<'_>, user_eps
         user_eps,
     )
     .is_ok()
+}
+
+/// LP-forwarded (zero-Q) 経路の ladder 受理に追加される LP mint ゲート。
+///
+/// zero-Q solve の最終 status は `certify_lp_ipm_with_crossover` +
+/// `solve_lp_with_ipm_backend` 最終 `guard_lp_optimal` が **固定 LP_CERT_TOL と
+/// payload 再構築後**の証明書で mint される。ladder 内部の native
+/// `prove_optimal(user_eps)` はこれと別 predicate であり、実測で ken-18 @1e-4 は
+/// 最初の rung が native で user_eps を証明して break した直後、payload 再構築後の
+/// mint が同一 iterate を demote して SuboptimalSolution に落ちた (native comp
+/// 1.03e-7 → 変換後 guard は残差 > LP_CERT_TOL で reject。/tmp/opencode/epsmono
+/// /ken-18_ipm_1e-4b.log 実測 trace)。mint 実装と共有の
+/// `lp_ipm_mint_accepts` に受理候補を通すことで、ladder は「最終 mint が棄てる
+/// rung」で打ち切らずに探索を継続する。`lp_mint = None` (真 QP 経路: 最終 mint
+/// はこのゲートを通らない) は常に受理を通す。
+fn lp_mint_may_accept(lp_mint: Option<&crate::problem::LpProblem>, outcome: &IpmOutcome) -> bool {
+    let Some(lp) = lp_mint else {
+        return true;
+    };
+    let candidate = SolverResult {
+        status: SolveStatus::Optimal,
+        objective: outcome.objective,
+        solution: outcome.solution.clone(),
+        dual_solution: outcome.dual_solution.clone(),
+        bound_duals: outcome.bound_duals.clone(),
+        ..Default::default()
+    };
+    crate::qp::lp_dispatch::lp_ipm_mint_accepts(lp, &candidate)
+}
+
+/// `solve_ipm_with_runner` が受理ゲートに使う LP ミラーを構築する。zero-Q
+/// (LP-forwarded) の solve は最終 status が lp_dispatch の crossover mint (payload
+/// 再構築後・固定 LP_CERT_TOL) で mint され、ladder の native
+/// prove_optimal(user_eps) とは別 predicate になる。受理を最終 mint と単一
+/// certificate 化するため、この solve が最終 mint に使う LP ミラーを 1 回だけ
+/// 構築して受理ゲートに渡す。真 QP は `None` (mint ゲートは通らない)。構築失敗
+/// (QpProblem の検証を考えると発生しえない) は `None` = ゲートなしの旧受理意味へ
+/// conservative に倒す。production で zero-Q の solve_ipm は lp_dispatch の lp-ipm
+/// 路からしか到達しない (dispatch_solve_qp は is_zero_q を solve_as_lp へ forward
+/// する)。
+fn lp_mint_mirror(problem: &QpProblem) -> Option<crate::problem::LpProblem> {
+    if !problem.is_zero_q() {
+        return None;
+    }
+    crate::problem::LpProblem::new_general(
+        problem.c.clone(),
+        problem.a.clone(),
+        problem.b.clone(),
+        problem.constraint_types.clone(),
+        problem.bounds.clone(),
+        None,
+    )
+    .ok()
+}
+
+/// 現在の best が受理条件 (native prove_optimal + zero-Q なら `lp_mint_may_accept`
+/// の最終 mint ゲート) を満たすか。
+fn best_is_proven(
+    best: &Option<IpmOutcome>,
+    view: &ProblemView<'_>,
+    user_eps: f64,
+    lp_mint: Option<&crate::problem::LpProblem>,
+) -> bool {
+    best.as_ref().is_some_and(|b| {
+        outcome_proves_optimal(b, view, user_eps) && lp_mint_may_accept(lp_mint, b)
+    })
 }
 
 fn outcome_certificate_score(outcome: &IpmOutcome, view: &ProblemView<'_>, user_eps: f64) -> f64 {
@@ -878,8 +1001,17 @@ fn solve_ipm_with_runner(
     let user_max_iter = options.ipm.max_iter;
     let mut iter_used: usize = 0;
 
+    // zero-Q (LP-forwarded) 経路の受理を最終 mint と単一 certificate 化する LP
+    // ミラー (`lp_mint_mirror` の doc)。
+    let lp_mint = lp_mint_mirror(problem);
+
     let base_tighten = dynamic_base_tighten(user_eps);
-    let attempts = build_attempt_ladder(base_tighten, presolve_did_ruiz, options.use_ruiz_scaling);
+    let attempts = build_attempt_ladder(
+        base_tighten,
+        user_eps,
+        presolve_did_ruiz,
+        options.use_ruiz_scaling,
+    );
 
     opts.schur_hint = Some(crate::qp::ipm_core::ippmm::probe_schur_decision(
         &presolve_result.reduced,
@@ -896,16 +1028,14 @@ fn solve_ipm_with_runner(
         user_max_iter,
         total_deadline,
         &attempts,
+        lp_mint.as_ref(),
         &mut best,
         &mut progress,
         &mut iter_used,
         &mut best_src,
     );
 
-    let mut best_ok = best
-        .as_ref()
-        .map(|b| outcome_proves_optimal(b, &view, user_eps))
-        .unwrap_or(false);
+    let mut best_ok = best_is_proven(&best, &view, user_eps, lp_mint.as_ref());
 
     // 未証明のまま終わった場合、cap で切られた (IterationLimit) attempt が
     // あればその設定を 1 回だけ延長する。`best` 自体が IterationLimit とは
@@ -926,6 +1056,7 @@ fn solve_ipm_with_runner(
             user_max_iter,
             total_deadline,
             ext_config,
+            lp_mint.as_ref(),
             &mut best,
             &mut iter_used,
             &mut best_src,
@@ -946,6 +1077,7 @@ fn solve_ipm_with_runner(
             base_tighten,
             user_max_iter,
             total_deadline,
+            lp_mint.as_ref(),
             &mut best,
             &mut iter_used,
             &mut best_src,
@@ -1034,6 +1166,7 @@ fn extend_iteration_limit_attempt(
     user_max_iter: usize,
     total_deadline: Option<Instant>,
     ext_config: Option<(bool, f64)>,
+    lp_mint: Option<&crate::problem::LpProblem>,
     best: &mut Option<IpmOutcome>,
     iter_used: &mut usize,
     best_src: &mut Option<u64>,
@@ -1063,7 +1196,9 @@ fn extend_iteration_limit_attempt(
             );
             record_attempt(attempt_rec);
             let ext_satisfies = ext_outcome.satisfies_eps(user_eps);
-            let ext_proven = ext_satisfies && outcome_proves_optimal(&ext_outcome, view, user_eps);
+            let ext_proven = ext_satisfies
+                && outcome_proves_optimal(&ext_outcome, view, user_eps)
+                && lp_mint_may_accept(lp_mint, &ext_outcome);
             *iter_used = iter_used.saturating_add(charged_iterations(&ext_outcome, remaining_ext));
             let ext_is_better = match best {
                 None => true,
@@ -1100,6 +1235,7 @@ fn run_no_presolve_fallback(
     base_tighten: f64,
     user_max_iter: usize,
     total_deadline: Option<Instant>,
+    lp_mint: Option<&crate::problem::LpProblem>,
     best: &mut Option<IpmOutcome>,
     iter_used: &mut usize,
     best_src: &mut Option<u64>,
@@ -1137,7 +1273,9 @@ fn run_no_presolve_fallback(
         );
         record_attempt(attempt_rec);
         let fb_satisfies = fb.satisfies_eps(user_eps);
-        let fb_proven = fb_satisfies && outcome_proves_optimal(&fb, view, user_eps);
+        let fb_proven = fb_satisfies
+            && outcome_proves_optimal(&fb, view, user_eps)
+            && lp_mint_may_accept(lp_mint, &fb);
         *iter_used = iter_used.saturating_add(charged_iterations(&fb, per_attempt_cap));
         if fb_proven && finite_mint_may_replace(best) {
             *best = Some(fb);
@@ -1471,6 +1609,7 @@ mod tests {
             usize::MAX,
             None,
             &attempts,
+            None,
             &mut best,
             &mut progress,
             &mut iter_used,
@@ -4690,8 +4829,9 @@ mod tests {
         let view = ProblemView::from_problem(&prob);
         let user_eps = 1e-6_f64;
         // attempts はテスト側の hand-roll ではなく production の build_attempt_ladder
-        // で組み立てる (ladder 構成の変更もこの実行で検出できる)。
-        let attempts = build_attempt_ladder(100.0, true, false);
+        // で組み立てる (ladder 構成の変更もこの実行で検出できる)。no-ruiz 分岐は
+        // user_eps に依存しない深さ (base 相対) のまま。
+        let attempts = build_attempt_ladder(100.0, user_eps, true, false);
         DEATH_CALLS.with(|c| c.borrow_mut().clear());
         let mut opts = SolverOptions {
             use_ruiz_scaling: false,
@@ -4710,6 +4850,7 @@ mod tests {
             usize::MAX,
             None,
             &attempts,
+            None,
             &mut best,
             &mut best_config,
             &mut iter_used,
@@ -4732,6 +4873,243 @@ mod tests {
             calls.contains(&10) && calls.contains(&1),
             "深い 3 lane の bit 同一 stall で loose lane (tighten=10, 1) が skip された \
              (LISWET7 は loose lane で証明する): calls={calls:?}"
+        );
+    }
+
+    // ── eps 単調性: ladder inner target の入れ子と LP mint 単一受理 ──────────
+
+    /// ruiz (2-lane) ladder の inner target (user_eps/tighten) を 10 の指数で
+    /// 返す。user_eps も tighten も 10 のべき乗なので整数表現は厳密。
+    fn inner_target_exponents(eps_exp: i32) -> Vec<i32> {
+        let user_eps = 10_f64.powi(-eps_exp);
+        build_attempt_ladder(dynamic_base_tighten(user_eps), user_eps, false, true)
+            .into_iter()
+            .map(|(_, t)| eps_exp + t.log10().round() as i32)
+            .collect()
+    }
+
+    #[test]
+    fn ladder_inner_targets_nested_across_user_eps_decades() {
+        // eps 単調性: 緩い user_eps の探索域 (inner target 集合) は常に tighter な
+        // ものを内包しなければならない。27e72910 では dynamic_base_tighten の base
+        // cap で user_eps=1e-4 の ladder が 1e-6 より深い床を持たず、緩い eps ほど
+        // 狭い探索域になる逆転が実測された (dfl001 @1e-4 Stalled)。
+        // 対象領域は user_eps ≥ REF_EPS (1e-8)。REF_EPS より tight な eps では
+        // base=1 に飽和し、旧 ladder 保存の base×100 項が床より深く掘る
+        // (inner target が user_eps と共に滑る領域で、入れ子は定義されない)。
+        for e in 3..=8 {
+            let looser = inner_target_exponents(e);
+            assert!(
+                looser.iter().max().copied().unwrap_or(0) >= 10,
+                "user_eps=1e-{e} の ladder の最深 inner target が 1e-10 \
+                 (LADDER_DEEP_INNER_FLOOR) に未達: {looser:?}"
+            );
+            if e < 8 {
+                let tighter = inner_target_exponents(e + 1);
+                let tighter_e = e + 1;
+                for t in &tighter {
+                    assert!(
+                        looser.contains(t),
+                        "eps 単調性違反: inner target 1e-{t} は user_eps=1e-{tighter_e} \
+                         の ladder に在るが、より緩い user_eps=1e-{e} の ladder に無い \
+                         (looser={looser:?} tighter={tighter:?})",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ladder_preserves_old_rungs_and_loose_first_order() {
+        // 修正は旧 ladder (27e72910: base..base×100 + base/10 (base>10) + 1 (base>1))
+        // の superset でなければならない (rung の drop は既存の収束事例を壊す)。
+        // 先頭 rung は base のまま (受理 break する成功経路のコストは据え置き)。
+        for (e, base) in [(4, 1000.0), (5, 1000.0), (6, 100.0), (7, 10.0), (8, 1.0)] {
+            let user_eps = 10_f64.powi(-e);
+            assert_eq!(dynamic_base_tighten(user_eps), base);
+            let ladder = build_attempt_ladder(base, user_eps, false, true);
+            let mut old: Vec<f64> = vec![base, base * 10.0, base * 100.0];
+            if base > 10.0 {
+                old.push(base / 10.0);
+            }
+            if base > 1.0 {
+                old.push(1.0);
+            }
+            for t in &old {
+                assert!(
+                    ladder.contains(&(true, *t)) && ladder.contains(&(false, *t)),
+                    "旧 ladder の rung (true/false, {t}) が user_eps=1e-{e} で失われた: \
+                     {ladder:?}"
+                );
+            }
+            assert_eq!(
+                ladder[..2],
+                [(true, base), (false, base)],
+                "ladder 先頭が旧と同一 rung (base) でない — 成功経路のコストが変わる: \
+                 {ladder:?}"
+            );
+        }
+    }
+
+    thread_local! {
+        static MINT_GATE_CALLS: std::cell::RefCell<Vec<usize>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    /// `lp_mint_may_accept` の配線テスト用 LP: min -x, x ≤ 1, x ∈ [0, 2]。
+    /// 真解は x=1, y_prove=1 (証明残差すべて 0)。
+    fn mint_gate_lp() -> (QpProblem, crate::problem::LpProblem) {
+        let a = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
+        let qp = QpProblem::new(
+            CscMatrix::new(1, 1),
+            vec![-1.0],
+            a.clone(),
+            vec![1.0],
+            vec![(0.0, 2.0)],
+            vec![crate::problem::ConstraintType::Le],
+        )
+        .unwrap();
+        let lp = crate::problem::LpProblem::new_general(
+            vec![-1.0],
+            a,
+            vec![1.0],
+            vec![crate::problem::ConstraintType::Le],
+            vec![(0.0, 2.0)],
+            None,
+        )
+        .unwrap();
+        (qp, lp)
+    }
+
+    /// dual を 1+eta にずらした outcome (x=1, bound_duals=0)。eta=1e-3 は
+    /// stationarity rel ≈ 2.5e-4 を作り、user_eps=1e-3 の native prove は通るが
+    /// 固定 LP_CERT_TOL=1e-4 の最終 mint では reject される (ken-18 @1e-4 の
+    /// 「native で証明 → mint で demote」パターンの合成版)。
+    fn mint_gate_outcome(eta: f64) -> IpmOutcome {
+        IpmOutcome {
+            solution: vec![1.0],
+            dual_solution: vec![1.0 + eta],
+            bound_duals: vec![0.0, 0.0],
+            objective: -1.0,
+            iterations: 1,
+            kkt_residual_rel: 0.0,
+            primal_residual_rel: 0.0,
+            bound_violation: 0.0,
+            complementarity_residual_rel: 0.0,
+            duality_gap_rel: 0.0,
+            numerical_failure: false,
+            infeasibility_status: None,
+            infeasibility_proven: false,
+            ray_certificate: None,
+            is_locally_optimal: false,
+            postsolve_krylov_ir_skipped: false,
+            timing: None,
+            termination: IpmTermination::Converged,
+        }
+    }
+
+    fn mint_gate_runner(
+        _problem: &QpProblem,
+        _presolve: &QpPresolveResult,
+        _options: &SolverOptions,
+        _user_eps: f64,
+    ) -> IpmOutcome {
+        MINT_GATE_CALLS.with(|c| {
+            let n = c.borrow().len() + 1;
+            c.borrow_mut().push(n);
+        });
+        mint_gate_outcome(1e-3)
+    }
+
+    fn run_mint_gate_ladder(lp_mint: Option<&crate::problem::LpProblem>) -> Vec<usize> {
+        let (qp, _lp) = mint_gate_lp();
+        let presolve = QpPresolveResult::no_reduction(&qp);
+        let view = ProblemView::from_problem(&qp);
+        let mut opts = SolverOptions::default();
+        let attempts = [(true, 1000.0), (false, 1000.0), (true, 1e4), (false, 1e4)];
+        MINT_GATE_CALLS.with(|c| c.borrow_mut().clear());
+        let mut best = None;
+        let mut progress = None;
+        let mut iter_used = 0usize;
+        run_attempt_ladder(
+            &qp,
+            &presolve,
+            mint_gate_runner,
+            &mut opts,
+            &view,
+            1e-3,
+            usize::MAX,
+            None,
+            &attempts,
+            lp_mint,
+            &mut best,
+            &mut progress,
+            &mut iter_used,
+            &mut None,
+        );
+        MINT_GATE_CALLS.with(|c| c.borrow().clone())
+    }
+
+    #[test]
+    fn lp_mint_gate_continues_ladder_when_final_mint_would_demote() {
+        // 合成 ken-18: native では user_eps=1e-3 を証明する rung でも、最終 mint
+        // (固定 LP_CERT_TOL + payload 再構築) が demote するなら ladder は break
+        // してはならない → 4 attempt すべて実行される。
+        let (_qp, lp) = mint_gate_lp();
+        let calls = run_mint_gate_ladder(Some(&lp));
+        assert_eq!(
+            calls,
+            vec![1, 2, 3, 4],
+            "mint が demote する rung で ladder が break した (受理 = 最終 mint と \
+             単一 certificate の不変条件が壊れた)"
+        );
+    }
+
+    #[test]
+    fn lp_mint_gate_passes_clean_certificate_and_true_qp_unaffected() {
+        // (a) 真の証明書 (residual 0) は mint ゲートも通り、ladder は先頭 rung で
+        // break する (深掘り強要ではないことの pin)。
+        let (qp, lp) = mint_gate_lp();
+        let presolve = QpPresolveResult::no_reduction(&qp);
+        let view = ProblemView::from_problem(&qp);
+        let mut opts = SolverOptions::default();
+        let attempts = [(true, 1000.0), (false, 1000.0)];
+        MINT_GATE_CALLS.with(|c| c.borrow_mut().clear());
+        let mut best = None;
+        let mut progress = None;
+        let mut iter_used = 0usize;
+        let clean_runner = |_p: &QpProblem, _pr: &QpPresolveResult, _o: &SolverOptions, _e: f64| {
+            MINT_GATE_CALLS.with(|c| c.borrow_mut().push(1));
+            mint_gate_outcome(0.0)
+        };
+        run_attempt_ladder(
+            &qp,
+            &presolve,
+            clean_runner,
+            &mut opts,
+            &view,
+            1e-3,
+            usize::MAX,
+            None,
+            &attempts,
+            Some(&lp),
+            &mut best,
+            &mut progress,
+            &mut iter_used,
+            &mut None,
+        );
+        assert_eq!(
+            MINT_GATE_CALLS.with(|c| c.borrow().len()),
+            1,
+            "最終 mint も通る証明書で break していない"
+        );
+        // (b) 真 QP 経路 (lp_mint=None) は従来受理のまま: native 証明で break。
+        let calls = run_mint_gate_ladder(None);
+        assert_eq!(
+            calls.len(),
+            1,
+            "lp_mint=None (真 QP) の受理がかわった (native prove のみの旧受理を維持)"
         );
     }
 
