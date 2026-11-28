@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3561 testcases, 45 ignored
+# totals: 3562 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1318,6 +1318,7 @@ otspot-core	qp::ipm_solver::attempt::tests::iteration_limit_extends_with_deadlin
 otspot-core	qp::ipm_solver::attempt::tests::iteration_limit_extends_with_deadline::does_not_extend_without_deadline	active
 otspot-core	qp::ipm_solver::attempt::tests::iteration_limit_extends_with_deadline::extends_once_past_max_iter_per_attempt_when_deadline_present	active
 otspot-core	qp::ipm_solver::attempt::tests::iteration_limit_progress_extends_past_shallow_converged_best::extension_uses_deep_iteration_limit_config_not_shallow_best	active
+otspot-core	qp::ipm_solver::attempt::tests::ladder_finite_for_degenerate_huge_eps	active
 otspot-core	qp::ipm_solver::attempt::tests::ladder_inner_targets_nested_across_user_eps_decades	active
 otspot-core	qp::ipm_solver::attempt::tests::ladder_preserves_old_rungs_and_loose_first_order	active
 otspot-core	qp::ipm_solver::attempt::tests::lp_mint_gate_continues_ladder_when_final_mint_would_demote	active

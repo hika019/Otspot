@@ -241,8 +241,19 @@ fn build_attempt_ladder(
         let mut v = Vec::new();
         // 深い側: base から max(user_eps / LADDER_DEEP_INNER_FLOOR, base × 100)
         // まで ×10 ずつ。×100 項は旧 ladder の深度保存 (rung の drop なし)。
-        let deep_limit = (user_eps / LADDER_DEEP_INNER_FLOOR).max(base_tighten * 100.0)
-            * (1.0 + DEPTH_COMPARE_SLACK);
+        // 絶対床から導く深さは「必要深さが f64 で表現可能」な領域で定義される。
+        // `Tolerance::Custom` は有限正値なら任意の大きさを受理するため (例 1e300)、
+        // user_eps / floor が inf になりうる。その場合 floor 派生深化は未定義
+        // (入れ子単調性は表現可能領域の主張。const doc 参照) で、旧 ladder 形状
+        // (base×100) に留め、ladder 長と rung 値の有限性を保証する。inf のまま
+        // ループに入ると t も inf に到達し `t <= inf` が永远に真となって無限
+        // 構成する (P2 レビュー指摘、sentinel: ladder_finite_for_degenerate_huge_eps)。
+        let floor_depth = user_eps / LADDER_DEEP_INNER_FLOOR;
+        let deep_limit = if floor_depth.is_finite() {
+            floor_depth.max(base_tighten * 100.0)
+        } else {
+            base_tighten * 100.0
+        } * (1.0 + DEPTH_COMPARE_SLACK);
         let mut t = base_tighten;
         while t <= deep_limit {
             v.push((true, t));
@@ -4916,6 +4927,45 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ladder_finite_for_degenerate_huge_eps() {
+        // P2 レビュー指摘: `Tolerance::Custom` は有限正値なら任意の大きさを受け付け
+        // (SolverOptions::validate は 1e300 を受理)、`user_eps / LADDER_DEEP_INNER_FLOOR`
+        // が inf に溢れる。deep_limit が inf のまま 2-lane 分岐のループに入ると
+        // `t` も inf に到達して `t <= deep_limit` が永远に真となり、ladder が無限に
+        // 構成されハングする。修正形状 (deep_limit の is_finite 分岐) では表現不能な
+        // 深さは旧 ladder 形状 (base×100) に留まる。修正 revert 時は本テストが
+        // ハングし、nextest slow-timeout の kill により fail する。
+        for eps_exp in [300, 307, 308] {
+            let user_eps = 10_f64.powi(eps_exp);
+            let base = dynamic_base_tighten(user_eps);
+            let ladder = build_attempt_ladder(base, user_eps, false, true);
+            assert!(
+                !ladder.is_empty() && ladder.len() <= 64,
+                "degenerate user_eps=1e{eps_exp} で ladder 長が非有界: len={}",
+                ladder.len()
+            );
+            let mut deepest = 0_f64;
+            for &(ruiz, t) in &ladder {
+                assert!(
+                    t.is_finite(),
+                    "rung tighten が非有限 (ruiz={ruiz}, t={t}, user_eps=1e{eps_exp})"
+                );
+                assert!(
+                    (user_eps / t).is_finite(),
+                    "inner target が非有限 (t={t}, user_eps=1e{eps_exp}) — 深さ境界が \
+                     表現不能領域で floor 派生深化している"
+                );
+                deepest = deepest.max(t);
+            }
+            assert!(
+                (deepest - base * 100.0).abs() <= deepest * 1e-9,
+                "表現不能領域の最深 tighten は旧形状 base×100 のはず \
+                 (deepest={deepest}, base={base})"
+            );
         }
     }
 
