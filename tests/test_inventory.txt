@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3562 testcases, 45 ignored
+# totals: 3566 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1247,6 +1247,10 @@ otspot-core	qp::ipm_core::kkt::tests::test_spmv_basic	active
 otspot-core	qp::ipm_core::kkt::tests::test_update_augmented_values_matches_build	active
 otspot-core	qp::ipm_core::scaling::tests::compute_amplification_includes_dual_side	active
 otspot-core	qp::ipm_core::scaling::tests::compute_amplification_primal_dominant	active
+otspot-core	qp::ipm_core::scaling::tests::scaled_eps_finite_path_matches_original_expression_bitwise	active
+otspot-core	qp::ipm_core::scaling::tests::scaled_eps_finite_when_quotient_overflows	active
+otspot-core	qp::ipm_core::scaling::tests::scaled_eps_floor_lower_bound_still_applied	active
+otspot-core	qp::ipm_core::scaling::tests::scaled_eps_no_upper_clamp_for_huge_finite_quotient	active
 otspot-core	qp::ipm_core::scaling::tests::unscale_is_pure_and_status_preserving	active
 otspot-core	qp::ipm_core::scaling::tests::unscale_passes_through_empty_solution	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_solve_honors_expired_deadline	active
