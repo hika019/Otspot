@@ -135,8 +135,8 @@ GIL release during `solve()`, pickling).
 ## Performance
 
 Solve-rate benchmark on standard public sets via the `otspot-dev` benchmark harness
-(shell scripts — **not** `cargo bench`). All sets measured 2026-11-28 at
-`59ee1b5d` (v0.7.7): `jobs = 6`, `timeout = 1000s`, `eps ∈ {1e-6, 1e-8}`
+(shell scripts — **not** `cargo bench`). All sets measured 2026-11-30 at
+`4cd60022` (v0.7.7): `jobs = 6`, `timeout = 1000s`, `eps ∈ {1e-6, 1e-8}`
 (SOCP uses `jobs = 1`; see below).
 
 | Problem type | Set | # | @1e-6 | @1e-8 |
@@ -190,14 +190,14 @@ done
 
 Otspot is run against Hans Mittelmann's [Large Second-Order Cone benchmark](https://plato.asu.edu/ftp/socp.html) (18 CBLIB instances), which publishes runtimes for MOSEK, ECOS and COPT under a 1-hour limit — those three columns below are Mittelmann's published values, not measured here, and CBLIB/Mittelmann publish no objective values so Otspot's results are not cross-checked against the commercial optima (`Optimal` here means KKT convergence at 1e-6 only). Otspot's own runs use **`jobs = 1`** — the large instances need up to ~18 GB RSS each, so running them in parallel exhausts memory — on a memory-constrained 19 GB VM (8 vCPU), not Mittelmann's 64 GB machine, so its absolute seconds are directional.
 
-All 18 rows below are this run's own measurement, taken 2026-11-28 at `59ee1b5d` (v0.7.7), `eps = 1e-6`, `timeout = 1000s`, `jobs = 1`, no explicit memory cap.
+All 18 rows below are this run's own measurement, taken 2026-11-30 at `4cd60022` (v0.7.7), `eps = 1e-6`, `timeout = 1000s`, `jobs = 1`, no explicit memory cap.
 
 | Problem | nnz | Otspot | MOSEK | ECOS | COPT |
 |---|---:|---|---:|---:|---:|
 | chainsing-50000-1 | 0.9M | **5.7** | 3 | f | 3 |
 | chainsing-50000-2 | 0.75M | **7.1** | 4 | f | 3 |
 | chainsing-50000-3 | 0.6M | **4.9** | 3 | f | 2 |
-| beam7 | 15M | 428.5 | 17 | 206 | 18 |
+| beam7 | 15M | 429.2 | 17 | 206 | 18 |
 | db-plate-yield-line | 1.5M | timeout (>1000s) | 6 | f | 5 |
 | db-joint-soerensen | 6M | timeout (>1000s) | 29 | f | 46 |
 | firL2L1alph | 10M | timeout (>1000s) | 6 | 202 | 5 |
