@@ -13,6 +13,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 - 緩和 LP の `Unbounded` を検証済み verdict として扱うようにした。LP simplex の `Unbounded` でも検証済み ray が得られる
 - LP / MILP presolve の forcing 行判定を係数スケーリング式に強化。pilot87 系の虚偽 Infeasible を修正
 - presolve の再構築高速化と QP presolve の deadline 抑制。実測: maros 121→131 PASS、miplib_small 5→7 PASS、qplib 11→15 PASS (eps=1e-6 / timeout=1000 / jobs=6)
+- zero-Q の lp-ipm crossover 経路で緩い eps の探索域が厳しい eps より狭まる eps 単調性逆転を修正。実測: lp_problems 107→109 PASS (eps=1e-4 / timeout=1000 / jobs=6)
+- 過大なカスタム tolerance で ladder 深さが無限化するバグと、Ruiz スケーリングの eps が溢れ `inf` 化して反復 0 回で初期点を受理し得た経路を修正。通常域の数値挙動は同一
 
 ## [0.7.6] - 2026-11-11
 
