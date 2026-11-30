@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3566 testcases, 45 ignored
+# totals: 3567 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2798,6 +2798,7 @@ otspot-num	linalg::gershgorin::tests::mixed_zero_and_negative_diag	active
 otspot-num	linalg::gershgorin::tests::no_op_proof_lower_tri_symmetrize_required	active
 otspot-num	linalg::gershgorin::tests::no_op_proof_mixed_asymmetric_canonicalize_required	active
 otspot-num	linalg::gershgorin::tests::offdiag_within_diag_needs_no_shift	active
+otspot-num	linalg::gershgorin::tests::psd_shift_accumulation_order_is_deterministic	active
 otspot-num	linalg::gershgorin::tests::psd_with_large_offdiag_returns_positive_shift_false_alarm	active
 otspot-num	linalg::gershgorin::tests::pure_bilinear_zero_diag_off_one	active
 otspot-num	linalg::gershgorin::tests::three_layouts_agree_on_indefinite_q	active
