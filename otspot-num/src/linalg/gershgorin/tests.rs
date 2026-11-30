@@ -323,7 +323,7 @@ fn no_op_proof_mixed_asymmetric_canonicalize_required() {
     );
 }
 
-/// sentinel: psd shift の加算順序決定論化 (Issue #70) — canonical 集約の走査を
+/// sentinel: psd shift の加算順序決定論化 (issue 70) — canonical 集約の走査を
 /// (i,j) 昇順に固定しない (HashMap iter に戻す) と、seed 依存の結合順で
 /// knife-edge 入力の shift が ulp 単位で揺れ、複数呼び出しのビット一致が崩れて fail。
 ///

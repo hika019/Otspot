@@ -46,7 +46,7 @@ pub fn psd_shift_from_gershgorin(q: &CscMatrix) -> f64 {
     }
     let mut row_offdiag_sum = vec![0.0_f64; n];
     // `canonical` (HashMap) の走査順は seed 依存で、float 加算の結合順がプロセス毎に
-    // 揺れ psd shift が ±1-2 ulp 非決定となる (Issue #70: VALUES knife-edge で
+    // 揺れ psd shift が ±1-2 ulp 非決定となる (issue 70: VALUES knife-edge で
     // STALLED/MAXITER が 82%/18% で分岐)。canonical 値自体は max 集約なので順序
     // 非依存だが、加算側を (i, j) 昇順の全順序に固定して決定論化する。
     let mut pairs: Vec<((usize, usize), f64)> = canonical.into_iter().collect();
