@@ -15,6 +15,26 @@ use otspot_num::linalg::ruiz::RuizScaler;
 /// amp > 100 が起きると 1×EPS 旧 floor が core 側 floor を defeat してしまう。
 pub(crate) const EPS_FLOOR: f64 = super::IPM_EPS_NOISE_FLOOR;
 
+/// scaled 空間の inner solver に渡す eps (`EPS_FLOOR` 下限付き)。
+///
+/// unscale 後に元空間の user eps を保証するため、残差増幅率
+/// (`compute_amplification`) だけ scaled 空間 eps を tighten する。
+/// `user_eps` は `Tolerance::Custom` の validate が有限正値を保証するが、
+/// `amplification` は 1 未満になりうる (係数 ~1e-8 の監査実測で ~1e-6) ため、
+/// 商が `+inf` に溢れうる (例 `1e303 / 3.16e-6`)。`+inf` の内部 eps は
+/// `converged` (`ippmm::state::ConvergenceMeasures`) を初期点で自明に成立させ、
+/// 0 iterations の Optimal 試行になる。非有限の商では tighten を表現不能と
+/// みなし amplification 前の `user_eps` へ退避する (tightening を捨げるのみで
+/// user eps より緩めない)。有限経路は修正前と byte-identical の式 (bench-neutral)。
+pub(crate) fn scaled_eps_for(user_eps: f64, amplification: f64) -> f64 {
+    let tightened = user_eps / amplification;
+    if tightened.is_finite() {
+        tightened.max(EPS_FLOOR)
+    } else {
+        user_eps.max(EPS_FLOOR)
+    }
+}
+
 /// solve_qp_ippmm 用の Ruiz スケーリングラッパー。
 pub(crate) fn solve_with_ruiz_scaling<F>(
     problem: &QpProblem,
@@ -59,10 +79,11 @@ where
             }
             Ok(mut scaled_problem) => {
                 scaled_problem.obj_offset = problem.obj_offset;
-                // unscale 後に元空間 eps を保証するため scaled 空間 eps を amp 倍 tighten。
+                // unscale 後に元空間 eps を保証するため scaled 空間 eps を amp 倍 tighten
+                // (商の inf 溢れ退避は scaled_eps_for。doc 参照)。
                 let amplification = compute_amplification(&scaler);
                 let mut adjusted_opts = options.clone();
-                adjusted_opts.ipm.eps = (options.ipm_eps() / amplification).max(EPS_FLOOR);
+                adjusted_opts.ipm.eps = scaled_eps_for(options.ipm_eps(), amplification);
                 // warm start: user 空間 (x, y) を scaled 空間に変換 (Ruiz: x = D·x_s, y = E·y_s/c)
                 if let Some(ws) = adjusted_opts.warm_start_qp.as_mut() {
                     if ws.x.len() == n && ws.y.len() == m {
@@ -172,93 +193,8 @@ pub(crate) fn unscale_ipm_result(
     }
 }
 
+/// テスト定義は overlay 契約 (sentinel_red_green.py: `/// sentinel:` を置く
+/// ファイルは本番コードを含んではならない) により同名列 tests.rs へ分離した。
+/// tests.rs 側は `use super::*` で本モジュールのアイテムを取り込む。
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::problem::SolveStatus;
-    use otspot_num::linalg::ruiz::RuizScaler;
-
-    #[test]
-    fn compute_amplification_includes_dual_side() {
-        let mut scaler = RuizScaler::new(2, 2);
-        scaler.e = vec![0.01, 1.0];
-        scaler.d = vec![0.001, 1.0];
-        scaler.c = 0.1;
-        let amp = compute_amplification(&scaler);
-        assert!((amp - 10000.0).abs() < 1.0, "got {:.3e}", amp);
-    }
-
-    #[test]
-    fn compute_amplification_primal_dominant() {
-        let mut scaler = RuizScaler::new(2, 2);
-        scaler.e = vec![1e-5, 1.0];
-        scaler.d = vec![0.5, 1.0];
-        scaler.c = 1.0;
-        let amp = compute_amplification(&scaler);
-        assert!((amp - 1e5).abs() < 10.0, "got {:.3e}", amp);
-    }
-
-    fn one_var_problem() -> QpProblem {
-        let q = otspot_num::sparse::CscMatrix::new(1, 1);
-        let a = otspot_num::sparse::CscMatrix::new(0, 1);
-        crate::qp::problem::QpProblem::new_all_le(
-            q,
-            vec![1.0],
-            a,
-            vec![],
-            vec![(0.0_f64, f64::INFINITY)],
-        )
-        .unwrap()
-    }
-
-    /// Sentinel: unscale は status を書き換えない (旧実装の Suboptimal→Optimal 昇格 /
-    /// MaxIterations remap を復活させると FAIL する)。手計算オラクル:
-    /// d=[2], c=0.5 で x_orig = d·x_s = 2·3 = 6, obj_orig = obj_s / c = 1/0.5 = 2。
-    #[test]
-    fn unscale_is_pure_and_status_preserving() {
-        let problem = one_var_problem();
-        let mut scaler = RuizScaler::new(1, 0);
-        scaler.d = vec![2.0];
-        scaler.e = vec![];
-        scaler.c = 0.5;
-        for status in [
-            SolveStatus::Optimal,
-            SolveStatus::Stalled,
-            SolveStatus::MaxIterations,
-            SolveStatus::Timeout,
-            SolveStatus::LocallyOptimal,
-        ] {
-            let result = SolverResult {
-                status: status.clone(),
-                objective: 1.0,
-                solution: vec![3.0],
-                dual_solution: vec![],
-                bound_duals: vec![],
-                ..Default::default()
-            };
-            let un = unscale_ipm_result(result, &scaler, &problem);
-            assert_eq!(un.status, status, "status must pass through unchanged");
-            assert!((un.solution[0] - 6.0).abs() < 1e-15, "x = d·x_s = 6");
-            assert!((un.objective - 2.0).abs() < 1e-15, "obj = obj_s/c = 2");
-        }
-    }
-
-    /// Sentinel: 解なし結果 (NumericalError 等) は無変換で返る。
-    #[test]
-    fn unscale_passes_through_empty_solution() {
-        let problem = one_var_problem();
-        let mut scaler = RuizScaler::new(1, 0);
-        scaler.d = vec![2.0];
-        scaler.e = vec![];
-        scaler.c = 0.5;
-        let result = SolverResult {
-            status: SolveStatus::NumericalError,
-            objective: f64::INFINITY,
-            ..Default::default()
-        };
-        let un = unscale_ipm_result(result, &scaler, &problem);
-        assert_eq!(un.status, SolveStatus::NumericalError);
-        assert!(un.solution.is_empty());
-        assert!(un.objective.is_infinite());
-    }
-}
+mod tests;
