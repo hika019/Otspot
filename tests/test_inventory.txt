@@ -2798,7 +2798,6 @@ otspot-num	linalg::gershgorin::tests::mixed_zero_and_negative_diag	active
 otspot-num	linalg::gershgorin::tests::no_op_proof_lower_tri_symmetrize_required	active
 otspot-num	linalg::gershgorin::tests::no_op_proof_mixed_asymmetric_canonicalize_required	active
 otspot-num	linalg::gershgorin::tests::offdiag_within_diag_needs_no_shift	active
-otspot-num	linalg::gershgorin::tests::psd_shift_accumulation_order_is_deterministic	active
 otspot-num	linalg::gershgorin::tests::psd_with_large_offdiag_returns_positive_shift_false_alarm	active
 otspot-num	linalg::gershgorin::tests::pure_bilinear_zero_diag_off_one	active
 otspot-num	linalg::gershgorin::tests::three_layouts_agree_on_indefinite_q	active
@@ -2929,6 +2928,7 @@ otspot-num	sparse::vec::tests::test_sentinel_clear_empties_entries_keeps_dim	act
 otspot-num	sparse::vec::tests::test_sparse_vec_from_dense_to_dense	active
 otspot-num	sparse::view::tests::rejects_unsorted_or_duplicate_rows	active
 otspot-num	sparse::view::tests::validates_canonical_csc	active
+otspot-num::gershgorin_determinism	psd_shift_accumulation_order_is_deterministic	active
 otspot::api_correctness	dual_lp_ge_constraint	active
 otspot::api_correctness	dual_lp_two_constraints	active
 otspot::api_correctness	dual_qp_eq_constrained	active
