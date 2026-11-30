@@ -16,9 +16,10 @@
 //! 副 solve 内で deadline に到達すれば Timeout になる。求解は初版は逐次
 //! (rayon は意図的に使わない)。
 //!
-//! 復元精度: 副 A 行列は `CscMatrix::from_triplets` で再構築するため
-//! |v| <= DROP_TOL (1e-15) の構造的非ゼロが落ちる。パーサ由来入力は同じ
-//! 経路で構築されるため実データでは差異不出。
+//! 復元精度: 副 A 行列は元 CSC ストレージを成分ごとに列スライスして
+//! `from_raw_parts` で再構築し、格納係数 (|v| <= DROP_TOL の構造的非ゼロ
+//! 含む) を一字一句保持する。`from_triplets` を通さないため係数の黙示の
+//! 脱落が起こらない (理由と sentinel テストは `build_sub_lp` の doc 参照)。
 
 use crate::options::SolverOptions;
 use crate::problem::{LpProblem, SolveStats, SolveStatus, SolverResult, TimingBreakdown};
@@ -75,16 +76,24 @@ pub(crate) fn solve_with_split(
     options: &SolverOptions,
     honor_user_no_presolve: bool,
 ) -> SolverResult {
+    // 求解オプション検証は本来 simplex::solve_with (simplex/entry.rs) が行うが、
+    // 分割経路は行なし成分のみ (閉形式) のとき simplex を通らないため、ここで
+    // 成分 dispatch より前に検証する。不正オプションの扱いを問題の連結性に
+    // 依存させない (不正時の返り値も simplex 入口と同一の NumericalError)。
+    // QP 転送入口は上位の solve_qp_with が同検証を済ませているため重複は不要
+    // (`solve_as_lp_via_split` の doc 参照)。
+    if options.validate().is_err() {
+        return SolverResult::numerical_error();
+    }
     let materialized = options.materialize_deadline();
     let options = materialized.as_ref().unwrap_or(options);
     let Some(components) = split_plan(problem, options, honor_user_no_presolve) else {
         return crate::simplex::solve_with(problem, options);
     };
-    let mut col_local = vec![usize::MAX; problem.num_vars];
     let mut row_local = vec![usize::MAX; problem.num_constraints];
     let mut subs: Vec<SubLp> = Vec::with_capacity(components.len());
     for comp in &components {
-        let Some(sub) = build_sub_lp(problem, comp, &mut col_local, &mut row_local) else {
+        let Some(sub) = build_sub_lp(problem, comp, &mut row_local) else {
             // 副問題構築に失敗したら全体求解へ退避 (分割は最適化であり意味を変えない)。
             return crate::simplex::solve_with(problem, options);
         };
@@ -121,7 +130,10 @@ pub(crate) fn solve_with_split(
 /// QP 転送経路 (`qp::lp_dispatch::solve_as_lp`) 用の分割入口。
 ///
 /// 単一成分・ガード発動・副構築失敗は `None` を返し、呼び出し側は通常の
-/// 非分割経路 (従来挙動と完全一致) へ進む。成分は `recurse` (呼び出し側の
+/// 非分割経路 (従来挙動と完全一致) へ進む。オプション検証は唯一の呼び出し元
+/// `solve_qp_with` (qp/mod.rs) が dispatch 前に実施済みなため、本入口では
+/// 繰り返さない (LP 直入口側の検証は `solve_with_split` が担う)。成分は
+/// `recurse` (呼び出し側の
 /// `solve_as_lp` そのもの) で解くため、成分ごとに同関数の分割検出・
 /// presolve・LP/IPM ルート選択が再適用される (副問題は連結なので検出は
 /// 2 回目以降不发火で、再帰は自然に停止する)。
@@ -139,12 +151,11 @@ pub(crate) fn solve_as_lp_via_split(
     recurse: fn(&crate::qp::QpProblem, &SolverOptions) -> SolverResult,
 ) -> Option<SolverResult> {
     let components = split_plan(lp, options, true)?;
-    let mut col_local = vec![usize::MAX; lp.num_vars];
     let mut row_local = vec![usize::MAX; lp.num_constraints];
     let mut subs: Vec<SubLp> = Vec::with_capacity(components.len());
     for comp in &components {
         // 構築失敗は全体求解 (非分割経路) へ退避 — 分割は最適化であり意味を変えない。
-        subs.push(build_sub_lp(lp, comp, &mut col_local, &mut row_local)?);
+        subs.push(build_sub_lp(lp, comp, &mut row_local)?);
     }
     let k = subs.len();
     let mut results: Vec<SolverResult> = Vec::with_capacity(k);
@@ -262,42 +273,53 @@ fn split_plan(
 }
 
 /// 成分から副 LpProblem を構築する。行を持たない成分は箱成分として構築を省略。
-/// scratch (col_local / row_local) は呼び出し側で再利用するため、この関数内で
+/// 副 A 行列は元 CSC ストレージの列スライス + `from_raw_parts` で再構築する
+/// (`from_triplets` は重複加算時の DROP_TOL 除外を持つが、これは意味を変える:
+/// 標準形の固定変数シフトは格納係数で b を補正するため — standard_form.rs の
+/// `b[row] -= vals[k] * offset` — |v| <= DROP_TOL の係数を事前に落とすと
+/// シフト量 1e-16·1e16 = 1 が消えて knife-edge 問題の最適値が変わる。
+/// 対応 sentinel テストは tests/lp_split_guards.rs を参照)。列の support 行はすべて同一成分に
+/// union される (split_plan の連結性定義) ので全列スライスが正当。列順は
+/// comp.cols 昇順、列内 inners は元格納の昇順を row_local の単調写像が保つ
+/// (comp.rows は大域行昇順で local 採番) ため from_raw_parts の不変条件成立。
+/// 係数の有限性は親問題構築時検証 (LpProblem::new_general) から継承。
+/// scratch (row_local) は呼び出し側で再利用するため、この関数内で
 /// 該当成分分だけ設定し最後に MAX へ戻す (全成分合計 O(nnz + m + n))。
-fn build_sub_lp(
-    problem: &LpProblem,
-    comp: &Component,
-    col_local: &mut [usize],
-    row_local: &mut [usize],
-) -> Option<SubLp> {
+fn build_sub_lp(problem: &LpProblem, comp: &Component, row_local: &mut [usize]) -> Option<SubLp> {
     if comp.rows.is_empty() {
         return Some(SubLp::Box {
             cols: comp.cols.clone(),
         });
     }
-    for (local, &global) in comp.cols.iter().enumerate() {
-        col_local[global] = local;
-    }
     for (local, &global) in comp.rows.iter().enumerate() {
         row_local[global] = local;
     }
     let a = problem.a.as_ref();
-    let mut t_rows = Vec::with_capacity(comp.cols.len());
-    let mut t_cols = Vec::with_capacity(comp.cols.len());
-    let mut t_vals = Vec::with_capacity(comp.cols.len());
+    let nnz: usize = comp
+        .cols
+        .iter()
+        .map(|&j| a.col_ptr()[j + 1] - a.col_ptr()[j])
+        .sum();
+    let mut sub_col_ptr = Vec::with_capacity(comp.cols.len() + 1);
+    let mut sub_row_ind = Vec::with_capacity(nnz);
+    let mut sub_values = Vec::with_capacity(nnz);
+    sub_col_ptr.push(0usize);
     for &j in &comp.cols {
-        let jl = col_local[j];
         for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
-            t_rows.push(row_local[a.row_ind()[k]]);
-            t_cols.push(jl);
-            t_vals.push(a.values()[k]);
+            sub_row_ind.push(row_local[a.row_ind()[k]]);
+            sub_values.push(a.values()[k]);
         }
+        sub_col_ptr.push(sub_row_ind.len());
     }
+    let a_sub = CscMatrix::from_raw_parts(
+        comp.rows.len(),
+        comp.cols.len(),
+        sub_col_ptr,
+        sub_row_ind,
+        sub_values,
+    );
     // 割当済み scratch を戻す (構築成否の両経路で実行する)。
-    let built = build_sub_problem(problem, comp, &t_rows, &t_cols, &t_vals);
-    for &j in &comp.cols {
-        col_local[j] = usize::MAX;
-    }
+    let built = build_sub_problem(problem, comp, a_sub);
     for &i in &comp.rows {
         row_local[i] = usize::MAX;
     }
@@ -308,15 +330,7 @@ fn build_sub_lp(
     })
 }
 
-fn build_sub_problem(
-    problem: &LpProblem,
-    comp: &Component,
-    t_rows: &[usize],
-    t_cols: &[usize],
-    t_vals: &[f64],
-) -> Option<LpProblem> {
-    let a_sub =
-        CscMatrix::from_triplets(t_rows, t_cols, t_vals, comp.rows.len(), comp.cols.len()).ok()?;
+fn build_sub_problem(problem: &LpProblem, comp: &Component, a_sub: CscMatrix) -> Option<LpProblem> {
     let c_sub: Vec<f64> = comp.cols.iter().map(|&j| problem.c[j]).collect();
     let b_sub: Vec<f64> = comp.rows.iter().map(|&i| problem.b[i]).collect();
     let types_sub: Vec<_> = comp

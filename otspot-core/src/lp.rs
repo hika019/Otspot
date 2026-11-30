@@ -11,7 +11,9 @@ use crate::problem::{LpProblem, SolveRoute, SolveStatus, SolverResult};
 /// Solve an LP directly. Sets `result.stats.route = SolveRoute::LpDirect`.
 ///
 /// Returns [`SolveStatus::NumericalError`] if `options` fails validation;
-/// validation is performed by the underlying `simplex::solve_with`.
+/// validation runs at the dispatch entries (`lp_split::solve_with_split` /
+/// `simplex::solve_with`) before any component or closed-form dispatch, so it
+/// does not depend on the problem's connectivity.
 pub fn solve_lp_with(problem: &LpProblem, options: &SolverOptions) -> SolverResult {
     // Presolve-independent bound-consistency guard: an empty box (lb > ub) is
     // trivially infeasible and is reported here so correctness does not rely on
