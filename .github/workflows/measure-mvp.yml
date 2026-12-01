@@ -1,0 +1,47 @@
+name: Measure MVP
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Issue #121 計測 MVP の CI スモーク: 生成 (stdlib のみ・data/ 不要) →
+  # 3 系統 solve → JSONL スキーマ検証 の 3 級を 1 ジョブで流す軽量パイプライン。
+  # tier=ci (生成 ~秒、solve 各問 <1 分) なので既存 integration ジョブの
+  # data/ cache にも pip にも依存しない。
+  smoke:
+    name: Measure MVP smoke (gen -> solve x3 families -> schema)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build measured binaries (qps_benchmark, milp_solve)
+        run: cargo build --release -p otspot-dev --bin qps_benchmark --bin milp_solve
+      - name: Generate ci-tier suite (deterministic, oracle-verified)
+        run: python3 scripts/gen_measure_mvp.py --tier ci --verify --out-root data/measure_mvp_ci
+      - name: Measure 18 problems (3 families x 3 scales x 2 seeds)
+        run: |
+          bash scripts/measure_baseline.sh \
+            --suite-root data/measure_mvp_ci \
+            --run-root /tmp/mmvp-smoke \
+            --timeout 60 --ext-timeout 120 --mem-max 6G \
+            --jsonl /tmp/mmvp-smoke/baseline.jsonl
+      - name: Schema gate (null discipline + all-optimal + objective match)
+        run: python3 scripts/measure_report.py check-schema /tmp/mmvp-smoke/baseline.jsonl --require-all-ok
+      - uses: actions/upload-artifact@v6
+        with:
+          name: measure-mvp-ci-smoke
+          path: /tmp/mmvp-smoke/baseline.jsonl
+          if-no-files-found: error
