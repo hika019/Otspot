@@ -80,6 +80,29 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
         }
     };
 
+    // 独立連結成分分割をルート選択より前に試みる (LP 直入口は solve_lp_with の
+    // 内側で実施済み)。成分は solve_as_lp へ再帰し、成分ごとの presolve / LP-IPM
+    // ルート選択を再判定させる。この順序が本質: wide 条件で lp-ipm へ直通した
+    // 問題は分割に到達せず、実測 fome13 (8 成分) は全体 lp-ipm のまま
+    // 900s TIMEOUT になった。分割後は成分単位で幅比が落ち、ルート選択が
+    // 小さい問題でやり直される。不发火は None を返し、以下の従来経路が
+    // そのまま走る (lp_split::solve_as_lp_via_split の doc 参照)。
+    //
+    // テスト専用フック (INJECT_REDUCED_TIMEOUT_QP) は reduced 経路内部の
+    // iters 伝播を検証する device で、分割ラッパより内側を通らなければ
+    // 意味をなさない。フック点灯時は分割を迂回する (本番挙動には無関係)。
+    #[cfg(test)]
+    let split_enabled = !INJECT_REDUCED_TIMEOUT_QP.with(|v| v.get());
+    #[cfg(not(test))]
+    let split_enabled = true;
+    if split_enabled {
+        if let Some(result) =
+            crate::lp_split::solve_as_lp_via_split(problem, options, &lp, solve_as_lp)
+        {
+            return result;
+        }
+    }
+
     if options.presolve && should_try_lp_ipm(&lp, options) {
         let mut no_presolve_opts = options.clone();
         no_presolve_opts.presolve = false;
@@ -493,23 +516,8 @@ fn certify_lp_ipm_with_crossover(
             result.final_residuals,
             result.bound_duals.len()
         ));
-        let mut ipm_dual_candidate = result.clone();
-        ipm_dual_candidate.status = SolveStatus::Optimal;
-        ipm_dual_candidate.reduced_costs.clear();
-        let guarded = guard_lp_optimal(ipm_dual_candidate, lp);
-        trace_lp_ipm_crossover(format_args!("ipm_dual_guard status={:?}", guarded.status));
-        if guarded.status == SolveStatus::Optimal {
-            let mut certified = guarded;
-            convert_prove_dual_to_simplex_payload(&mut certified, lp);
-            let simplex_df =
-                lp_reduced_cost_kkt_violation(lp, &certified.solution, &certified.reduced_costs);
-            trace_lp_ipm_crossover(format_args!(
-                "ipm_dual_simplex_payload df={:.3e}",
-                simplex_df
-            ));
-            if simplex_df <= crate::qp::certificate::LP_CERT_TOL {
-                return certified;
-            }
+        if let Some(certified) = lp_ipm_native_payload_mints(lp, &result) {
+            return certified;
         }
     }
     let Some((vertex, dual, rc)) = crate::simplex::crossover_dual_from_primal_with_dual_warm_start(
@@ -539,6 +547,64 @@ fn certify_lp_ipm_with_crossover(
     }
 }
 
+/// candidate の dual payload そのまま (primal crossover なし) で LP の最終 mint を
+/// 成立させられるなら、certified な Optimal 結果を返す (fast-path mint 試行)。
+///
+/// 3 条件を固定 `LP_CERT_TOL` で検証する:
+/// 1. `guard_lp_optimal` が IPM native payload (prove 規約 dual/bound_duals) で
+///    Optimal を mint、
+/// 2. `convert_prove_dual_to_simplex_payload` + rc 再構築後の payload 次元が LP と
+///    整合 (不一致は mint 不能。旧実装ではこのケースが assert で abort していた)、
+/// 3. 再構築 rc の componentwise KKT violation (`lp_reduced_cost_kkt_violation`)
+///    が `LP_CERT_TOL` 以下。
+///
+/// 1 つでも不成立なら `None` (caller は primal crossover 経路へ進む)。この 3 条件は
+/// `lp_ipm_mint_accepts` (ladder 受理ゲート) と共有される — ladder の受理と最終
+/// mint が別 predicate だったことが ken-18 @1e-4 の SuboptimalSolution の真因
+/// (native で証明→payload 再構築後に demote。`lp_ipm_mint_accepts` の doc 参照)。
+fn lp_ipm_native_payload_mints(lp: &LpProblem, result: &SolverResult) -> Option<SolverResult> {
+    let mut ipm_dual_candidate = result.clone();
+    ipm_dual_candidate.status = SolveStatus::Optimal;
+    ipm_dual_candidate.reduced_costs.clear();
+    let guarded = guard_lp_optimal(ipm_dual_candidate, lp);
+    trace_lp_ipm_crossover(format_args!("ipm_dual_guard status={:?}", guarded.status));
+    if guarded.status != SolveStatus::Optimal {
+        return None;
+    }
+    let mut certified = guarded;
+    convert_prove_dual_to_simplex_payload(&mut certified, lp);
+    fill_lp_reduced_costs_from_dual(&mut certified, lp);
+    if certified.reduced_costs.len() != lp.num_vars {
+        return None;
+    }
+    let simplex_df =
+        lp_reduced_cost_kkt_violation(lp, &certified.solution, &certified.reduced_costs);
+    trace_lp_ipm_crossover(format_args!(
+        "ipm_dual_simplex_payload df={:.3e}",
+        simplex_df
+    ));
+    if simplex_df <= crate::qp::certificate::LP_CERT_TOL {
+        Some(certified)
+    } else {
+        None
+    }
+}
+
+/// zero-Q (LP-forwarded) 経路の ladder 受理が「最終 mint を通せるか」を判定する
+/// ゲート。受理意味の詳細は `attempt::lp_mint_may_accept` の doc 参照。
+///
+/// 最終 mint の完全な mirror: `lp_ipm_native_payload_mints` の 3 条件に加えて、
+/// mint された payload への再 `guard_lp_optimal` (`solve_lp_with_ipm_backend` が
+/// certify 返り値へ適用する最終 mint 関数) を通す。fast-path mint が成立しない
+/// candidate は false — crossover 経由なら mint できる可能性はあるが、ladder は
+/// deeper rung で本当の certificate を探すべきなので打ち切りの根拠にはならない。
+pub(crate) fn lp_ipm_mint_accepts(lp: &LpProblem, candidate: &SolverResult) -> bool {
+    match lp_ipm_native_payload_mints(lp, candidate) {
+        Some(minted) => guard_lp_optimal(minted, lp).status == SolveStatus::Optimal,
+        None => false,
+    }
+}
+
 fn solve_original_lp_direct_retry(lp: &LpProblem, options: &SolverOptions) -> SolverResult {
     let mut retry_opts = options.clone();
     retry_opts.presolve = false;
@@ -546,7 +612,7 @@ fn solve_original_lp_direct_retry(lp: &LpProblem, options: &SolverOptions) -> So
     crate::lp::solve_lp_forwarded_from_qp(lp, &retry_opts)
 }
 
-fn add_qp_obj_offset(result: &mut SolverResult, qp_obj_offset: f64) {
+pub(crate) fn add_qp_obj_offset(result: &mut SolverResult, qp_obj_offset: f64) {
     // Stalled / MaxIterations の objective は診断値だが、offset を欠くと bench の
     // gap 診断が原点ずれするため solution を持つ status には一律加算する。
     if matches!(
@@ -1052,6 +1118,45 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn lp_ipm_mint_gate_accepts_certifiable_and_rejects_cert_tol_drift() {
+        // LP min -x, x ≤ 1, x ∈ [0,2] の真解 (x=1, y_prove=1) は fast-path mint も
+        // 最終 re-guard も通るので ladder 受理は true。dual を 1+1e-3 へずらすと
+        // stationarity rel ≈ 2.5e-4 > LP_CERT_TOL (1e-4) で mint 不能 → false。
+        // これが ken-18 @1e-4 の失敗形 (native prove は通るが mint が demote) の
+        // 独立オラクル (手計算 KKT) 版 sentinel。
+        let a = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
+        let lp = LpProblem::new_general(
+            vec![-1.0],
+            a,
+            vec![1.0],
+            vec![ConstraintType::Le],
+            vec![(0.0, 2.0)],
+            None,
+        )
+        .unwrap();
+        let clean = SolverResult {
+            status: SolveStatus::Optimal,
+            objective: -1.0,
+            solution: vec![1.0],
+            dual_solution: vec![1.0],
+            bound_duals: vec![0.0, 0.0],
+            ..Default::default()
+        };
+        assert!(
+            lp_ipm_mint_accepts(&lp, &clean),
+            "手計算で KKT 残差 0 の証明書が mint ゲートを棄却された"
+        );
+        let drifted = SolverResult {
+            dual_solution: vec![1.0 + 1e-3],
+            ..clean.clone()
+        };
+        assert!(
+            !lp_ipm_mint_accepts(&lp, &drifted),
+            "stationarity rel ≈ 2.5e-4 > LP_CERT_TOL の dual が mint ゲートを通った"
+        );
     }
 
     /// Retry/demotion gate must key on the *requested* accuracy (`ipm_eps()`),
