@@ -14,6 +14,7 @@ mod presolve;
 mod psd_nonconvex;
 mod qcqp_guard;
 mod smoke;
+mod spawn_failure;
 mod status_dfeas;
 mod validate_wiring;
 mod w2_aty_parallel;
