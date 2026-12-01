@@ -49,14 +49,15 @@ def read_cgroup_peak(cgroot: Path) -> int:
         return 0
 
 
-def read_oom_kill(cgroot: Path) -> int:
+def read_oom_kill(cgroot: Path) -> int | None:
+    """cgroup の oom_kill カウンタ。読めなければ None (0 埋めしない)。"""
     try:
         for line in (cgroot / "memory.events").read_text().splitlines():
             if line.startswith("oom_kill"):
                 return int(line.split()[1])
     except (FileNotFoundError, ValueError, PermissionError):
         pass
-    return 0
+    return None
 
 
 def iec_bytes(spec: str) -> int:
@@ -130,17 +131,25 @@ def main() -> int:
 
     peak = 0
     oom_kill = 0
+    oom_seen = False  # memory.events を一度でも読めたか (読めなければ null 出力)
     while proc.poll() is None:
         p = read_cgroup_peak(cgroot)
         if p > peak:
             peak = p
+        o = read_oom_kill(cgroot)
+        if o is not None:
+            oom_seen = True
+            oom_kill = max(oom_kill, o)
         time.sleep(args.poll_interval)
-    # --collect 除去との競合: 終了直後も数回試みる (無ければ 0 のまま)。
+    # --collect 除去との競合: 終了直後も数回試みる。
     for _ in range(10):
         p = read_cgroup_peak(cgroot)
         if p > peak:
             peak = p
-            oom_kill = max(oom_kill, read_oom_kill(cgroot))
+        o = read_oom_kill(cgroot)
+        if o is not None:
+            oom_seen = True
+            oom_kill = max(oom_kill, o)
         time.sleep(0.01)
     wall_ms = int((time.perf_counter() - t0) * 1000)
     exit_code = proc.returncode
@@ -156,16 +165,19 @@ def main() -> int:
 
     mem_max_bytes = iec_bytes(args.mem_max)
     run_class = "OK"
+    # Popen はシグナル kill を負値 (SIGKILL なら -9) で返すため、shell 系の
+    # 137 と両方受け取る (external `timeout` は 124 で child を代表する)。
+    sigkilled = exit_code in (137, -9)
     if exit_code == 124:
         run_class = "EXTERNAL_TIMEOUT"
-    elif exit_code == 137:
-        if oom_kill > 0 or (mem_max_bytes > 0 and peak * 20 >= mem_max_bytes * 19):
+    elif sigkilled:
+        if (oom_kill or 0) > 0 or (mem_max_bytes > 0 and peak * 20 >= mem_max_bytes * 19):
             run_class = "MEMCG_OOM"
         else:
             run_class = "KILLED_UNKNOWN"
     elif exit_code != 0:
         run_class = "CRASH"
-    if run_class == "OK" and oom_kill > 0:
+    if run_class == "OK" and (oom_kill or 0) > 0:
         run_class = "MEMCG_OOM"
 
     env = [
@@ -174,7 +186,7 @@ def main() -> int:
         f"WALL_MS={wall_ms}",
         f"PEAK_BYTES={peak}",
         f"PEAK_SOURCE={peak_source}",
-        f"OOM_KILL={oom_kill}",
+        f"OOM_KILL={oom_kill if oom_seen else ''}",
         f"MEM_MAX={args.mem_max}",
         f"MEM_MAX_BYTES={mem_max_bytes}",
         f"EXT_TIMEOUT={args.ext_timeout or ''}",
