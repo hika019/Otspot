@@ -7,9 +7,8 @@
 //! Usage:
 //!   `cargo run --release --bin milp_solve -- <file.mps> [--timeout <secs>] [--eps <tol>] [--cuts|--no-cuts] [--cut-rounds N] [--symmetry|--no-symmetry]`
 
-use mimalloc::MiMalloc;
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: otspot_dev::allocstats::CountedMiMalloc = otspot_dev::allocstats::CountedMiMalloc;
 
 use otspot_core::options::{MipConfig, SolverOptions, Tolerance, MAX_THREADS};
 use otspot_core::{solve_milp_with_stats, MipStats};
@@ -19,6 +18,19 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 fn main() -> ExitCode {
+    // Issue #121 measurement MVP: the alloc / MIP work counters are frozen /
+    // reset before the measured solve and printed after it, both behind env
+    // gates (`OTSPOT_ALLOC_STATS=1`, `OTSPOT_MIP_WORK_STATS=1`). With the
+    // gates off the only default-path addition is the additive `parse_ms:`
+    // key line (key-based existing consumers are unaffected).
+    otspot_dev::allocstats::init_from_env();
+    let mip_work = otspot_core::diag::mip_work_stats_enabled();
+    if mip_work {
+        otspot_core::diag::reset_mip_presolve_work_counters();
+    }
+    if otspot_dev::allocstats::enabled() {
+        otspot_dev::allocstats::reset();
+    }
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(message) => {
@@ -33,6 +45,7 @@ fn main() -> ExitCode {
     let cfg = mip_config_from_cli(&cli);
     let path = cli.path;
 
+    let parse_start = Instant::now();
     let milp = match parse_milp_file(Path::new(&path)) {
         Ok(m) => m,
         Err(e) => {
@@ -42,6 +55,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Measurement MVP: parse and solve windows are recorded separately so
+    // the JSONL harness never has to attribute parse cost to solve_ms.
+    let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
     let n_vars = milp.num_vars();
     let n_cons = milp.lp.num_constraints;
@@ -58,6 +74,7 @@ fn main() -> ExitCode {
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     println!("file: {path}");
+    println!("parse_ms: {parse_ms:.3}");
     println!("n_vars: {n_vars}");
     println!("n_cons: {n_cons}");
     println!("n_int: {n_int}");
@@ -230,6 +247,20 @@ fn main() -> ExitCode {
             stats.lp_solve_us_total as f64 / n,
             stats.lp_postsolve_us_total as f64 / n,
         );
+    }
+    // Measurement MVP extras (env-gated, printed last so the pre-existing
+    // key order is byte-identical for every current consumer).
+    if mip_work {
+        let w = otspot_core::diag::mip_presolve_work_snapshot();
+        println!("build_rows_calls: {}", w.build_rows_calls);
+        println!("build_rows_scanned_nnz: {}", w.build_rows_scanned_nnz);
+    }
+    if otspot_dev::allocstats::enabled() {
+        let a = otspot_dev::allocstats::snapshot();
+        println!("alloc_bytes: {}", a.alloc_bytes);
+        println!("alloc_count: {}", a.alloc_count);
+        println!("free_bytes: {}", a.free_bytes);
+        println!("free_count: {}", a.free_count);
     }
 
     ExitCode::SUCCESS

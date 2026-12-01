@@ -6,9 +6,8 @@
 //!
 //! 各問題に10秒のタイムアウトを設ける（solver内部の協調的タイムアウト機構を使用）。
 
-use mimalloc::MiMalloc;
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: otspot_dev::allocstats::CountedMiMalloc = otspot_dev::allocstats::CountedMiMalloc;
 
 use std::collections::HashMap;
 use std::env;
@@ -445,6 +444,13 @@ fn main() {
         eprintln!("[qps_benchmark] 使い方: bash scripts/bench_parallel.sh --data-dir DIR --timeout SEC --output FILE --jobs N");
         std::process::exit(1);
     }
+    // Issue #121 計測 MVP: alloc カウンタのゲートは環境変数で確定させる
+    // (既定は無効 = ゲート off のまま。計装経路は alloc 1 回につき relaxed
+    // load 1 + 分岐 1 回のみ、カウンタ領域には触れない)。有効時は各問題の
+    // parse 直前にリセットし、SOLVE_DONE 直後へ `ALLOC_STATS:` 行を出す。
+    // 計測ハーネス (scripts/measure_baseline.sh) は単一問題専用ディレクトリ
+    // で 1 プロセス 1 問題実行するため、帰属は 1 問題に確定する。
+    otspot_dev::allocstats::init_from_env();
 
     let args: Vec<String> = env::args().collect();
 
@@ -626,6 +632,9 @@ fn main() {
             .to_string();
 
         let parse_start = Instant::now();
+        if otspot_dev::allocstats::enabled() {
+            otspot_dev::allocstats::reset();
+        }
         println!("PARSE_START: {}", name);
 
         let prob = match parse_qps(path).map_err(|e| e.to_string()) {
@@ -665,6 +674,13 @@ fn main() {
             "SOLVE_DONE: {} {:?} ({:.3}s)",
             name, result.status, elapsed_s
         );
+        if otspot_dev::allocstats::enabled() {
+            let a = otspot_dev::allocstats::snapshot();
+            println!(
+                "ALLOC_STATS: {} alloc_bytes={} alloc_count={} free_bytes={} free_count={}",
+                name, a.alloc_bytes, a.alloc_count, a.free_bytes, a.free_count
+            );
+        }
 
         let method_label = if is_qp {
             "ipm"
@@ -1004,9 +1020,11 @@ fn main() {
             name, n, m, status_str, elapsed_s, note
         );
         // 追加情報行: solver詳細 + 問題サイズ
+        // (obj は %.9e の全精度: note 内の %.2e 表示では baseline 照合に必要な
+        // 桁が落ちるため、計測ハーネスはこちらの桁を読む。)
         println!(
-            "  => solver={} iters={} {} | n={} m={} nnz={}",
-            method_label, result.iterations, resid_str, n, m, nnz_before
+            "  => solver={} iters={} {} | n={} m={} nnz={} obj={:.9e}",
+            method_label, result.iterations, resid_str, n, m, nnz_before, result.objective
         );
         // P0 診断: 採用/未採用を問わない全 attempt の排他的内訳 (--solve-diagnostics)。
         if solve_diag_mode {

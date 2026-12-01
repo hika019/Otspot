@@ -61,17 +61,68 @@ fn canonicalize_tightened_bounds(lb: f64, ub: f64, is_integer: bool) -> Option<(
     }
 }
 
+/// Process-global work counters for [`build_rows`] (Issue #121 MVP).
+///
+/// The row-building loop is the per-node CSC full scan in the MIP presolve
+/// path (called up to 3 times per node), so "calls × visited nnz" is the
+/// natural work proxy for it. The inner loop only bumps a local integer
+/// (register-class cost, no atomic); the process-global atomics are touched
+/// exactly twice per `build_rows` call, keeping the always-on instrumentation
+/// at a few instructions per call with no env gate needed to be cheap.
+/// Attribution is exact only for `threads = 1` (node boundaries cross
+/// worker threads otherwise — same caveat as the simplex fallback counters).
+static BUILD_ROWS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUILD_ROWS_SCANNED_NNZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of the [`build_rows`] work counters (see
+/// `crate::diag::MipPresolveWorkSnapshot`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MipPresolveWorkSnapshot {
+    /// `build_rows` invocations since the last reset.
+    pub build_rows_calls: u64,
+    /// Total CSC entries visited by those invocations.
+    pub build_rows_scanned_nnz: u64,
+}
+
+/// Reads the [`build_rows`] counters (relaxed loads).
+pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
+    MipPresolveWorkSnapshot {
+        build_rows_calls: BUILD_ROWS_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        build_rows_scanned_nnz: BUILD_ROWS_SCANNED_NNZ.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Zeroes the [`build_rows`] counters. Bench binaries reset before the
+/// measured solve so the after-solve snapshot covers exactly one solve.
+pub fn reset_mip_presolve_work_counters() {
+    BUILD_ROWS_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    BUILD_ROWS_SCANNED_NNZ.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Env gate for *printing* the work counters (`1` or `true`). The counters
+/// themselves are always-on (see the statics' docs for the cost argument).
+pub fn mip_work_stats_enabled() -> bool {
+    std::env::var("OTSPOT_MIP_WORK_STATS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+    // Non-atomic scan counter: the per-entry cost must stay at a plain add.
+    let mut scanned: u64 = 0;
     for j in 0..n {
         for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
             let row = a.row_ind()[k];
             let val = a.values()[k];
+            scanned += 1;
             if val.abs() >= ZERO_TOL {
                 rows[row].push((j, val));
             }
         }
     }
+    BUILD_ROWS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    BUILD_ROWS_SCANNED_NNZ.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
     rows
 }
 
@@ -913,6 +964,48 @@ mod tests {
         assert_eq!(
             summary.tightened_by_probing, 0,
             "no probing for non-binary var (ub=2)"
+        );
+    }
+
+    /// `build_rows` must visit every stored CSC entry exactly once and bucket
+    /// it into its row (Issue #121 work-counter anchor + behavior guard).
+    ///
+    /// Counter deltas are asserted as monotone lower bounds (calls ≥ 4,
+    /// scanned ≥ 4·nnz), not exact equals: other test threads in this shared
+    /// lib-test binary may also call `build_rows` concurrently, so exact
+    /// attribution is only claimed on the single-process integration path
+    /// (`otspot-core/tests/mip_work_counters.rs`). A zeroed scan counter or
+    /// removed calls counter violates even the lower bounds → this fails.
+    #[test]
+    fn build_rows_visits_all_csc_entries_and_counts_them() {
+        // 3x2 matrix, 6 stored entries (hand-computed oracle: nnz = 6).
+        let a = CscMatrix::from_triplets(
+            &[0, 0, 1, 1, 2, 2],
+            &[0, 1, 0, 1, 0, 1],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            3,
+            2,
+        )
+        .unwrap();
+        assert_eq!(a.nnz(), 6);
+        let before = mip_presolve_work_snapshot();
+        let rows = build_rows(2, &a, 3);
+        // Row contents must survive the counter instrumentation unchanged
+        // (build_rows scans columns ascending → entries arrive per column).
+        assert_eq!(rows[0], vec![(0, 1.0), (1, 2.0)]);
+        assert_eq!(rows[1], vec![(0, 3.0), (1, 4.0)]);
+        assert_eq!(rows[2], vec![(0, 5.0), (1, 6.0)]);
+        for _ in 0..3 {
+            build_rows(2, &a, 3);
+        }
+        let after = mip_presolve_work_snapshot();
+        assert!(
+            after.build_rows_calls - before.build_rows_calls >= 4,
+            "4 build_rows calls must bump the calls counter"
+        );
+        assert!(
+            after.build_rows_scanned_nnz - before.build_rows_scanned_nnz >= 4 * 6,
+            "each call scans all 6 stored entries"
         );
     }
 }
