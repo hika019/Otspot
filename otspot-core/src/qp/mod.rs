@@ -125,6 +125,15 @@ pub fn solve_qp(problem: &QpProblem) -> SolverResult {
 #[doc(hidden)]
 pub const SOLVE_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// [`solve_qp_with`] の solver thread spawn に対する test 専用障害注入。
+    /// `true` の間、spawn は OS に拒否されたものとして扱う (本番コードには
+    /// コストを与えない)。`thread_local` は並列テストが互いの状態を壊さない
+    /// ため (`mip::parallel::SPAWN_FAIL_AFTER` と同一の動機)。
+    static SOLVER_SPAWN_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// QP をカスタム設定で解く (8 MB scoped thread で stack overflow を防ぐ)。
 ///
 /// `options.multistart.is_some() && n_starts >= 2` のとき multi-start に委譲する。
@@ -132,7 +141,10 @@ pub const SOLVE_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// 再入を断ち切る。
 ///
 /// Returns [`crate::SolveStatus::NumericalError`] immediately if `options` fails
-/// validation (invalid tolerance, zero threads, etc.).
+/// validation (invalid tolerance, zero threads, etc.). Returns
+/// [`crate::SolveStatus::ResourceExhausted`] when the OS refuses to create the
+/// solver thread (`RLIMIT_NPROC`, pid cgroup cap, stack memory shortfall) — a
+/// resource shortfall, not a numerical breakdown.
 pub fn solve_qp_with(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     if options.validate().is_err() {
         return SolverResult::numerical_error();
@@ -142,19 +154,46 @@ pub fn solve_qp_with(problem: &QpProblem, options: &SolverOptions) -> SolverResu
             return multistart::solve_qp_multistart(problem, options, cfg);
         }
     }
+    #[cfg(test)]
+    let inject_spawn_failure = SOLVER_SPAWN_FAIL.with(|f| f.get());
+    #[cfg(not(test))]
+    let inject_spawn_failure = false;
+
     std::thread::scope(|s| {
-        let handle = std::thread::Builder::new()
-            .stack_size(SOLVE_STACK_SIZE)
-            .spawn_scoped(s, || {
-                let r = dispatch_solve_qp(problem, options);
-                // 診断スナップショットは solve 完了スレッド (この scoped thread) の
-                // TLS に載る。スレッド消滅前に caller 側へ引き継ぐ。
-                (r, diagnostics::last_qp_solve_diagnostics())
-            })
-            .expect("spawn QP solver thread");
-        let (result, diag) = handle.join().expect("QP solver thread panicked");
-        diagnostics::publish_last_qp_solve_diagnostics(diag);
-        result
+        let spawned = if inject_spawn_failure {
+            Err(std::io::Error::other(
+                "injected QP solver thread spawn failure",
+            ))
+        } else {
+            std::thread::Builder::new()
+                .stack_size(SOLVE_STACK_SIZE)
+                .spawn_scoped(s, || {
+                    let r = dispatch_solve_qp(problem, options);
+                    // 診断スナップショットは solve 完了スレッド (この scoped thread) の
+                    // TLS に載る。スレッド消滅前に caller 側へ引き継ぐ。
+                    (r, diagnostics::last_qp_solve_diagnostics())
+                })
+        };
+        match spawned {
+            Ok(handle) => {
+                // worker 内 panic は solve 本体の invariant 違反なので propagate の
+                // ままにする (OS 資源不足との区別は `mip::parallel` の確立前例と同様)。
+                let (result, diag) = handle.join().expect("QP solver thread panicked");
+                diagnostics::publish_last_qp_solve_diagnostics(diag);
+                result
+            }
+            Err(_) => {
+                // 生成失敗したので solve は一度も走っていない。LAST を「直に見た
+                // solve の診断」とする契約 (diagnostics.rs) に従い None を publish
+                // し、前 solve の診断の誤帰属を防ぐ。
+                diagnostics::publish_last_qp_solve_diagnostics(None);
+                SolverResult {
+                    status: crate::problem::SolveStatus::ResourceExhausted,
+                    objective: f64::INFINITY,
+                    ..SolverResult::default()
+                }
+            }
+        }
     })
 }
 
