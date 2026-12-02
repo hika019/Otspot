@@ -36,12 +36,35 @@ pub(crate) struct LuFactorization {
 }
 
 impl LuFactorization {
-    /// deadline 付き LU 分解。faer 自体は deadline 非対応のため、前後 2 段で
-    /// チェックする (AMD wrapper と同じパターン)。
+    /// deadline 付き LU 分解。入口・symbolic 後・numeric 後の境界チェック
+    /// (修正前から据え置き) に加え、deadline ドライブの stop closure を
+    /// faer の simplicial numeric LU へ渡して列頭で中断可能にする
+    /// (issue 137)。clock read は列あたり 1 回で、m=30000 の最悪列時間
+    /// ~0.2–0.3s (issue 126 実測外挿) に対して検出不能なコスト。
     pub(crate) fn factorize_timed(
         a: &CscMatrix,
         basis: &[usize],
         deadline: Option<Instant>,
+    ) -> Result<Self, SolverError> {
+        match deadline {
+            // 無制限経路: 修正前からある faer の既存 API (fork 内で常時
+            // false closure への委譲) を通る。数値挙動は bit 同一。
+            None => Self::factorize_inner(a, basis, None, None),
+            Some(d) => Self::factorize_inner(a, basis, Some(d), Some(&move || Instant::now() >= d)),
+        }
+    }
+
+    /// 分解本体。`stop` が Some のとき faer が simplicial numeric LU の
+    /// 各列頭で照会し、`true` なら `LuError::Cancelled` が返り
+    /// `SolverError::DeadlineExceeded` へ写る。`deadline` は上記 3 点の
+    /// 境界チェック用。stop closure を分離したのは、テストが実時間に
+    /// 依存しない回数ベースの決定論的中断で sentinel を書けるようにする
+    /// ため (issue 137)。
+    fn factorize_inner(
+        a: &CscMatrix,
+        basis: &[usize],
+        deadline: Option<Instant>,
+        stop: Option<&dyn Fn() -> bool>,
     ) -> Result<Self, SolverError> {
         let m = basis.len();
         if m == 0 {
@@ -89,12 +112,28 @@ impl LuFactorization {
         let mut mem = MemBuffer::new(req);
         let stack = MemStack::new(&mut mem);
 
-        symbolic
-            .factorize_numeric_lu(&mut numeric, a_num, Par::Seq, stack, Default::default())
-            .map_err(|e| match e {
-                LuError::SymbolicSingular { index } => SolverError::SingularBasis { step: index },
-                _ => SolverError::SingularBasis { step: 0 },
-            })?;
+        let numeric_result = match stop {
+            None => symbolic.factorize_numeric_lu(
+                &mut numeric,
+                a_num,
+                Par::Seq,
+                stack,
+                Default::default(),
+            ),
+            Some(stop) => symbolic.factorize_numeric_lu_cancel(
+                &mut numeric,
+                a_num,
+                Par::Seq,
+                stack,
+                Default::default(),
+                stop,
+            ),
+        };
+        numeric_result.map_err(|e| match e {
+            LuError::Cancelled => SolverError::DeadlineExceeded,
+            LuError::SymbolicSingular { index } => SolverError::SingularBasis { step: index },
+            _ => SolverError::SingularBasis { step: 0 },
+        })?;
 
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(SolverError::DeadlineExceeded);
@@ -582,5 +621,109 @@ mod tests {
         solve_btran(&lu, &mut rhs2);
         let check2 = bt.mat_vec_mul(&rhs2).unwrap();
         assert_vec_near(&check2, &rhs_orig, 1e-6);
+    }
+
+    /// 帯域 (半幅 4) の対角優位・非比例行列。因数分解が埋もれない帯域幅に
+    /// 抑えているので numeric LU は n 列すべてを走査できる。
+    fn banded_csc(n: usize) -> CscMatrix {
+        let mut rows = Vec::new();
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        for j in 0..n {
+            for i in j.saturating_sub(4)..=j.min(n - 1) {
+                if i.abs_diff(j) <= 4 {
+                    rows.push(i);
+                    cols.push(j);
+                    vals.push(if i == j {
+                        10.0
+                    } else {
+                        0.25 + ((i * n + j) as f64) * 1e-3
+                    });
+                }
+            }
+        }
+        CscMatrix::from_triplets(&rows, &cols, &vals, n, n).unwrap()
+    }
+
+    /// numeric LU の列ループ途中で stop closure が発火したとき、faer の
+    /// `LuError::Cancelled` 経由で `DeadlineExceeded` が返ること (issue 137)。
+    /// 実時間に依存しない回数ベースの決定論的中断 (3 列目で発火) を使う。
+    ///
+    /// sentinel 相当 (マーカー無し: 発火口が production 内の stop 配線その
+    /// ものであり、CI の sentinel overlay 契約では base で検証できない)。
+    /// surgical revert 実証はコミットメッセージに記録 — numeric 段の
+    /// `match stop { .. }` を修正前の `factorize_numeric_lu` 単発呼びへ
+    /// 戻すと本 test は Ok() が返って FAIL する。
+    #[test]
+    fn test_lu_numeric_cancel_maps_to_deadline_exceeded() {
+        let n = 120usize;
+        let a = banded_csc(n);
+        let basis: Vec<usize> = (0..n).collect();
+        let fired = std::cell::Cell::new(0usize);
+        let result = LuFactorization::factorize_inner(
+            &a,
+            &basis,
+            None,
+            Some(&|| {
+                fired.set(fired.get() + 1);
+                fired.get() >= 3
+            }),
+        );
+        assert!(
+            matches!(result, Err(SolverError::DeadlineExceeded)),
+            "stop firing mid numeric LU must map to DeadlineExceeded, got {:?}",
+            result.map(|_| "Ok")
+        );
+        assert_eq!(
+            fired.get(),
+            3,
+            "abort must happen at the column where the closure fires"
+        );
+    }
+
+    /// 無制限経路 (stop=None → faer 既存 API 委譲) と、常に false の stop
+    /// を渡す経路の FTRAN 結果が bit 一致すること。cancel closure 経路が
+    /// 数値扰动を一切導入しない (fork 側の常時 false 委譲設計) ことを
+    /// otspot 側から検証する sentinel 相当。無制限経路は境界チェックも
+    /// 通らない完全な従来路径であることも併せて示す (calls は無制限側で
+    /// 一切呼ばれない = stop=None 委譲)。
+    #[test]
+    fn test_lu_stop_path_bitwise_identical_to_plain() {
+        let n = 90usize;
+        let a = banded_csc(n);
+        let basis: Vec<usize> = (0..n).collect();
+        let plain = LuFactorization::factorize_inner(&a, &basis, None, None).unwrap();
+
+        let calls = std::cell::Cell::new(0usize);
+        let far = Instant::now() + std::time::Duration::from_secs(3600);
+        let hooked = LuFactorization::factorize_inner(
+            &a,
+            &basis,
+            Some(far),
+            Some(&|| {
+                calls.set(calls.get() + 1);
+                false
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            n,
+            "stop must be consulted exactly once per column"
+        );
+
+        for k in 0..3 {
+            let rhs_orig: Vec<f64> = (0..n)
+                .map(|i| ((i * 7 + k * 13) % 11) as f64 - 5.0)
+                .collect();
+            let mut x1 = rhs_orig.clone();
+            let mut x2 = rhs_orig.clone();
+            solve_ftran(&plain, &mut x1);
+            solve_ftran(&hooked, &mut x2);
+            assert!(
+                x1.iter().zip(&x2).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "plain and never-stop paths must be bitwise identical (k={k})"
+            );
+        }
     }
 }

@@ -87,3 +87,11 @@ otspot-dev = { path = "otspot-dev" }
 
 [profile.test]
 opt-level = 3
+
+# issue 137: faer fork への差し替え (simplicial numeric LU の列粒度 cancel hook)。
+# base は faer-v0.24.4 (0539947) で追加コミット 1 件のみ。既存 API
+# (factorize_numeric_lu) は常時 false closure 委譲で数値挙動 bit 同一
+# (fork 側テストで bit 一致検証済)。上流に中断口が入り次第この patch は撤去する。
+# CI (GitHub Actions) は本マシンの鍵を持たないため https URL + rev pin 必須。
+[patch.crates-io]
+faer = { git = "https://github.com/hika019/faer.git", rev = "3ba5c160583a300262a2f1c1a353c44c2c5fc603" }

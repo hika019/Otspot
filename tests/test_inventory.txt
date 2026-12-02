@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3598 testcases, 45 ignored
+# totals: 3600 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -22,7 +22,9 @@ otspot-core	basis::lu::tests::test_lu_ftran_btran_consistency	active
 otspot-core	basis::lu::tests::test_lu_identity	active
 otspot-core	basis::lu::tests::test_lu_ill_conditioned	active
 otspot-core	basis::lu::tests::test_lu_markowitz	active
+otspot-core	basis::lu::tests::test_lu_numeric_cancel_maps_to_deadline_exceeded	active
 otspot-core	basis::lu::tests::test_lu_singular_detection	active
+otspot-core	basis::lu::tests::test_lu_stop_path_bitwise_identical_to_plain	active
 otspot-core	basis::lu::tests::test_lu_structurally_singular_no_panic	active
 otspot-core	basis::tests::invalid_eta_update_is_rejected_atomically	active
 otspot-core	basis::tests::test_lu_basis_ftran_btran	active
