@@ -76,6 +76,13 @@ pub(crate) trait Relaxation {
     /// MILP returns `Some((&A, &b, &constraint_types))` so the B&B driver can call
     /// [`presolve::tighten_bounds_at_node`] before each LP solve. MIQP returns `None`
     /// because it relies on per-node Ruiz scaling (presolve) for conditioning instead.
+    ///
+    /// Contract: the returned matrix/rhs/types must stay identical for the whole
+    /// search (`root_presolve` runs before the tree exists; in-tree cuts are
+    /// node-local). The driver builds the shared `presolve::LinearRows` row
+    /// lists from this data exactly once per solve and every node borrows them,
+    /// so an implementation that mutates A/b/types mid-search would silently
+    /// propagate stale rows.
     fn propagation_data(&self) -> Option<(&CscMatrix, &[f64], &[ConstraintType])> {
         None
     }

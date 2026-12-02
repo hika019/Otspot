@@ -38,6 +38,10 @@ const MAX_PROBE_CANDIDATES: usize = 40;
 //   reaches the configured target, `CANCEL_SIGNAL` flips on the same
 //   `AtomicBool` the test passed in as `SolveControl::cancel`, so the
 //   production `control.check()` path — not a bypass — observes it.
+// Constraint: these hooks are thread-local, so the work-count arms only fire
+// on the thread that armed them. Sentinels using them must run the solve with
+// `threads = 1` (or single-threaded search paths); under a parallel mock the
+// hooks are silently no-ops on worker threads.
 #[cfg(test)]
 thread_local! {
     static ROW_LIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -326,6 +330,16 @@ fn node_propagation_pass(
     integer_mask: &[bool],
     control: SolveControl<'_>,
 ) -> NodePass {
+    debug_assert_eq!(
+        rows.len(),
+        b.len(),
+        "row lists, rhs and types must come from the same relaxation data"
+    );
+    debug_assert_eq!(
+        rows.len(),
+        constraint_types.len(),
+        "row lists, rhs and types must come from the same relaxation data"
+    );
     let mut tightened = 0usize;
     for (i, row) in rows.iter().enumerate() {
         #[cfg(test)]
