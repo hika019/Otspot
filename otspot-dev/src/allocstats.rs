@@ -1,6 +1,6 @@
 //! Env-gated allocation accounting for the dev bench binaries (issue 121).
 //!
-//! `CountedMiMalloc` wraps [`mimalloc::MiMalloc`] and adds cumulative
+//! `CountedMiMalloc` wraps `mimalloc::MiMalloc` and adds cumulative
 //! allocation byte / call counters. The gate is a single `AtomicBool` read
 //! (`Ordering::Relaxed`, a hot cache line): with the gate off — the default
 //! for every existing bench path — each allocation costs one load plus one
@@ -62,7 +62,7 @@ pub fn enabled() -> bool {
     GATE_ON.load(Ordering::Relaxed)
 }
 
-/// Reads [`ENABLE_ENV`] and freezes the gate. Call once at process start,
+/// Reads the `ENABLE_ENV` gate flag and freezes it. Call once at process start,
 /// before any threaded work, so the gate value is stable for the run.
 pub fn init_from_env() {
     let on = env::var(ENABLE_ENV)

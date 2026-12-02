@@ -18,19 +18,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 fn main() -> ExitCode {
-    // issue 121 measurement MVP: the alloc / MIP work counters are frozen /
-    // reset before the measured solve and printed after it, both behind env
-    // gates (`OTSPOT_ALLOC_STATS=1`, `OTSPOT_MIP_WORK_STATS=1`). With the
-    // gates off the only default-path addition is the additive `parse_ms:`
-    // key line (key-based existing consumers are unaffected).
-    otspot_dev::allocstats::init_from_env();
-    let mip_work = otspot_core::diag::mip_work_stats_enabled();
-    if mip_work {
-        otspot_core::diag::reset_mip_presolve_work_counters();
-    }
-    if otspot_dev::allocstats::enabled() {
-        otspot_dev::allocstats::reset();
-    }
+    let mip_work = init_measurement_gates();
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(message) => {
@@ -38,10 +26,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut opts = SolverOptions::default();
-    opts.timeout_secs = Some(cli.timeout_secs);
-    opts.tolerance = Some(Tolerance::Custom(cli.eps));
-    opts.threads = cli.threads;
+    let opts = solver_options_from_cli(&cli);
     let cfg = mip_config_from_cli(&cli);
     let path = cli.path;
 
@@ -248,8 +233,33 @@ fn main() -> ExitCode {
             stats.lp_postsolve_us_total as f64 / n,
         );
     }
-    // Measurement MVP extras (env-gated, printed last so the pre-existing
-    // key order is byte-identical for every current consumer).
+    print_measurement_stats(mip_work);
+
+    ExitCode::SUCCESS
+}
+
+/// Freezes / resets the measurement counters before the solve (issue 121 MVP).
+///
+/// The alloc and MIP work counters sit behind env gates
+/// (`OTSPOT_ALLOC_STATS=1`, `OTSPOT_MIP_WORK_STATS=1`); with the gates off the
+/// only default-path addition in this binary is the additive `parse_ms:` key
+/// line, which key-based consumers ignore. Returns whether the MIP work
+/// counter gate is active so the caller can print the snapshot afterwards.
+fn init_measurement_gates() -> bool {
+    otspot_dev::allocstats::init_from_env();
+    let mip_work = otspot_core::diag::mip_work_stats_enabled();
+    if mip_work {
+        otspot_core::diag::reset_mip_presolve_work_counters();
+    }
+    if otspot_dev::allocstats::enabled() {
+        otspot_dev::allocstats::reset();
+    }
+    mip_work
+}
+
+/// Prints the env-gated measurement snapshots last, so the pre-existing key
+/// order stays byte-identical for every current consumer (issue 121 MVP).
+fn print_measurement_stats(mip_work: bool) {
     if mip_work {
         let w = otspot_core::diag::mip_presolve_work_snapshot();
         println!("build_rows_calls: {}", w.build_rows_calls);
@@ -262,8 +272,15 @@ fn main() -> ExitCode {
         println!("free_bytes: {}", a.free_bytes);
         println!("free_count: {}", a.free_count);
     }
+}
 
-    ExitCode::SUCCESS
+/// Maps the parsed CLI onto the low-level solver options.
+fn solver_options_from_cli(cli: &CliArgs) -> SolverOptions {
+    let mut opts = SolverOptions::default();
+    opts.timeout_secs = Some(cli.timeout_secs);
+    opts.tolerance = Some(Tolerance::Custom(cli.eps));
+    opts.threads = cli.threads;
+    opts
 }
 
 /// Percentage of `wall_us` that `part_us` accounts for; `0.0` when `wall_us`

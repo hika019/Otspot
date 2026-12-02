@@ -61,7 +61,7 @@ fn canonicalize_tightened_bounds(lb: f64, ub: f64, is_integer: bool) -> Option<(
     }
 }
 
-/// Process-global work counters for [`build_rows`] (issue 121 MVP).
+/// Process-global work counters for the `build_rows` pass (issue 121 MVP).
 ///
 /// The row-building loop is the per-node CSC full scan in the MIP presolve
 /// path (called up to 3 times per node), so "calls × visited nnz" is the
@@ -74,7 +74,7 @@ fn canonicalize_tightened_bounds(lb: f64, ub: f64, is_integer: bool) -> Option<(
 static BUILD_ROWS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BUILD_ROWS_SCANNED_NNZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Snapshot of the [`build_rows`] work counters (see
+/// Snapshot of the `build_rows` work counters (see
 /// `crate::diag::MipPresolveWorkSnapshot`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MipPresolveWorkSnapshot {
@@ -84,7 +84,7 @@ pub struct MipPresolveWorkSnapshot {
     pub build_rows_scanned_nnz: u64,
 }
 
-/// Reads the [`build_rows`] counters (relaxed loads).
+/// Reads the `build_rows` work counters (relaxed loads).
 pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
     MipPresolveWorkSnapshot {
         build_rows_calls: BUILD_ROWS_CALLS.load(std::sync::atomic::Ordering::Relaxed),
@@ -92,7 +92,7 @@ pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
     }
 }
 
-/// Zeroes the [`build_rows`] counters. Bench binaries reset before the
+/// Zeroes the `build_rows` work counters. Bench binaries reset before the
 /// measured solve so the after-solve snapshot covers exactly one solve.
 pub fn reset_mip_presolve_work_counters() {
     BUILD_ROWS_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);

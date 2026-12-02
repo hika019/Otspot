@@ -47,18 +47,26 @@ CGROOT_TMPL = ("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
 def read_cgroup_peak(cgroot: Path) -> int:
     try:
         return int((cgroot / "memory.peak").read_text().strip())
-    except (FileNotFoundError, ValueError, PermissionError):
+    except (OSError, ValueError):
+        # --collect は単位消滅と同時に cgroup を除去する。除去直後の読取は
+        # ENOENT だけでなく ENODEV (No such device) になり得るため OSError
+        # 全体を非観測 (0) として扱う (rusage 側がフォールバック)。
         return 0
 
 
 def read_oom_kill(cgroot: Path) -> int | None:
-    """cgroup の oom_kill カウンタ。読めなければ None (0 埋めしない)。"""
+    """cgroup の oom_kill カウンタ。読めなければ None (0 埋めしない)。
+
+    単位消滅直後は ENOENT でなく ENODEV になり得る (CI runner で実測)。
+    cgroup 読取系の OSError 全体を「観測不能」として None に写像する
+    (OOM 分類は exit code / oom_kill 併記契約側が担保、null 規律に従う)。
+    """
     try:
         for line in (cgroot / "memory.events").read_text().splitlines():
             if line.startswith("oom_kill"):
                 return int(line.split()[1])
-    except (FileNotFoundError, ValueError, PermissionError):
-        pass
+    except (OSError, ValueError):
+        return None
     return None
 
 

@@ -7,7 +7,7 @@
 //! Maros-Meszaros（QPS形式）とは独立した集計。
 //! 対応問題タイプ: *C*（連続変数）かつ L/B/N/Q（線形/境界/無制約/二次制約）。
 //! Q（QCQP）は quadratic_constraints にロードして解く。非対応
-//! （整数変数 B/I 等、および L/B/N/Q 以外の制約型）は SKIP として記録する。
+//! （整数変数 B/I 等、および L/B/N/Q 以外の制約型）は SKIP として記録する。PARSE_DONE/SOLVE_DONE は µs 分解能 (qps_benchmark.rs 同様)。
 
 use mimalloc::MiMalloc;
 #[global_allocator]
@@ -324,7 +324,6 @@ fn main() {
             }
         };
 
-        // µs 分解能は qps_benchmark.rs の PARSE_DONE と同じ規約 (issue 121 計測)。
         println!(
             "PARSE_DONE: {} ({:.6}s)",
             name,
