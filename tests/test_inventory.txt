@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3587 testcases, 45 ignored
+# totals: 3590 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -496,6 +496,7 @@ otspot-core	mip::presolve::tests::at_node_feasible_tightens_bounds	active
 otspot-core	mip::presolve::tests::at_node_infeasible_returns_err	active
 otspot-core	mip::presolve::tests::at_node_multi_pass_tightens_cascade	active
 otspot-core	mip::presolve::tests::at_node_no_change_returns_same_bounds	active
+otspot-core	mip::presolve::tests::build_rows_visits_all_csc_entries_and_counts_them	active
 otspot-core	mip::presolve::tests::continuous_var_not_rounded	active
 otspot-core	mip::presolve::tests::eq_constraint_fixes_integer_var	active
 otspot-core	mip::presolve::tests::eq_non_integer_rhs_integer_var_crossed_bounds_is_infeasible	active
@@ -2184,6 +2185,7 @@ otspot-core::memory_budget	qp_ipm_route_peak_within_budget	active
 otspot-core::milp_forcing_margin_sentinel	genuine_forcing_rows_still_force_endpoints_public	active
 otspot-core::milp_forcing_margin_sentinel	tiny_coefficient_redundant_row_does_not_force_endpoints	active
 otspot-core::milp_forcing_margin_sentinel	tiny_scale_forcing_mirrors_are_scale_aware	active
+otspot-core::mip_work_counters	build_rows_work_counters_track_public_milp_solve_exactly	active
 otspot-core::qp_diag_real_solve	concurrent_solves_keep_diagnostics_per_thread	active
 otspot-core::qp_diag_real_solve	consecutive_ipm_solves_preserve_diagnostics_for_threads_1_2_4	active
 otspot-core::qp_diag_real_solve	non_qp_route_clears_stale_diagnostics	active
@@ -2243,6 +2245,7 @@ otspot-dev	bench_utils::tests::test_qcqp_pfeas_max_le_violation_and_feasible	act
 otspot-dev	bench_utils::tests::test_qcqp_pfeas_max_pure_qp_is_zero	active
 otspot-dev	bench_utils::tests::test_qcqp_pfeas_max_rejects_bypassed_length_mismatch	active
 otspot-dev	bench_utils::tests::test_qplib_csv_and_qcqp_csv_have_disjoint_ids	active
+otspot-dev::alloc_stats_sentinel	alloc_stats_gate_and_leg_bookkeeping	active
 otspot-dev::bin/bench_qplib	unsupported_classify_tests::binary_var_message_is_integer_category	active
 otspot-dev::bin/bench_qplib	unsupported_classify_tests::constraint_type_message_is_qcqp_category	active
 otspot-dev::bin/bench_qplib	unsupported_classify_tests::unknown_message_is_other	active

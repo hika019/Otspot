@@ -37,6 +37,10 @@ pub mod sensitivity;
 
 #[doc(hidden)]
 pub mod diag {
+    pub use crate::mip::presolve::{
+        mip_presolve_work_snapshot, mip_work_stats_enabled, reset_mip_presolve_work_counters,
+        MipPresolveWorkSnapshot,
+    };
     pub use crate::presolve::scaling::{
         lp_scale_profile_enabled, lp_scale_profile_snapshot, reset_lp_scale_profile,
         LpScaleProfileSnapshot,
