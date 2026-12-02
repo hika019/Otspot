@@ -27,6 +27,13 @@ const CRASH_PIVOT_ABS: f64 = 1e-8;
 /// - `initial_basis_in`: build_standard_form の `initial_basis` (artificial 行は
 ///   slack 列をプレースホルダで持つ)
 /// - `needs_artificial_in`: build_standard_form の `needs_artificial`
+/// - `deadline`: solve deadline (#101 と同型の停止配線)。sweep は 1 pop = 1 行割当
+///   の粒度で自前ループを持つため、pop ごとに clock を読む。締切超過時に走査を
+///   止めても、部分被覆の基底は行ごとに列 (構造列 or artificial 列) を 1 本ずつ
+///   持つ正当な基底のまま (`basis` の不変条件) で、呼び出し側の LU / revert /
+///   Phase I がそのまま処理できる。`None` は無制限 (warm-start 再構成など
+///   deadline 文脈のない経路)。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_crash_basis(
     a: &CscMatrix,
     b: &[f64],
@@ -34,6 +41,7 @@ pub(crate) fn compute_crash_basis(
     n_shifted: usize,
     initial_basis_in: &[usize],
     needs_artificial_in: &[bool],
+    deadline: Option<std::time::Instant>,
 ) -> (Vec<usize>, Vec<bool>, usize) {
     debug_assert_eq!(initial_basis_in.len(), m);
     debug_assert_eq!(needs_artificial_in.len(), m);
@@ -58,6 +66,11 @@ pub(crate) fn compute_crash_basis(
     let mut state = LtsfState::new(a, n_shifted, &row_covered, &col_used);
 
     while let Some(j) = state.pop_min_active_column() {
+        // Deadline stop check (#101 型): sweep の自前ループを pop 粒度で打切る。
+        // 超過後は 1 行も追加割当せず、部分被覆基底 (不変条件は維持) を返す。
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            break;
+        }
         let (cs, ce) = (a.col_ptr()[j], a.col_ptr()[j + 1]);
         let mut col_max_abs = 0.0_f64;
         for k in cs..ce {
@@ -241,7 +254,7 @@ mod tests {
         let initial_basis = vec![0usize, 0, 0];
         let needs_artif = vec![true, true, true];
         let (basis, needs_out, num_art) =
-            compute_crash_basis(&a, &b, 3, 3, &initial_basis, &needs_artif);
+            compute_crash_basis(&a, &b, 3, 3, &initial_basis, &needs_artif, None);
         assert_eq!(num_art, 0, "全行被覆可能");
         assert_eq!(basis, vec![0, 1, 2]);
         assert_eq!(needs_out, vec![false; 3]);
@@ -255,7 +268,7 @@ mod tests {
         let initial_basis = vec![0usize];
         let needs_artif = vec![true];
         let (_, needs_out, num_art) =
-            compute_crash_basis(&a, &b, 1, 1, &initial_basis, &needs_artif);
+            compute_crash_basis(&a, &b, 1, 1, &initial_basis, &needs_artif, None);
         assert_eq!(num_art, 1, "tiny pivot は被覆しない");
         assert_eq!(needs_out, vec![true]);
     }
@@ -269,7 +282,7 @@ mod tests {
         let initial_basis = vec![2usize, 0];
         let needs_artif = vec![false, true];
         let (basis, needs_out, num_art) =
-            compute_crash_basis(&a, &b, 2, 2, &initial_basis, &needs_artif);
+            compute_crash_basis(&a, &b, 2, 2, &initial_basis, &needs_artif, None);
         assert_eq!(num_art, 0);
         assert_eq!(basis[0], 2, "行 0 の slack basis 維持");
         assert!(basis[1] == 0 || basis[1] == 1, "行 1 は構造列で被覆");
@@ -284,7 +297,7 @@ mod tests {
         let initial_basis = vec![0usize, 0];
         let needs_artif = vec![true, true];
         let (basis, needs_out, num_art) =
-            compute_crash_basis(&a, &b, 2, 1, &initial_basis, &needs_artif);
+            compute_crash_basis(&a, &b, 2, 1, &initial_basis, &needs_artif, None);
         assert_eq!(num_art, 1);
         assert_eq!(basis[0], 0);
         assert!(needs_out[1], "行 1 は artificial 必要");
@@ -297,7 +310,7 @@ mod tests {
         let b = vec![-1.0];
         let initial_basis = vec![0usize];
         let needs_artif = vec![true];
-        let (_, _, num_art) = compute_crash_basis(&a, &b, 1, 1, &initial_basis, &needs_artif);
+        let (_, _, num_art) = compute_crash_basis(&a, &b, 1, 1, &initial_basis, &needs_artif, None);
         assert_eq!(num_art, 1, "符号不一致行は被覆しない");
     }
 
@@ -308,7 +321,8 @@ mod tests {
         let b = vec![-1.0];
         let initial_basis = vec![0usize];
         let needs_artif = vec![true];
-        let (basis, _, num_art) = compute_crash_basis(&a, &b, 1, 1, &initial_basis, &needs_artif);
+        let (basis, _, num_art) =
+            compute_crash_basis(&a, &b, 1, 1, &initial_basis, &needs_artif, None);
         assert_eq!(num_art, 0);
         assert_eq!(basis[0], 0);
     }
@@ -340,7 +354,7 @@ mod tests {
         let b = vec![1.0, 1.0, 1.0];
         let initial = vec![0, 0, 0];
         let needs = vec![true, true, true];
-        let (basis, needs_out, num_art) = compute_crash_basis(&a, &b, 3, 3, &initial, &needs);
+        let (basis, needs_out, num_art) = compute_crash_basis(&a, &b, 3, 3, &initial, &needs, None);
         assert_eq!(
             num_art, 0,
             "LTSF should chase singletons and cover all rows"
@@ -376,7 +390,7 @@ mod tests {
         let b = vec![1.0, 1.0, 1.0, 1.0];
         let initial = vec![0, 0, 0, 0];
         let needs = vec![true, true, true, true];
-        let (basis, _, num_art) = compute_crash_basis(&a, &b, 4, 5, &initial, &needs);
+        let (basis, _, num_art) = compute_crash_basis(&a, &b, 4, 5, &initial, &needs, None);
         assert_eq!(
             num_art, 0,
             "dynamic re-priority should cover all 4 rows; basis={:?}",
@@ -402,7 +416,7 @@ mod tests {
         let b = vec![1.0; 5];
         let initial = vec![0; 5];
         let needs = vec![true; 5];
-        let (basis, needs_out, num_art) = compute_crash_basis(&a, &b, 5, 6, &initial, &needs);
+        let (basis, needs_out, num_art) = compute_crash_basis(&a, &b, 5, 6, &initial, &needs, None);
         let mut seen = std::collections::HashSet::new();
         for (i, &c) in basis.iter().enumerate() {
             if !needs_out[i] {
@@ -416,6 +430,35 @@ mod tests {
             num_art <= 1,
             "LTSF should cover ≥ 4 rows out of 5; got num_art={}",
             num_art
+        );
+    }
+
+    /// issue 133 の停止契約配線 (crash 側): sweep の pop 毎 deadline check が
+    /// 既に過剰締切を 1 行の割当もなく打切ることを work-count で固定する
+    /// (wall-clock free: 入力が決定的)。
+    ///
+    /// Sentinel (surgical-revert 実測をコミットメッセージに記録): check 行を
+    /// 除去すると LTSF が全行を被覆して `num_art` が 0 になり FAIL する。
+    #[test]
+    fn expired_deadline_stops_sweep_with_zero_covers() {
+        // diagonal_crash_eliminates_all_artificials と同一の全行被覆可能 fixture。
+        let a = CscMatrix::from_triplets(&[0, 1, 2], &[0, 1, 2], &[1.0, 1.0, 1.0], 3, 3).unwrap();
+        let b = vec![1.0, 2.0, 3.0];
+        let initial_basis = vec![0usize, 0, 0];
+        let needs_artif = vec![true, true, true];
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let (basis, needs_out, num_art) =
+            compute_crash_basis(&a, &b, 3, 3, &initial_basis, &needs_artif, Some(past));
+        // check があれば最初の pop 前に break: 入力基底のまま (割当 0 件)。
+        assert_eq!(
+            num_art, 3,
+            "expired deadline must stop the sweep before any row assignment; got num_art={}",
+            num_art
+        );
+        assert_eq!(needs_out, vec![true; 3], "needs_artificial は未変更");
+        assert_eq!(
+            basis, initial_basis,
+            "basis は入力のまま返る (部分被覆すら発生しない)"
         );
     }
 }

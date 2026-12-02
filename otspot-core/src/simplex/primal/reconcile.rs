@@ -45,8 +45,15 @@ pub(super) fn try_apply_crash(
         return None;
     }
 
-    let (mut basis, _, num_art_out) =
-        crash::compute_crash_basis(a_ext, b_scaled, m, n_shifted, cold_basis, &needs_artificial);
+    let (mut basis, _, num_art_out) = crash::compute_crash_basis(
+        a_ext,
+        b_scaled,
+        m,
+        n_shifted,
+        cold_basis,
+        &needs_artificial,
+        deadline,
+    );
 
     if num_art_out == num_art_in {
         return None;
