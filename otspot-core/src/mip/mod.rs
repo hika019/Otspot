@@ -1370,7 +1370,7 @@ fn prepare_search_inputs<R: Relaxation>(
         .map(|(k, &j)| (j, k))
         .collect();
     let root_bounds = problem.root_bounds().to_vec();
-    // The one and only row-list construction of this solve (Issue #130): the
+    // The one and only row-list construction of this solve (issue 130): the
     // CSC incidence for node propagation depends solely on the relaxation
     // matrix, which is immutable for the whole search (root reduction ran
     // once, tree cuts are node-local), so every node borrows this build.
