@@ -5639,3 +5639,127 @@ fn milp_preset_cancel_returns_timeout_before_solving() {
         "nothing must run after a preset cancel"
     );
 }
+
+/// #130: a cancel arriving while a node's bound propagation runs must stop
+/// the search with the established external-stop shape (`Timeout`, the node
+/// folded into the open region), and must NOT count the interrupted node as
+/// a propagation prune — an unfinished propagation proves nothing. It also
+/// asserts the solve-level invariants that the driver builds the propagation
+/// row lists exactly once even though two nodes are reached, and that the
+/// post-stop work leak is one row (#101 granularity), all via work counters
+/// — no wall-clock assertions.
+///
+/// This test drives the `#[cfg(test)]` work-count hooks in
+/// `mip/presolve.rs`, so it carries no `/// sentinel:` marker (INJECTION-HOOK
+/// convention, the `partial_worker_spawn_failure` precedent); RED was proven
+/// by surgical revert of the `propagate_node_bounds` control wiring (see the
+/// commit message).
+#[test]
+fn cancel_mid_node_propagation_stops_search_without_prune() {
+    use super::presolve;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    struct NodePropCancelMock {
+        a: CscMatrix,
+        b: Vec<f64>,
+        ct: Vec<ConstraintType>,
+        root_bounds: Vec<(f64, f64)>,
+        int_vars: Vec<usize>,
+        lp_calls: Cell<usize>,
+    }
+    impl super::Relaxation for NodePropCancelMock {
+        fn num_vars(&self) -> usize {
+            2
+        }
+        fn root_bounds(&self) -> &[(f64, f64)] {
+            &self.root_bounds
+        }
+        fn integer_vars(&self) -> &[usize] {
+            &self.int_vars
+        }
+        fn solve(&self, bounds: &[(f64, f64)], _opts: &SolverOptions) -> SolverResult {
+            self.lp_calls.set(self.lp_calls.get() + 1);
+            // Box midpoint snapped to a half-integer (the `AlwaysBranches`
+            // trick): every processed node branches, so the tree cannot end
+            // on its own within two nodes — an early stop can only come from
+            // the wired stop control.
+            let half = |j: usize| ((bounds[j].0 + bounds[j].1) / 2.0).floor() + 0.5;
+            SolverResult {
+                status: SolveStatus::Optimal,
+                objective: 3.0,
+                solution: vec![half(0), half(1)],
+                ..Default::default()
+            }
+        }
+        fn propagation_data(&self) -> Option<(&CscMatrix, &[f64], &[ConstraintType])> {
+            Some((&self.a, &self.b, &self.ct))
+        }
+    }
+    // A single Le row that provably tightens nothing at the root bounds
+    // (x0+x1 ≤ 4.5 on x ∈ [0,2]²): the root propagation converges after
+    // examining exactly one row, so arming the cancel at the 2nd examined
+    // row lands it deterministically on the first child node's propagation.
+    let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+    let mock = NodePropCancelMock {
+        a,
+        b: vec![4.5],
+        ct: vec![ConstraintType::Le],
+        root_bounds: vec![(0.0, 2.0), (0.0, 2.0)],
+        int_vars: vec![0, 1],
+        lp_calls: Cell::new(0),
+    };
+
+    let flag = presolve::test_arm_cancel_after_rows(2);
+    let options = SolverOptions {
+        cancel_flag: Some(std::sync::Arc::clone(&flag)),
+        ..opts()
+    };
+    // MostFractional branching: reliability branching's strong-branch trial
+    // solves would inflate `lp_calls` without touching node bookkeeping, and
+    // this sentinel asserts exact call counts.
+    let cfg = MipConfig {
+        branching: crate::options::MipBranching::MostFractional,
+        ..MipConfig::default()
+    };
+    let (r, stats) = super::solve_mip_with_stats(&mock, &options, &cfg);
+
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "the armed row-work target must have been reached"
+    );
+    assert_eq!(
+        r.status,
+        SolveStatus::Timeout,
+        "an external stop arriving inside node propagation must surface as \
+         the same Timeout-shaped stop a deadline expiry produces"
+    );
+    assert!(r.solution.is_empty(), "a truncated search proves nothing");
+    assert_eq!(
+        stats.propagation_pruned, 0,
+        "an interrupted propagation proves nothing — it must not be counted \
+         as a prune (that would silently 'close' the search)"
+    );
+    assert_eq!(stats.pruned, 0, "no node may be pruned on the stop path");
+    assert_eq!(
+        stats.nodes_processed, 1,
+        "root is processed; the child stops before its relaxation and before \
+         being counted"
+    );
+    assert_eq!(
+        mock.lp_calls.get(),
+        1,
+        "only the root relaxation may be solved once the stop fired"
+    );
+    assert_eq!(
+        presolve::test_node_rows_examined(),
+        2,
+        "post-stop leak must be one row: root examined 1, child examined 1 \
+         (the row that observed the stop)"
+    );
+    assert_eq!(
+        presolve::test_row_list_builds(),
+        1,
+        "two reached nodes must share the single solve-level row-list build"
+    );
+}

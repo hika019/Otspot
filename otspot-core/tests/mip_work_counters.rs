@@ -1,14 +1,20 @@
 //! Public-path sentinels for the `build_rows` work counters (issue 121).
 //!
-//! The counters measure the per-node CSC row-rebuild scan in the MIP presolve
-//! path. This file anchors the regression on the PUBLIC solver path
-//! (`solve_milp_with_stats`, threads = 1) so attribution is exact: the file's
-//! single test runs in its own integration-test process, resets the counters,
-//! and asserts an oracle lower bound (the root pass must scan the hand-counted
-//! 5-entry fixture CSC once) plus run-to-run determinism. The exact per-call
-//! nnz equality oracle is the inline unit test in `mip::presolve::tests`
-//! (shared-binary thread interleaving forbids exact attribution there, and the
-//! public solve may see reduced per-node matrices forbids calls × nnz here).
+//! The counters measure the CSC row-list construction in the MIP path.
+//! (issue 130 note: after the solve-shared `LinearRows` work, production
+//! `build_rows` calls saturate at a per-solve constant — the root presolve
+//! pass plus the single shared build — so these lower bounds anchor the
+//! counter arithmetic itself, not the historical per-node rebuild count;
+//! residual per-node propagation work is counted by the issue 111 worklist
+//! counters, not here.) This file anchors the regression on the PUBLIC
+//! solver path (`solve_milp_with_stats`, threads = 1) so attribution is
+//! exact: the file's single test runs in its own integration-test process,
+//! resets the counters, and asserts an oracle lower bound (the root pass
+//! must scan the hand-counted 5-entry fixture CSC once) plus run-to-run
+//! determinism. The exact per-call nnz equality oracle is the inline unit
+//! test in `mip::presolve::tests` (shared-binary thread interleaving forbids
+//! exact attribution there, and the public solve may see reduced per-node
+//! matrices forbids calls × nnz here).
 //!
 //! The base checkout cannot compile this file (`otspot_core::diag` has no
 //! `mip_presolve_work_snapshot` there), which is the CI sentinel-gate overlay

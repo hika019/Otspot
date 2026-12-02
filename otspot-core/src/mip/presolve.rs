@@ -24,6 +24,102 @@ const MAX_PRESOLVE_ROUNDS: usize = 10;
 /// presolve overhead bounded regardless of problem size.
 const MAX_PROBE_CANDIDATES: usize = 40;
 
+// Test-only observability, entirely `#[cfg(test)]` (definition and every call
+// site), so production builds pay nothing. Mirrors the `PHASE2_*`/`QR_*`
+// mechanisms in `crate::presolve::qp_phase2`. Hooks are thread-local: the
+// work-count arms only fire on the arming thread, so sentinels must solve
+// with `threads = 1` (parallel workers would silently no-op).
+// * `ROW_LIST_BUILDS` counts `LinearRows::build` calls — the sentinel that
+//   row-list construction is once per solve, not per node.
+// * `NODE_TIGHTEN_CALLS` counts outer-round invocations inside
+//   `tighten_bounds_at_node` — the inner-`Stable`-skips-rescan sentinel.
+// * `NODE_ROWS_EXAMINED` + `CANCEL_AFTER_ROWS` + `CANCEL_SIGNAL` give a
+//   deterministic (work-count, not wall-clock) stand-in for a cancel/deadline
+//   race arriving mid-row-pass: at the target examined-row count the signal
+//   flips the same `AtomicBool` the test passed as `SolveControl::cancel`, so
+//   the production `control.check()` path — not a bypass — observes it.
+#[cfg(test)]
+thread_local! {
+    static ROW_LIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NODE_TIGHTEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NODE_ROWS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANCEL_AFTER_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static CANCEL_SIGNAL: std::sync::Arc<std::sync::atomic::AtomicBool> =
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+}
+
+#[cfg(test)]
+fn test_record_row_list_build() {
+    ROW_LIST_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn test_record_node_tighten_call() {
+    NODE_TIGHTEN_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn test_record_node_row_examined() {
+    let examined = NODE_ROWS_EXAMINED.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    if CANCEL_AFTER_ROWS.with(std::cell::Cell::get) == Some(examined) {
+        CANCEL_SIGNAL.with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+/// Reset all node-propagation test counters (thread-local; the serial driver
+/// and these accessors run on the same thread).
+#[cfg(test)]
+pub(crate) fn test_reset_node_prop_counters() {
+    ROW_LIST_BUILDS.with(|c| c.set(0));
+    NODE_TIGHTEN_CALLS.with(|c| c.set(0));
+    NODE_ROWS_EXAMINED.with(|c| c.set(0));
+    CANCEL_AFTER_ROWS.with(|c| c.set(None));
+    CANCEL_SIGNAL.with(|f| f.store(false, std::sync::atomic::Ordering::Relaxed));
+}
+
+#[cfg(test)]
+pub(crate) fn test_row_list_builds() -> usize {
+    ROW_LIST_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_node_tighten_calls() -> usize {
+    NODE_TIGHTEN_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_node_rows_examined() -> usize {
+    NODE_ROWS_EXAMINED.with(std::cell::Cell::get)
+}
+
+/// Arm the deterministic mid-pass stop: flip the returned shared flag (hand
+/// it to `SolveControl::cancel` / `SolverOptions::cancel_flag`) once exactly
+/// `after_rows` rows of node propagation have been examined.
+#[cfg(test)]
+pub(crate) fn test_arm_cancel_after_rows(
+    after_rows: usize,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    test_reset_node_prop_counters();
+    CANCEL_AFTER_ROWS.with(|c| c.set(Some(after_rows)));
+    CANCEL_SIGNAL.with(|f| {
+        f.store(false, std::sync::atomic::Ordering::Relaxed);
+        f.clone()
+    })
+}
+
+/// Deadline variant: a deadline stamped at call time is already expired by
+/// the time `control.check()` reads it (`SolveControl::check` fires on `>=`
+/// against the monotonic clock, which never runs backwards), giving the
+/// wall-clock-free counterpart of the armed cancel — no real-time assertion
+/// or sleep anywhere in the test.
+#[cfg(test)]
+pub(crate) fn test_past_deadline() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 /// Summary returned by [`tighten_bounds_with_probing`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -126,6 +222,61 @@ fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
     rows
 }
 
+/// Row incidence lists shared by every node propagation of one solve.
+///
+/// The B&B driver builds this exactly once per solve from the
+/// [`Relaxation::propagation_data`] CSC matrix (see
+/// [`super::prepare_search_inputs`]) and every node-level propagation then
+/// borrows it through [`super::SearchCtx`]. This is sound because the
+/// relaxation matrix `A` is immutable for the whole search: `root_presolve`
+/// runs once before the tree exists and every node LP shares that single
+/// reduced matrix (see the `skip_node_presolve` doc), and in-tree cuts are
+/// node-local — cut rows live only in the separating node's local clone and
+/// are never propagated to other nodes or children (see
+/// [`Relaxation::separate_tree_cuts`]). Parallel workers share the same build
+/// through the shared `&SearchCtx` borrow of `thread::scope`; no reference
+/// counting is needed because the build's owner is the driver frame, which
+/// outlives every worker.
+///
+/// [`Relaxation::propagation_data`]: super::Relaxation::propagation_data
+/// [`Relaxation::separate_tree_cuts`]: super::Relaxation::separate_tree_cuts
+pub(crate) struct LinearRows {
+    rows: Vec<Vec<(usize, f64)>>,
+}
+
+impl LinearRows {
+    /// Build the row lists for one solve (the single counted construction
+    /// site: node propagation never rebuilds, it only borrows this result).
+    pub(crate) fn build(n: usize, a: &CscMatrix, m: usize) -> Self {
+        #[cfg(test)]
+        test_record_row_list_build();
+        Self {
+            rows: build_rows(n, a, m),
+        }
+    }
+}
+
+/// Tighten bounds from one row and apply the implied updates. `None` means
+/// the row's implied bounds contradict the current domain (infeasible).
+/// Returns the number of variables tightened beyond [`ZERO_TOL`].
+fn tighten_row(
+    row: &[(usize, f64)],
+    constraint_type: ConstraintType,
+    rhs: f64,
+    bounds: &mut [(f64, f64)],
+    integer_mask: &[bool],
+) -> Option<usize> {
+    let updates = propagate_row_bounds(row, bounds, constraint_type, rhs, Some(integer_mask))?;
+    let mut tightened = 0usize;
+    for (j, new_lb, new_ub) in updates {
+        if (new_lb - bounds[j].0).abs() > ZERO_TOL || (new_ub - bounds[j].1).abs() > ZERO_TOL {
+            tightened += 1;
+        }
+        bounds[j] = (new_lb, new_ub);
+    }
+    Some(tightened)
+}
+
 /// One pass of bound propagation over all rows.
 ///
 /// Updates `bounds` in-place. Returns `None` on infeasibility,
@@ -143,42 +294,152 @@ pub(super) fn propagation_pass(
 ) -> Option<usize> {
     let mut tightened = 0usize;
     for (i, row) in rows.iter().enumerate() {
-        let updates =
-            propagate_row_bounds(row, bounds, constraint_types[i], b[i], Some(integer_mask))?;
-        for (j, new_lb, new_ub) in updates {
-            if (new_lb - bounds[j].0).abs() > ZERO_TOL || (new_ub - bounds[j].1).abs() > ZERO_TOL {
-                tightened += 1;
-            }
-            bounds[j] = (new_lb, new_ub);
-        }
+        tightened += tighten_row(row, constraint_types[i], b[i], bounds, integer_mask)?;
     }
     Some(tightened)
 }
 
-/// Core bound-tightening logic operating on raw linear-constraint data.
+/// Outcome of one row pass on the node-propagation path.
+enum NodePass {
+    /// Every row was visited; payload is the number of variables tightened.
+    Tightened(usize),
+    /// A row proved the node's bounds infeasible.
+    Infeasible,
+    /// `control` signaled a stop mid-pass. Nothing is proven: partial bounds
+    /// must be discarded and the search stopped (an interrupted propagation
+    /// is not an infeasible one).
+    Interrupted,
+}
+
+/// One row pass over `rows`, polling `control` before each examined row.
 ///
-/// Iterates bound propagation until convergence or [`MAX_PRESOLVE_ROUNDS`].
+/// The per-row check follows the stop-granularity policy established in #101
+/// (`qp_phase2`'s per-item checks): the post-stop work leak is one row
+/// (overshoot bounded by ~1ms) instead of one full O(nnz) pass. With a
+/// default `SolveControl` both checks short-circuit on `None` fields — no
+/// syscall, no behavior change.
+fn node_propagation_pass(
+    rows: &[Vec<(usize, f64)>],
+    constraint_types: &[ConstraintType],
+    b: &[f64],
+    bounds: &mut [(f64, f64)],
+    integer_mask: &[bool],
+    control: SolveControl<'_>,
+) -> NodePass {
+    debug_assert_eq!(
+        rows.len(),
+        b.len(),
+        "row lists, rhs and types must come from the same relaxation data"
+    );
+    debug_assert_eq!(
+        rows.len(),
+        constraint_types.len(),
+        "row lists, rhs and types must come from the same relaxation data"
+    );
+    let mut tightened = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        #[cfg(test)]
+        test_record_node_row_examined();
+        if control.check().is_err() {
+            return NodePass::Interrupted;
+        }
+        match tighten_row(row, constraint_types[i], b[i], bounds, integer_mask) {
+            Some(t) => tightened += t,
+            None => return NodePass::Infeasible,
+        }
+    }
+    NodePass::Tightened(tightened)
+}
+
+/// Why a node-level propagation request stopped without returning tightened
+/// bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodePropStop {
+    /// Propagation proved the node's bounds infeasible (the caller prunes).
+    Infeasible,
+    /// The search's deadline/cancel fired mid-propagation; partial bounds
+    /// are discarded and the caller must stop the search the same way a
+    /// deadline expiry between nodes does.
+    Interrupted,
+}
+
+/// Outcome of one inner (≤ [`MAX_PRESOLVE_ROUNDS`]-round) tightening run.
+enum InnerTighten {
+    /// A full row pass tightened nothing beyond `ZERO_TOL`: the bounds are a
+    /// propagation fixed point.
+    Converged(Vec<(f64, f64)>),
+    /// The round budget ran out while the last round was still tightening —
+    /// the fixed point may lie beyond, so continuation rounds are warranted.
+    Exhausted(Vec<(f64, f64)>),
+    /// Infeasible or interrupted; payload distinguishes, no bounds are
+    /// trustworthy.
+    Aborted(NodePropStop),
+}
+
+/// Inner fixpoint: propagate to convergence (or the round budget) on shared
+/// row lists, honoring `control` at every round boundary and per row.
+fn tighten_inner(
+    rows: &LinearRows,
+    b: &[f64],
+    constraint_types: &[ConstraintType],
+    bounds: &[(f64, f64)],
+    integer_mask: &[bool],
+    control: SolveControl<'_>,
+) -> InnerTighten {
+    let mut new_bounds = bounds.to_vec();
+    let stop = run_fixpoint(
+        MAX_PRESOLVE_ROUNDS,
+        control,
+        |_| match node_propagation_pass(
+            &rows.rows,
+            constraint_types,
+            b,
+            &mut new_bounds,
+            integer_mask,
+            control,
+        ) {
+            NodePass::Tightened(t) => Ok::<_, NodePropStop>(t > 0),
+            NodePass::Infeasible => Err(NodePropStop::Infeasible),
+            NodePass::Interrupted => Err(NodePropStop::Interrupted),
+        },
+    );
+    match stop {
+        Ok(PipelineStop::Stable) => InnerTighten::Converged(new_bounds),
+        Ok(PipelineStop::PassLimit) => InnerTighten::Exhausted(new_bounds),
+        Ok(PipelineStop::Interrupted) => InnerTighten::Aborted(NodePropStop::Interrupted),
+        Err(s) => InnerTighten::Aborted(s),
+    }
+}
+
+/// Root-level (single inner fixpoint) bound tightening on shared row lists,
+/// used by MIQP presolve and the MILP unit tests.
 ///
-/// Shared by MILP (`tighten_integer_bounds`) and MIQP.
+/// Returns `None` on infeasibility, tightened bounds otherwise. Runs with a
+/// default [`SolveControl`]: the root stages deliberately never poll the
+/// shared stop (see the preset-cancel gate in `solve_milp_with_stats`'s
+/// body), so an interruption cannot arise here.
 pub(crate) fn tighten_bounds_linear(
-    n: usize,
-    a: &CscMatrix,
+    rows: &LinearRows,
     b: &[f64],
     constraint_types: &[ConstraintType],
     bounds: &[(f64, f64)],
     integer_mask: &[bool],
 ) -> Option<Vec<(f64, f64)>> {
-    let m = b.len();
-    let rows = build_rows(n, a, m);
-
-    let mut new_bounds = bounds.to_vec();
-    run_fixpoint(MAX_PRESOLVE_ROUNDS, SolveControl::default(), |_| {
-        let tightened =
-            propagation_pass(&rows, constraint_types, b, &mut new_bounds, integer_mask).ok_or(())?;
-        Ok::<_, ()>(tightened > 0)
-    })
-    .ok()?;
-    Some(new_bounds)
+    match tighten_inner(
+        rows,
+        b,
+        constraint_types,
+        bounds,
+        integer_mask,
+        SolveControl::default(),
+    ) {
+        InnerTighten::Converged(b) | InnerTighten::Exhausted(b) => Some(b),
+        InnerTighten::Aborted(NodePropStop::Infeasible) => None,
+        InnerTighten::Aborted(NodePropStop::Interrupted) => unreachable!(
+            "a default SolveControl carries neither deadline nor cancel; \
+             no fixpoint or row-level check can observe a stop"
+        ),
+    }
 }
 
 /// Maximum propagation passes in [`tighten_bounds_at_node`].
@@ -186,26 +447,51 @@ pub(crate) const MAX_PROPAGATION_PASSES: usize = 3;
 
 /// Multi-pass bound tightening at a B&B node.
 ///
-/// Runs up to [`MAX_PROPAGATION_PASSES`] passes of [`tighten_bounds_linear`],
-/// stopping early when no bound changed. Returns `Ok(tightened)` on success or
-/// `Err(())` when a contradiction is detected (lb > ub after rounding).
+/// Runs up to [`MAX_PROPAGATION_PASSES`] inner fixpoints ([`MAX_PRESOLVE_ROUNDS`]
+/// rounds each) over the solve-shared `rows`, honoring `control` (deadline and
+/// cancel) at round boundaries and per row.
+///
+/// An inner fixpoint that ended `Stable` already *is* the verification that
+/// another row pass changes nothing beyond `ZERO_TOL` (propagation is applied
+/// over the returned bounds and tightened nothing), so no redundant
+/// confirmation round is run — the previous implementation re-invoked the
+/// whole inner fixpoint from scratch just to re-observe `changed == false`.
+/// An inner `PassLimit` means the last round was still tightening, so the
+/// outer loop keeps its existing continuation semantics and runs the next
+/// round.
+///
+/// Returns `Ok(tightened)` on completion, `Err(Infeasible)` on a proven
+/// contradiction, `Err(Interrupted)` when the search's stop fired mid-flight
+/// (partial bounds discarded — not a prune).
 pub(crate) fn tighten_bounds_at_node(
-    n: usize,
-    a: &CscMatrix,
+    rows: &LinearRows,
     b: &[f64],
     constraint_types: &[ConstraintType],
     bounds: &[(f64, f64)],
     integer_mask: &[bool],
-) -> Result<Vec<(f64, f64)>, ()> {
+    control: SolveControl<'_>,
+) -> Result<Vec<(f64, f64)>, NodePropStop> {
     let mut current = bounds.to_vec();
-    run_fixpoint(MAX_PROPAGATION_PASSES, SolveControl::default(), |_| {
-        let updated =
-            tighten_bounds_linear(n, a, b, constraint_types, &current, integer_mask).ok_or(())?;
-        let changed = updated != current;
-        current = updated;
-        Ok::<_, ()>(changed)
-    })?;
-    Ok(current)
+    let stop = run_fixpoint(MAX_PROPAGATION_PASSES, control, |_| {
+        #[cfg(test)]
+        test_record_node_tighten_call();
+        match tighten_inner(rows, b, constraint_types, &current, integer_mask, control) {
+            InnerTighten::Converged(next) => {
+                current = next;
+                Ok::<_, NodePropStop>(false)
+            }
+            InnerTighten::Exhausted(next) => {
+                current = next;
+                Ok::<_, NodePropStop>(true)
+            }
+            InnerTighten::Aborted(s) => Err(s),
+        }
+    });
+    match stop {
+        Ok(PipelineStop::Interrupted) => Err(NodePropStop::Interrupted),
+        Ok(_) => Ok(current),
+        Err(s) => Err(s),
+    }
 }
 
 /// Tighten variable bounds by iterative coefficient propagation (MILP entry).
@@ -214,14 +500,8 @@ pub(crate) fn tighten_bounds_at_node(
 /// otherwise.
 #[cfg(test)]
 fn tighten_integer_bounds(lp: &LpProblem, integer_mask: &[bool]) -> Option<Vec<(f64, f64)>> {
-    tighten_bounds_linear(
-        lp.num_vars,
-        &lp.a,
-        &lp.b,
-        &lp.constraint_types,
-        &lp.bounds,
-        integer_mask,
-    )
+    let rows = LinearRows::build(lp.num_vars, &lp.a, lp.b.len());
+    tighten_bounds_linear(&rows, &lp.b, &lp.constraint_types, &lp.bounds, integer_mask)
 }
 
 /// Indices of binary variables (integer, lb=0, ub=1) among `integer_vars`.
@@ -639,7 +919,14 @@ mod tests {
         let b = vec![2.9, 2.1];
         let ct = vec![ConstraintType::Le, ConstraintType::Ge];
         let mask = vec![true, true];
-        let result = tighten_bounds_at_node(2, &a, &b, &ct, &[(1.0, 1.0), (1.0, 2.0)], &mask);
+        let result = tighten_bounds_at_node(
+            &LinearRows::build(2, &a, 2),
+            &b,
+            &ct,
+            &[(1.0, 1.0), (1.0, 2.0)],
+            &mask,
+            SolveControl::default(),
+        );
         assert!(
             result.is_err(),
             "x∈[1,1], y∈[1,2]: row 0 tightens y_ub to 1, row 1 forces x_lb=2>ub=1 → Err"
@@ -658,8 +945,15 @@ mod tests {
         let b = vec![3.5];
         let ct = vec![ConstraintType::Le];
         let mask = vec![true, true];
-        let bounds = tighten_bounds_at_node(2, &a, &b, &ct, &[(2.0, 5.0), (0.0, 5.0)], &mask)
-            .expect("feasible");
+        let bounds = tighten_bounds_at_node(
+            &LinearRows::build(2, &a, 1),
+            &b,
+            &ct,
+            &[(2.0, 5.0), (0.0, 5.0)],
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
         assert!(
             (bounds[0].1 - 3.0).abs() < 1e-9,
             "x_ub must be 3 (floor(3.5-0)=3), got {}",
@@ -721,8 +1015,15 @@ mod tests {
         let b = vec![5.0];
         let ct = vec![ConstraintType::Le];
         let mask = vec![true];
-        let bounds =
-            tighten_bounds_at_node(1, &a, &b, &ct, &[(0.0, 3.0)], &mask).expect("feasible");
+        let bounds = tighten_bounds_at_node(
+            &LinearRows::build(1, &a, 1),
+            &b,
+            &ct,
+            &[(0.0, 3.0)],
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
         assert_eq!(
             bounds,
             vec![(0.0, 3.0)],
@@ -744,7 +1045,15 @@ mod tests {
         let ct = vec![ConstraintType::Le, ConstraintType::Ge];
         let mask = vec![true, true, true];
         let start = vec![(2.0, 5.0), (0.0, 5.0), (0.0, 5.0)];
-        let bounds = tighten_bounds_at_node(3, &a, &b, &ct, &start, &mask).expect("feasible");
+        let bounds = tighten_bounds_at_node(
+            &LinearRows::build(3, &a, 2),
+            &b,
+            &ct,
+            &start,
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
         assert!(
             (bounds[1].1 - 1.0).abs() < 1e-9,
             "y_ub must be 1 (Le row tightens with x_lb=2), got {}",
@@ -1006,6 +1315,260 @@ mod tests {
         assert!(
             after.build_rows_scanned_nnz - before.build_rows_scanned_nnz >= 4 * 6,
             "each call scans all 6 stored entries"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #130 sentinels: solve-shared row lists, Stable skip, stop control
+    //
+    // These drive `#[cfg(test)]` injection hooks defined above in this file,
+    // so they carry no `/// sentinel:` marker (the markerless convention of
+    // the `partial_worker_spawn_failure` precedent): CI's overlay-based
+    // red/green check cannot compile a test file whose hooks live in the
+    // production module. RED/GREEN was instead proven by surgical revert of
+    // each production hunk in both directions; see the commit message.
+    // -----------------------------------------------------------------------
+
+    /// The row-list build site is the driver's per-solve setup, not the
+    /// per-node propagation: five node propagations on one problem must
+    /// reuse the single `LinearRows` build (work counter, not allocation
+    /// guesses).
+    ///
+    /// Revert sentinel: with the pre-#130 shape (each `tighten_bounds_at_node`
+    /// calling `build_rows` internally) the counter reaches 5 (1 explicit +
+    /// 4 internal) and the assertion fails.
+    #[test]
+    fn row_lists_built_once_per_solve_not_per_node() {
+        test_reset_node_prop_counters();
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+        let b = vec![3.5];
+        let ct = vec![ConstraintType::Le];
+        let mask = vec![true, true];
+        let rows = LinearRows::build(2, &a, 1);
+        assert_eq!(test_row_list_builds(), 1, "explicit solve-level build");
+        for k in 0..4u32 {
+            let x_lb = k as f64;
+            let out = tighten_bounds_at_node(
+                &rows,
+                &b,
+                &ct,
+                &[(x_lb, 5.0), (0.0, 10.0)],
+                &mask,
+                SolveControl::default(),
+            )
+            .expect("feasible");
+            // Node-specific input bounds must flow into the propagated result
+            // (each call does real work on the shared rows): Le row with
+            // lb(x)=x_lb implies y_ub = floor(3.5 - x_lb); x_ub = floor(3.5).
+            assert!(
+                (out[1].1 - (3.5 - x_lb).floor()).abs() < 1e-9,
+                "y_ub from x_lb={x_lb}: got {}",
+                out[1].1
+            );
+            assert!((out[0].1 - 3.0).abs() < 1e-9, "x_ub: got {}", out[0].1);
+        }
+        assert_eq!(
+            test_row_list_builds(),
+            1,
+            "4 node propagations must reuse the single solve-level build"
+        );
+    }
+
+    /// Hand-derived cascade (x+y≤3.5 Le, z+y≥2.5 Ge; node x∈[2,5], y∈[0,5],
+    /// z∈[0,5] integer): inner round 1 tightens x_ub→3, y_ub→1, z_lb→2;
+    /// inner round 2 confirms zero change → `Stable`. The inner Stable pass
+    /// IS the changed=false verification, so the outer loop must stop after
+    /// exactly one call touching exactly 2×2 rows — no confirmation rescan.
+    ///
+    /// Revert sentinel: the pre-#130 outer loop compared `updated != current`
+    /// and re-invoked the whole inner fixpoint, giving 2 calls / 6 rows.
+    #[test]
+    fn at_node_inner_stable_skips_redundant_confirmation_round() {
+        test_reset_node_prop_counters();
+        let a = CscMatrix::from_triplets(&[0, 0, 1, 1], &[0, 1, 2, 1], &[1.0, 1.0, 1.0, 1.0], 2, 3)
+            .unwrap();
+        let b = vec![3.5, 2.5];
+        let ct = vec![ConstraintType::Le, ConstraintType::Ge];
+        let mask = vec![true, true, true];
+        let rows = LinearRows::build(3, &a, 2);
+        let out = tighten_bounds_at_node(
+            &rows,
+            &b,
+            &ct,
+            &[(2.0, 5.0), (0.0, 5.0), (0.0, 5.0)],
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        assert!((out[0].1 - 3.0).abs() < 1e-9 && (out[1].1 - 1.0).abs() < 1e-9);
+        assert_eq!(
+            test_node_tighten_calls(),
+            1,
+            "inner Stable must skip the outer confirmation round (pre-#130: 2)"
+        );
+        assert_eq!(
+            test_node_rows_examined(),
+            4,
+            "2 rounds × 2 rows, no third round (pre-#130: 6)"
+        );
+    }
+
+    /// PassLimit continuation semantics (must survive the Stable-skip
+    /// change): 12-var reverse chain `x_i ≤ x_{i+1}` (i=0..10) plus `x_11 ≤ 0`,
+    /// all x∈[0,100] integer, rows visited 0..11 each round — exactly one
+    /// variable tightens per round, so full convergence needs 12 rounds:
+    /// the inner budget (10) is exhausted mid-chain (PassLimit) and the outer
+    /// loop must continue (rounds 11-13 land in the second inner run).
+    /// Result must be the same fixed point as unbounded iteration.
+    #[test]
+    fn at_node_exhausted_round_budget_continues_outer_rounds() {
+        test_reset_node_prop_counters();
+        const N: usize = 12;
+        let mut rows_i = Vec::new();
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        for i in 0..N - 1 {
+            rows_i.extend([i, i]);
+            cols.extend([i, i + 1]);
+            vals.extend([1.0, -1.0]);
+        }
+        rows_i.push(N - 1);
+        cols.push(N - 1);
+        vals.push(1.0);
+        let a = CscMatrix::from_triplets(&rows_i, &cols, &vals, N, N).unwrap();
+        let b = vec![0.0; N];
+        let ct = vec![ConstraintType::Le; N];
+        let mask = vec![true; N];
+        let rows = LinearRows::build(N, &a, N);
+        let out = tighten_bounds_at_node(
+            &rows,
+            &b,
+            &ct,
+            &[(0.0, 100.0); N],
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("chain stays feasible (all-zero point)");
+        assert!(
+            out[0].1.abs() < 1e-9,
+            "chain must converge to x0_ub=0 across the outer continuation \
+             (inner budget alone stops at x2; a dropped continuation leaves x0_ub=100)"
+        );
+        assert_eq!(
+            test_node_tighten_calls(),
+            2,
+            "inner #1 must hit the round budget, inner #2 converge (PassLimit semantics)"
+        );
+    }
+
+    /// Deterministic mid-row-pass stop (work-count sentinel, no wall-clock
+    /// assertion): with 3 armed, the flag flips on the production
+    /// `control.check()` path while examining the 3rd row (round 2, row 1 of
+    /// the cascade fixture — round 1 examined rows 1-2) and the pass must
+    /// return `Interrupted` with exactly 3 rows examined: a one-row leak,
+    /// never the full pass (#101 granularity) and never an infeasible/prune
+    /// verdict.
+    ///
+    /// Revert sentinel: with the pre-#130 `SolveControl::default()` the flag
+    /// is never observed: the call returns Ok and the search would keep
+    /// grinding past an external stop request.
+    #[test]
+    fn at_node_cancel_mid_row_pass_interrupts_at_work_bound() {
+        let flag = test_arm_cancel_after_rows(3);
+        let a = CscMatrix::from_triplets(&[0, 0, 1, 1], &[0, 1, 2, 1], &[1.0, 1.0, 1.0, 1.0], 2, 3)
+            .unwrap();
+        let b = vec![3.5, 2.5];
+        let ct = vec![ConstraintType::Le, ConstraintType::Ge];
+        let mask = vec![true, true, true];
+        let rows = LinearRows::build(3, &a, 2);
+        let control = SolveControl {
+            deadline: None,
+            cancel: Some(&flag),
+        };
+        let result = tighten_bounds_at_node(
+            &rows,
+            &b,
+            &ct,
+            &[(2.0, 5.0), (0.0, 5.0), (0.0, 5.0)],
+            &mask,
+            control,
+        );
+        assert_eq!(
+            result.err(),
+            Some(NodePropStop::Interrupted),
+            "an armed cancel must surface as Interrupted, not Ok and not Infeasible"
+        );
+        assert_eq!(
+            test_node_rows_examined(),
+            3,
+            "post-stop leak must be one row, not the rest of the pass"
+        );
+    }
+
+    /// A deadline stamped at call time (already expired when `check()` reads
+    /// the monotonic clock) must stop propagation before any row work: the
+    /// wiring exists even when the stop was set *before* the node was popped.
+    ///
+    /// Revert sentinel: pre-#130 `SolveControl::default()` ignores the
+    /// deadline → Ok(bounds) with 4 rows examined → both assertions fail.
+    #[test]
+    fn at_node_expired_deadline_stops_before_any_row() {
+        test_reset_node_prop_counters();
+        let a = CscMatrix::from_triplets(&[0, 0, 1, 1], &[0, 1, 2, 1], &[1.0, 1.0, 1.0, 1.0], 2, 3)
+            .unwrap();
+        let b = vec![3.5, 2.5];
+        let ct = vec![ConstraintType::Le, ConstraintType::Ge];
+        let mask = vec![true, true, true];
+        let rows = LinearRows::build(3, &a, 2);
+        let control = SolveControl {
+            deadline: Some(test_past_deadline()),
+            cancel: None,
+        };
+        let result = tighten_bounds_at_node(
+            &rows,
+            &b,
+            &ct,
+            &[(2.0, 5.0), (0.0, 5.0), (0.0, 5.0)],
+            &mask,
+            control,
+        );
+        assert_eq!(
+            result.err(),
+            Some(NodePropStop::Interrupted),
+            "a fired deadline must interrupt node propagation"
+        );
+        assert_eq!(
+            test_node_rows_examined(),
+            0,
+            "the fixpoint round-boundary check runs before the first row"
+        );
+    }
+
+    /// The two `Err` variants must not collapse: a proven contradiction
+    /// (x∈[1,1], y∈[1,2], x+y≤2.9 ∧ x+y≥2.1) stays `Infeasible` even though
+    /// `Interrupted` shares the same Result channel — mislabeling it would
+    /// silently turn a prune into a search stop (or vice versa).
+    #[test]
+    fn at_node_infeasibility_is_not_reported_as_interrupted() {
+        test_reset_node_prop_counters();
+        let a = CscMatrix::from_triplets(&[0, 0, 1, 1], &[0, 1, 0, 1], &[1.0, 1.0, 1.0, 1.0], 2, 2)
+            .unwrap();
+        let b = vec![2.9, 2.1];
+        let ct = vec![ConstraintType::Le, ConstraintType::Ge];
+        let mask = vec![true, true];
+        let rows = LinearRows::build(2, &a, 2);
+        let result = tighten_bounds_at_node(
+            &rows,
+            &b,
+            &ct,
+            &[(1.0, 1.0), (1.0, 2.0)],
+            &mask,
+            SolveControl::default(),
+        );
+        assert_eq!(
+            result.err(),
+            Some(NodePropStop::Infeasible),
+            "rounding contradiction must keep the prune-shaped verdict"
         );
     }
 }
