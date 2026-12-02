@@ -26,22 +26,18 @@ const MAX_PROBE_CANDIDATES: usize = 40;
 
 // Test-only observability, entirely `#[cfg(test)]` (definition and every call
 // site), so production builds pay nothing. Mirrors the `PHASE2_*`/`QR_*`
-// mechanisms in `crate::presolve::qp_phase2`:
+// mechanisms in `crate::presolve::qp_phase2`. Hooks are thread-local: the
+// work-count arms only fire on the arming thread, so sentinels must solve
+// with `threads = 1` (parallel workers would silently no-op).
 // * `ROW_LIST_BUILDS` counts `LinearRows::build` calls — the sentinel that
 //   row-list construction is once per solve, not per node.
 // * `NODE_TIGHTEN_CALLS` counts outer-round invocations inside
-//   `tighten_bounds_at_node` — the sentinel that an inner `Stable` skips the
-//   redundant confirmation rescan.
+//   `tighten_bounds_at_node` — the inner-`Stable`-skips-rescan sentinel.
 // * `NODE_ROWS_EXAMINED` + `CANCEL_AFTER_ROWS` + `CANCEL_SIGNAL` give a
-//   deterministic (work-count, not wall-clock) stand-in for a real
-//   cancel/deadline race arriving mid-row-pass: once the examined-row count
-//   reaches the configured target, `CANCEL_SIGNAL` flips on the same
-//   `AtomicBool` the test passed in as `SolveControl::cancel`, so the
-//   production `control.check()` path — not a bypass — observes it.
-// Constraint: these hooks are thread-local, so the work-count arms only fire
-// on the thread that armed them. Sentinels using them must run the solve with
-// `threads = 1` (or single-threaded search paths); under a parallel mock the
-// hooks are silently no-ops on worker threads.
+//   deterministic (work-count, not wall-clock) stand-in for a cancel/deadline
+//   race arriving mid-row-pass: at the target examined-row count the signal
+//   flips the same `AtomicBool` the test passed as `SolveControl::cancel`, so
+//   the production `control.check()` path — not a bypass — observes it.
 #[cfg(test)]
 thread_local! {
     static ROW_LIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
