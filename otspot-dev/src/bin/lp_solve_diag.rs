@@ -4,7 +4,7 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-use otspot_core::options::{SolverOptions, Tolerance};
+use otspot_core::options::{SimplexMethod, SolverOptions, Tolerance};
 use otspot_core::solve_lp_with;
 use otspot_io::mps::parse_mps_file;
 use std::path::Path;
@@ -14,7 +14,7 @@ use std::time::Instant;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: lp_solve_diag <file.mps|file.qps> [--timeout <secs>] [--eps <tol>] [--threads <n>]");
+        eprintln!("usage: lp_solve_diag <file.mps|file.qps> [--timeout <secs>] [--eps <tol>] [--threads <n>] [--method <auto|primal|dual|dual-advanced>]");
         return ExitCode::from(2);
     }
 
@@ -24,6 +24,10 @@ fn main() -> ExitCode {
     // 求解用スレッド予算 (既定 1 = 完全逐次)。LP 全列スイープの列並列化の
     // A/B 測定用 (dev 診断専用、公開 API 非変更)。
     let mut threads: usize = 1;
+    // simplex 経路の強制 (dev 診断専用、公開 API 非変更)。bounded-dual work
+    // counter の対象ループが既定ルーティングで休眠になる問題でも作業量を実測
+    // するための診断フラグ (issue 118 Phase A)。
+    let mut method: SimplexMethod = SimplexMethod::Auto;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -69,6 +73,23 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--method" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("error: --method requires a value");
+                    return ExitCode::from(2);
+                };
+                match value.as_str() {
+                    "auto" => method = SimplexMethod::Auto,
+                    "primal" => method = SimplexMethod::Primal,
+                    "dual" => method = SimplexMethod::Dual,
+                    "dual-advanced" => method = SimplexMethod::DualAdvanced,
+                    other => {
+                        eprintln!("error: invalid --method value: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other => path = Some(other.to_string()),
         }
         i += 1;
@@ -96,12 +117,16 @@ fn main() -> ExitCode {
     opts.timeout_secs = Some(timeout_secs);
     opts.tolerance = Some(Tolerance::Custom(eps));
     opts.threads = threads;
+    opts.simplex_method = method;
 
     let profile = otspot_core::diag::lp_scale_profile_enabled();
     if profile {
         otspot_core::diag::reset_lp_scale_profile();
         otspot_core::diag::reset_simplex_fallback_profile();
     }
+    // Bounded-dual work counters (issue 118): reset immediately before the
+    // measured solve so the after-solve snapshot covers exactly one solve.
+    let lpw = otspot_dev::lpworkstats::init_from_env();
 
     let start = Instant::now();
     let res = solve_lp_with(&lp, &opts);
@@ -137,6 +162,7 @@ fn main() -> ExitCode {
         );
         println!("fallback_crash_infeasible: {}", fallback.crash_infeasible);
     }
+    otspot_dev::lpworkstats::print_if_enabled(lpw);
 
     ExitCode::SUCCESS
 }

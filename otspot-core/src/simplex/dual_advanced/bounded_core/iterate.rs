@@ -259,6 +259,8 @@ pub(crate) fn iterate(
     let mut iters_since_progress: usize = 0;
     let mut bland_mode = false;
     let mut trace = IterTrace::new("bounded-dual");
+    // Env gate for the O(m) rho-support scan, read once per `iterate` call.
+    let track_rho = lp_bounded_dual_work_stats_enabled();
 
     loop {
         let iteration_before = state.iterations;
@@ -280,25 +282,10 @@ pub(crate) fn iterate(
         }
 
         // ub-violation scan (separate from lb-violation leaving selection).
-        let mut ub_violation_row: Option<usize> = None;
-        for i in 0..m {
-            if deadline_reached(options.deadline) {
-                let obj = bounded_obj(
-                    c,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs,
-                );
-                return (BoundedOutcome::Timeout(obj), state);
-            }
-            let xi = state.x_b[i];
-            let ub_i = ubs[state.basis[i]];
-            if ub_i.is_finite() && xi > ub_i + options.primal_tol {
-                ub_violation_row.get_or_insert(i);
-            }
-        }
+        let ub_violation_row = match scan_ub_violations(c, &state, ubs, options) {
+            Ok(row) => row,
+            Err(obj) => return (BoundedOutcome::Timeout(obj), state),
+        };
         let leaving_row = if bland_mode {
             leaving.bland_leaving(&state.x_b, options.primal_tol, &state.basis)
         } else {
@@ -330,52 +317,26 @@ pub(crate) fn iterate(
         }
         buf.rho[r] = 1.0;
         basis_mgr.btran_dense(&mut buf.rho);
+        BTRAN_CALLS.set(BTRAN_CALLS.get() + 1);
+        if track_rho {
+            record_rho_support(&buf.rho, m);
+        }
 
         // σ = B^{-1} ρ (needed by DSE after_pivot weight update).
         if needs_sigma {
             buf.sigma.copy_from_slice(&buf.rho);
             basis_mgr.ftran_dense(&mut buf.sigma);
+            FTRAN_SIGMA_CALLS.set(FTRAN_SIGMA_CALLS.get() + 1);
         }
 
         // PRICE trow[j] = ρ^T a_j on non-basic columns.
-        for j in 0..n_total {
-            if deadline_reached(options.deadline) {
-                let obj = bounded_obj(
-                    c,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs,
-                );
-                return (BoundedOutcome::Timeout(obj), state);
-            }
-            if state.is_basic[j] {
-                buf.trow[j] = 0.0;
-                continue;
-            }
-            let (rows, vals) = a.column(j);
-            let mut dot = 0.0;
-            for (k, &row) in rows.iter().enumerate() {
-                dot += buf.rho[row] * vals[k];
-            }
-            buf.trow[j] = dot;
+        if let Err(obj) = price_nonbasic_trow(a, c, ubs, &state, &buf.rho, &mut buf.trow, options) {
+            return (BoundedOutcome::Timeout(obj), state);
         }
 
         // Refresh `col_bounds.at_upper` (uppers themselves never change).
-        for j in 0..n_total {
-            if deadline_reached(options.deadline) {
-                let obj = bounded_obj(
-                    c,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs,
-                );
-                return (BoundedOutcome::Timeout(obj), state);
-            }
-            buf.col_bounds[j].at_upper = state.at_upper[j];
+        if let Err(obj) = refresh_at_upper_cols(c, ubs, &state, &mut buf.col_bounds, options) {
+            return (BoundedOutcome::Timeout(obj), state);
         }
 
         let leaving_residual = state.x_b[r]; // negative; BFRT uses |·|
@@ -404,20 +365,24 @@ pub(crate) fn iterate(
         let has_applied_flips = apply_flip && !bfrt.flips.is_empty();
         if has_applied_flips {
             buf.flip_delta.fill(0.0);
+            let mut flip_ftrans: u64 = 0;
             for &k in &bfrt.flips {
                 let u_k = ubs[k];
                 debug_assert!(u_k.is_finite(), "BFRT must not return infinite-upper flips");
                 ftran_column(a, &mut basis_mgr, k, m, &mut buf.alpha_flip);
+                flip_ftrans += 1;
                 let direction = if state.at_upper[k] { -1.0 } else { 1.0 };
                 let weight = direction * u_k;
                 for i in 0..m {
                     buf.flip_delta[i] += buf.alpha_flip[i] * weight;
                 }
             }
+            FTRAN_FLIP_CALLS.set(FTRAN_FLIP_CALLS.get() + flip_ftrans);
         }
 
         // FTRAN α_q = B^{-1} a_q.
         ftran_column(a, &mut basis_mgr, entering_col, m, &mut buf.alpha);
+        FTRAN_ALPHA_CALLS.set(FTRAN_ALPHA_CALLS.get() + 1);
         let pivot_element = buf.alpha[r];
         if pivot_element.abs() < PIVOT_TOL {
             basis_mgr.refactor_if_needed_timed(a, &state.basis, options.deadline);
@@ -479,11 +444,12 @@ pub(crate) fn iterate(
         let mut alpha_sv_for_update =
             SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), m);
         basis_mgr.ftran(&mut alpha_sv_for_update);
+        FTRAN_ETA_CALLS.set(FTRAN_ETA_CALLS.get() + 1);
         if eta_update_disabled() {
             alpha_sv_for_update.clear();
         }
         match basis_mgr.update(entering_col, r, &alpha_sv_for_update) {
-            Ok(()) => {}
+            Ok(()) => PIVOT_COMMITS.set(PIVOT_COMMITS.get() + 1),
             Err(otspot_num::SolverError::SingularBasis { .. }) => {
                 state.iterations = iteration_before;
                 return (BoundedOutcome::SingularBasis, state);
@@ -527,11 +493,14 @@ pub(crate) fn iterate(
 
         // Reduced-cost increment: r_j_new = r_j − θ trow[j] for non-basic j.
         let leaving_col = state.basis[r];
+        let mut rc_updates: u64 = 0;
         for j in 0..n_total {
             if !state.is_basic[j] {
                 state.reduced_costs[j] -= theta * buf.trow[j];
+                rc_updates += 1;
             }
         }
+        RC_COLS_UPDATED.set(RC_COLS_UPDATED.get() + rc_updates);
         if leaving_col < n_total {
             state.reduced_costs[leaving_col] = -theta;
         }
@@ -605,6 +574,297 @@ pub(crate) fn iterate(
     }
 }
 
+// ── Bounded-dual work counters (issue 118 Phase A instrumentation) ─────────
+//
+// Thread-local `Cell<u64>` counters following this module's
+// `FLIP_DELTA_PATH_COUNT` precedent (and the MIP `build_rows` work-counter
+// design, issues 121/130): the inner loops bump register-class local
+// integers and the cells are touched a constant number of times per
+// iteration. No counter value feeds pivot selection, pricing, or step
+// lengths, so solve results are bit-identical to the uninstrumented build.
+// Thread-locality gives exact per-solve attribution even in test binaries
+// that run other solves concurrently; the reading side (bench binaries)
+// must reset, solve and snapshot on one thread (`--threads 1`). The O(m)
+// rho-support scan is additionally env-gated via `OTSPOT_LP_WORK_STATS`
+// (read once per `iterate` call).
+
+/// rho support counts as hyper-sparse when `nnz(rho) <= m / DEN`; 10 matches
+/// the classic hyper-sparse-BTRAN cutoff (10% of the basis dimension) the
+/// issue proposes as the scatter-PRICE switch threshold.
+pub const RHO_HYPERSPARSE_DEN: u64 = 10;
+
+/// rho support counts as dense when `nnz(rho) > m / DEN` (support above half
+/// the basis dimension, where a CSR scatter cannot beat the CSC dot).
+pub const RHO_DENSE_DEN: u64 = 2;
+
+thread_local! {
+    /// `btran_dense` invocations in the dual loop (one per priced iteration).
+    static BTRAN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Dense FTRAN of the entering column for the pivot direction (`alpha`).
+    static FTRAN_ALPHA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Dense FTRAN `sigma = B^{-1} rho` (DSE weight maintenance).
+    static FTRAN_SIGMA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Dense FTRAN per BFRT flip column (`alpha_flip`).
+    static FTRAN_FLIP_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Sparse FTRAN of the *same* entering column for the eta update (the second FTRAN the
+    /// issue's double-FTRAN observation targets).
+    static FTRAN_ETA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Terminal fresh-reverify FTRAN (`mint_bounded_optimal_after_fresh_reverify`).
+    static FTRAN_REVERIFY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Successful `LuBasis::update` commits (accepted pivots).
+    static PIVOT_COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Non-basic columns dot-priced (PRICE `trow` loop).
+    static PRICE_COLS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A-matrix entries read by those dots.
+    static PRICE_NNZ_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `deadline_reached` calls inside the PRICE column loop.
+    static PRICE_DEADLINE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `deadline_reached` calls inside the ub-violation row scan.
+    static UBSCAN_DEADLINE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Columns refreshed in the full `at_upper` copy. One deadline check accompanies every
+    /// refreshed column, so this width also counts the at_upper clock checks.
+    static ATUPPER_REFRESH_COLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Non-basic reduced-cost entries updated (`r_j -= theta * trow_j`).
+    static RC_COLS_UPDATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Priced iterations with rho support recorded (env gate).
+    static RHO_ITERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Sum of `nnz(rho)` over recorded iterations (mean = sum / iters).
+    static RHO_NNZ_SUM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Largest single `nnz(rho)` seen since reset.
+    static RHO_NNZ_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Recorded iterations with hyper-sparse rho (see `RHO_HYPERSPARSE_DEN`).
+    static RHO_HYPERSPARSE_ITERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Recorded iterations with mid support (neither hyper-sparse nor dense).
+    static RHO_MID_ITERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Recorded iterations with dense rho (see `RHO_DENSE_DEN`).
+    static RHO_DENSE_ITERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Snapshot of the bounded-dual work counters for the calling thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LpBoundedDualWorkSnapshot {
+    /// BTRAN invocations in the dual loop.
+    pub btran_calls: u64,
+    /// Entering-column dense FTRAN invocations.
+    pub ftran_alpha_calls: u64,
+    /// DSE sigma FTRAN invocations.
+    pub ftran_sigma_calls: u64,
+    /// BFRT flip-column FTRAN invocations.
+    pub ftran_flip_calls: u64,
+    /// Entering-column sparse FTRAN invocations for the eta update.
+    pub ftran_eta_calls: u64,
+    /// Terminal reverify FTRAN invocations.
+    pub ftran_reverify_calls: u64,
+    /// Accepted pivot commits.
+    pub pivot_commits: u64,
+    /// Non-basic columns dot-priced.
+    pub price_cols_scanned: u64,
+    /// A entries read while dot-pricing.
+    pub price_nnz_visited: u64,
+    /// Deadline checks inside the PRICE loop.
+    pub price_deadline_checks: u64,
+    /// Deadline checks inside the ub-violation scan.
+    pub ubscan_deadline_checks: u64,
+    /// Columns refreshed by the full `at_upper` copy.
+    pub atupper_refresh_cols: u64,
+    /// Non-basic reduced-cost entries updated.
+    pub rc_cols_updated: u64,
+    /// Iterations with rho support recorded (env gate).
+    pub rho_iters: u64,
+    /// Sum of recorded rho supports.
+    pub rho_nnz_sum: u64,
+    /// Max recorded rho support.
+    pub rho_nnz_max: u64,
+    /// Recorded iterations with hyper-sparse rho.
+    pub rho_hypersparse_iters: u64,
+    /// Recorded iterations with mid rho support.
+    pub rho_mid_iters: u64,
+    /// Recorded iterations with dense rho.
+    pub rho_dense_iters: u64,
+}
+
+/// Reads the calling thread's bounded-dual work counters. Reset, the measured solve and this read
+/// must share one thread for exact single-solve attribution.
+pub fn lp_bounded_dual_work_snapshot() -> LpBoundedDualWorkSnapshot {
+    LpBoundedDualWorkSnapshot {
+        btran_calls: BTRAN_CALLS.get(),
+        ftran_alpha_calls: FTRAN_ALPHA_CALLS.get(),
+        ftran_sigma_calls: FTRAN_SIGMA_CALLS.get(),
+        ftran_flip_calls: FTRAN_FLIP_CALLS.get(),
+        ftran_eta_calls: FTRAN_ETA_CALLS.get(),
+        ftran_reverify_calls: FTRAN_REVERIFY_CALLS.get(),
+        pivot_commits: PIVOT_COMMITS.get(),
+        price_cols_scanned: PRICE_COLS_SCANNED.get(),
+        price_nnz_visited: PRICE_NNZ_VISITED.get(),
+        price_deadline_checks: PRICE_DEADLINE_CHECKS.get(),
+        ubscan_deadline_checks: UBSCAN_DEADLINE_CHECKS.get(),
+        atupper_refresh_cols: ATUPPER_REFRESH_COLS.get(),
+        rc_cols_updated: RC_COLS_UPDATED.get(),
+        rho_iters: RHO_ITERS.get(),
+        rho_nnz_sum: RHO_NNZ_SUM.get(),
+        rho_nnz_max: RHO_NNZ_MAX.get(),
+        rho_hypersparse_iters: RHO_HYPERSPARSE_ITERS.get(),
+        rho_mid_iters: RHO_MID_ITERS.get(),
+        rho_dense_iters: RHO_DENSE_ITERS.get(),
+    }
+}
+
+/// Zeroes the calling thread's bounded-dual work counters. Consumers reset before the measured
+/// solve so the after-solve snapshot covers exactly one solve.
+pub fn reset_lp_bounded_dual_work_counters() {
+    BTRAN_CALLS.set(0);
+    FTRAN_ALPHA_CALLS.set(0);
+    FTRAN_SIGMA_CALLS.set(0);
+    FTRAN_FLIP_CALLS.set(0);
+    FTRAN_ETA_CALLS.set(0);
+    FTRAN_REVERIFY_CALLS.set(0);
+    PIVOT_COMMITS.set(0);
+    PRICE_COLS_SCANNED.set(0);
+    PRICE_NNZ_VISITED.set(0);
+    PRICE_DEADLINE_CHECKS.set(0);
+    UBSCAN_DEADLINE_CHECKS.set(0);
+    ATUPPER_REFRESH_COLS.set(0);
+    RC_COLS_UPDATED.set(0);
+    RHO_ITERS.set(0);
+    RHO_NNZ_SUM.set(0);
+    RHO_NNZ_MAX.set(0);
+    RHO_HYPERSPARSE_ITERS.set(0);
+    RHO_MID_ITERS.set(0);
+    RHO_DENSE_ITERS.set(0);
+}
+
+/// Env gate for the O(m) rho-support scan and for *printing* the counters from bench/diag
+/// binaries (`1` or `true`). The remaining counters are always-on (their cost argument is in the
+/// header note above).
+pub fn lp_bounded_dual_work_stats_enabled() -> bool {
+    std::env::var("OTSPOT_LP_WORK_STATS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Structurally-nonzero entry count of a dense BTRAN result.
+pub(super) fn rho_support_nnz(rho: &[f64]) -> u64 {
+    rho.iter().filter(|&&v| v != 0.0).count() as u64
+}
+
+/// Records one priced iteration's rho support (only called under the `OTSPOT_LP_WORK_STATS` gate;
+/// see `lp_bounded_dual_work_stats_enabled`).
+fn record_rho_support(rho: &[f64], m: usize) {
+    let nnz = rho_support_nnz(rho);
+    let m64 = m as u64;
+    RHO_ITERS.set(RHO_ITERS.get() + 1);
+    RHO_NNZ_SUM.set(RHO_NNZ_SUM.get() + nnz);
+    RHO_NNZ_MAX.set(RHO_NNZ_MAX.get().max(nnz));
+    if nnz * RHO_HYPERSPARSE_DEN <= m64 {
+        RHO_HYPERSPARSE_ITERS.set(RHO_HYPERSPARSE_ITERS.get() + 1);
+    } else if nnz * RHO_DENSE_DEN > m64 {
+        RHO_DENSE_ITERS.set(RHO_DENSE_ITERS.get() + 1);
+    } else {
+        RHO_MID_ITERS.set(RHO_MID_ITERS.get() + 1);
+    }
+}
+
+/// Objective value at a deadline exit from one of the priced scan helpers.
+fn timeout_objective(c: &[f64], state: &BoundedDualState, ubs: &[f64]) -> f64 {
+    bounded_obj(
+        c,
+        &state.basis,
+        &state.x_b,
+        &state.at_upper,
+        &state.is_basic,
+        ubs,
+    )
+}
+
+/// Upper-bound violation row scan (separate from the lb-violation leaving
+/// selection). Deadline expiry yields the timeout objective as `Err`; the
+/// scan's deadline-check counter flushes only on a completed pass, matching
+/// the pre-extraction flush (an aborted scan contributes nothing).
+fn scan_ub_violations(
+    c: &[f64],
+    state: &BoundedDualState,
+    ubs: &[f64],
+    options: &SolverOptions,
+) -> Result<Option<usize>, f64> {
+    let m = state.x_b.len();
+    let mut ub_violation_row: Option<usize> = None;
+    let mut ubscan_checks: u64 = 0;
+    for i in 0..m {
+        ubscan_checks += 1;
+        if deadline_reached(options.deadline) {
+            return Err(timeout_objective(c, state, ubs));
+        }
+        let xi = state.x_b[i];
+        let ub_i = ubs[state.basis[i]];
+        if ub_i.is_finite() && xi > ub_i + options.primal_tol {
+            ub_violation_row.get_or_insert(i);
+        }
+    }
+    UBSCAN_DEADLINE_CHECKS.set(UBSCAN_DEADLINE_CHECKS.get() + ubscan_checks);
+    Ok(ub_violation_row)
+}
+
+/// PRICE `trow[j] = rho^T a_j` over the non-basic columns (dense CSC column
+/// dot). Deadline expiry yields the timeout objective as `Err`; the price
+/// scan counters flush only on a completed pass, as before extraction.
+fn price_nonbasic_trow(
+    a: &CscMatrix,
+    c: &[f64],
+    ubs: &[f64],
+    state: &BoundedDualState,
+    rho: &[f64],
+    trow: &mut [f64],
+    options: &SolverOptions,
+) -> Result<(), f64> {
+    let mut price_checks: u64 = 0;
+    let mut price_cols: u64 = 0;
+    let mut price_nnz: u64 = 0;
+    for j in 0..trow.len() {
+        price_checks += 1;
+        if deadline_reached(options.deadline) {
+            return Err(timeout_objective(c, state, ubs));
+        }
+        if state.is_basic[j] {
+            trow[j] = 0.0;
+            continue;
+        }
+        let (rows, vals) = a.column(j);
+        price_cols += 1;
+        price_nnz += rows.len() as u64;
+        let mut dot = 0.0;
+        for (k, &row) in rows.iter().enumerate() {
+            dot += rho[row] * vals[k];
+        }
+        trow[j] = dot;
+    }
+    PRICE_DEADLINE_CHECKS.set(PRICE_DEADLINE_CHECKS.get() + price_checks);
+    PRICE_COLS_SCANNED.set(PRICE_COLS_SCANNED.get() + price_cols);
+    PRICE_NNZ_VISITED.set(PRICE_NNZ_VISITED.get() + price_nnz);
+    Ok(())
+}
+
+/// Refresh `col_bounds.at_upper` (the uppers themselves never change).
+/// Deadline expiry yields the timeout objective as `Err`; the refresh width
+/// counter flushes only on a completed pass, as before extraction.
+fn refresh_at_upper_cols(
+    c: &[f64],
+    ubs: &[f64],
+    state: &BoundedDualState,
+    col_bounds: &mut [ColBound],
+    options: &SolverOptions,
+) -> Result<(), f64> {
+    let mut atup_refresh: u64 = 0;
+    for j in 0..col_bounds.len() {
+        atup_refresh += 1;
+        if deadline_reached(options.deadline) {
+            return Err(timeout_objective(c, state, ubs));
+        }
+        col_bounds[j].at_upper = state.at_upper[j];
+    }
+    ATUPPER_REFRESH_COLS.set(ATUPPER_REFRESH_COLS.get() + atup_refresh);
+    Ok(())
+}
+
 /// Verify primal feasibility (both bounds, accounting for at-upper nonbasic
 /// contributions to the RHS) on a fresh exact `x_b`, then mint the outcome
 /// for a dual-feasible candidate — mirrors `primal::core::
@@ -647,6 +907,7 @@ fn mint_bounded_optimal_after_fresh_reverify(
     }
     state.x_b = rhs;
     basis_mgr.ftran_dense(&mut state.x_b);
+    FTRAN_REVERIFY_CALLS.set(FTRAN_REVERIFY_CALLS.get() + 1);
     for v in state.x_b.iter_mut() {
         if v.abs() < options.clamp_tol {
             *v = 0.0;

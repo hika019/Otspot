@@ -254,6 +254,9 @@ fn init_measurement_gates() -> bool {
     if otspot_dev::allocstats::enabled() {
         otspot_dev::allocstats::reset();
     }
+    // Bounded-dual LP work counters (issue 118): the MIP node LPs run the
+    // same bounded core, so MILP solves are a primary workload for it.
+    otspot_dev::lpworkstats::init_from_env();
     mip_work
 }
 
@@ -265,6 +268,7 @@ fn print_measurement_stats(mip_work: bool) {
         println!("build_rows_calls: {}", w.build_rows_calls);
         println!("build_rows_scanned_nnz: {}", w.build_rows_scanned_nnz);
     }
+    otspot_dev::lpworkstats::print_if_enabled(otspot_dev::lpworkstats::enabled());
     if otspot_dev::allocstats::enabled() {
         let a = otspot_dev::allocstats::snapshot();
         println!("alloc_bytes: {}", a.alloc_bytes);

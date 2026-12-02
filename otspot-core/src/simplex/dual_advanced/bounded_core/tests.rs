@@ -1,5 +1,6 @@
 use super::*;
 use crate::basis::{BasisManager, LuBasis};
+use crate::diag::{lp_bounded_dual_work_snapshot, reset_lp_bounded_dual_work_counters};
 use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, LpProblem};
 use crate::simplex::dual_advanced::bound_flip::{
@@ -2864,4 +2865,109 @@ fn iterate_honours_max_iters_cap() {
          BoundedOutcome::Timeout's doc), got {:?}",
         capped_outcome
     );
+}
+
+/// `rho_support_nnz` は dense BTRAN 結果の構造的非ゼロ数を数える。
+/// hyper-sparse 率カウンタの唯一の計算部なので、境界ケース (全ゼロ /
+/// 全非ゼロ / 負値 / 1要素) を独立に検証する。
+#[test]
+fn rho_support_nnz_counts_structurally_nonzero_entries() {
+    assert_eq!(iterate::rho_support_nnz(&[]), 0);
+    assert_eq!(iterate::rho_support_nnz(&[0.0, 0.0]), 0);
+    assert_eq!(iterate::rho_support_nnz(&[0.0, 1.5, -2.25, 0.0]), 2);
+    assert_eq!(iterate::rho_support_nnz(&[3.0]), 1);
+    // 非ゼロだが極小な値も構造的には support に含める (drop は eta 側の
+    // DROP_TOL 仕事であり、この関数は丸めない)。
+    assert_eq!(iterate::rho_support_nnz(&[1e-300, 0.0]), 1);
+}
+
+/// ループ計数カウンタの完全一致 sentinel (issue 118 Phase A)。
+///
+/// `fixture_two_rows_three_boxed` の合成 primal 非実行性から `iterate` を
+/// 直接駆動し、カウンタ同士の成立する関係 (各 priced iteration が btran /
+/// price / at_upper を 1 回ずつ、各 commit が eta FTRAN と reduced-cost
+/// 更新を 1 組ずつ) を shape 既知の fixture で厳密検証する。カウンタは
+/// thread-local なので同一スレッド内のこの呼び出しだけを集計する。
+/// revert でどれかの増加文を消すと対応する厳密等号が落ちる。
+#[test]
+fn bounded_dual_work_counters_count_loop_sites_exactly() {
+    let fx = fixture_two_rows_three_boxed();
+    let bsf = build_bounded_standard_form(&fx.problem);
+    let n_total = bsf.n_total as u64;
+    let m = bsf.m as u64;
+    let nonbasic = n_total - m;
+
+    let run = || {
+        reset_lp_bounded_dual_work_counters();
+        let mut state = BoundedDualState::cold(&bsf, &bsf.b);
+        for &(row, mag) in &fx.inject_negative_x_b {
+            state.x_b[row] = -mag;
+        }
+        let opts = SolverOptions {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            ..SolverOptions::default()
+        };
+        let (_outcome, _state) = iterate(
+            state,
+            &bsf,
+            &bsf.a,
+            &bsf.b,
+            &bsf.c,
+            &opts,
+            &bsf.upper_bounds,
+            &mut MostInfeasibleLeaving,
+        );
+        lp_bounded_dual_work_snapshot()
+    };
+
+    let s = run();
+    assert!(s.btran_calls > 0, "fixture must price at least once");
+    assert!(
+        s.pivot_commits > 0,
+        "fixture must commit at least one pivot"
+    );
+    // 各 priced iteration は BTRAN・PRICE ループ・at_upper 更新を 1 回ずつ。
+    assert_eq!(s.price_deadline_checks, s.btran_calls * n_total);
+    assert_eq!(s.atupper_refresh_cols, s.btran_calls * n_total);
+    assert_eq!(s.ubscan_deadline_checks, s.btran_calls * m);
+    assert_eq!(s.price_cols_scanned, s.btran_calls * nonbasic);
+    // issue 118 指摘 1: entering 列は commit ごとに dense alpha と sparse
+    // eta の 2 回 FTRAN される (alpha >= eta、rejected pivot 分だけ多い)。
+    assert_eq!(s.ftran_eta_calls, s.pivot_commits);
+    assert!(s.ftran_alpha_calls >= s.ftran_eta_calls);
+    // 各 commit は非基底全列の reduced cost を更新。
+    assert_eq!(s.rc_cols_updated, s.pivot_commits * nonbasic);
+    // MostInfeasible は DSE sigma を要求しない。
+    assert_eq!(s.ftran_sigma_calls, 0);
+    // 既定 (env gate off) では rho scan は走らない。
+    assert_eq!(s.rho_iters, 0);
+
+    // 決定性: 同一入力・同一スレッドでスナップショットは一致する。
+    assert_eq!(run(), s);
+
+    // env gate on: rho support が BTRAN ごとに 1 回記録され、3 バケットが
+    // 記録回数を分割し、sum が max 側の括弧内に収まる。
+    std::env::set_var("OTSPOT_LP_WORK_STATS", "1");
+    let g = run();
+    std::env::remove_var("OTSPOT_LP_WORK_STATS");
+    assert_eq!(g.rho_iters, g.btran_calls);
+    assert_eq!(
+        g.rho_hypersparse_iters + g.rho_mid_iters + g.rho_dense_iters,
+        g.rho_iters
+    );
+    assert!(g.rho_nnz_max >= 1);
+    assert!(g.rho_nnz_sum >= g.rho_nnz_max);
+    assert!(g.rho_nnz_sum <= g.rho_nnz_max * g.rho_iters);
+    // rho 以外のカウンタは gate の前後で不変。
+    let strip =
+        |v: crate::diag::LpBoundedDualWorkSnapshot| crate::diag::LpBoundedDualWorkSnapshot {
+            rho_iters: 0,
+            rho_nnz_sum: 0,
+            rho_nnz_max: 0,
+            rho_hypersparse_iters: 0,
+            rho_mid_iters: 0,
+            rho_dense_iters: 0,
+            ..v
+        };
+    assert_eq!(strip(g), strip(s));
 }

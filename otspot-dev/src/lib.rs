@@ -7,4 +7,5 @@
 pub mod allocstats;
 pub mod audit;
 pub mod bench_utils;
+pub mod lpworkstats;
 pub mod screening;
