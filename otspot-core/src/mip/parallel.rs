@@ -285,7 +285,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         cfg.max_lp_iters.is_none(),
         "a deterministic iteration budget requires the serial driver"
     );
-    let (mut shared_opts, integer_vars, j_to_k, root_bounds, mut stats) =
+    let (mut shared_opts, integer_vars, j_to_k, root_bounds, prop_rows, mut stats) =
         match prepare_search_inputs(problem, options) {
             Ok(v) => v,
             Err(early_return) => return *early_return,
@@ -306,6 +306,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         deadline: shared_opts.deadline,
         root_bounds: &root_bounds,
         use_reliability: cfg.branching == MipBranching::Reliability,
+        prop_rows: prop_rows.as_ref(),
     };
 
     let incumbent = Arc::new(SharedIncumbent::new());
@@ -893,7 +894,7 @@ mod tests {
             ..MipConfig::default()
         };
         let options = SolverOptions::default();
-        let (shared_opts, integer_vars, j_to_k, root_bounds, _) =
+        let (shared_opts, integer_vars, j_to_k, root_bounds, prop_rows, _) =
             prepare_search_inputs(&problem, &options).expect("integer vars present");
         let mask = integer_mask(problem.num_vars(), problem.integer_vars());
         let j_to_k: HashMap<usize, usize> = j_to_k;
@@ -906,6 +907,7 @@ mod tests {
             deadline: shared_opts.deadline,
             root_bounds: &root_bounds,
             use_reliability: false,
+            prop_rows: prop_rows.as_ref(),
         };
 
         // One worker, so the identity has no interleaving to average over.
