@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3590 testcases, 45 ignored
+# totals: 3597 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -492,8 +492,13 @@ otspot-core	mip::parallel::tests::shared_incumbent_keeps_only_strict_improvement
 otspot-core	mip::parallel::tests::stop_releases_waiting_workers	active
 otspot-core	mip::parallel::tests::stopped_pool_keeps_pushed_nodes_for_the_bound	active
 otspot-core	mip::parallel::tests::take_better_than_skips_a_current_local_view	active
+otspot-core	mip::presolve::tests::at_node_cancel_mid_row_pass_interrupts_at_work_bound	active
+otspot-core	mip::presolve::tests::at_node_exhausted_round_budget_continues_outer_rounds	active
+otspot-core	mip::presolve::tests::at_node_expired_deadline_stops_before_any_row	active
 otspot-core	mip::presolve::tests::at_node_feasible_tightens_bounds	active
+otspot-core	mip::presolve::tests::at_node_infeasibility_is_not_reported_as_interrupted	active
 otspot-core	mip::presolve::tests::at_node_infeasible_returns_err	active
+otspot-core	mip::presolve::tests::at_node_inner_stable_skips_redundant_confirmation_round	active
 otspot-core	mip::presolve::tests::at_node_multi_pass_tightens_cascade	active
 otspot-core	mip::presolve::tests::at_node_no_change_returns_same_bounds	active
 otspot-core	mip::presolve::tests::build_rows_visits_all_csc_entries_and_counts_them	active
@@ -519,6 +524,7 @@ otspot-core	mip::presolve::tests::probing_returns_summary_on_trivial_instance	ac
 otspot-core	mip::presolve::tests::probing_skips_non_binary_integer_vars	active
 otspot-core	mip::presolve::tests::probing_tightens_integer_var_via_envelope	active
 otspot-core	mip::presolve::tests::propagation_round_count_matches_hand_derivation	active
+otspot-core	mip::presolve::tests::row_lists_built_once_per_solve_not_per_node	active
 otspot-core	mip::presolve::tests::tolerance_aware_floor_retains_boundary_integer	active
 otspot-core	mip::presolve::tests::two_var_le_tightens_both_ubs	active
 otspot-core	mip::problem::tests::empty_integer_vars_allowed	active
@@ -584,6 +590,7 @@ otspot-core	mip::tests::branching_fires_when_bt_insufficient	active
 otspot-core	mip::tests::branching_strategy_controls_strong_branch_stats	active
 otspot-core	mip::tests::bt_detects_infeasibility_before_bb	active
 otspot-core	mip::tests::bt_resolves_root_as_integer_feasible	active
+otspot-core	mip::tests::cancel_mid_node_propagation_stops_search_without_prune	active
 otspot-core	mip::tests::conflict_learns_from_infeasible_nodes	active
 otspot-core	mip::tests::conflict_pruned_le_nodes_processed	active
 otspot-core	mip::tests::conflict_stats_zero_for_integer_root	active

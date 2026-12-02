@@ -29,6 +29,7 @@ use crate::problem::{ConstraintType, SolveStatus, SolverResult, TimingBreakdown}
 use crate::qp::global::pruning::{should_prune, within_gap};
 use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
+use otspot_num::SolveControl;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -446,9 +447,9 @@ pub fn solve_miqp_with_stats(
     if !problem.integer_vars.is_empty() {
         let n = problem.qp.num_vars;
         let mask = integer_mask(n, &problem.integer_vars);
+        let rows = presolve::LinearRows::build(n, &problem.qp.a, problem.qp.b.len());
         match presolve::tighten_bounds_linear(
-            n,
-            &problem.qp.a,
+            &rows,
             &problem.qp.b,
             &problem.qp.constraint_types,
             &problem.qp.bounds,
@@ -792,6 +793,12 @@ pub(crate) struct SearchCtx<'a> {
     deadline: Option<Instant>,
     root_bounds: &'a [(f64, f64)],
     use_reliability: bool,
+    /// Row lists for per-node bound propagation, built once per solve by
+    /// [`prepare_search_inputs`] and borrowed by every node (`None` when the
+    /// relaxation has no `propagation_data`, e.g. MIQP). Sound to share
+    /// across all nodes and workers because the relaxation matrix is
+    /// immutable for the whole search — see `LinearRows`' doc.
+    prop_rows: Option<&'a presolve::LinearRows>,
 }
 
 /// Mutable search state advanced by [`run_node`]. The serial driver owns one;
@@ -1080,29 +1087,42 @@ fn solve_node_relaxation<R: Relaxation>(
 }
 
 /// Per-node bound propagation (MILP only; MIQP's `propagation_data` returns
-/// `None`, so this is always `Ok(None)` for MIQP). `Err(())` means
-/// propagation proved the node's bounds infeasible; the caller must count it
-/// pruned and `continue`. `node_propagation_us` is charged exactly once
+/// `None`, so this is always `Ok(None)` for MIQP).
+/// `Err(Infeasible)` means propagation proved the node's bounds infeasible;
+/// the caller must count it pruned and `continue`. `Err(Interrupted)` means
+/// the search's deadline/cancel fired mid-propagation: partial bounds are
+/// discarded and the caller must stop the search the way a deadline expiry
+/// between nodes does — an interrupted propagation proves nothing and must
+/// not be counted as a prune. `node_propagation_us` is charged exactly once
 /// either way.
 fn propagate_node_bounds<R: Relaxation>(
     problem: &R,
     node: &MipNode,
-    mask: &[bool],
+    ctx: &SearchCtx<'_>,
     stats: &mut MipStats,
-) -> Result<Option<Vec<(f64, f64)>>, ()> {
+) -> Result<Option<Vec<(f64, f64)>>, presolve::NodePropStop> {
     let propagation_t0 = Instant::now();
-    let result = if let Some((prop_a, prop_b, prop_ct)) = problem.propagation_data() {
-        presolve::tighten_bounds_at_node(
-            problem.num_vars(),
-            prop_a,
-            prop_b,
-            prop_ct,
-            &node.var_bounds,
-            mask,
-        )
-        .map(Some)
-    } else {
-        Ok(None)
+    let result = match (problem.propagation_data(), ctx.prop_rows) {
+        (Some((_, prop_b, prop_ct)), Some(rows)) => {
+            // Wire the search's external stop into the propagation fixpoints:
+            // the same deadline `check_stop_conditions` gates on and the same
+            // `cancel_flag` the relaxation solver polls (row-level checks,
+            // #101 granularity).
+            let control = SolveControl {
+                deadline: ctx.deadline,
+                cancel: ctx.shared.cancel_flag.as_deref(),
+            };
+            presolve::tighten_bounds_at_node(
+                rows,
+                prop_b,
+                prop_ct,
+                &node.var_bounds,
+                ctx.mask,
+                control,
+            )
+            .map(Some)
+        }
+        _ => Ok(None),
     };
     stats.node_propagation_us = stats.node_propagation_us.saturating_add(
         propagation_t0
@@ -1110,7 +1130,7 @@ fn propagate_node_bounds<R: Relaxation>(
             .as_micros()
             .min(u128::from(u64::MAX)) as u64,
     );
-    if result.is_err() {
+    if matches!(result, Err(presolve::NodePropStop::Infeasible)) {
         stats.pruned += 1;
         stats.propagation_pruned += 1;
     }
@@ -1237,11 +1257,25 @@ fn run_node<R: Relaxation>(
         return NodeLoop::Continue;
     }
 
-    let tightened = match propagate_node_bounds(problem, &node, ctx.mask, &mut s.stats) {
+    let tightened = match propagate_node_bounds(problem, &node, ctx, &mut s.stats) {
         Ok(t) => t,
-        Err(()) => {
+        Err(presolve::NodePropStop::Infeasible) => {
             flush_loop_other(&mut s.stats, iter_t0, iter_before);
             return NodeLoop::Continue;
+        }
+        Err(presolve::NodePropStop::Interrupted) => {
+            // External stop arrived inside node propagation: fold the node's
+            // bound into the open region and stop the search with exactly the
+            // shape `check_stop_conditions` gives a deadline expiry (the node
+            // stays open — a discarded partial propagation proves nothing).
+            s.open_lb = s.open_lb.min(node.lower_bound);
+            s.had_open = true;
+            s.deadline_stop = true;
+            if s.q.is_diving() {
+                s.q.end_dive();
+            }
+            flush_loop_other(&mut s.stats, iter_t0, iter_before);
+            return NodeLoop::Break;
         }
     };
     let solve_bounds: &[(f64, f64)] = tightened.as_deref().unwrap_or(&node.var_bounds);
@@ -1305,12 +1339,14 @@ fn run_node<R: Relaxation>(
 }
 
 /// Owned inputs a [`SearchCtx`] borrows: the per-node options template, the
-/// integer-variable index tables, the root bounds and the seed statistics.
+/// integer-variable index tables, the root bounds, the solve-shared node
+/// propagation row lists and the seed statistics.
 type PreparedSearch = (
     SolverOptions,
     Vec<usize>,
     HashMap<usize, usize>,
     Vec<(f64, f64)>,
+    Option<presolve::LinearRows>,
     MipStats,
 );
 
@@ -1327,7 +1363,14 @@ fn prepare_search_inputs<R: Relaxation>(
         .map(|(k, &j)| (j, k))
         .collect();
     let root_bounds = problem.root_bounds().to_vec();
-    Ok((shared, integer_vars, j_to_k, root_bounds, stats))
+    // The one and only row-list construction of this solve (Issue #130): the
+    // CSC incidence for node propagation depends solely on the relaxation
+    // matrix, which is immutable for the whole search (root reduction ran
+    // once, tree cuts are node-local), so every node borrows this build.
+    let prop_rows = problem
+        .propagation_data()
+        .map(|(a, b, _ct)| presolve::LinearRows::build(problem.num_vars(), a, b.len()));
+    Ok((shared, integer_vars, j_to_k, root_bounds, prop_rows, stats))
 }
 
 /// Route a branch-and-bound search to the serial or the parallel driver.
@@ -1372,7 +1415,7 @@ fn solve_mip_core<R: Relaxation>(
     mask: Vec<bool>,
     initial_incumbent: Option<SolverResult>,
 ) -> (SolverResult, MipStats) {
-    let (shared, integer_vars, j_to_k, root_bounds, stats) =
+    let (shared, integer_vars, j_to_k, root_bounds, prop_rows, stats) =
         match prepare_search_inputs(problem, options) {
             Ok(v) => v,
             Err(early_return) => return *early_return,
@@ -1386,6 +1429,7 @@ fn solve_mip_core<R: Relaxation>(
         deadline: shared.deadline,
         root_bounds: &root_bounds,
         use_reliability: cfg.branching == MipBranching::Reliability,
+        prop_rows: prop_rows.as_ref(),
     };
 
     let mut s = SearchState::new(
