@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 fn main() -> ExitCode {
-    // Issue #121 measurement MVP: the alloc / MIP work counters are frozen /
+    // issue 121 measurement MVP: the alloc / MIP work counters are frozen /
     // reset before the measured solve and printed after it, both behind env
     // gates (`OTSPOT_ALLOC_STATS=1`, `OTSPOT_MIP_WORK_STATS=1`). With the
     // gates off the only default-path addition is the additive `parse_ms:`

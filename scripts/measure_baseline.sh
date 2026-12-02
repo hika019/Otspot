@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# measure_baseline.sh — Issue #121 計測 MVP 共通計測ハーネス (手動 baseline 手順)。
+# measure_baseline.sh — issue 121 計測 MVP 共通計測ハーネス (手動 baseline 手順)。
 #
 # gen_measure_mvp.py が生成した data/measure_mvp* スイートを、1 問題 = 1 外部
 # scope (measure_solve.py) で解き、JSONL baseline artifact を生成する。
@@ -100,6 +100,7 @@ fi
 
 python3 "$REPO/scripts/measure_report.py" build \
   --suite-root "$SUITE" --run-root "$RUNROOT" --jsonl "$JSONL" \
+  --families "$FAMILIES" \
   --timeout "$TIMEOUT" --eps "$EPS" --threads "$THREADS" \
   --ext-timeout "$EXT_TIMEOUT" --mem-max "$MEMMAX" \
   ${TABLE:+--table-out "$TABLE"}

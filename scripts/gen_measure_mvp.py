@@ -1,4 +1,4 @@
-"""Issue #121 measurement-MVP known-solution generators (LP / QP / MILP).
+"""issue 121 measurement-MVP known-solution generators (LP / QP / MILP).
 
 Three deterministic families, each 3 scales x 2 seeds per tier, written to
 ``data/measure_mvp/<family>/<scale>_s<seed>/`` together with a ``meta.json``
@@ -11,9 +11,15 @@ it) and a top-level ``manifest.json`` for the harness:
   by duality construction: pick ``x0 > 0`` and free dual ``y`` first, set
   ``b = A x0`` and ``c = A^T y``. Every feasible x then has objective
   ``y^T b`` (= ``c^T x0``), and ``(x0, y)`` certifies optimality.
-- ``qp``   — banded SPD Hessian (strictly diagonally dominant by construction
-  => Gershgorin PD), equality rows with per-row fresh leading columns. Known
-  optimum by KKT construction: pick ``(x0 > 0, lambda0)``, set
+- ``qp``   — banded SPD Hessian. Strict diagonal dominance is enforced on the
+  SYMMETRIZED row sums (diag = sum of |q_ij| over BOTH the stored upper
+  entries and the mirrored lower entries, plus a margin), which is what
+  Gershgorin needs for λmin >= margin > 0; counting only the stored upper
+  side does NOT imply DD for a symmetric matrix (the pre-review form did
+  exactly that and left DD violations in the full tier — see
+  ``_banded_spd_q`` and scripts/test_gen_measure_mvp.py). Equality rows use
+  per-row fresh leading columns. Known optimum by KKT construction: pick
+  ``(x0 > 0, lambda0)``, set
   ``c = -(Q x0 + A^T lambda0)``, ``b = A x0``; with bounds ``x >= 0`` the bound
   multiplier is 0, so ``(x0, lambda0)`` is the unique KKT point (Q SPD).
 - ``milp`` — small scale: bounded integer knapsack (exact DP oracle computes
@@ -33,12 +39,14 @@ because rounding b/c would break the exact duality/KKT certificates.
 Usage:
     python3 scripts/gen_measure_mvp.py [--out-root data/measure_mvp]
         [--tier ci|dev|full] [--family lp|qp|milp] [--scale small|medium|large]
-        [--seed N] [--verify]
+        [--seed N] [--no-verify]
 
-    --verify re-runs the independent oracle per problem (LP duality check,
-    QP KKT residual + banded Cholesky PD proof, knapsack DP re-run, cover
-    certificate check) on the written files' data and exits non-zero on any
-    failure.
+    The independent oracle re-check is ON by default (disable with
+    --no-verify for throwaway runs): re-runs the oracle per problem (LP
+    duality check, QP KKT residual + row-DD invariant + banded Cholesky PD
+    proof, knapsack DP re-run, cover certificate check) on the written files'
+    data and exits non-zero on any failure. Cost is seconds even at full
+    tier, so known-solution artifacts must never be generated unverified.
 """
 from __future__ import annotations
 
@@ -124,6 +132,25 @@ FAMILY_SEED_BASE = {"lp": 1_000_003, "qp": 2_000_203, "milp": 3_000_301,
                     "milp_cover": 4_000_409}
 SCALE_SEED_STEP = {"small": 1, "medium": 97, "large": 8191}
 SEED_SEED_STEP = 1_000_000_007
+
+# QP Hessian dominance constants (_banded_spd_q). Rationale, mathematically:
+# Q is written upper-triangular but is the storage of a SYMMETRIC matrix, so
+# Gershgorin sees for every row i the interval [q_ii - R_i, q_ii + R_i] with
+# the SYMMETRIZED off-diagonal sum R_i = sum_{j != i} |q_ij| (an upper entry
+# (i, j) bounds into row i and — as the mirrored lower entry — into row j).
+# Eigenvalues of a symmetric matrix are real and lie in the union of these
+# intervals, hence λmin >= min_i (q_ii - R_i). We set q_ii := R_i + margin
+# with margin = QP_DIAG_MARGIN_FACTOR * bw * QP_OFFDIAG_ABS_UB > 0, which
+# gives λmin >= margin > 0 (SPD, Gershgorin applied correctly). The same
+# intervals also bound λmax <= max_i (q_ii + R_i) <= 2*bw*QP_OFFDIAG_ABS_UB +
+# margin (interior rows hold at most 2*bw off-diagonals, each < the ub), so
+# κ(Q) <= (2 + QP_DIAG_MARGIN_FACTOR) / QP_DIAG_MARGIN_FACTOR = 1.8 — flat in
+# n and bw, which keeps the IPM numerics benign. The pre-review form
+# (diag = bw*1.5 + U(0.5,1), dominance counted on the stored upper side only)
+# was NOT row-DD: the full tier had DD-violating rows (n=3000: 2, n=12000: 7).
+QP_OFFDIAG_ABS_LB = 0.2  # sampled off-diagonal magnitude in [lb, ub)
+QP_OFFDIAG_ABS_UB = 1.0
+QP_DIAG_MARGIN_FACTOR = 2.5
 
 
 def derive_seed(family: str, scale: str, seed: int) -> int:
@@ -361,22 +388,38 @@ def gen_lp(family: str, scale: str, seed: int, params: dict,
     })
 
 
-def _banded_spd_q(n: int, bw: int, rng: random.Random) -> list[tuple[int, int, float]]:
-    """Strictly diagonally dominant symmetric band matrix => SPD (Gershgorin).
+def qp_diag_margin(bw: int) -> float:
+    """Guaranteed Gershgorin slack min_i (q_ii - R_i) for bandwidth `bw`."""
+    return QP_DIAG_MARGIN_FACTOR * bw * QP_OFFDIAG_ABS_UB
 
-    diag_i = bw * 1.5 + U(0.5, 1.0)  >  sum |off-diag| (bw entries in
-    (0, 1.0)), so every eigenvalue is positive. Entries are upper-triangular
-    (i <= j), matching the QPS QUADOBJ layout.
+
+def _banded_spd_q(n: int, bw: int, rng: random.Random) -> list[tuple[int, int, float]]:
+    """Symmetric band matrix that is strictly row-diagonally-dominant.
+
+    ``diag_i = R_i + qp_diag_margin(bw)`` where ``R_i`` is the SYMMETRIZED
+    off-diagonal absolute row sum: every drawn entry (i, j), i < j, is added
+    to both R_i (stored upper side) and R_j (mirrored lower side). Gershgorin
+    then puts every eigenvalue of the symmetric Q in some [q_ii - R_i,
+    q_ii + R_i] with q_ii - R_i = qp_diag_margin(bw) > 0, so λmin >= margin
+    (PD) — and λmax <= 2*bw*QP_OFFDIAG_ABS_UB + margin, so κ(Q) <= 1.8
+    independently of n and bw. See the constant block above for the full
+    rationale and why upper-side-only dominance (the pre-review form) fails.
+
+    Entries stay upper-triangular (i <= j), matching the QPS QUADOBJ layout.
     """
+    row_abs: list[float] = [0.0] * n
+    off_diag: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, min(i + bw + 1, n)):
+            v = -rng.uniform(QP_OFFDIAG_ABS_LB, QP_OFFDIAG_ABS_UB)
+            off_diag[i].append((j, v))
+            row_abs[i] += abs(v)
+            row_abs[j] += abs(v)
+    margin = qp_diag_margin(bw)
     q: list[tuple[int, int, float]] = []
     for i in range(n):
-        off: list[float] = []
-        for j in range(i + 1, min(i + bw + 1, n)):
-            off.append(rng.uniform(0.2, 1.0))
-        diag = bw * 1.5 + rng.uniform(0.5, 1.0)
-        q.append((i, i, diag))
-        for k, j in enumerate(range(i + 1, min(i + bw + 1, n))):
-            q.append((i, j, -off[k]))
+        q.append((i, i, row_abs[i] + margin))
+        q.extend((i, j, v) for (j, v) in off_diag[i])
     return q
 
 
@@ -415,6 +458,9 @@ def gen_qp(family: str, scale: str, seed: int, params: dict,
     if verify:
         grad_err = max(abs(qx0[j] + c[j] + at_lam[j]) for j in range(n))
         assert grad_err < 1e-6 * (1.0 + max(abs(v) for v in qx0)), grad_err
+        # Row DD re-derived from the written entries (independent of how the
+        # generator built them), then the PD proof proper.
+        _verify_row_dd(q, n, bw)
         # Independent PD proof: banded Cholesky without a single pivot fixup.
         _verify_banded_pd(q, n, bw)
     return Generated(fname, {
@@ -422,12 +468,35 @@ def gen_qp(family: str, scale: str, seed: int, params: dict,
         "expected_status": "Optimal",
         "known_objective": known_obj,
         "known_obj_source": "KKT: c := -(Q x0 + A^T lam0), b := A x0, x>=0 "
-                            "with x0>0 (bound mult 0); Q SPD by strict "
-                            "diagonal dominance => unique optimum at x0",
+                            "with x0>0 (bound mult 0); Q SPD because each "
+                            "diag = symmetrized off-diag row sum + margin => "
+                            "Gershgorin lambda_min >= margin > 0 => unique "
+                            "optimum at x0",
         "dims": {"n": n, "m": m, "nnz_Q": len(q),
                  "nnz_A": sum(len(r) for r in a_rows), "bandwidth": bw},
         "residual_tol": 1e-6,
     })
+
+
+def _verify_row_dd(q: list[tuple[int, int, float]], n: int, bw: int) -> None:
+    """Re-derive the symmetrized row sums from `q` and assert the DD slack.
+
+    Counts each off-diagonal entry once into row i AND once into row j (the
+    matrix is symmetric even though only i <= j is stored) — exactly the sum
+    Gershgorin needs. Slack must stay above half the nominal margin
+    (float-noise tolerance; the slack is ~15.0 by construction).
+    """
+    diag = [0.0] * n
+    off = [0.0] * n
+    for (i, j, v) in q:
+        if i == j:
+            diag[i] = v
+        else:
+            off[i] += abs(v)
+            off[j] += abs(v)
+    min_slack = min(diag[i] - off[i] for i in range(n))
+    assert min_slack >= 0.5 * qp_diag_margin(bw), \
+        f"row DD slack {min_slack} < half margin {0.5 * qp_diag_margin(bw)}"
 
 
 def _verify_banded_pd(q: list[tuple[int, int, float]], n: int, bw: int) -> None:
@@ -604,7 +673,7 @@ GEN_DISPATCH: dict[str, Callable[..., Generated]] = {
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Issue #121 measurement-MVP known-solution generators (LP/QP/MILP)"
+        description="issue 121 measurement-MVP known-solution generators (LP/QP/MILP)"
     )
     ap.add_argument("--out-root",
                     default=str(Path(__file__).resolve().parent.parent / "data" / "measure_mvp"))
@@ -612,8 +681,14 @@ def main() -> None:
     ap.add_argument("--family", choices=FAMILIES, default=None)
     ap.add_argument("--scale", choices=SCALES, default=None)
     ap.add_argument("--seed", type=int, default=None)
-    ap.add_argument("--verify", action="store_true",
-                    help="run the independent oracle on each generated problem")
+    # 既知解アーティファクトは無検証で作らせない: オラクル再検証は既定 ON
+    # (full tier でも秒オーダー。Knapsack DP 再走が最重)。使い捨て実行のみ
+    # --no-verify で明示的に落とす。
+    ap.add_argument("--verify", dest="verify", action="store_true", default=True,
+                    help="run the independent oracle on each generated "
+                         "problem (default: on)")
+    ap.add_argument("--no-verify", dest="verify", action="store_false",
+                    help="skip the oracle re-check (throwaway runs only)")
     args = ap.parse_args()
 
     out_root = Path(args.out_root)

@@ -1,4 +1,4 @@
-//! Public-path sentinels for the `build_rows` work counters (Issue #121).
+//! Public-path sentinels for the `build_rows` work counters (issue 121).
 //!
 //! The counters measure the per-node CSC row-rebuild scan in the MIP presolve
 //! path. This file anchors the regression on the PUBLIC solver path

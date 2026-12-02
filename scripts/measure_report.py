@@ -1,4 +1,4 @@
-"""measure_report.py — Issue #121 計測 MVP の JSONL レコーダ / スキーマ検証。
+"""measure_report.py — issue 121 計測 MVP の JSONL レコーダ / スキーマ検証。
 
 Subcommands:
   plan        --suite-root DIR [--families lp,qp,milp]
@@ -344,6 +344,11 @@ def cmd_build(args: argparse.Namespace) -> int:
     suite_root = Path(args.suite_root)
     run_root = Path(args.run_root)
     manifest = json.loads((suite_root / "manifest.json").read_text())
+    # --families で部分再計測 (QP 系統だけ再生成・再 solve して baseline の
+    # 該当行のみ更新する運用) をサポート。plan と同じフィルタ意味論。
+    fams = set(args.families.split(","))
+    manifest["problems"] = [p for p in manifest["problems"]
+                            if p["family"] in fams]
     repo = Path(__file__).resolve().parent.parent
     opts = {"eps": parse_float(args.eps), "timeout": parse_float(args.timeout),
             "threads": parse_int(args.threads),
@@ -413,7 +418,11 @@ def check_record(r: dict, idx: int) -> list[str]:
             errs.append(f"[{idx}] OK run must have wall_ms > 0")
         if r.get("peak_rss_bytes") is not None and r["peak_rss_bytes"] <= 0:
             errs.append(f"[{idx}] peak_rss_bytes must be > 0 when measured")
-    if r.get("run_class") in ("EXTERNAL_TIMEOUT", "MEMCG_OOM"):
+    # build_record は OK 以外の全 run_class (KILLED_UNKNOWN / CRASH /
+    # MISSING_RUN 含む) で solver ログ解釈を打ち切り objective/counters を
+    # null にする。規律チェックは同じ集合に一致させよ (以前は
+    # EXTERNAL_TIMEOUT/MEMCG_OOM のみで、CRASH 残骸レコードを素通しした)。
+    if r.get("run_class") != "OK":
         if r.get("objective") is not None or r.get("counters"):
             errs.append(f"[{idx}] killed runs must keep objective/counters null")
     return errs
@@ -461,6 +470,7 @@ def main() -> int:
     b.add_argument("--run-root", required=True)
     b.add_argument("--jsonl", required=True)
     b.add_argument("--table-out", default=None)
+    b.add_argument("--families", default="lp,qp,milp")
     b.add_argument("--timeout", default="600")
     b.add_argument("--eps", default="1e-6")
     b.add_argument("--threads", default="1")

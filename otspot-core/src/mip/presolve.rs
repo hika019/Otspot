@@ -61,7 +61,7 @@ fn canonicalize_tightened_bounds(lb: f64, ub: f64, is_integer: bool) -> Option<(
     }
 }
 
-/// Process-global work counters for [`build_rows`] (Issue #121 MVP).
+/// Process-global work counters for [`build_rows`] (issue 121 MVP).
 ///
 /// The row-building loop is the per-node CSC full scan in the MIP presolve
 /// path (called up to 3 times per node), so "calls × visited nnz" is the
@@ -968,7 +968,7 @@ mod tests {
     }
 
     /// `build_rows` must visit every stored CSC entry exactly once and bucket
-    /// it into its row (Issue #121 work-counter anchor + behavior guard).
+    /// it into its row (issue 121 work-counter anchor + behavior guard).
     ///
     /// Counter deltas are asserted as monotone lower bounds (calls ≥ 4,
     /// scanned ≥ 4·nnz), not exact equals: other test threads in this shared

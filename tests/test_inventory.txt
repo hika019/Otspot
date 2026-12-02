@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3589 testcases, 45 ignored
+# totals: 3590 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1676,6 +1676,7 @@ otspot-core	qp::tests::smoke::test_qp_timing_breakdown_fields_populated	active
 otspot-core	qp::tests::smoke::test_qp_unconstrained	active
 otspot-core	qp::tests::smoke::test_timeout_returns_timeout_status	active
 otspot-core	qp::tests::smoke::test_warm_start_consistency	active
+otspot-core	qp::tests::spawn_failure::solver_thread_spawn_failure_returns_resource_exhausted	active
 otspot-core	qp::tests::status_dfeas::test_dfeas_optimal_preserved	active
 otspot-core	qp::tests::status_dfeas::test_dfeas_relative_threshold_large_kkt	active
 otspot-core	qp::tests::status_dfeas::test_dfeas_scale_invariant	active

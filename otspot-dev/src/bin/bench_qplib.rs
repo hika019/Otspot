@@ -324,8 +324,9 @@ fn main() {
             }
         };
 
+        // µs 分解能は qps_benchmark.rs の PARSE_DONE と同じ規約 (issue 121 計測)。
         println!(
-            "PARSE_DONE: {} ({:.2}s)",
+            "PARSE_DONE: {} ({:.6}s)",
             name,
             parse_start.elapsed().as_secs_f64()
         );
@@ -361,7 +362,7 @@ fn main() {
         };
         let elapsed_s = start.elapsed().as_secs_f64();
         println!(
-            "SOLVE_DONE: {} {:?} ({:.3}s)",
+            "SOLVE_DONE: {} {:?} ({:.6}s)",
             name, result.status, elapsed_s
         );
 

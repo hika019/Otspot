@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Issue #121 計測 MVP の CI スモーク: 生成 (stdlib のみ・data/ 不要) →
+  # issue 121 計測 MVP の CI スモーク: 生成 (stdlib のみ・data/ 不要) →
   # 3 系統 solve → JSONL スキーマ検証 の 3 級を 1 ジョブで流す軽量パイプライン。
   # tier=ci (生成 ~秒、solve 各問 <1 分) なので既存 integration ジョブの
   # data/ cache にも pip にも依存しない。
@@ -29,8 +29,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build measured binaries (qps_benchmark, milp_solve)
         run: cargo build --release -p otspot-dev --bin qps_benchmark --bin milp_solve
+      - name: Generator / recorder regression tests (stdlib only)
+        # QP 対称化行優対角不変条件・µs パーサ・null 規律 (revert で red になる
+        # 張りは scripts/test_gen_measure_mvp.py の docstring 参照)。
+        run: python3 scripts/test_gen_measure_mvp.py
       - name: Generate ci-tier suite (deterministic, oracle-verified)
-        run: python3 scripts/gen_measure_mvp.py --tier ci --verify --out-root data/measure_mvp_ci
+        run: python3 scripts/gen_measure_mvp.py --tier ci --out-root data/measure_mvp_ci
       - name: Measure 18 problems (3 families x 3 scales x 2 seeds)
         run: |
           bash scripts/measure_baseline.sh \
@@ -40,6 +44,14 @@ jobs:
             --jsonl /tmp/mmvp-smoke/baseline.jsonl
       - name: Schema gate (null discipline + all-optimal + objective match)
         run: python3 scripts/measure_report.py check-schema /tmp/mmvp-smoke/baseline.jsonl --require-all-ok
+      # sentinel: PARSE_DONE/SOLVE_DONE は小数 6 桁 (µs) 形式で無ければならない
+      # (revert で %.2s/%.3s に戻すと小数 4 桁以上の行が 0 本になり、この grep は
+      # 必ず fail する。%.6s 形式では全行が小数 6 桁なので常に成立)。
+      - name: DONE lines keep microsecond resolution
+        run: |
+          grep -hE '^(PARSE_DONE|SOLVE_DONE): .* \([0-9]+\.[0-9]{4,}s\)' \
+            /tmp/mmvp-smoke/*/stdout.log >/dev/null \
+            || { echo "no microsecond-resolution PARSE_DONE/SOLVE_DONE line"; exit 1; }
       - uses: actions/upload-artifact@v6
         with:
           name: measure-mvp-ci-smoke

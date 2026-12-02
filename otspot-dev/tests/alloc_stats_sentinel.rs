@@ -1,5 +1,5 @@
 //! Sentinel for the env-gated allocation counters (`otspot_dev::allocstats`,
-//! Issue #121).
+//! issue 121).
 //!
 //! The allocator under test is exercised through the `GlobalAlloc` trait
 //! methods directly (the integration-test binary keeps the system global

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """measure_solve.py — 1 solve を systemd-run --user scope 内で走らせ、peak RSS
-と終了分類を sidecar (run.env) に残す最小ランナー (Issue #121 計測 MVP)。
+と終了分類を sidecar (run.env) に残す最小ランナー (issue 121 計測 MVP)。
 
 なぜ外側 scope: worker scope (MemoryMax=4GiB) の memcg-OOM で solve が偽
 SIGTERM する事故を避けるため、計測対象より大きい MemoryMax の専用 scope で
-実行する (run_head.sh 先例の cgroup v2 memory.peak パターン)。
+実行する (run_head.sh 先例の cgroup v2 memory.peak パターン)。scope は
+MemorySwapMax=0 (swap 無効) で attach — swap 許可は MemoryMax 超過を swap
+退避させて OOM 分類を緩めるため (README-measure-mvp.md の互換注記参照)。
 
 peak RSS の二重取得:
   1) cgroup v2 memory.peak の生存中ポーリング (run_head.sh 実証パターン)。
@@ -111,7 +113,10 @@ def main() -> int:
     full = ["systemd-run", "--user", "--scope", "--collect",
             "--unit", unit,
             "-p", f"MemoryMax={args.mem_max}",
-            "-p", "MemorySwapMax=1G", "-p", "OOMPolicy=continue"]
+            # MemorySwapMax=0: swap を有効にすると (1G でも) MemoryMax 超過が
+            # swap に逃げて MEMCG_OOM 分類が緩む (実測: 1G cap 下で footprint
+            # 1.5G が生存 exit 0)。超過を即座の cgroup kill にする。
+            "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"]
     if not user_scope_available():
         # CI runner 等の user manager 不在環境: scope なしで直接実行に降格する。
         # peak は rusage で取れるため peak 計測は有効のまま (memcg 保護だけ
@@ -160,8 +165,10 @@ def main() -> int:
                       r0.ru_maxrss) * 1024
     peak_source = "cgroup"
     if rusage_peak > peak:
-        peak = rusage_peak
+        # 「cgroup 側が一度も読めなかった (=0)」は上書き前の値で判定する。
+        # 上書き後の peak は rusage_peak (>0) なので後者は dead 分岐だった。
         peak_source = "rusage" if peak == 0 else "rusage>cgroup"
+        peak = rusage_peak
 
     mem_max_bytes = iec_bytes(args.mem_max)
     run_class = "OK"

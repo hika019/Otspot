@@ -1,4 +1,4 @@
-//! Env-gated allocation accounting for the dev bench binaries (Issue #121).
+//! Env-gated allocation accounting for the dev bench binaries (issue 121).
 //!
 //! `CountedMiMalloc` wraps [`mimalloc::MiMalloc`] and adds cumulative
 //! allocation byte / call counters. The gate is a single `AtomicBool` read

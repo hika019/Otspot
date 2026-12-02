@@ -444,7 +444,7 @@ fn main() {
         eprintln!("[qps_benchmark] 使い方: bash scripts/bench_parallel.sh --data-dir DIR --timeout SEC --output FILE --jobs N");
         std::process::exit(1);
     }
-    // Issue #121 計測 MVP: alloc カウンタのゲートは環境変数で確定させる
+    // issue 121 計測 MVP: alloc カウンタのゲートは環境変数で確定させる
     // (既定は無効 = ゲート off のまま。計装経路は alloc 1 回につき relaxed
     // load 1 + 分岐 1 回のみ、カウンタ領域には触れない)。有効時は各問題の
     // parse 直前にリセットし、SOLVE_DONE 直後へ `ALLOC_STATS:` 行を出す。
@@ -654,8 +654,12 @@ fn main() {
             }
         };
 
+        // 時間分解能は µs ({:.6}s): issue 121 計測ハーネス (measure_report.py) が
+        // この行から parse_ms/solve_ms を導出するため、%.2s の 10ms 量子化は
+        // 分解能不足。行の存在/キーだけ見る既存消費者 (bench_parallel.sh は
+        // PARSE_/SOLVE_ 行を除外、solver_bench.sh は非消費) には桁数変更は無影響。
         println!(
-            "PARSE_DONE: {} ({:.2}s)",
+            "PARSE_DONE: {} ({:.6}s)",
             name,
             parse_start.elapsed().as_secs_f64()
         );
@@ -671,7 +675,7 @@ fn main() {
         let result = solve_qp_with(&prob, &solve_opts);
         let elapsed_s = start.elapsed().as_secs_f64();
         println!(
-            "SOLVE_DONE: {} {:?} ({:.3}s)",
+            "SOLVE_DONE: {} {:?} ({:.6}s)",
             name, result.status, elapsed_s
         );
         if otspot_dev::allocstats::enabled() {
