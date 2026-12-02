@@ -433,7 +433,7 @@ mod tests {
         );
     }
 
-    /// Issue #133 の停止契約配線 (crash 側): sweep の pop 毎 deadline check が
+    /// issue 133 の停止契約配線 (crash 側): sweep の pop 毎 deadline check が
     /// 既に過剰締切を 1 行の割当もなく打切ることを work-count で固定する
     /// (wall-clock free: 入力が決定的)。
     ///
