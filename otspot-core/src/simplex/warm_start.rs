@@ -105,8 +105,11 @@ pub(crate) fn recover_warm_start_basis(
         n_shifted,
         &sf.initial_basis,
         &sf.needs_artificial,
-        // warm-start 再構成は solve 収束後の basis 合成で、deadline 文脈
-        // (SolverOptions) を持たない経路。無制限 = 旧動作のまま。
+        // warm-start 再構成は solve 収束後の 1 回だけの O(nnz) 通過 (lp_large
+        // 実測 sweep ~12ms)。ここで deadline を配線すると打ち切り→num_art>0
+        // が「real 列基底なしの誤解」を招くため、意図的に無制限=旧動作を保持
+        // (呼び出し側 apply_recovered_warm_start_basis は SolverOptions を持つ
+        // が、この内側関数には意図的に渡さない)。
         None,
     );
     if num_art > 0 {
