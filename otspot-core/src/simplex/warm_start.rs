@@ -105,6 +105,9 @@ pub(crate) fn recover_warm_start_basis(
         n_shifted,
         &sf.initial_basis,
         &sf.needs_artificial,
+        // warm-start 再構成は solve 収束後の basis 合成で、deadline 文脈
+        // (SolverOptions) を持たない経路。無制限 = 旧動作のまま。
+        None,
     );
     if num_art > 0 {
         // No all-structural triangulation exists. Refuse to manufacture a basis.

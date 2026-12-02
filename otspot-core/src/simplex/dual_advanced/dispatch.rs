@@ -289,6 +289,7 @@ pub(super) fn try_bounded_phase1_eq(
             bsf.n_shifted,
             &bsf.initial_basis,
             &bsf.needs_artificial,
+            options.deadline,
         );
         let (a_aug, art_col_of_row, n_art) = build_a_aug_for_eq(bsf, &a, &needs_artificial);
         let n_aug = bsf.n_total + n_art;

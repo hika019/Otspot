@@ -531,6 +531,7 @@ fn try_build_crash_phase1_state(
         sf.n_shifted,
         &sf.initial_basis,
         &sf.needs_artificial,
+        options.deadline,
     );
     if n_art >= sf.num_artificial {
         #[cfg(test)]
