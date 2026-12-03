@@ -27,6 +27,13 @@ mod pipeline;
 pub mod ratio_test;
 mod steepest_edge;
 
+// Bounded-dual work counters (issue 118): expose through `crate::diag` for
+// bench/diag binaries and the integration sentinel test.
+pub use bounded_core::iterate::{
+    lp_bounded_dual_work_snapshot, lp_bounded_dual_work_stats_enabled,
+    reset_lp_bounded_dual_work_counters, LpBoundedDualWorkSnapshot,
+};
+
 static UB_VIOLATION_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static PHASE1_BOUND_VIOLATION_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static CRASH_INFEASIBLE_FALLBACKS: AtomicU64 = AtomicU64::new(0);

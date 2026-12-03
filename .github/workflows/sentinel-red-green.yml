@@ -47,52 +47,21 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      # 計画のみ (cargo 実行なし)。新規マーカー付きテストが 0 件なら、以降の
-      # data 取得・toolchain・ビルドをすべてスキップして job を成功させる
-      # (sentinel を追加しない PR のコストは checkout と dry-run のみ)。
-      # UNVERIFIABLE>0 (張りが本番コードと混在するファイルにある) は計画不完全
-      # として data 取得の前に fail させる — overlay 契約上 base 検証できない
-      # (scripts/sentinel_red_green.py の docstring)。
-      - name: plan (dry-run)
+      # 計画も同じチェック内で行い、失敗をそのままゲートへ伝える。
+      - name: Plan red verification
         id: plan
+        shell: bash
         run: |
-          python3 scripts/sentinel_red_green.py --mode red | tee plan.log
-          if grep -qE '^SENTINEL_UNVERIFIABLE=[1-9]' plan.log; then
-            echo "::error::overlay 契約違反: 新規マーカー付きテストが本番コードと同一ファイルにある — 張りを tests/ か tests.rs へ移すこと"
-            exit 1
-          fi
-          if grep -q '^SENTINEL_PLAN_COUNT=0$' plan.log; then
+          python3 scripts/sentinel_red_green.py --mode red --dry-run | tee plan.log
+          if grep -qx 'SENTINEL_PLAN_COUNT=0' plan.log; then
             echo "has_targets=0" >> "$GITHUB_OUTPUT"
           else
             echo "has_targets=1" >> "$GITHUB_OUTPUT"
           fi
-      - name: Restore cached bench data
-        if: steps.plan.outputs.has_targets == '1'
-        uses: actions/cache@v6
-        id: cache
+      - if: steps.plan.outputs.has_targets == '1'
+        uses: ./.github/actions/prepare-bench-data
         with:
-          # ci.yml test-integration と同一 key (同一 data shape) を共有する。
-          path: data/
-          key: bench-data-v3
-          restore-keys: |
-            bench-data-
-      - name: Restore git-tracked baselines (cache 上書き対策)
-        if: steps.plan.outputs.has_targets == '1'
-        run: git checkout HEAD -- data/baseline_objectives/
-      - name: Bootstrap secure pip and certifi (eMudhra CA incident)
-        if: steps.plan.outputs.has_targets == '1'
-        run: python -m pip install --upgrade 'pip>=26.2.2' 'certifi>=2026.10.19'
-      - name: Install python deps for data generation
-        if: steps.plan.outputs.has_targets == '1'
-        run: python -m pip install 'numpy==1.26.*' 'scipy==1.13.*' 'cvxpy==1.5.*'
-      - name: Build emps decoder (Netlib LP data 変換用)
-        if: steps.plan.outputs.has_targets == '1' && steps.cache.outputs.cache-hit != 'true'
-        run: bash scripts/ensure_emps.sh
-      # 対象テストの data 前提 (data 欠落時 early-return で偽 green になる
-      # 設計の sentinel がある) を ci.yml と同じ subset で満たす。
-      - name: Download CI subset (~1.2 GiB)
-        if: steps.plan.outputs.has_targets == '1'
-        run: bash scripts/download_all_bench_data.sh --ci-subset
+          tier-2: 'true'
       - name: Set up Rust toolchain
         if: steps.plan.outputs.has_targets == '1'
         uses: dtolnay/rust-toolchain@1.95.0
