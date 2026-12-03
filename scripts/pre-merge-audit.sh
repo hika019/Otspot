@@ -94,11 +94,23 @@ echo "=== branch diff vs main ==="
 git log main..HEAD --pretty='%h %s'
 git diff --stat main..HEAD | tail -3
 
-# 4. 公開 API diff (cargo-public-api installed 前提)
+# 4. 公開 API diff (cargo-public-api + rustdoc JSON 用 nightly が必要)。
+# 以前は cargo-public-api に diff main を渡して || true で実行していたが、diff 記法
+# 違反 (0.52 系は rev1..rev2 を要求) と nightly 不在で stage が黙って失敗し
+# 続けていた (PR 143 独立レビュー minor 3)。public API drift は CI の
+# cargo-public-api が一次担保だが、ローカル監査で実行失敗を握り潰すと drift が
+# 監査ログから消える。実行可能な環境では失敗をそのまま監査失敗にする
+# (|| true は置かない)。nightly は CI / check_otspot_model_public_api.sh と
+# 同じ pinned 版を使う。
 echo
 echo "=== public API diff ==="
+PUBLIC_API_NIGHTLY="nightly-2026-05-01"
 if command -v cargo-public-api >/dev/null 2>&1; then
-  cargo public-api diff main 2>&1 | head -30 || true
+  if rustup toolchain list 2>/dev/null | grep -q "^${PUBLIC_API_NIGHTLY}"; then
+    cargo +${PUBLIC_API_NIGHTLY} public-api diff main..HEAD | head -30
+  else
+    echo "SKIP: ${PUBLIC_API_NIGHTLY} 未 install (CI の cargo-public-api diff が一次担保)"
+  fi
 else
   echo "(cargo-public-api 未 install、CI で確認)"
 fi
