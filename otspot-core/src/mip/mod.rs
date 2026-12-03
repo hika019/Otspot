@@ -902,8 +902,7 @@ fn apply_node_outcome<R: Relaxation>(
             node_lb,
             down,
             up,
-            down_seed,
-            up_seed,
+            seeds,
             kind,
             end_dive,
         } => {
@@ -921,6 +920,7 @@ fn apply_node_outcome<R: Relaxation>(
                     down_ws,
                     up_ws,
                 } => {
+                    let (down_seed, up_seed) = *seeds;
                     s.q.push(
                         node.child_branched(down, node_lb, down_ws, jb, false, res_obj, jb_val)
                             .with_seed(down_seed),
@@ -931,6 +931,7 @@ fn apply_node_outcome<R: Relaxation>(
                     );
                 }
                 ChildKind::Split => {
+                    let (down_seed, up_seed) = *seeds;
                     s.q.push(node.child(down, node_lb).with_seed(down_seed));
                     s.q.push(node.child(up, node_lb).with_seed(up_seed));
                 }
@@ -1642,11 +1643,12 @@ enum NodeAction {
         node_lb: f64,
         down: Vec<(f64, f64)>,
         up: Vec<(f64, f64)>,
-        /// Differential-propagation seeds per child: columns whose bounds
-        /// differ from this node's *propagated* bounds (issue 111, see
-        /// `MipNode::prop_seed`).
-        down_seed: Vec<usize>,
-        up_seed: Vec<usize>,
+        /// Differential-propagation seeds per child `(down, up)`: columns
+        /// whose bounds differ from this node's *propagated* bounds (issue
+        /// 111, see `MipNode::prop_seed`). Boxed: the pair is passed whole
+        /// into `with_seed`, and inline it would push this variant over
+        /// clippy's `large_enum_variant` threshold.
+        seeds: Box<(Vec<usize>, Vec<usize>)>,
         kind: ChildKind,
         end_dive: bool,
     },
@@ -2190,8 +2192,7 @@ fn process_node_outcome<R: Relaxation>(
             node_lb,
             down,
             up,
-            down_seed,
-            up_seed,
+            seeds: Box::new((down_seed, up_seed)),
             kind: ChildKind::Branched {
                 jb,
                 res_obj: res.objective,
@@ -2217,8 +2218,10 @@ fn process_node_outcome<R: Relaxation>(
                 // the bisected column (child bounds are parent bounds + cut).
                 NodeAction::PushChildren {
                     node_lb,
-                    down_seed: bound_diff_cols(&node.var_bounds, &down),
-                    up_seed: bound_diff_cols(&node.var_bounds, &up),
+                    seeds: Box::new((
+                        bound_diff_cols(&node.var_bounds, &down),
+                        bound_diff_cols(&node.var_bounds, &up),
+                    )),
                     down,
                     up,
                     kind: ChildKind::Split,

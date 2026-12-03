@@ -274,17 +274,18 @@ pub fn mip_work_stats_enabled() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// The two transposed adjacency lists produced by [`build_rows_impl`]:
+/// stored row entries (`(col, value)` per row) and, when requested, the
+/// column→row incidence (row ids per column). Named to keep the signature
+/// readable (clippy::type_complexity).
+type BuiltRowStructures = (Vec<Vec<(usize, f64)>>, Vec<Vec<usize>>);
+
 /// Scan the CSC once into row lists, optionally also filling the column-to-
 /// row incidence (`want_cols`). Both directions see exactly the same stored
 /// entries (`|a| >= ZERO_TOL` filter applied once), so the col lists are the
 /// exact transpose of the row lists by construction. The counter pair is
 /// bumped once per call regardless of direction.
-fn build_rows_impl(
-    n: usize,
-    a: &CscMatrix,
-    m: usize,
-    want_cols: bool,
-) -> (Vec<Vec<(usize, f64)>>, Vec<Vec<usize>>) {
+fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltRowStructures {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
     let mut cols: Vec<Vec<usize>> = if want_cols {
         vec![Vec::new(); n]
@@ -716,7 +717,7 @@ fn worklist_inner(
     rows: &LinearRows,
     b: &[f64],
     constraint_types: &[ConstraintType],
-    current: &mut Vec<(f64, f64)>,
+    current: &mut [(f64, f64)],
     state: &mut WorklistState,
     integer_mask: &[bool],
     control: SolveControl<'_>,
@@ -750,7 +751,7 @@ fn worklist_inner_core(
     rows: &LinearRows,
     b: &[f64],
     constraint_types: &[ConstraintType],
-    current: &mut Vec<(f64, f64)>,
+    current: &mut [(f64, f64)],
     state: &mut WorklistState,
     integer_mask: &[bool],
     control: SolveControl<'_>,
