@@ -178,13 +178,77 @@ pub struct MipPresolveWorkSnapshot {
     pub build_rows_calls: u64,
     /// Total CSC entries visited by those invocations.
     pub build_rows_scanned_nnz: u64,
+    /// Node-propagation calls (`tighten_bounds_at_node`) since the last reset.
+    pub node_prop_calls: u64,
+    /// Node-propagation calls whose outer round budget ended while still
+    /// tightening (see `NODE_PROP_OUTER_EXHAUSTED`).
+    pub node_prop_outer_exhausted: u64,
+    /// Inner tightening runs (`tighten_inner`) since the last reset.
+    pub node_prop_inner_calls: u64,
+    /// Inner runs that spent their round budget while still tightening.
+    pub node_prop_inner_exhausted: u64,
+    /// Rows examined by node propagation since the last reset.
+    pub node_prop_rows_examined: u64,
+    /// Stored row coefficients visited by node propagation since the last
+    /// reset (see `NODE_PROP_NNZ` for the counting convention).
+    pub node_prop_visited_nnz: u64,
+    /// `ColRows` column-to-row incidence constructions (see
+    /// `INCIDENCE_BUILDS` — one per solve on the B&B path, gated exactly like
+    /// `build_rows_calls`).
+    pub incidence_builds: u64,
 }
+
+/// Process-global work counters for the per-node propagation machinery
+/// (issue 111 Phase A, same instrumentation contract as `BUILD_ROWS_*`: the
+/// hot loops bump a register-class local and the atomics are touched once per
+/// logical unit, so the always-on cost is a few instructions with no env
+/// gate. Attribution is exact only for `threads = 1`, same as the build-row
+/// counters).
+///
+/// * `NODE_PROP_CALLS` — `tighten_bounds_at_node` invocations (one per node
+///   popped with propagation data available; the driver's unit of node
+///   propagation).
+/// * `NODE_PROP_OUTER_EXHAUSTED` — calls whose outer fixpoint spent all
+///   [`MAX_PROPAGATION_PASSES`] inner runs (`PipelineStop::PassLimit` at the
+///   outer level): the node was still tightening when the outer budget ended.
+/// * `NODE_PROP_INNER_CALLS` — `tighten_inner` runs (each runs up to
+///   [`MAX_PRESOLVE_ROUNDS`] full row passes).
+/// * `NODE_PROP_INNER_EXHAUSTED` — inner runs ending in a round budget
+///   exhaustion while still tightening ([`InnerTighten::Exhausted`]): the
+///   Stable-vs-Exhausted numerator inside one call.
+/// * `NODE_PROP_ROWS` / `NODE_PROP_NNZ` — rows examined and stored row
+///   coefficients visited by `node_propagation_pass`. The nnz figure counts a
+///   stored entry once per row examination even though `propagate_row_bounds`
+///   walks the row twice internally (activity, then updates): it is the
+///   monotone "coefficients touched" proxy the differential propagation is
+///   compared against, not a memory-access count.
+/// * `INCIDENCE_BUILDS` — [`LinearRows::build`] sites that materialized the
+///   [`ColRows`] sibling; gates the "row lists and incidence are each built
+///   once per solve" contract with `BUILD_ROWS_CALLS`.
+static NODE_PROP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_OUTER_EXHAUSTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_INNER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_INNER_EXHAUSTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_NNZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INCIDENCE_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Reads the `build_rows` work counters (relaxed loads).
 pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
     MipPresolveWorkSnapshot {
         build_rows_calls: BUILD_ROWS_CALLS.load(std::sync::atomic::Ordering::Relaxed),
         build_rows_scanned_nnz: BUILD_ROWS_SCANNED_NNZ.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_calls: NODE_PROP_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_outer_exhausted: NODE_PROP_OUTER_EXHAUSTED
+            .load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_inner_calls: NODE_PROP_INNER_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_inner_exhausted: NODE_PROP_INNER_EXHAUSTED
+            .load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_rows_examined: NODE_PROP_ROWS.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_visited_nnz: NODE_PROP_NNZ.load(std::sync::atomic::Ordering::Relaxed),
+        incidence_builds: INCIDENCE_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -193,6 +257,13 @@ pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
 pub fn reset_mip_presolve_work_counters() {
     BUILD_ROWS_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
     BUILD_ROWS_SCANNED_NNZ.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_OUTER_EXHAUSTED.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_INNER_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_INNER_EXHAUSTED.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_NNZ.store(0, std::sync::atomic::Ordering::Relaxed);
+    INCIDENCE_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Env gate for *printing* the work counters (`1` or `true`). The counters
@@ -203,8 +274,23 @@ pub fn mip_work_stats_enabled() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
+/// Scan the CSC once into row lists, optionally also filling the column-to-
+/// row incidence (`want_cols`). Both directions see exactly the same stored
+/// entries (`|a| >= ZERO_TOL` filter applied once), so the col lists are the
+/// exact transpose of the row lists by construction. The counter pair is
+/// bumped once per call regardless of direction.
+fn build_rows_impl(
+    n: usize,
+    a: &CscMatrix,
+    m: usize,
+    want_cols: bool,
+) -> (Vec<Vec<(usize, f64)>>, Vec<Vec<usize>>) {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+    let mut cols: Vec<Vec<usize>> = if want_cols {
+        vec![Vec::new(); n]
+    } else {
+        Vec::new()
+    };
     // Non-atomic scan counter: the per-entry cost must stay at a plain add.
     let mut scanned: u64 = 0;
     for j in 0..n {
@@ -214,12 +300,36 @@ fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
             scanned += 1;
             if val.abs() >= ZERO_TOL {
                 rows[row].push((j, val));
+                if want_cols {
+                    cols[j].push(row);
+                }
             }
         }
     }
     BUILD_ROWS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     BUILD_ROWS_SCANNED_NNZ.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
-    rows
+    (rows, cols)
+}
+
+fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
+    build_rows_impl(n, a, m, false).0
+}
+
+/// Column-to-row incidence lists: the sibling of [`LinearRows`]' row lists,
+/// produced by the same single CSC scan and owned by the same single-owner
+/// struct (design decision 127-#1). `rows_of(j)` lists the rows keeping a
+/// stored entry in column `j`. Node propagation's differential seeding reads
+/// rows touched by a bound-change diff through this direction; the row
+/// direction stays the driving side of the propagation itself.
+pub(crate) struct ColRows {
+    col_rows: Vec<Vec<usize>>,
+}
+
+impl ColRows {
+    /// Rows containing column `j` (ascending row ids in CSC scan order).
+    pub(crate) fn rows_of(&self, j: usize) -> &[usize] {
+        &self.col_rows[j]
+    }
 }
 
 /// Row incidence lists shared by every node propagation of one solve.
@@ -242,16 +352,22 @@ fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
 /// [`Relaxation::separate_tree_cuts`]: super::Relaxation::separate_tree_cuts
 pub(crate) struct LinearRows {
     rows: Vec<Vec<(usize, f64)>>,
+    /// Column-to-row incidence built by the same scan (see [`ColRows`]).
+    cols: ColRows,
 }
 
 impl LinearRows {
-    /// Build the row lists for one solve (the single counted construction
-    /// site: node propagation never rebuilds, it only borrows this result).
+    /// Build the row lists and col incidence for one solve (the single
+    /// counted construction site for BOTH directions: node propagation never
+    /// rebuilds, it only borrows this result).
     pub(crate) fn build(n: usize, a: &CscMatrix, m: usize) -> Self {
         #[cfg(test)]
         test_record_row_list_build();
+        let (rows, col_rows) = build_rows_impl(n, a, m, true);
+        INCIDENCE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            rows: build_rows(n, a, m),
+            rows,
+            cols: ColRows { col_rows },
         }
     }
 }
@@ -259,18 +375,29 @@ impl LinearRows {
 /// Tighten bounds from one row and apply the implied updates. `None` means
 /// the row's implied bounds contradict the current domain (infeasible).
 /// Returns the number of variables tightened beyond [`ZERO_TOL`].
+///
+/// `changed_out` (worklist path) receives exactly those variables `j` whose
+/// bounds moved beyond `ZERO_TOL` — the same predicate that drives the pass
+/// "did this round tighten anything" continuation, so re-seeding rows through
+/// the col incidence from this list is consistent with the round-continuation
+/// rule. Bounds moved within `ZERO_TOL` are still applied (unchanged existing
+/// behavior) but do not count as a change to propagate.
 fn tighten_row(
     row: &[(usize, f64)],
     constraint_type: ConstraintType,
     rhs: f64,
     bounds: &mut [(f64, f64)],
     integer_mask: &[bool],
+    mut changed_out: Option<&mut Vec<usize>>,
 ) -> Option<usize> {
     let updates = propagate_row_bounds(row, bounds, constraint_type, rhs, Some(integer_mask))?;
     let mut tightened = 0usize;
     for (j, new_lb, new_ub) in updates {
         if (new_lb - bounds[j].0).abs() > ZERO_TOL || (new_ub - bounds[j].1).abs() > ZERO_TOL {
             tightened += 1;
+            if let Some(out) = changed_out.as_deref_mut() {
+                out.push(j);
+            }
         }
         bounds[j] = (new_lb, new_ub);
     }
@@ -294,7 +421,7 @@ pub(super) fn propagation_pass(
 ) -> Option<usize> {
     let mut tightened = 0usize;
     for (i, row) in rows.iter().enumerate() {
-        tightened += tighten_row(row, constraint_types[i], b[i], bounds, integer_mask)?;
+        tightened += tighten_row(row, constraint_types[i], b[i], bounds, integer_mask, None)?;
     }
     Some(tightened)
 }
@@ -337,17 +464,30 @@ fn node_propagation_pass(
         "row lists, rhs and types must come from the same relaxation data"
     );
     let mut tightened = 0usize;
+    // Work accounting locals: one add per examined row, committed as a single
+    // atomic pair on every return path (see the NODE_PROP_* statics doc).
+    let mut visited_nnz = 0u64;
+    let commit = |visited_nnz: u64, examined: u64| {
+        NODE_PROP_ROWS.fetch_add(examined, std::sync::atomic::Ordering::Relaxed);
+        NODE_PROP_NNZ.fetch_add(visited_nnz, std::sync::atomic::Ordering::Relaxed);
+    };
     for (i, row) in rows.iter().enumerate() {
+        visited_nnz += row.len() as u64;
         #[cfg(test)]
         test_record_node_row_examined();
         if control.check().is_err() {
+            commit(visited_nnz, (i + 1) as u64);
             return NodePass::Interrupted;
         }
-        match tighten_row(row, constraint_types[i], b[i], bounds, integer_mask) {
+        match tighten_row(row, constraint_types[i], b[i], bounds, integer_mask, None) {
             Some(t) => tightened += t,
-            None => return NodePass::Infeasible,
+            None => {
+                commit(visited_nnz, (i + 1) as u64);
+                return NodePass::Infeasible;
+            }
         }
     }
+    commit(visited_nnz, rows.len() as u64);
     NodePass::Tightened(tightened)
 }
 
@@ -386,6 +526,7 @@ fn tighten_inner(
     integer_mask: &[bool],
     control: SolveControl<'_>,
 ) -> InnerTighten {
+    NODE_PROP_INNER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut new_bounds = bounds.to_vec();
     let stop = run_fixpoint(
         MAX_PRESOLVE_ROUNDS,
@@ -405,7 +546,10 @@ fn tighten_inner(
     );
     match stop {
         Ok(PipelineStop::Stable) => InnerTighten::Converged(new_bounds),
-        Ok(PipelineStop::PassLimit) => InnerTighten::Exhausted(new_bounds),
+        Ok(PipelineStop::PassLimit) => {
+            NODE_PROP_INNER_EXHAUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            InnerTighten::Exhausted(new_bounds)
+        }
         Ok(PipelineStop::Interrupted) => InnerTighten::Aborted(NodePropStop::Interrupted),
         Err(s) => InnerTighten::Aborted(s),
     }
@@ -472,6 +616,7 @@ pub(crate) fn tighten_bounds_at_node(
     control: SolveControl<'_>,
 ) -> Result<Vec<(f64, f64)>, NodePropStop> {
     let mut current = bounds.to_vec();
+    NODE_PROP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stop = run_fixpoint(MAX_PROPAGATION_PASSES, control, |_| {
         #[cfg(test)]
         test_record_node_tighten_call();

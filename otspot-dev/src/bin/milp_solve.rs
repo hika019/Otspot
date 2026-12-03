@@ -267,6 +267,13 @@ fn print_measurement_stats(mip_work: bool) {
         let w = otspot_core::diag::mip_presolve_work_snapshot();
         println!("build_rows_calls: {}", w.build_rows_calls);
         println!("build_rows_scanned_nnz: {}", w.build_rows_scanned_nnz);
+        println!("incidence_builds: {}", w.incidence_builds);
+        println!("node_prop_calls: {}", w.node_prop_calls);
+        println!("node_prop_outer_exhausted: {}", w.node_prop_outer_exhausted);
+        println!("node_prop_inner_calls: {}", w.node_prop_inner_calls);
+        println!("node_prop_inner_exhausted: {}", w.node_prop_inner_exhausted);
+        println!("node_prop_rows_examined: {}", w.node_prop_rows_examined);
+        println!("node_prop_visited_nnz: {}", w.node_prop_visited_nnz);
     }
     otspot_dev::lpworkstats::print_if_enabled(otspot_dev::lpworkstats::enabled());
     if otspot_dev::allocstats::enabled() {
