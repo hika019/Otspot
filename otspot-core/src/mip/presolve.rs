@@ -2058,4 +2058,403 @@ mod tests {
             "rounding contradiction must keep the prune-shaped verdict"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // issue 111 sentinels: differential (worklist) node propagation
+    // -----------------------------------------------------------------------
+
+    /// Two-block fixture: block A (rows/cols 0..16) and block B (rows/cols
+    /// 16..32) are disconnected; each block is `xa ≤ 0.6`, `xb − xa ≤ 0`,
+    /// `xb + xc ≥ 1` over integer [0,1] boxes plus thirteen filler rows
+    /// `x ≤ 5` on dedicated columns that no tightening can touch. The
+    /// cascade inside a seeded block forces (0,0),(0,0),(1,1). 32 rows total
+    /// keep every frontier (at most the 3 cascade rows, 3·8 = 24 ≤ 32) below
+    /// the full-scan fallback gate so the worklist path is exercised.
+    /// Hand-computed oracle: seeded block ends at (0,0)/(0,0)/(1,1)/rest (0,1).
+    fn twin_blocks_rows() -> (LinearRows, Vec<f64>, Vec<ConstraintType>, Vec<bool>) {
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        let mut v = Vec::new();
+        for base in [0usize, 16usize] {
+            // xa ≤ 0.6
+            r.push(base);
+            c.push(base);
+            v.push(1.0);
+            // xb − xa ≤ 0
+            r.extend([base + 1, base + 1]);
+            c.extend([base + 1, base]);
+            v.extend([1.0, -1.0]);
+            // xb + xc ≥ 1
+            r.extend([base + 2, base + 2]);
+            c.extend([base + 1, base + 2]);
+            v.extend([1.0, 1.0]);
+            // thirteen filler rows x_j ≤ 5 on dedicated columns (never
+            // tighten within the [0,1] box, never share a column with A/B)
+            for k in 3..16usize {
+                r.push(base + k);
+                c.push(base + k);
+                v.push(1.0);
+            }
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 32, 32).unwrap();
+        let mut b = vec![5.0; 32];
+        b[0] = 0.6;
+        b[16] = 0.6;
+        b[1] = 0.0;
+        b[17] = 0.0;
+        b[2] = 1.0;
+        b[18] = 1.0;
+        let mut ct = vec![ConstraintType::Le; 32];
+        ct[2] = ConstraintType::Ge;
+        ct[18] = ConstraintType::Ge;
+        (LinearRows::build(32, &a, 32), b, ct, vec![true; 32])
+    }
+
+    /// Core issue-111 contract: a seed confined to block A makes the worklist
+    /// examine ONLY block A's rows, while the untouched full-scan pass walks
+    /// every row of both blocks — and the cascade inside A still reaches the
+    /// hand-computed fixpoint (0,0),(0,0),(1,1).
+    ///
+    /// The seeded block B staying at its raw input bounds is correct, not a
+    /// miss: on the search path a child's untouched rows are tight w.r.t. the
+    /// parent's propagated box (the invariant `tighten_bounds_at_node_worklist`
+    /// documents), and re-tightening them here would be the wasted work this
+    /// issue removes.
+    ///
+    /// Sentinel (measured, see PR #111 notes): routing `Some(seed)` back to
+    /// the full-scan `tighten_bounds_at_node` makes `wl_examined == full` and
+    /// the block-B equality fail → this test fails on revert.
+    #[test]
+    fn worklist_examines_only_seed_reachable_rows() {
+        let (rows, b, ct, mask) = twin_blocks_rows();
+        let box_bounds = [(0.0, 1.0); 32];
+
+        test_reset_node_prop_counters();
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+        let full_examined = test_node_rows_examined();
+
+        test_reset_node_prop_counters();
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let wl_examined = test_node_rows_examined();
+
+        // Hand-computed work oracle: worklist rounds examine {r0,r1},
+        // {r0,r1,r2}, {r2} = 6 rows; the full scan walks all 32 rows in two
+        // passes = 64 examinations before Stable.
+        assert_eq!(
+            wl_examined, 6,
+            "seeded cascade must examine exactly the hand-counted 6 rows"
+        );
+        assert_eq!(
+            full_examined, 64,
+            "full-scan closure must examine exactly the hand-counted 64 rows"
+        );
+        assert!(
+            wl_examined < full_examined,
+            "differential propagation on a 1-block seed ({wl_examined} rows) must \
+             examine strictly fewer rows than a full-scan pass over both blocks \
+             ({full_examined})"
+        );
+        // Block A: hand-computed cascade fixpoint.
+        assert_eq!((&wl[0..3]), &[(0.0, 0.0), (0.0, 0.0), (1.0, 1.0)][..]);
+        // Block A result matches the full-scan closure exactly.
+        assert_eq!((&wl[0..3]), &full[0..3]);
+        // Everything outside the seed's incidence closure (block B,
+        // fillers): never examined, never touched.
+        assert!(
+            wl[3..32].iter().all(|&(l, u)| l == 0.0 && u == 1.0),
+            "unseeded columns must keep their raw input bounds, got {:?}",
+            &wl[3..32]
+        );
+    }
+
+    /// Transitive cascade through re-queued rows: `x0 ≤ 0.6` plus a 20-link
+    /// chain `x_i − x_{i-1} ≤ 0` over integer [0,1] boxes, seeded at `x0`
+    /// alone. The hand-computed closure forces every ub to 0 (21 zeros); a
+    /// missing re-queue strands the chain after its first link, and the
+    /// per-inner round cap (`MAX_PRESOLVE_ROUNDS`) is smaller than the chain,
+    /// so the state must also survive the Exhausted → next-inner handoff.
+    /// The worklist still examines strictly fewer rows than two full passes.
+    #[test]
+    fn worklist_chain_cascade_matches_full_scan_closure() {
+        // rows 0: x0 ≤ 0.6; rows 1..=20: x_i − x_{i-1} ≤ 0; rows 24..30:
+        // six filler rows on columns 21..27 (dedicated, untightenable,
+        // m inflation for the gate and to keep fillers off the cascade cols).
+        let mut r = vec![0];
+        let mut c = vec![0];
+        let mut v = vec![1.0];
+        for i in 1..=20usize {
+            r.extend([i, i]);
+            c.extend([i, i - 1]);
+            v.extend([1.0, -1.0]);
+        }
+        for k in 0..6usize {
+            r.push(24 + k);
+            c.push(21 + k);
+            v.push(1.0);
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 30, 27).unwrap();
+        let mut b = vec![0.0; 30];
+        b[0] = 0.6;
+        b[24..].fill(5.0);
+        let ct = vec![ConstraintType::Le; 30];
+        let rows = LinearRows::build(27, &a, 30);
+        // Chain columns are integer; filler columns continuous (their ≤ 5
+        // rows can never cut the [0,1] box).
+        let mut mask = vec![false; 27];
+        mask[..21].fill(true);
+        let box_bounds = [(0.0, 1.0); 27];
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+        assert!(
+            full[..21].iter().all(|&(_, u)| u == 0.0),
+            "hand-computed closure forces every chain ub to 0"
+        );
+
+        test_reset_node_prop_counters();
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let wl_examined = test_node_rows_examined();
+        assert_eq!(wl, full, "the cascade closure must equal the full scan");
+        assert!(
+            wl_examined < 2 * 30,
+            "one-frontier cascade ({wl_examined}) must stay below two full \
+             passes over 30 rows (60)"
+        );
+    }
+
+    /// Dense-seed fallback: a seed whose incidence degree crosses
+    /// [`WORKLIST_FULLSCAN_ROWS_NUM`] / [`WORKLIST_FULLSCAN_ROWS_DEN`] of all
+    /// rows switches the node to sticky full passes; the RESULT must stay the
+    /// full-scan closure (only the bookkeeping is skipped), and the predicate
+    /// boundary itself is asserted against its hand-computed values.
+    #[test]
+    fn dense_seed_falls_back_to_full_scan_result() {
+        assert!(!worklist_should_fullscan(0, 8));
+        assert!(
+            !worklist_should_fullscan(1, 8),
+            "exactly 1/8 of the rows is still the worklist side of the gate"
+        );
+        assert!(
+            worklist_should_fullscan(2, 8),
+            "beyond 1/8 switches to full"
+        );
+        assert!(
+            !worklist_should_fullscan(0, 0),
+            "an empty frontier is never full"
+        );
+
+        // col 0 stored in 4 of 16 rows: seed_degree 4 > 16/8 = 2 → full mode.
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        let mut v = Vec::new();
+        for i in 0..16usize {
+            r.push(i);
+            c.push(0);
+            v.push(1.0);
+            r.push(i);
+            c.push(1 + i % 8);
+            v.push(1.0);
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 16, 9).unwrap();
+        let b = vec![0.6; 16];
+        let ct = vec![ConstraintType::Le; 16];
+        let mask = vec![true; 9];
+        let rows = LinearRows::build(9, &a, 16);
+        let box_bounds = [(0.0, 2.0); 9];
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        assert_eq!(wl, full, "full-mode fallback must reproduce the full scan");
+        assert_eq!(
+            wl[0],
+            (0.0, 0.0),
+            "x0 + · ≤ 0.6 over integer [0,2] closes x0 to 0"
+        );
+    }
+
+    /// Brute-force soundness (bounds oracle = full integer enumeration):
+    /// every integer point feasible for the rows ∩ input box must remain
+    /// inside the box returned by EITHER propagation path. The fixture mixes
+    /// Le/Ge/Eq rows, negative coefficients, integer rounding, and ±∞ bound
+    /// sides (x2 lb = −∞, x3 ub = +∞), and the instance is feasible — so an
+    /// `Err(Infeasible)` from any path is itself the assertion failure.
+    ///
+    /// Sentinel: any unsound tightening (e.g. dropping the sign flip for
+    /// negative coefficients, or rounding inward instead of outward) excludes
+    /// at least one enumerated point → fails.
+    #[test]
+    fn worklist_and_full_scan_never_exclude_integer_feasible_points() {
+        // rows: r0: 2x0 + x1 + 2x2 + 3x3 ≤ 2.5
+        //       r1: x0 + x1 + x3 ≥ 1
+        //       r2: x1 − x2 + x3 = 0
+        let r = [0, 0, 0, 0, 1, 1, 1, 2, 2, 2];
+        let c = [0, 1, 2, 3, 0, 1, 3, 1, 2, 3];
+        let v = [2.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0];
+        let a = CscMatrix::from_triplets(&r, &c, &v, 3, 4).unwrap();
+        let b = vec![2.5, 1.0, 0.0];
+        let ct = vec![ConstraintType::Le, ConstraintType::Ge, ConstraintType::Eq];
+        let mask = vec![true; 4];
+        let box_bounds = [
+            (0.0, 2.0),
+            (-1.0, 1.5),
+            (f64::NEG_INFINITY, 4.0),
+            (-2.0, f64::INFINITY),
+        ];
+        let rows = LinearRows::build(4, &a, 3);
+
+        // Dense coefficient oracle written BY HAND from the row definitions
+        // (independent of the CSC builder, so a triplet/row mix-up cannot
+        // hide behind itself).
+        #[rustfmt::skip]
+        let d = [[2.0f64, 1.0, 2.0, 3.0], [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, -1.0, 1.0]];
+        let row_value =
+            |i: usize, x: &[f64; 4]| -> f64 { d[i].iter().zip(x).map(|(a, xv)| a * xv).sum() };
+        let mut checked = 0usize;
+        for x0 in 0..=2 {
+            for x1 in -1..=1 {
+                for x2 in -20..=4 {
+                    for x3 in -2..=20 {
+                        let x = [x0 as f64, x1 as f64, x2 as f64, x3 as f64];
+                        if x[0] < box_bounds[0].0
+                            || x[1] < box_bounds[1].0
+                            || x[1] > box_bounds[1].1
+                        {
+                            continue;
+                        }
+                        let ok = row_value(0, &x) <= 2.5 + 1e-9
+                            && row_value(1, &x) >= 1.0 - 1e-9
+                            && (row_value(2, &x) - 0.0).abs() <= 1e-9;
+                        if !ok {
+                            continue;
+                        }
+                        checked += 1;
+                        for j in 0..4 {
+                            assert!(
+                                x[j] >= box_bounds[j].0 - 1e-9 && x[j] <= box_bounds[j].1 + 1e-9,
+                                "enumerated point {x:?} outside its own box at {j}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "fixture must be feasible (enumeration found {checked} points)"
+        );
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("a feasible box must never be proved infeasible");
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[1usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("a feasible box must never be proved infeasible");
+        for (path, out) in [("full", &full), ("worklist", &wl)] {
+            for x0 in 0..=2 {
+                for x1 in -1..=1 {
+                    for x2 in -20..=4 {
+                        for x3 in -2..=20 {
+                            let x = [x0 as f64, x1 as f64, x2 as f64, x3 as f64];
+                            if x[0] < box_bounds[0].0
+                                || x[1] < box_bounds[1].0
+                                || x[1] > box_bounds[1].1
+                            {
+                                continue;
+                            }
+                            let ok = row_value(0, &x) <= 2.5 + 1e-9
+                                && row_value(1, &x) >= 1.0 - 1e-9
+                                && (row_value(2, &x) - 0.0).abs() <= 1e-9;
+                            if !ok {
+                                continue;
+                            }
+                            for j in 0..4 {
+                                assert!(
+                                    x[j] >= out[j].0 - 1e-9 && x[j] <= out[j].1 + 1e-9,
+                                    "{path} propagation excluded feasible integer point \
+                                     {x:?} at var {j}: out box {out:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The col incidence is the EXACT transpose of the row lists, including
+    /// the `ZERO_TOL` filter (an entry strictly below it must vanish from
+    /// BOTH directions), plus a hand-computed asymmetric layout. Sentinel:
+    /// `want_cols` drifting onto a different filter (or a second build
+    /// site) breaks the transpose or the counted-once contract.
+    #[test]
+    fn col_rows_is_exact_transpose_of_row_lists() {
+        // (row, col, val): col0 → rows {0,1,2}; col1 → rows {0,1} (its row-2
+        // slot holds 1e-13 < ZERO_TOL and must be filtered from BOTH lists).
+        let a = CscMatrix::from_triplets(
+            &[0, 0, 1, 1, 2, 2],
+            &[0, 1, 0, 1, 0, 1],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 1e-13],
+            3,
+            2,
+        )
+        .unwrap();
+        let rows = LinearRows::build(2, &a, 3);
+        // Row direction: the tiny entry is filtered out of row 2 col 1.
+        assert_eq!(rows.rows[2], vec![(0, 5.0)]);
+        // Col direction must agree exactly (transpose invariant, hand-oracle):
+        assert_eq!(rows.cols.col_rows[0], vec![0, 1, 2]);
+        assert_eq!(rows.cols.col_rows[1], vec![0, 1]);
+        // Generic transpose cross-check against the row lists themselves.
+        for (j, col) in rows.cols.col_rows.iter().enumerate() {
+            let mut from_rows: Vec<usize> = (0..rows.rows.len())
+                .filter(|&i| rows.rows[i].iter().any(|&(c, _)| c == j))
+                .collect();
+            from_rows.sort_unstable();
+            assert_eq!(col, &from_rows, "col {j} must be the exact transpose");
+        }
+
+        // Asymmetric hand-computed layout: rows {(1)}, {(0,2),(1,3)}-style.
+        let a2 = CscMatrix::from_triplets(&[0, 1, 1], &[1, 0, 1], &[1.0, 2.0, 3.0], 2, 2).unwrap();
+        let rows2 = LinearRows::build(2, &a2, 2);
+        assert_eq!(rows2.cols.col_rows[0], vec![1]);
+        assert_eq!(rows2.cols.col_rows[1], vec![0, 1]);
+    }
 }
