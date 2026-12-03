@@ -846,29 +846,27 @@ fn worklist_inner_core(
 /// (issue 111): re-examines only rows that can still tighten.
 ///
 /// # Seed and dirty-row contract
-/// `seed_cols` are the columns whose bounds differ between the parent's
-/// *propagated* bounds and this node's (branch var plus reduced-cost
-/// fixings; the driver diffs at child creation). Children keep "var_bounds
-/// = parent propagation output ∩ branch", so rows outside the seed's
-/// incidence closure are tight at entry and the frontier {rows containing
-/// seed_cols} covers all dirty rows; bound changes re-queue member rows
-/// the same inner run, so the cascade and the invariant are inductive.
+/// `seed_cols` are columns whose bounds differ between the parent's
+/// *propagated* bounds and this node's (the driver diffs at child
+/// creation). Children keep "var_bounds = parent propagation ∩ branch",
+/// so rows outside the seed's incidence closure are tight at entry when
+/// the parent ended Converged/Stable; after a budget-truncated parent
+/// some may stay loose and the worklist merely omits their tightening
+/// (sound side only — missing tightening never removes integer-feasible
+/// points). Bound changes re-queue member rows within the inner run.
 ///
 /// # Capped semantics
-/// One round = one ascending pass over the frontier (a row is examined once
-/// per round; it re-enters iff a member column tightened beyond `ZERO_TOL`).
-/// Caps are numerically the same as [`tighten_bounds_at_node`]. End states
-/// keep meaning (Converged/Stable prove every row tight; Exhausted/PassLimit
-/// mean budget-truncated continuation); bit-level agreement with the full
-/// scan is NOT promised (design decision 127-#4: rounding is order-dependent),
-/// and the frontier subset keeps the per-inner worst case below the scan.
+/// One round = one ascending pass over the frontier (a row re-enters iff
+/// a member column tightened beyond `ZERO_TOL`). Caps are numerically the
+/// same as [`tighten_bounds_at_node`]; end states keep meaning. Bit-level
+/// agreement with the full scan is NOT promised (decision 127-#4:
+/// rounding is order-dependent); the subset keeps per-inner work ≤ scan.
 ///
 /// # Fallback and stop
 /// A seed or frontier above [`WORKLIST_FULLSCAN_ROWS_NUM`] over
 /// [`WORKLIST_FULLSCAN_ROWS_DEN`] of all rows switches the node to sticky
-/// full passes (dense nodes skip queue bookkeeping); a stop (per-row /
-/// round `control.check()`) surfaces as [`NodePropStop::Interrupted`],
-/// discarding partial bounds with the node not counted as pruned.
+/// full passes; a stop (per-row/round `control.check()`) surfaces as
+/// [`NodePropStop::Interrupted`], discarding partial bounds (not pruned).
 pub(crate) fn tighten_bounds_at_node_worklist(
     rows: &LinearRows,
     b: &[f64],

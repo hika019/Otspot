@@ -1306,7 +1306,9 @@ fn run_node<R: Relaxation>(
     // tighter everywhere. This is also what makes the issue-111 differential
     // seed well-defined: every child inherits the parent's propagated box, so
     // at the child's propagation entry every row outside the seed's incidence
-    // closure is already tight (see
+    // closure is already tight when the parent converged; after a
+    // budget-truncated parent the worklist may merely miss some tightenings
+    // (sound side only — see
     // `presolve::tighten_bounds_at_node_worklist`).
     if let Some(t) = tightened {
         node.var_bounds = t;
