@@ -1,18 +1,7 @@
 name: CI (heavy)
 
 # tier-2 sentinel gate (#[ignore = "tier-2"] 化した 20 test を復活させる).
-# トリガ (user policy 3b97a37):
-#   1. 全 branch push で auto-run (cron 廃止、push 必ず走らせる)
-#   2. workflow_dispatch (Actions tab "Run workflow" ボタン)
-#
-# 構成: must-pass / perf-open の2段。
-#   - must-pass: heavy sentinel の regression gate。fail でジョブが赤になる。
-#     (旧構成の全 step continue-on-error は、informational 枠に本物の
-#     regression が混ざっても検知できず、greenbea 偽降格 regression
-#     (daf7ab54 起源、b43b0a42 で修正) を素通しした。)
-#   - perf-open: 意図的に赤を許容する既知未達成 perf 目標 (ignore reason
-#     "perf-open" のテスト)。informational 継続。目標達成で緑になったら
-#     must-pass へ移す (下の除外リストと ignore annotation の両方を更新)。
+# PR、main への push、手動起動で heavy テストを全シャード実行する。
 on:
   workflow_dispatch:
   push:
@@ -27,71 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # 2026-10: ubuntu-latest の既定 Python が 3.14 になり、pin 済みの
-      # numpy/scipy に cp314 wheel が無いため source build で落ちる。3.12 に固定する。
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/cache@v6
-        id: cache
+      - uses: ./.github/actions/prepare-bench-data
         with:
-          path: data/
-          # v2: heavy 専用データ (lp_problems_hard/neos.QPS, osqp_bench_illscaled)
-          # を追加した (PR #25 CI fix)。旧 v1 の shape と異なるため bump。
-          # restore-keys の prefix match で v1 からの fallback restore は維持。
-          # v4: maros_meszaros を原 QPS へ移行した。bump は新 key での再保存が目的で、
-          # restore-keys が旧 cache を復元しても、manifest の sha256 不一致ファイルは
-          # download_all_bench_data.sh が検出して取り直す (取り違えを防ぐのは sha256 検証)。
-          key: bench-data-v4
-          restore-keys: |
-            bench-data-
-      - name: Restore git-tracked baselines (cache 上書き対策)
-        run: git checkout HEAD -- data/baseline_objectives/
-      # eMudhra/emSign CA 事故: pip < 26.2.2 は vendored certifi に脆弱な
-      # ルート証明書を保持するため、pip と certifi を修正版以上へ引き上げる。
-      - name: Bootstrap secure pip and certifi (eMudhra CA incident)
-        run: python -m pip install --upgrade 'pip>=26.2.2' 'certifi>=2026.10.19'
-      - name: Install python deps for data generation
-        run: python -m pip install 'numpy==1.26.*' 'scipy==1.13.*' 'cvxpy==1.5.*'
-      - name: Build emps decoder (Netlib LP data 変換用)
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: bash scripts/ensure_emps.sh
-      - name: Download CI subset
-        run: bash scripts/download_all_bench_data.sh --ci-subset
-      - name: Download lp_problems_hard subset (neos.QPS, tier-2 sentinel data)
-        # diag_timeout_user_specified::timeout_honored_on_neos_bigm_cold_start が
-        # data/lp_problems_hard/neos.QPS を要求する (#[ignore] だが heavy が
-        # --run-ignored all で実走、data 欠落は panic — CLAUDE.md 方針で silent skip
-        # にしない)。lp_problems_hard 全53件は他 heavy test が要求しないため
-        # LP_HARD_ONLY で neos だけに絞り、CI 帯域/時間を節約する。
-        # ensure_emps.sh: lp_hard_download.sh は emps 不在で即 exit 1 するが、
-        # 上の emps build step は cache-hit 時に skip されるためここで確保する
-        # (vendored ソースから build、冪等、ネットワーク不要)。
-        run: |
-          if [ -f data/lp_problems_hard/neos.QPS ]; then
-            echo "[skip] data/lp_problems_hard/neos.QPS already present"
-          else
-            bash scripts/ensure_emps.sh
-            LP_HARD_ONLY="neos" bash scripts/lp_hard_download.sh
-          fi
-      - name: Generate osqp_bench_illscaled (IS_LASSO_300, tier-2 sentinel data)
-        # diag_qp_deadline_lasso::qp_is_lasso_300_real_data_honors_deadline が
-        # data/osqp_bench_illscaled/IS_LASSO_300_S33_E5.qps を要求する。
-        # download_all_bench_data.sh の run_or_skip と同じ規約: cache hit で
-        # 既に 126 件揃っていれば再生成しない。生成器は問題定義を
-        # tmp/external/osqp_benchmarks から import する。cache hit 時は
-        # "Download CI subset" 内の setup_extra_benches.sh が skip され
-        # clone されないため、ここで明示的に確保する。
-        run: |
-          n=$(ls data/osqp_bench_illscaled 2>/dev/null | wc -l | tr -d ' ')
-          if [ "$n" -ge 126 ]; then
-            echo "[skip] data/osqp_bench_illscaled already populated ($n/126)"
-          else
-            if [ ! -d tmp/external/osqp_benchmarks/.git ]; then
-              git clone --depth 1 https://github.com/osqp/osqp_benchmarks.git tmp/external/osqp_benchmarks
-            fi
-            python3 scripts/gen_osqp_bench_illscaled.py
-          fi
+          tier-2: 'true'
       - name: Verify test data requirements (alignment gate)
         # PR #25 の指摘 4: 「--run-ignored all を must-pass にする」と「CI が
         # 用意するデータ集合」は別の場所で管理されており、黙って乖離する
@@ -101,7 +31,23 @@ jobs:
         # (cblib_socp 等) は warning として可視化される。
         run: python3 scripts/check_test_data_requirements.py
 
-  test-heavy:
+      # この実行で検証・再生成したデータを、全シャードへ同じ内容で渡す。
+      - name: Pack prepared benchmark data
+        shell: bash
+        run: |
+          tar --exclude=data/baseline_objectives -cf - data/ |
+            zstd -T0 -o "$RUNNER_TEMP/heavy-bench-data.tar.zst"
+      - name: Upload prepared benchmark data
+        uses: actions/upload-artifact@v7
+        with:
+          name: heavy-bench-data.tar.zst
+          path: ${{ runner.temp }}/heavy-bench-data.tar.zst
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  heavy-shards:
     name: Tests (heavy, tier-2 sentinel) (${{ matrix.partition }}/${{ strategy.job-total }})
     needs: prepare-data
     runs-on: ubuntu-latest
@@ -109,6 +55,13 @@ jobs:
       fail-fast: false
       matrix:
         partition: [1, 2, 3, 4, 5, 6]
+    outputs:
+      shard_1: ${{ matrix.partition == 1 && steps.tests.outputs.passed || '' }}
+      shard_2: ${{ matrix.partition == 2 && steps.tests.outputs.passed || '' }}
+      shard_3: ${{ matrix.partition == 3 && steps.tests.outputs.passed || '' }}
+      shard_4: ${{ matrix.partition == 4 && steps.tests.outputs.passed || '' }}
+      shard_5: ${{ matrix.partition == 5 && steps.tests.outputs.passed || '' }}
+      shard_6: ${{ matrix.partition == 6 && steps.tests.outputs.passed || '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -116,15 +69,15 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
-      - uses: actions/cache/restore@v6
+      - name: Download prepared benchmark data
+        uses: actions/download-artifact@v8
         with:
-          path: data/
-          key: bench-data-v4
-          restore-keys: |
-            bench-data-
-      - name: Restore git-tracked baselines (cache 上書き対策)
-        run: git checkout HEAD -- data/baseline_objectives/
+          name: heavy-bench-data.tar.zst
+          path: ${{ runner.temp }}
+      - name: Extract prepared benchmark data
+        run: tar --zstd -xf "$RUNNER_TEMP/heavy-bench-data.tar.zst"
       - name: Run heavy must-pass sentinels (gating)
+        id: tests
         # heavy 全件 (収束 sentinel 含む)。fail = regression としてジョブを赤にする。
         # perf-open 除外リストは現在空 (最後の対象 diag_osa60_must_reach_known_objective
         # は 2026-07-11 に default must-pass へ昇格、UB 行膨張 dispatch fix)。
@@ -132,3 +85,21 @@ jobs:
           cargo nextest run --release --features parallel --profile heavy \
             --run-ignored all --no-fail-fast --test-threads 3 \
             --partition count:${{ matrix.partition }}/${{ strategy.job-total }}
+          echo 'passed=true' >> "$GITHUB_OUTPUT"
+
+  test-heavy:
+    # 分割前のチェック名でデータ準備と全シャードの成否を報告する。
+    name: Tests (heavy, tier-2 sentinel)
+    needs: [prepare-data, heavy-shards]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful preparation and all shards
+        env:
+          PREPARE_RESULT: ${{ needs.prepare-data.result }}
+          SHARDS_RESULT: ${{ needs.heavy-shards.result }}
+          SHARD_OUTPUTS: ${{ toJSON(needs.heavy-shards.outputs) }}
+        run: |
+          printf 'Data preparation: %s\nHeavy shards: %s\n%s\n' "$PREPARE_RESULT" "$SHARDS_RESULT" "$SHARD_OUTPUTS"
+          [[ "$PREPARE_RESULT" == success && "$SHARDS_RESULT" == success ]]
+          jq -e '[.shard_1, .shard_2, .shard_3, .shard_4, .shard_5, .shard_6] | all(. == "true")' <<< "$SHARD_OUTPUTS"
