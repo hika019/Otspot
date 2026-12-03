@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: CI benchmark data workflow regression tests
+        run: ruby scripts/test_ci_bench_data_workflows.rb
       # 3.14 既定ランナーで pin 済み Python 依存を source build しないよう固定。
       - uses: actions/setup-python@v7
         with:
@@ -75,34 +77,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/cache@v6
-        id: cache
-        with:
-          path: data/
-          # ci.yml test-integration と同一の data cache (key 変更は両側で同時に行う)。
-          key: bench-data-v3
-          restore-keys: |
-            bench-data-
-      # cache が checkout より後に data/ を上書きすると、古い CSV/proofs で検証する
-      # 攻撃面になる。git 追跡下の baseline 一式を必ず HEAD 版に戻す (ci.yml 追随)。
-      - name: Restore git-tracked baselines (cache 上書き対策)
-        run: git checkout HEAD -- data/baseline_objectives/
-      # eMudhra/emSign CA 事故: pip < 26.2.2 は vendored certifi に脆弱な
-      # ルート証明書を保持するため、pip と certifi を修正版以上へ引き上げる。
-      - name: Bootstrap secure pip and certifi (eMudhra CA incident)
-        run: python -m pip install --upgrade 'pip>=26.2.2' 'certifi>=2026.10.19'
-      # numpy/scipy/cvxpy は ci-subset の gen スクリプト、highspy は層 E の replay
-      # (highs_baseline_truth) と LISWET 再生成が必要。cert suite と同一 pins。
-      - name: Install python deps (data generation + replay layers)
-        run: python -m pip install 'numpy==1.26.*' 'scipy==1.13.*' 'cvxpy==1.5.*' 'highspy==1.14.0' 'certifi>=2026.10.19'
-      - name: Build emps decoder (Netlib LP data 変換用)
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: bash scripts/ensure_emps.sh
-      # maros_meszaros は ci-subset に含まれる (専用 download script + sha256
-      # manifest 検証。bash scripts/download_all_bench_data.sh --ci-subset --check
-      # で [ok] を実測済み)。
-      - name: Download CI subset (~1.2 GiB)
-        run: bash scripts/download_all_bench_data.sh --ci-subset
+      - uses: ./.github/actions/prepare-bench-data
+      # 層 E の replay (highs_baseline_truth) と LISWET 再生成用。
+      - name: Install HiGHS for proof replay
+        run: python -m pip install 'highspy==1.14.0'
       # CSV 行集合と data 実体の突合 (検証器の pinned stem 集合 pin とは独立の
       # 二重防御)。maros 限定: ci-subset には lp_problems 系 (infeas/unbounded
       # 等) の全集合が含まれず、フル突合は CSV_GAP で赤になる (CI 着弾 2026-10、

@@ -33,41 +33,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # 2026-10: ubuntu-latest の既定 Python が 3.14 になり、pin 済みの
-      # numpy/scipy に cp314 wheel が無いため source build で落ちる。3.12 に固定する。
+      # numpy/scipy の pin に対応する wheel がある Python を使う。
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/cache@v6
-        id: cache
-        with:
-          path: data/
-          # NOTE: 手動 version pin。データシェイプ変更時のみ bump。script の
-          # 自動 hash は cache を不要に bust しがちで、netlib 不安定時に CI が
-          # 復旧不能となるリスクがあるため。
-          # v3: maros_meszaros を原 QPS へ移行した。bump は新 key での再保存が目的で、
-          # restore-keys が旧 cache を復元しても、manifest の sha256 不一致ファイルは
-          # download_all_bench_data.sh が検出して取り直す (取り違えを防ぐのは sha256 検証)。
-          # test-heavy は別 key (cache の shape が違う)。
-          key: bench-data-v3
-          # 旧 hash-based key (bench-data-{md5}) の cache を fallback で活用。
-          # netlib 不通時に v1 が無くても過去成功 run の cache から復元できる。
-          restore-keys: |
-            bench-data-
-      - name: Restore git-tracked baselines (cache 上書き対策)
-        run: git checkout HEAD -- data/baseline_objectives/
-      # eMudhra/emSign CA 事故: pip < 26.2.2 は vendored certifi に脆弱な
-      # ルート証明書を保持するため、pip と certifi を修正版以上へ引き上げる。
-      # https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576
-      - name: Bootstrap secure pip and certifi (eMudhra CA incident)
-        run: python -m pip install --upgrade 'pip>=26.2.2' 'certifi>=2026.10.19'
-      - name: Install python deps for data generation
-        run: python -m pip install 'numpy==1.26.*' 'scipy==1.13.*' 'cvxpy==1.5.*'
-      - name: Build emps decoder (Netlib LP data 変換用)
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: bash scripts/ensure_emps.sh
-      - name: Download CI subset (~1.2 GiB)
-        run: bash scripts/download_all_bench_data.sh --ci-subset
+      - uses: ./.github/actions/prepare-bench-data
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
