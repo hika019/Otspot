@@ -12,9 +12,12 @@ must be measured on (issue 111 "固有テスト" list, bench-scale counterparts)
   row order (row-order sensitivity of the full-scan passes).
 * `densemix_s<seed>_n<N>` — block structure plus a few dense linking rows
   (the full-scan fallback trigger shape).
-* `infb_s<seed>_n<k>` — blocks with free-side bounds: some variables carry
-  no MPS bound at all (default +/-inf side), exercising the infinite-bound
-  branches of the row tighteners.
+* `infb_s<seed>_n<k>` — blocks with columns that carry no MPS bound at
+  all. Under the otspot-io MPS contract (and the classical OSL/CPLEX/
+  HiGHS convention it mirrors) such integer columns are read as binary
+  [0, 1]; the reference model applies the same default, so the family
+  measures mixed binary/UP-bounded block propagation, not +/-inf
+  upper bounds (±inf bound branches are covered by the unit oracles).
 
 MPS layout follows gen_measure_mvp.write_mip_mps (free-form, INTORG/INTEND
 markers, BV for binaries, UP for bounded integers; numeric text via repr()).
@@ -35,6 +38,16 @@ from pathlib import Path
 
 def num(v: float) -> str:
     return repr(float(v))
+
+
+# Mirrors otspot-io's documented MPS semantics
+# (otspot-io/src/mps/types.rs::INTEGER_DEFAULT_UPPER_BINARY): an integer
+# column with no BOUNDS entry is read as binary [0, 1] (classical
+# OSL/CPLEX convention, also used by HiGHS). The scipy reference model
+# must apply the same rule, otherwise it solves a relaxation of the
+# instance the solver actually receives (the infb family exposed it:
+# reference 432 vs the true optimum 537 on infb_s1_n4).
+INTEGER_DEFAULT_UPPER_BINARY = 1.0
 
 
 def write_mip_mps(name: str, obj: dict[str, float],
@@ -246,8 +259,20 @@ def main() -> None:
                 elif section == "RHS":
                     rhs[f[1]] = float(f[2])
                 elif section == "BOUNDS":
-                    if f[1] == "UP":
+                    # this writer's bound-line layout is
+                    # " KIND BNDSET col [value]" (type first, set name
+                    # second), so the kind is field 0, not field 1; the
+                    # old field-1 match (= the set name "BND") silently
+                    # dropped every UP bound from the reference model.
+                    if f[0] == "UP":
                         ub[f[2]] = float(f[3])
+                    elif f[0] == "BV":
+                        ub[f[2]] = 1.0
+            # integer columns absent from BOUNDS: same binary default the
+            # otspot-io MPS reader applies (see module-level const).
+            for c in cols:
+                if c in ints and c not in ub:
+                    ub[c] = INTEGER_DEFAULT_UPPER_BINARY
             return rows_info, obj, coeffs, rhs, ub, ints, cols
 
         for name in list(manifest):
