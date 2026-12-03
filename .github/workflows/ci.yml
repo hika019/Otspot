@@ -28,8 +28,8 @@ jobs:
       - name: Tests (QP diagnostics, synthetic)
         run: cargo nextest run --release --features parallel -p otspot-core --test qp_diag_real_solve --test-threads 3
 
-  test-integration:
-    name: Tests (integration, real data)
+  prepare-data:
+    name: Prepare benchmark data
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -42,16 +42,7 @@ jobs:
         id: cache
         with:
           path: data/
-          # NOTE: 手動 version pin。データシェイプ変更時のみ bump。script の
-          # 自動 hash は cache を不要に bust しがちで、netlib 不安定時に CI が
-          # 復旧不能となるリスクがあるため。
-          # v3: maros_meszaros を原 QPS へ移行した。bump は新 key での再保存が目的で、
-          # restore-keys が旧 cache を復元しても、manifest の sha256 不一致ファイルは
-          # download_all_bench_data.sh が検出して取り直す (取り違えを防ぐのは sha256 検証)。
-          # test-heavy は別 key (cache の shape が違う)。
-          key: bench-data-v3
-          # 旧 hash-based key (bench-data-{md5}) の cache を fallback で活用。
-          # netlib 不通時に v1 が無くても過去成功 run の cache から復元できる。
+          key: bench-data-v4
           restore-keys: |
             bench-data-
       - name: Restore git-tracked baselines (cache 上書き対策)
@@ -68,6 +59,43 @@ jobs:
         run: bash scripts/ensure_emps.sh
       - name: Download CI subset (~1.2 GiB)
         run: bash scripts/download_all_bench_data.sh --ci-subset
+      - name: Download lp_problems_hard subset (neos.QPS, tier-2 sentinel data)
+        run: |
+          if [ -f data/lp_problems_hard/neos.QPS ]; then
+            echo "[skip] data/lp_problems_hard/neos.QPS already present"
+          else
+            bash scripts/ensure_emps.sh
+            LP_HARD_ONLY="neos" bash scripts/lp_hard_download.sh
+          fi
+      - name: Generate osqp_bench_illscaled (IS_LASSO_300, tier-2 sentinel data)
+        run: |
+          n=$(ls data/osqp_bench_illscaled 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$n" -ge 126 ]; then
+            echo "[skip] data/osqp_bench_illscaled already populated ($n/126)"
+          else
+            if [ ! -d tmp/external/osqp_benchmarks/.git ]; then
+              git clone --depth 1 https://github.com/osqp/osqp_benchmarks.git tmp/external/osqp_benchmarks
+            fi
+            python3 scripts/gen_osqp_bench_illscaled.py
+          fi
+
+  test-integration:
+    name: Tests (integration, real data)
+    needs: prepare-data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/cache/restore@v6
+        with:
+          path: data/
+          key: bench-data-v4
+          restore-keys: |
+            bench-data-
+      - name: Restore git-tracked baselines (cache 上書き対策)
+        run: git checkout HEAD -- data/baseline_objectives/
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest

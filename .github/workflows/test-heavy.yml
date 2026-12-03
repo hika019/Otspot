@@ -22,8 +22,8 @@ on:
   pull_request:
 
 jobs:
-  test-heavy:
-    name: Tests (heavy, tier-2 sentinel)
+  prepare-data:
+    name: Prepare heavy test data
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,12 +32,6 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      # rust-toolchain + nextest install を Download 前に配置: Download が
-      # netlib intermittent で fail しても後続 test step が `nextest 不在`
-      # で死なないようにする。
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@nextest
       - uses: actions/cache@v6
         id: cache
         with:
@@ -106,10 +100,35 @@ jobs:
         # nextest 実行前に読みやすく fail させる。graceful-skip 系
         # (cblib_socp 等) は warning として可視化される。
         run: python3 scripts/check_test_data_requirements.py
+
+  test-heavy:
+    name: Tests (heavy, tier-2 sentinel) (${{ matrix.partition }}/${{ strategy.job-total }})
+    needs: prepare-data
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/cache/restore@v6
+        with:
+          path: data/
+          key: bench-data-v4
+          restore-keys: |
+            bench-data-
+      - name: Restore git-tracked baselines (cache 上書き対策)
+        run: git checkout HEAD -- data/baseline_objectives/
       - name: Run heavy must-pass sentinels (gating)
         # heavy 全件 (収束 sentinel 含む)。fail = regression としてジョブを赤にする。
         # perf-open 除外リストは現在空 (最後の対象 diag_osa60_must_reach_known_objective
         # は 2026-07-11 に default must-pass へ昇格、UB 行膨張 dispatch fix)。
         run: |
           cargo nextest run --release --features parallel --profile heavy \
-            --run-ignored all --no-fail-fast --test-threads 3
+            --run-ignored all --no-fail-fast --test-threads 3 \
+            --partition count:${{ matrix.partition }}/${{ strategy.job-total }}

@@ -34,8 +34,8 @@ jobs:
       - name: gate self-test (synthetic repo)
         run: python3 scripts/sentinel_red_green.py --self-test
 
-  red:
-    name: sentinel red (fail-on-base proof)
+  plan:
+    name: sentinel plan
     runs-on: ubuntu-latest
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -48,7 +48,7 @@ jobs:
         with:
           python-version: "3.12"
       # 計画のみ (cargo 実行なし)。新規マーカー付きテストが 0 件なら、以降の
-      # data 取得・toolchain・ビルドをすべてスキップして job を成功させる
+      # data 準備・toolchain・ビルドをすべてスキップして job を成功させる
       # (sentinel を追加しない PR のコストは checkout と dry-run のみ)。
       # UNVERIFIABLE>0 (張りが本番コードと混在するファイルにある) は計画不完全
       # として data 取得の前に fail させる — overlay 契約上 base 検証できない
@@ -66,44 +66,103 @@ jobs:
           else
             echo "has_targets=1" >> "$GITHUB_OUTPUT"
           fi
+    outputs:
+      has_targets: ${{ steps.plan.outputs.has_targets }}
+
+  prepare-data:
+    name: Prepare sentinel data
+    needs: plan
+    if: needs.plan.outputs.has_targets == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - name: Restore cached bench data
-        if: steps.plan.outputs.has_targets == '1'
         uses: actions/cache@v6
         id: cache
         with:
           # ci.yml test-integration と同一 key (同一 data shape) を共有する。
           path: data/
-          key: bench-data-v3
+          key: bench-data-v4
           restore-keys: |
             bench-data-
       - name: Restore git-tracked baselines (cache 上書き対策)
-        if: steps.plan.outputs.has_targets == '1'
         run: git checkout HEAD -- data/baseline_objectives/
       - name: Bootstrap secure pip and certifi (eMudhra CA incident)
-        if: steps.plan.outputs.has_targets == '1'
         run: python -m pip install --upgrade 'pip>=26.2.2' 'certifi>=2026.10.19'
       - name: Install python deps for data generation
-        if: steps.plan.outputs.has_targets == '1'
         run: python -m pip install 'numpy==1.26.*' 'scipy==1.13.*' 'cvxpy==1.5.*'
       - name: Build emps decoder (Netlib LP data 変換用)
-        if: steps.plan.outputs.has_targets == '1' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         run: bash scripts/ensure_emps.sh
       # 対象テストの data 前提 (data 欠落時 early-return で偽 green になる
       # 設計の sentinel がある) を ci.yml と同じ subset で満たす。
       - name: Download CI subset (~1.2 GiB)
-        if: steps.plan.outputs.has_targets == '1'
         run: bash scripts/download_all_bench_data.sh --ci-subset
+      - name: Download lp_problems_hard subset (neos.QPS, tier-2 sentinel data)
+        run: |
+          if [ -f data/lp_problems_hard/neos.QPS ]; then
+            echo "[skip] data/lp_problems_hard/neos.QPS already present"
+          else
+            bash scripts/ensure_emps.sh
+            LP_HARD_ONLY="neos" bash scripts/lp_hard_download.sh
+          fi
+      - name: Generate osqp_bench_illscaled (IS_LASSO_300, tier-2 sentinel data)
+        run: |
+          n=$(ls data/osqp_bench_illscaled 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$n" -ge 126 ]; then
+            echo "[skip] data/osqp_bench_illscaled already populated ($n/126)"
+          else
+            if [ ! -d tmp/external/osqp_benchmarks/.git ]; then
+              git clone --depth 1 https://github.com/osqp/osqp_benchmarks.git tmp/external/osqp_benchmarks
+            fi
+            python3 scripts/gen_osqp_bench_illscaled.py
+          fi
+
+  red:
+    name: sentinel red (fail-on-base proof)
+    needs: [plan, prepare-data]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.has_targets == '0' || needs.prepare-data.result == 'success')
+    runs-on: ubuntu-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        if: needs.plan.outputs.has_targets == '1'
+        with:
+          # base..HEAD の inventory diff と base worktree 作成に全履歴が必要。
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        if: needs.plan.outputs.has_targets == '1'
+        with:
+          python-version: "3.12"
+      - name: Restore cached bench data
+        if: needs.plan.outputs.has_targets == '1'
+        uses: actions/cache/restore@v6
+        with:
+          path: data/
+          key: bench-data-v4
+          restore-keys: |
+            bench-data-
+      - name: Restore git-tracked baselines (cache 上書き対策)
+        if: needs.plan.outputs.has_targets == '1'
+        run: git checkout HEAD -- data/baseline_objectives/
       - name: Set up Rust toolchain
-        if: steps.plan.outputs.has_targets == '1'
+        if: needs.plan.outputs.has_targets == '1'
         uses: dtolnay/rust-toolchain@1.95.0
       - name: Rust cache
-        if: steps.plan.outputs.has_targets == '1'
+        if: needs.plan.outputs.has_targets == '1'
         uses: Swatinem/rust-cache@v2
       - name: Install nextest
-        if: steps.plan.outputs.has_targets == '1'
+        if: needs.plan.outputs.has_targets == '1'
         uses: taiki-e/install-action@nextest
       # base worktree (一時目录、git worktree add --detach) へテスト定義のみ
       # overlay して選択実行する。exit 0 = base で pass = VIOLATION。
       - name: red run (marked new tests must fail on base)
-        if: steps.plan.outputs.has_targets == '1'
+        if: needs.plan.outputs.has_targets == '1'
         run: SENTINEL_CI_RUN=1 python3 scripts/sentinel_red_green.py --mode red
