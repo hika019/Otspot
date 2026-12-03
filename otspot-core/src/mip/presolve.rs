@@ -199,32 +199,26 @@ pub struct MipPresolveWorkSnapshot {
 }
 
 /// Process-global work counters for the per-node propagation machinery
-/// (issue 111 Phase A, same instrumentation contract as `BUILD_ROWS_*`: the
+/// (issue 111 Phase A; same instrumentation contract as `BUILD_ROWS_*`: the
 /// hot loops bump a register-class local and the atomics are touched once per
 /// logical unit, so the always-on cost is a few instructions with no env
-/// gate. Attribution is exact only for `threads = 1`, same as the build-row
-/// counters).
+/// gate. Exact attribution only at `threads = 1`, as for build-row counts).
 ///
-/// * `NODE_PROP_CALLS` — `tighten_bounds_at_node` invocations (one per node
-///   popped with propagation data available; the driver's unit of node
-///   propagation).
+/// * `NODE_PROP_CALLS` — `tighten_bounds_at_node` invocations (node popped
+///   with propagation data available; the driver's unit of propagation).
 /// * `NODE_PROP_OUTER_EXHAUSTED` — calls whose outer fixpoint spent all
-///   [`MAX_PROPAGATION_PASSES`] inner runs (`PipelineStop::PassLimit` at the
-///   outer level): the node was still tightening when the outer budget ended.
-/// * `NODE_PROP_INNER_CALLS` — `tighten_inner` runs (each runs up to
+///   [`MAX_PROPAGATION_PASSES`] inner runs (`PipelineStop::PassLimit`).
+/// * `NODE_PROP_INNER_CALLS` — `tighten_inner` runs (each up to
 ///   [`MAX_PRESOLVE_ROUNDS`] full row passes).
-/// * `NODE_PROP_INNER_EXHAUSTED` — inner runs ending in a round budget
-///   exhaustion while still tightening ([`InnerTighten::Exhausted`]): the
-///   Stable-vs-Exhausted numerator inside one call.
-/// * `NODE_PROP_ROWS` / `NODE_PROP_NNZ` — rows examined and stored row
-///   coefficients visited by `node_propagation_pass`. The nnz figure counts a
-///   stored entry once per row examination even though `propagate_row_bounds`
-///   walks the row twice internally (activity, then updates): it is the
-///   monotone "coefficients touched" proxy the differential propagation is
-///   compared against, not a memory-access count.
+/// * `NODE_PROP_INNER_EXHAUSTED` — inner runs ending in round-budget
+///   exhaustion while still tightening (`InnerTighten::Exhausted`).
+/// * `NODE_PROP_ROWS` / `NODE_PROP_NNZ` — rows examined / stored row
+///   coefficients visited by `node_propagation_pass` (an entry counts once
+///   per row examination: the monotone "coefficients touched" proxy the
+///   differential propagation is compared against, not a memory count).
 /// * `INCIDENCE_BUILDS` — [`LinearRows::build`] sites that materialized the
-///   [`ColRows`] sibling; gates the "row lists and incidence are each built
-///   once per solve" contract with `BUILD_ROWS_CALLS`.
+///   [`ColRows`] sibling; the "row lists and incidence each built once"
+///   contract with `BUILD_ROWS_CALLS`.
 static NODE_PROP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NODE_PROP_OUTER_EXHAUSTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -849,55 +843,32 @@ fn worklist_inner_core(
 }
 
 /// Multi-pass bound tightening at a B&B node, seeded differential variant
-/// (issue 111): only rows that can still tighten are re-examined.
+/// (issue 111): re-examines only rows that can still tighten.
 ///
 /// # Seed and dirty-row contract
+/// `seed_cols` are the columns whose bounds differ between the parent's
+/// *propagated* bounds and this node's (branch var plus reduced-cost
+/// fixings; the driver diffs at child creation). Children keep "var_bounds
+/// = parent propagation output ∩ branch", so rows outside the seed's
+/// incidence closure are tight at entry and the frontier {rows containing
+/// seed_cols} covers all dirty rows; bound changes re-queue member rows
+/// the same inner run, so the cascade and the invariant are inductive.
 ///
-/// `seed_cols` are the columns whose bounds changed between this node's
-/// parent's *propagated* bounds and this node's bounds (branch variable plus
-/// reduced-cost fixings; the driver computes the diff at child creation). The
-/// search maintains the invariant that a queued child's `var_bounds` are the
-/// parent's propagation output restricted by the branch, so at entry every
-/// row NOT reachable from `seed_cols` through the column incidence is already
-/// tight — the frontier `{rows containing seed_cols}` covers all dirty rows.
-/// Propagation beyond the seed re-queues rows through `ColRows`, so the
-/// transitive cascade is followed exactly. Rows outside the frontier only
-/// become dirty if a member column changes, and a column change re-queues
-/// their row this same inner run: the frontier invariant is inductive.
+/// # Capped semantics
+/// One round = one ascending pass over the frontier (a row is examined once
+/// per round; it re-enters iff a member column tightened beyond `ZERO_TOL`).
+/// Caps are numerically the same as [`tighten_bounds_at_node`]. End states
+/// keep meaning (Converged/Stable prove every row tight; Exhausted/PassLimit
+/// mean budget-truncated continuation); bit-level agreement with the full
+/// scan is NOT promised (design decision 127-#4: rounding is order-dependent),
+/// and the frontier subset keeps the per-inner worst case below the scan.
 ///
-/// # Capped semantics (what counts as one round)
-///
-/// One round = one pass over the current frontier (each row examined once,
-/// ascending, against partially-updated bounds). A row re-enters the next
-/// round iff one of its member columns tightened beyond `ZERO_TOL` this
-/// round. `MAX_PRESOLVE_ROUNDS` rounds bound one inner run,
-/// `MAX_PROPAGATION_PASSES` inner runs bound the outer fixpoint — numerically
-/// the same caps as [`tighten_bounds_at_node`]. Because a frontier is a
-/// subset of all rows, the per-inner-run worst case is bounded by the full
-/// scan's 10·m examinations from above, and the *meaning* of the end states
-/// is preserved: `Converged`/`Stable` both prove "a re-check of every row
-/// changes nothing" (empty frontier ⇔ every row tight w.r.t. current
-/// bounds); `Exhausted`/`PassLimit` both mean "still tightening when the
-/// budget ran out, continuation warranted". Bit-level agreement with the
-/// full-scan result is NOT promised (Gauss-Seidel float rounding depends on
-/// examination order; design decision 127-#4): the worklist frontier starts
-/// from the parent's closed box, so its result is at least as tight as the
-/// full scan from the raw child box, up to the caps and rounding.
-///
-/// # Full-scan fallback
-///
-/// A seed or frontier crossing [`WORKLIST_FULLSCAN_ROWS_NUM`] over
-/// [`WORKLIST_FULLSCAN_ROWS_DEN`] of all rows switches the node to
-/// sequential full passes (sticky, same round budget): dense problems pay the
-/// full-scan cost without paying queue bookkeeping on top.
-///
-/// # Stop contract
-///
-/// Row granularity everywhere (per-row `control.check()` before examining a
-/// row, round-boundary check before each round): a stop surfaces as
-/// [`NodePropStop::Interrupted`], partial bounds are discarded, and the node
-/// is NOT counted as pruned — the [`super::NodePass`] semantics of
-/// [`tighten_bounds_at_node`] carry over unchanged.
+/// # Fallback and stop
+/// A seed or frontier above [`WORKLIST_FULLSCAN_ROWS_NUM`] over
+/// [`WORKLIST_FULLSCAN_ROWS_DEN`] of all rows switches the node to sticky
+/// full passes (dense nodes skip queue bookkeeping); a stop (per-row /
+/// round `control.check()`) surfaces as [`NodePropStop::Interrupted`],
+/// discarding partial bounds with the node not counted as pruned.
 pub(crate) fn tighten_bounds_at_node_worklist(
     rows: &LinearRows,
     b: &[f64],
