@@ -121,10 +121,13 @@ fn branching_milp() -> MilpProblem {
 }
 
 /// issue 111 construction + propagation-work contracts on the PUBLIC path:
-/// the column→row incidence is built EXACTLY ONCE per solve (the same
-/// single-owner site as the row lists), node propagation actually runs on
-/// more than the root (children get their differential seed), and every
-/// node-prop counter is deterministic across identical solves.
+/// the column→row incidence is built exactly once per search-input
+/// preparation (this single-search fixture pins `== 1`; heuristic sub-MIPs
+/// prepare their own search inputs and each adds one construction, so the
+/// process-global counter legitimately exceeds 1 on large instances), node
+/// propagation actually runs on more than the root (children get their
+/// differential seed), and every node-prop counter is deterministic across
+/// identical solves.
 ///
 /// Sentinel: reintroducing a per-node incidence rebuild (or dropping the
 /// `INCIDENCE_BUILDS` bump) breaks the `== 1` assert; removing the child
@@ -142,8 +145,9 @@ fn incidence_and_node_prop_counters_track_public_milp_solve() {
     let snap = mip_presolve_work_snapshot();
     assert_eq!(
         snap.incidence_builds, 1,
-        "the col→row incidence must be built exactly once per solve, on the \
-         same single-owner site as the row lists (got {snap:?})"
+        "the col→row incidence must be built once per search-input \
+         preparation, on the same single-owner site as the row lists \
+         (got {snap:?})"
     );
     assert!(
         snap.node_prop_calls >= 2,

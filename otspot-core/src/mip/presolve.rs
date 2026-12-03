@@ -193,8 +193,8 @@ pub struct MipPresolveWorkSnapshot {
     /// reset (see `NODE_PROP_NNZ` for the counting convention).
     pub node_prop_visited_nnz: u64,
     /// `ColRows` column-to-row incidence constructions (see
-    /// `INCIDENCE_BUILDS` — one per solve on the B&B path, gated exactly like
-    /// `build_rows_calls`).
+    /// `INCIDENCE_BUILDS` — one construction per search-input preparation on
+    /// the B&B path, gated exactly like `build_rows_calls`).
     pub incidence_builds: u64,
 }
 
@@ -650,14 +650,16 @@ pub(crate) fn tighten_bounds_at_node(
 /// single sequential `node_propagation_pass` over every row, so the node
 /// switches to the full-scan path for its remaining rounds.
 ///
-/// Rationale (measured, Phase A): on the sparse suites the seed frontier of
-/// a branch node is 1–2% of rows (one branching column plus a short
-/// cascade), so legitimate worklist rounds never approach this fraction;
-/// frontiers at 1/8 of all rows occur exactly on the dense-row / dense-mix
-/// shapes where a full pass costs at most 8x the frontier and reads
-/// sequentially. Kept as integer numerator/denominator (no float compare on
-/// the hot path); 1/8 leaves the measured sparse headroom above ×4 margin
-/// while bounding the abandoned-worklist waste per node.
+/// Rationale (issue 111 Phase A/B): on the sparse branch-and-bound shapes
+/// the seed frontier of a branch node is the branching column's rows plus a
+/// short cascade — a small fraction of `m` — so legitimate worklist rounds
+/// never approach this fraction; frontiers at 1/8 of all rows occur exactly
+/// on the dense-row / dense-mix shapes (sentinel
+/// `dense_seed_falls_back_to_full_scan_result`) where a full pass costs at
+/// most 8x the frontier and reads sequentially. Kept as integer
+/// numerator/denominator (no float compare on the hot path); 1/8 leaves the
+/// measured sparse headroom above ×4 margin while bounding the
+/// abandoned-worklist waste per node.
 const WORKLIST_FULLSCAN_ROWS_NUM: u64 = 1;
 const WORKLIST_FULLSCAN_ROWS_DEN: u64 = 8;
 
