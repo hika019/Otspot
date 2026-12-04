@@ -393,6 +393,11 @@ def scale_rows(doc: CbfDoc, alpha: float) -> CbfDoc:
 def cbf2cvxpy(doc: CbfDoc):
     """CbfDoc を cvxpy の等価モデルへ (独立オラクル用、import cvxpy 前提)。
 
+    VAR 側に Q/QR 円錐を持つ入力は構築前に関係例外 (CbfError) で reject
+    する (PR#151 N3)。下の変換ループは VAR 領域の直交種のみ制約化でき、
+    Q/QR を自由変数に落とすと別問題 (非有界化) を黙って解く。cvxpy の
+    Soc で足す案はオラクルの正しさの証明負担が増えるため不採用。
+
     意味論は cbflib docstring の通り。QR は
     `(u+v)/sqrt(2) >= ||(w, (u-v)/sqrt(2))||` の標準円錐等価へ変換する
     (cvxpy の DCP は rotate 円錐アトムに素直に反応しないため、常に標準
@@ -403,6 +408,9 @@ def cbf2cvxpy(doc: CbfDoc):
     行あたり数千項の add chain を作ると cvxpy の式構築自体が数分オーダー
     に化ける (10^6 smoke で実測)。
     """
+    if has_var_side_cones(doc):
+        raise CbfError("オラクルは VAR 側 Q/QR 円錐入力を構築前に reject "
+                       "(自由変数化は別問題を解くことになる)")
     import cvxpy as cp
     import numpy as np
     from scipy.sparse import coo_matrix

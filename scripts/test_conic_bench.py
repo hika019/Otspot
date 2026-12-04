@@ -656,6 +656,34 @@ def test_perm_rejects_var_side_cones():
     print("[ok] test_perm_rejects_var_side_cones")
 
 
+def test_oracle_rejects_var_side_cones():
+    """PR#151 N3: オラクルは VAR 側 Q/QR 円錐入力を構築前に reject すること。
+
+    旧実装 (cbf2cvxpy) は VAR 領域を直交種だけ制約化し Q/QR を自由変数の
+    まま無視した — bot 再現: _var_cone_fixture の optimum は 1 だが
+    オラクルモデルは x0 >= |x1| を欠き非有界 (== 別問題を解いている)。
+    方針は構築前の明示 reject で確定 (cvxpy の Soc で足す案はオラクルの
+    正しさの証明負担が増えるため不採用)。cbf2cvxpy は例外、worker は
+    値を返さず区別可能 status ORACLE_UNSUPPORTED_VAR_CONE を返す。
+    旧実装は worker 経路が unbounded を返し red。
+    """
+    import gen_conic_bench as g
+    doc = _var_cone_fixture()
+    try:
+        cbflib.cbf2cvxpy(doc)
+        raise AssertionError("VAR 側円錐入力がオラクル構築を素通りした")
+    except cbflib.CbfError:
+        pass
+    val, st, _dt = g.oracle_objective(doc, 30.0)
+    assert val is None, f"VAR 側円錐入力をオラクルが解いた: {val} ({st})"
+    assert st == "ORACLE_UNSUPPORTED_VAR_CONE", \
+        f"区別可能 status で reject されていない: {st}"
+    # CON 形入力 (自己生成 suite の全家族) は従来どおりオラクルが解ける。
+    if HAS_CVXPY:
+        assert abs(_oracle(_toy_socp()) + (3.0 + math.sqrt(2.0))) < 1e-6
+    print("[ok] test_oracle_rejects_var_side_cones")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -671,6 +699,7 @@ def main() -> int:
     test_status_class_matches_solver_display()
     test_invalid_args_preserve_existing_suite()
     test_perm_rejects_var_side_cones()
+    test_oracle_rejects_var_side_cones()
     print("ALL GREEN")
     return 0
 

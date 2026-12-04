@@ -297,6 +297,9 @@ def oracle_objective(doc: CbfDoc, time_limit_s: float, *,
     返す (value, status, elapsed)。worker には disk の実ファイルと同一の
     text (emit(parse(text)) の roundtrip 安定は test_roundtrip 検証済み) を
     stdin で渡す。grace_s 省略時は ORACLE_PROCESS_GRACE_S (テスト seam)。
+    VAR 側 Q/QR 円錐入力は value=None + status=ORACLE_UNSUPPORTED_VAR_CONE
+    で区別可能に reject される (PR#151 N3、呼び出し側は UNVERIFIED 相当で
+    失敗計上)。
     """
     grace = ORACLE_PROCESS_GRACE_S if grace_s is None else grace_s
     cmd = list(ORACLE_WORKER_CMD) + ["--oracle-time-limit", str(time_limit_s)]
@@ -324,29 +327,36 @@ def _oracle_worker_run(time_limit_s: float) -> int:
     """--oracle-worker モード: stdin の CBF を解き stdout に JSON 1 個。
 
     stdout は JSON のみ (cvxpy の warning 等は stderr — 呼び出し側が素読み
-    する)。失敗は value=null + 区別可能な status で開示する (0 埋め禁止)。
+    する)。失敗は value=null + 区別可能な status で開示する (0 埋めしない)。
+    VAR 側 Q/QR 円錐入力は cvxpy import ですら前に弾き
+    ORACLE_UNSUPPORTED_VAR_CONE を返す (PR#151 N3 — cbf2cvxpy 側の reject
+    と二重だが、worker 経路の status を区別可能に保つため)。
     time_limit は CLARABEL の solve 内予算として渡す (wall 側 kill は
     oracle_objective の subprocess timeout が担う — 2 段構え、P2-4)。
     """
     t0 = time.perf_counter()
     out = {"value": None, "status": "oracle_worker_unknown", "solve_s": 0.0}
     try:
-        import cvxpy as cp
-        from cbflib import cbf2cvxpy
         doc = parse_cbf_text(sys.stdin.read())
-        _x, prob = cbf2cvxpy(doc)
-        try:
-            val = prob.solve(solver=cp.CLARABEL, time_limit=time_limit_s)
-        except Exception:
-            val = prob.solve(solver=cp.CLARABEL, ignore_dpp=True,
-                             verbose=False, time_limit=time_limit_s)
-        if prob.status == "user_limit":
-            out["status"] = f"oracle_time_limit_{time_limit_s}s"
-        elif prob.status not in ("optimal", "optimal_inaccurate"):
-            out["status"] = f"oracle_{prob.status}"
+        from cbflib import has_var_side_cones
+        if has_var_side_cones(doc):
+            out["status"] = "ORACLE_UNSUPPORTED_VAR_CONE"
         else:
-            out["value"] = float(val)
-            out["status"] = prob.status
+            import cvxpy as cp
+            from cbflib import cbf2cvxpy
+            _x, prob = cbf2cvxpy(doc)
+            try:
+                val = prob.solve(solver=cp.CLARABEL, time_limit=time_limit_s)
+            except Exception:
+                val = prob.solve(solver=cp.CLARABEL, ignore_dpp=True,
+                                 verbose=False, time_limit=time_limit_s)
+            if prob.status == "user_limit":
+                out["status"] = f"oracle_time_limit_{time_limit_s}s"
+            elif prob.status not in ("optimal", "optimal_inaccurate"):
+                out["status"] = f"oracle_{prob.status}"
+            else:
+                out["value"] = float(val)
+                out["status"] = prob.status
     except Exception as exc:  # オラクル不在は None で開示 (0 埋めしない)
         out["status"] = f"oracle_error: {type(exc).__name__}: {exc}"
     out["solve_s"] = round(time.perf_counter() - t0, 3)
