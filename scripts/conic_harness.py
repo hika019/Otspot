@@ -57,8 +57,11 @@ def default_binary() -> Path:
     if cand.exists():
         return cand
     try:
+        # git >= 2.5 の --git-common-dir を使う。git 2.43 では未知の
+        # --path-common-dir は「リビジョン名」として rc=0 で echo され、
+        # check=True の例外経路を通らず無効なパスになる (worktree で実測)。
         common = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--path-common-dir"],
+            ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
             capture_output=True, text=True, check=True).stdout.strip()
         alt = Path(common).parent / "target" / "release" / "examples" / "solve_cbf"
         if alt.exists():
