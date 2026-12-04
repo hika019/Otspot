@@ -3746,13 +3746,95 @@ fn node_propagation_counter_increments_for_propagation_prune() {
     );
 }
 
-/// MIQP does not use node propagation (propagation_data returns None).
+/// MIQP propagation on/off equivalence probe (#131 test helper).
 ///
-/// Sentinel: if MIQP accidentally returns propagation_data, propagation_pruned
-/// may incorrectly increase; this test verifies it stays zero on a trivial MIQP.
+/// Delegates every [`super::Relaxation`] method to the inner `MiqpProblem` and
+/// records the bounds each relaxation solve actually received;
+/// `with_propagation = false` hides `propagation_data` to reproduce the
+/// pre-#131 no-propagation scheme as the equivalence oracle.
+struct MiqpProbe {
+    inner: MiqpProblem,
+    solves: std::cell::Cell<usize>,
+    solve_bounds: std::cell::RefCell<Vec<Vec<(f64, f64)>>>,
+    with_propagation: bool,
+}
+
+impl MiqpProbe {
+    fn new(inner: MiqpProblem, with_propagation: bool) -> Self {
+        Self {
+            inner,
+            solves: std::cell::Cell::new(0),
+            solve_bounds: std::cell::RefCell::new(Vec::new()),
+            with_propagation,
+        }
+    }
+    /// Any recorded solve whose variable-1 lower bound tightened to `value`.
+    fn saw_lb(&self, value: f64) -> bool {
+        self.solve_bounds
+            .borrow()
+            .iter()
+            .any(|b| (b[1].0 - value).abs() < 1e-9)
+    }
+}
+
+impl super::Relaxation for MiqpProbe {
+    fn num_vars(&self) -> usize {
+        self.inner.num_vars()
+    }
+    fn root_bounds(&self) -> &[(f64, f64)] {
+        super::Relaxation::root_bounds(&self.inner)
+    }
+    fn integer_vars(&self) -> &[usize] {
+        super::Relaxation::integer_vars(&self.inner)
+    }
+    fn solve(&self, bounds: &[(f64, f64)], opts: &SolverOptions) -> SolverResult {
+        self.solves.set(self.solves.get() + 1);
+        self.solve_bounds.borrow_mut().push(bounds.to_vec());
+        super::Relaxation::solve(&self.inner, bounds, opts)
+    }
+    fn propagation_data(&self) -> Option<(&CscMatrix, &[f64], &[ConstraintType])> {
+        if self.with_propagation {
+            super::Relaxation::propagation_data(&self.inner)
+        } else {
+            None
+        }
+    }
+}
+
+/// MIQP exposes propagation data exactly for sound (all-linear) row sets.
+///
+/// sentinel: reintroducing the pre-#131 state (trait default `None` for
+/// `MiqpProblem`) fails the first assertion; propagating MIQCP rows too
+/// fails the second. Base-tree overlay verifies the first failure.
 #[test]
-fn miqp_node_propagation_not_applied() {
-    let qp = qp_problem(
+fn miqp_propagation_data_exposed_only_for_linear_rows() {
+    use crate::qp::QcqpMatrix;
+    let lin = miqp(
+        qp_problem(
+            &[2.0, 2.0],
+            vec![0.0, 0.0],
+            &[0, 0],
+            &[0, 1],
+            &[1.0, 1.0],
+            1,
+            vec![3.0],
+            vec![ConstraintType::Ge],
+            vec![(0.0, 5.0), (0.0, 5.0)],
+        ),
+        vec![0, 1],
+    );
+    let data = super::Relaxation::propagation_data(&lin);
+    let (a, b, ct) = data.expect("linear MIQP must expose propagation_data (#131)");
+    assert!(
+        std::ptr::eq(a, &lin.qp.a),
+        "must hand back the relaxation matrix"
+    );
+    assert_eq!(b, &[3.0]);
+    assert_eq!(ct, &[ConstraintType::Ge]);
+
+    // A row with a quadratic term is not a linear row: its `a_k^T x ⋈ b_k`
+    // relaxation is unsound, so the instance must keep the no-propagation path.
+    let mut qp = qp_problem(
         &[2.0, 2.0],
         vec![0.0, 0.0],
         &[0, 0],
@@ -3760,15 +3842,268 @@ fn miqp_node_propagation_not_applied() {
         &[1.0, 1.0],
         1,
         vec![3.0],
-        vec![ConstraintType::Ge],
+        vec![ConstraintType::Le],
         vec![(0.0, 5.0), (0.0, 5.0)],
     );
-    let (r, stats) =
-        super::solve_miqp_with_stats(&miqp(qp, vec![0, 1]), &opts(), &MipConfig::default());
-    assert_eq!(r.status, SolveStatus::Optimal);
+    let mut qc = QcqpMatrix::new(2);
+    qc.triplets.push((0, 0, 2.0));
+    qp.set_quadratic_constraints(vec![qc]).unwrap();
+    let miqcp = miqp(qp, vec![0, 1]);
+    assert!(
+        super::Relaxation::propagation_data(&miqcp).is_none(),
+        "rows carrying a quadratic term must not be propagated"
+    );
+}
+
+/// MIQP node propagation prunes a known-infeasible box before any QP solve.
+///
+/// Rows `x+y<=2.9` and `x+y>=2.1` admit no integer point; the shared #111
+/// worklist proves it at node 0 (full scan, `seed=None`), mirroring
+/// `node_propagation_prunes_infeasible_node_before_lp` on the MILP side.
+///
+/// sentinel: with `propagation_data` reverted to the pre-#131 `None`, node 0
+/// propagates nothing and gets solved, failing the solve/node/prune counts.
+/// The propagation-off oracle must still close the space by relaxation.
+#[test]
+fn miqp_node_propagation_prunes_infeasible_node_before_qp() {
+    // MostFractional everywhere: reliability's strong-branch trial solves
+    // would inflate the solve counts asserted for the oracle run too.
+    let cfg = MipConfig {
+        branching: crate::options::MipBranching::MostFractional,
+        ..MipConfig::default()
+    };
+    let band = || {
+        miqp(
+            qp_problem(
+                &[2.0, 2.0],
+                vec![0.0, 0.0],
+                &[0, 0, 1, 1],
+                &[0, 1, 0, 1],
+                &[1.0, 1.0, 1.0, 1.0],
+                2,
+                vec![2.9, 2.1],
+                vec![ConstraintType::Le, ConstraintType::Ge],
+                vec![(0.0, 5.0), (0.0, 5.0)],
+            ),
+            vec![0, 1],
+        )
+    };
+    // Direct driver entry: production `solve_miqp_with_stats` proves this
+    // instance infeasible in its root `tighten_bounds_linear` before the tree
+    // exists, hiding the node path (same bypass as `NodePropMock` above).
+    let probe = MiqpProbe::new(band(), true);
+    let (r, stats) = super::solve_mip_with_stats(&probe, &opts(), &cfg);
+    assert_eq!(
+        r.status,
+        SolveStatus::Infeasible,
+        "no integer satisfies x+y<=2.9 ∧ x+y>=2.1"
+    );
+    assert_eq!(
+        probe.solves.get(),
+        0,
+        "propagation must prune the box before any QP solve"
+    );
+    assert_eq!(stats.nodes_processed, 0, "root pruned before processing");
+    assert_eq!(stats.propagation_pruned, 1, "root prune is attributed");
+
+    // Independent oracle: with propagation hidden the search must close the
+    // whole space through relaxations — same verdict, more work.
+    let oracle = MiqpProbe::new(band(), false);
+    let (r_off, s_off) = super::solve_mip_with_stats(&oracle, &opts(), &cfg);
+    assert_eq!(
+        r_off.status,
+        SolveStatus::Infeasible,
+        "propagation-off full search must agree on infeasibility"
+    );
+    assert!(
+        oracle.solves.get() > 0 && s_off.nodes_processed > 0,
+        "without propagation work must go through relaxations"
+    );
+}
+
+/// Propagation on/off certify the same optimum on a mixed integer/continuous
+/// MIQP, and the tightened box really reaches the QP solves (#131 acceptance:
+/// 伝播あり/なし certified optimum 一致、整数・連続混在).
+///
+/// Hand oracle: `min x² + s² s.t. x + s >= 2.5`, x integer in [0,4], s
+/// continuous in [0,4]. Integer x with optimal s = 2.5 − x gives
+/// x² + (2.5−x)² for x ∈ {0..4}: 6.25, 3.25, 4.25, 8.75, 14.25 → optimum
+/// (x=1, s=1.5), obj 3.25 (relaxation 1.25,1.25 gives the valid bound 3.125).
+#[test]
+fn miqp_propagation_on_off_certify_same_optimum() {
+    let cfg = MipConfig {
+        branching: crate::options::MipBranching::MostFractional,
+        ..MipConfig::default()
+    };
+    let fixture = || {
+        miqp(
+            qp_problem(
+                &[2.0, 2.0],
+                vec![0.0, 0.0],
+                &[0, 0],
+                &[0, 1],
+                &[1.0, 1.0],
+                1,
+                vec![2.5],
+                vec![ConstraintType::Ge],
+                vec![(0.0, 4.0), (0.0, 4.0)],
+            ),
+            vec![0],
+        )
+    };
+    // Production path (root tighten + node propagation) vs the no-propagation
+    // scheme — both must certify the hand oracle.
+    let (r_prod, _s_prod) = super::solve_miqp_with_stats(&fixture(), &opts(), &cfg);
+    let probe_off = MiqpProbe::new(fixture(), false);
+    let (r_off, _s_off) = super::solve_mip_with_stats(&probe_off, &opts(), &cfg);
+    for (tag, r) in [("propagation", &r_prod), ("no-propagation", &r_off)] {
+        assert_eq!(r.status, SolveStatus::Optimal, "{tag} run");
+        assert!(
+            (r.objective - 3.25).abs() < 1e-6,
+            "{tag} optimum {} != hand oracle 3.25",
+            r.objective
+        );
+        assert!((r.solution[0] - 1.0).abs() < 1e-6, "{tag} x");
+        assert!((r.solution[1] - 1.5).abs() < 1e-6, "{tag} s");
+    }
+    assert!(
+        (r_prod.objective - r_off.objective).abs() < 1e-6,
+        "on/off optima agree: {} vs {} (IPM iterates differ by box conditioning, not by the certified point)",
+        r_prod.objective,
+        r_off.objective
+    );
+
+    // Mechanism check: the x<=1 child propagates s lb 0 → 2.5 − 1.0 = 1.5;
+    // that tightened box must be what the QP is solved on, and only when
+    // propagation is on.
+    let probe_on = MiqpProbe::new(fixture(), true);
+    let (r_on, _s_on) = super::solve_mip_with_stats(&probe_on, &opts(), &cfg);
+    assert_eq!(r_on.status, SolveStatus::Optimal);
+    assert!(
+        probe_on.saw_lb(1.5),
+        "propagation must reach the child's QP box (s lb 0 → 1.5 under x ≤ 1)"
+    );
+    assert!(
+        !probe_off.saw_lb(1.5)
+            && !probe_off
+                .solve_bounds
+                .borrow()
+                .iter()
+                .any(|b| b[1].0 > 1e-9),
+        "the propagation-off scheme must solve untouched s bounds"
+    );
+}
+
+/// Stop control keeps its contract on the MIQP propagation path.
+///
+/// A cancel landing inside a node's bound propagation must stop the search
+/// with the established external-stop shape (Timeout, node folded into the
+/// open region, partial bounds discarded, NOT counted as a prune). Drives the
+/// `#[cfg(test)]` work-count hooks in `mip/presolve.rs`, so it carries no
+/// `/// sentinel:` marker (INJECTION-HOOK convention); RED was proven by
+/// surgically reverting the `MiqpProblem::propagation_data` override — the
+/// armed row target is then never reached and the run hangs until the
+/// nextest timeout (both runs in the commit message).
+#[test]
+fn miqp_cancel_mid_node_propagation_stops_search_without_prune() {
+    use super::presolve;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    struct MiqpAlwaysBranches {
+        inner: MiqpProblem,
+        solves: Cell<usize>,
+    }
+    impl super::Relaxation for MiqpAlwaysBranches {
+        fn num_vars(&self) -> usize {
+            self.inner.num_vars()
+        }
+        fn root_bounds(&self) -> &[(f64, f64)] {
+            super::Relaxation::root_bounds(&self.inner)
+        }
+        fn integer_vars(&self) -> &[usize] {
+            super::Relaxation::integer_vars(&self.inner)
+        }
+        fn solve(&self, bounds: &[(f64, f64)], _opts: &SolverOptions) -> SolverResult {
+            self.solves.set(self.solves.get() + 1);
+            // Half-integer midpoint: every processed node branches, so the
+            // tree cannot end on its own — an early stop can only come from
+            // the wired stop control (`AlwaysBranches` trick).
+            let half = |j: usize| ((bounds[j].0 + bounds[j].1) / 2.0).floor() + 0.5;
+            SolverResult {
+                status: SolveStatus::Optimal,
+                objective: 3.0,
+                solution: vec![half(0), half(1)],
+                ..Default::default()
+            }
+        }
+        fn propagation_data(&self) -> Option<(&CscMatrix, &[f64], &[ConstraintType])> {
+            super::Relaxation::propagation_data(&self.inner)
+        }
+    }
+    // One Le row tightening nothing at the root bounds (x0+x1 ≤ 4.5 on
+    // x ∈ [0,2]²): root propagation converges after examining exactly one
+    // row, arming the cancel at 2 lands it on the first child's propagation.
+    let inner = miqp(
+        qp_problem(
+            &[2.0, 2.0],
+            vec![0.0, 0.0],
+            &[0, 0],
+            &[0, 1],
+            &[1.0, 1.0],
+            1,
+            vec![4.5],
+            vec![ConstraintType::Le],
+            vec![(0.0, 2.0), (0.0, 2.0)],
+        ),
+        vec![0, 1],
+    );
+    let mock = MiqpAlwaysBranches {
+        inner,
+        solves: Cell::new(0),
+    };
+    let flag = presolve::test_arm_cancel_after_rows(2);
+    let options = SolverOptions {
+        cancel_flag: Some(std::sync::Arc::clone(&flag)),
+        ..opts()
+    };
+    let cfg = MipConfig {
+        branching: crate::options::MipBranching::MostFractional,
+        ..MipConfig::default()
+    };
+    let (r, stats) = super::solve_mip_with_stats(&mock, &options, &cfg);
+
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "the armed row-work target must have been reached"
+    );
+    assert_eq!(
+        r.status,
+        SolveStatus::Timeout,
+        "a stop inside MIQP node propagation must surface as the \
+         deadline-expiry-shaped Timeout, discarding partial bounds"
+    );
+    assert!(r.solution.is_empty(), "a truncated search proves nothing");
     assert_eq!(
         stats.propagation_pruned, 0,
-        "MIQP must not use node propagation; propagation_pruned must stay 0"
+        "an interrupted propagation proves nothing — not a prune"
+    );
+    assert_eq!(stats.pruned, 0, "no node may be pruned on the stop path");
+    assert_eq!(stats.nodes_processed, 1, "root only");
+    assert_eq!(
+        mock.solves.get(),
+        1,
+        "only the root relaxation may be solved once the stop fired"
+    );
+    assert_eq!(
+        presolve::test_node_rows_examined(),
+        2,
+        "post-stop leak must be one row (root 1 + child's stopping row)"
+    );
+    assert_eq!(
+        presolve::test_row_list_builds(),
+        1,
+        "MIQP nodes must share the single solve-level row-list build"
     );
 }
 
