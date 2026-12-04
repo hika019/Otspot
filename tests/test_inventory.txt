@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3615 testcases, 45 ignored
+# totals: 3618 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -634,11 +634,14 @@ otspot-core	mip::tests::miqcp_nonconvex_quadratic_constraint_rejected	active
 otspot-core	mip::tests::miqp_boxonly_offdiag_no_overprune_sentinel	active
 otspot-core	mip::tests::miqp_bt_detects_infeasibility_before_bb	active
 otspot-core	mip::tests::miqp_bt_reduces_bb_nodes_below_noop	active
+otspot-core	mip::tests::miqp_cancel_mid_node_propagation_stops_search_without_prune	active
 otspot-core	mip::tests::miqp_fractional_root_branches_to_integer_optimum	active
 otspot-core	mip::tests::miqp_infeasible_between_integers	active
 otspot-core	mip::tests::miqp_no_integer_vars_falls_back_to_qp	active
-otspot-core	mip::tests::miqp_node_propagation_not_applied	active
+otspot-core	mip::tests::miqp_node_propagation_prunes_infeasible_node_before_qp	active
 otspot-core	mip::tests::miqp_nonconvex_q_rejected	active
+otspot-core	mip::tests::miqp_propagation_data_exposed_only_for_linear_rows	active
+otspot-core	mip::tests::miqp_propagation_on_off_certify_same_optimum	active
 otspot-core	mip::tests::miqp_trivial_integer_root	active
 otspot-core	mip::tests::no_incumbent_budget_exhausted_is_maxiterations_not_infeasible	active
 otspot-core	mip::tests::no_incumbent_deadline_is_timeout_not_infeasible	active

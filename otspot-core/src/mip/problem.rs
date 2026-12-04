@@ -251,6 +251,37 @@ impl Relaxation for MiqpProblem {
         sub.bounds = bounds.to_vec();
         crate::qp::solve_qp_with(&sub, opts)
     }
+    /// Node bound propagation over the linear rows, independent of `Q` (#131).
+    ///
+    /// Propagation reads only `A x {<=,>=,=} b` plus the node box, so it is
+    /// objective-independent: every removed value is excluded by a linear row
+    /// exactly as for MILP, and the node's integer-feasible set (hence the
+    /// QP relaxation's validity as a lower bound) is unchanged — sound side
+    /// only, capped semantics, both inherited from the #111 worklist.
+    ///
+    /// A QCQP row (`quadratic_constraints[k]` with a quadratic term) is **not**
+    /// a linear row: `a_k^T x {<=,>=,=} b_k` need not hold at a feasible point
+    /// once its `1/2 x^T Q_k x` term is accounted for, so propagating its
+    /// linear part would be unsound. Instances containing any such row keep
+    /// `None` (no node propagation); pure-MIQP instances (all rows linear)
+    /// share the MILP infrastructure. The matrix/rhs/types are immutable for
+    /// the whole search, satisfying the [`Relaxation::propagation_data`]
+    /// contract. The gate tests stored-entry counts (`nnz`), so a row with a
+    /// stored-but-zero triplet also keeps `None` — conservative, sound side.
+    ///
+    /// [`Relaxation::propagation_data`]: super::Relaxation::propagation_data
+    fn propagation_data(
+        &self,
+    ) -> Option<(
+        &otspot_num::sparse::CscMatrix,
+        &[f64],
+        &[crate::problem::ConstraintType],
+    )> {
+        if self.qp.quadratic_constraints.iter().any(|qc| qc.nnz() != 0) {
+            return None;
+        }
+        Some((&self.qp.a, &self.qp.b, &self.qp.constraint_types))
+    }
 }
 
 /// `1/2 x'Q_k x` for one QCQP constraint's symmetrized COO triplets.
