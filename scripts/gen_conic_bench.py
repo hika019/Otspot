@@ -31,6 +31,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -55,6 +56,21 @@ N_MIN, N_MAX = 30, 4000
 EQ_RESID_TOL = 1e-9
 
 
+def family_rng(seed: int, budget: int, family: str) -> random.Random:
+    """家族単位の RNG をプロセス横断で決定論的に導出する。
+
+    旧実装 `hash((seed, budget, family)) & 0xFFFFFFFF` は tuple に str を
+    含むため str hash の PYTHONHASHSEED によるプロセス毎ランダム化をそのまま
+    受け、同一 CLI seed でも生成インスタンスが再現不能だった (ベンチ比較・
+    失敗再現の前提が壊れる)。blake2b 8-byte ダイジェスト (64-bit) → int は
+    プロセス横断で安定。回帰テスト: test_conic_bench.
+    test_seed_determinism_across_processes。
+    """
+    digest = hashlib.blake2b(f"{seed}|{budget}|{family}".encode(),
+                             digest_size=8).digest()
+    return random.Random(int.from_bytes(digest, "big"))
+
+
 def band_rows(rng: random.Random, d: int, n: int):
     """d×n の band-sparse 行リスト {col: coeff}。帯の開始は行ごとに
     rng で完全ランダム: 開始を floor(i*n/d) の格子にすると全ブロックで
@@ -76,7 +92,7 @@ def band_rows(rng: random.Random, d: int, n: int):
 
 def gen_socp_ball(budget: int, seed: int) -> tuple[CbfDoc, dict]:
     """||A_i x + b_i|| <= d_i·x + e_i (Q)、x >= 0、min c·x。"""
-    rng = random.Random(hash((seed, budget, "socp_ball")) & 0xFFFFFFFF)
+    rng = family_rng(seed, budget, "socp_ball")
     n = max(N_MIN, min(N_MAX, budget // 60))
     k = max(2, budget // (n + CONE_TAIL_DIM * BAND_NNZ))
     d = CONE_TAIL_DIM
@@ -117,7 +133,7 @@ def gen_socp_ball(budget: int, seed: int) -> tuple[CbfDoc, dict]:
 
 def gen_socp_portfolio(budget: int, seed: int) -> tuple[CbfDoc, dict]:
     """||F x|| <= t、Σx = 1、μ·x >= ρ、x <= ub、min t (t は自由 head 変数)。"""
-    rng = random.Random(hash((seed, budget, "socp_portfolio")) & 0xFFFFFFFF)
+    rng = family_rng(seed, budget, "socp_portfolio")
     n = max(N_MIN, min(N_MAX, budget // 50))
     # 単位行 n nnz を差し引いた残りをファクタに配分。
     k = max(2, (budget - 6 * n) // n)
@@ -178,7 +194,7 @@ def _qcqp_block(rng: random.Random, rows: list[dict], m_vec: list[float],
 
 def gen_qcqp_ball(budget: int, seed: int) -> tuple[CbfDoc, dict]:
     """||L_i x + m_i||^2 <= r_i (QR)、x >= 0、min c·x。内部点 x0 = 0。"""
-    rng = random.Random(hash((seed, budget, "qcqp_ball")) & 0xFFFFFFFF)
+    rng = family_rng(seed, budget, "qcqp_ball")
     n = max(N_MIN, min(N_MAX, budget // 60))
     k = max(3, budget // (CONE_TAIL_DIM * BAND_NNZ))
     d = CONE_TAIL_DIM
@@ -206,7 +222,7 @@ def gen_qcqp_ball(budget: int, seed: int) -> tuple[CbfDoc, dict]:
 def gen_qcqp_portfolio(budget: int, seed: int) -> tuple[CbfDoc, dict]:
     """min s、||L x||^2 <= s (QR epigraph)、Σx = 1、μ·x >= ρ、x <= ub。
     L = 密ファクタ k×n + 単位行 n (→ リスクは正定値で、epigraph が退化しない)。"""
-    rng = random.Random(hash((seed, budget, "qcqp_portfolio")) & 0xFFFFFFFF)
+    rng = family_rng(seed, budget, "qcqp_portfolio")
     n = max(N_MIN, min(N_MAX, budget // 60))
     k = max(2, (budget - 6 * n) // n)
     s = n  # epigraph 変数

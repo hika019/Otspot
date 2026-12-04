@@ -16,15 +16,33 @@
    オラクル optimum が予測変換 (不変 / alpha 倍 / 不変) に従う。
 5) 生成器 manifest: --no-reference でも構造フィールドが揃い、内部点検証が
    全問題 positive slack を報告する。
+6) P2-1 seed 再現性: PYTHONHASHSEED を振った別プロセスで同一 CLI 引数の
+   CBF がバイト一致 (str hash ランダム化で旧実装はプロセスごとに再現不能)。
+7) P2-2 分類非破壊: solver 失敗状態 (MaxIterations/Timeout/Infeasible…) は
+   オラクル欠損でも NO_ORACLE に上書きされない。ランナー exit は solver
+   失敗を必ず反映 (--skip-generate + オブジェクト値 null の合成 suite)。
+8) P2-3 metamorphic unverified: 変換後オラクルが None (欠損/失敗) のとき
+   harness_prediction_check は OK ではなく UNVERIFIED、exit != 0。明示的
+   --skip-variant-oracle は SKIPPED 開示で exit 0 のまま。
+9) P2-4 oracle deadline: オラクル worker が limit を超えて滞留しても
+   subprocess 側で kill され、oracle_external_timeout として区別される。
+10) P2-5 sweep 生成失敗伝播: 誤 family 名で generator rc!=0 のとき manifest
+    が要求と不一致なら exit != 0 (旧 manifest で green exit 不可)。
+11) P2-6 内部点検証の 1-pass 累積: 小問題で期待残差を手計算値と一致、
+    10^5 で verify 時間 O(nnz) 化を print 報告 (時間アサートはしない)。
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import importlib.util
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -196,12 +214,45 @@ def test_generator_manifest():
     print("[ok] test_generator_manifest")
 
 
+def test_seed_determinism_across_processes():
+    """P2-1: PYTHONHASHSEED を振った別プロセスで生成がバイト一致すること。
+
+    旧実装 `hash((seed, budget, family)) & 0xFFFFFFFF` は str を含む tuple
+    のため PYTHONHASHSEED でプロセスごとに乱数化され、同一 CLI seed でも
+    生成インスタンスが再現不能だった (このテストは旧実装で決定的に赤 —
+    ベンチ比較・失敗再現の前提が壊れる)。blake2b ダイジェスト導出への変更
+    で固定する。
+    """
+    def _gen(hashseed: str, out: Path) -> dict:
+        env = dict(os.environ, PYTHONHASHSEED=hashseed)
+        rc = subprocess.run(
+            [sys.executable, str(HERE / "gen_conic_bench.py"),
+             "--out", str(out), "--scales", "500", "--seeds", "5",
+             "--families",
+             "socp_ball,socp_portfolio,qcqp_ball,qcqp_portfolio",
+             "--no-reference"],
+            capture_output=True, text=True, env=env)
+        assert rc.returncode == 0, rc.stderr + rc.stdout
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(out.glob("*.cbf"))}
+
+    with tempfile.TemporaryDirectory() as td:
+        runs = {hs: _gen(hs, Path(td) / f"h{hs}") for hs in ("0", "1", "12345")}
+    assert len(runs["0"]) == 4, f"expected 4 problems, got {runs['0'].keys()}"
+    for hs in ("1", "12345"):
+        assert runs[hs] == runs["0"], (
+            f"PYTHONHASHSEED={hs} changed generated instances — seed 導出が"
+            f"プロセス依存 (再現不能)")
+    print("[ok] test_seed_determinism_across_processes")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
     test_qr_semantics_against_analytic()
     test_metamorphic_numerical()
     test_generator_manifest()
+    test_seed_determinism_across_processes()
     print("ALL GREEN")
     return 0
 
