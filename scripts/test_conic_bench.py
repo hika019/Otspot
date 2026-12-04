@@ -246,6 +246,82 @@ def test_seed_determinism_across_processes():
     print("[ok] test_seed_determinism_across_processes")
 
 
+def _write_fake_solve_env(td: Path, *, objective=None, status="MaxIterations"):
+    """runner レベルテスト用の合成 suite (オラクル値 null) + 偽 solve_cbf。
+
+    偽バイナリは measure_solve.py 経由で CSV 1 行 (name,status,obj,iters,t) を
+    stdout に出すだけ — solve 通路の検証ではなく exit 判定則の検証用。
+    """
+    suite = td / "suite"
+    suite.mkdir()
+    name = "fake_socp_ball_s1_b1000"
+    doc = _toy_socp()
+    (suite / f"{name}.cbf").write_text(emit_cbf(doc))
+    manifest = {
+        "crosscheck": {"tol_rel": 1e-4, "tol_abs": 1e-7},
+        "problems": [{"problem": name, "family": "socp_ball", "scale": 1000,
+                      "seed": 1, "file": f"{name}.cbf", "n_vars": doc.n,
+                      "n_con_rows": doc.m, "nnz": doc.nnz, "n_cones": 1,
+                      "objective": objective, "oracle_status": "manual",
+                      "oracle_solve_s": 0.0, "interior_check": None}],
+        "failed_generation": [],
+    }
+    (suite / "manifest.json").write_text(json.dumps(manifest))
+    fake_bin = td / "fake_solve_cbf.py"
+    fake_bin.write_text("#!/usr/bin/env python3\n"
+                        f"print('{name},{status},1.23,10,0.01')\n")
+    fake_bin.chmod(0o755)
+    return suite, td / "runs", fake_bin
+
+
+def _sweep_ns(suite, run_root, fake_bin, td, **over):
+    ns = argparse.Namespace(
+        suite_root=str(suite), run_root=str(run_root),
+        jsonl=str(td / "sweep.jsonl"), csv=str(td / "sweep.csv"),
+        table_out=str(td / "sweep.md"), scales="1000", seeds="1",
+        families="socp_ball", jobs=1, timeout=30.0, eps="1e-6",
+        mem_max="2G", binary=str(fake_bin), obj_tol_rel=1e-5,
+        obj_tol_abs=1e-8, skip_generate=True)
+    for k, v in over.items():
+        setattr(ns, k, v)
+    return ns
+
+
+def test_no_oracle_does_not_mask_solver_failure():
+    """P2-2: オラクル欠損が solver 失敗分類を NO_ORACLE に潰さないこと。
+
+    旧実装は expected=None を先頭で無条件に NO_ORACLE と返し、sweep 側が
+    NO_ORACLE を FAIL から除外するため、solver 失敗スイープが exit 0 に
+    なり得た (timeout/非収束の区別が失われる)。solver 側の確定分類は
+    オラクル有無に非依存で返し、オラクル欠損は oracle_used フィールドで
+    開示する。このテストは旧実装で赤 (unit + runner 両レベル)。
+    """
+    import conic_harness as ch
+    base = {"run_class": "OK", "solver_status": None, "objective": None}
+    cases = [("MaxIterations", "NON_CONVERGED"), ("Stalled", "NON_CONVERGED"),
+             ("Timeout", "SOLVER_TIMEOUT"), ("Infeasible", "SOLVER_INFEASIBLE"),
+             ("Unbounded", "SOLVER_INFEASIBLE"),
+             ("SuboptimalSolution", "NO_OPT_PROOF")]
+    for st, want in cases:
+        rec = dict(base, solver_status=st)
+        got, _rel = ch.classify(rec, None, 1e-4, 1e-7)
+        assert got == want, f"{st} + expected=None -> {got} (want {want})"
+        got2, _rel2 = ch.classify(dict(rec, objective=1.23), 2.5, 1e-4, 1e-7)
+        assert got2 == want, f"{st} + 比較可 -> {got2} (want {want})"
+    # Optimal + 予測値欠損は従来どおり比較不能 NO_ORACLE (FAIL 扱いにしない)
+    got, _ = ch.classify(dict(base, solver_status="Optimal", objective=1.0),
+                        None, 1e-4, 1e-7)
+    assert got == "NO_ORACLE", f"Optimal + expected=None -> {got}"
+    # runner レベル: オラクル null + solver 失敗 → exit != 0
+    with tempfile.TemporaryDirectory() as td:
+        suite, run_root, fake_bin = _write_fake_solve_env(
+            Path(td), objective=None, status="MaxIterations")
+        import run_conic_sweep as rcs
+        rc = rcs.cmd_run(_sweep_ns(suite, run_root, fake_bin, Path(td)))
+        assert rc != 0, "オラクル欠損+solver 失敗の sweep が exit 0 (握り潰し)"
+    print("[ok] test_no_oracle_does_not_mask_solver_failure")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -253,6 +329,7 @@ def main() -> int:
     test_metamorphic_numerical()
     test_generator_manifest()
     test_seed_determinism_across_processes()
+    test_no_oracle_does_not_mask_solver_failure()
     print("ALL GREEN")
     return 0
 

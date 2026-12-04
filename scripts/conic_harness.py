@@ -19,7 +19,12 @@ sidecar (run.env) と solve_cbf の CSV 行を突合してバグフロンティ�
   UNSUPPORTED         solve_cbf の Unsupported 行 (形式未対応)
   EXTERNAL_TIMEOUT / MEMCG_OOM / CRASH / KILLED_UNKNOWN / MISSING_RUN
                       measure_solve.py の run_class を素通し (外部段の失敗)
-  NO_ORACLE           分類対象の予測値が null (判定不能 — FAIL 扱いにしない)
+  NO_ORACLE           solver は Optimal だが予測目的値が無く比較不能。
+                      solver 失敗状態 (Infeasible/MaxIterations/Stalled/
+                      Timeout…) はオラクル有無に非依存で上の分類を返す —
+                      NO_ORACLE は失敗を隠すラベルではない (PR#151 P2-2)。
+                      オラクル欠損自体はランナーの oracle_used フィールドで
+                      開示する。
 """
 from __future__ import annotations
 
@@ -131,7 +136,15 @@ def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
 
 def classify(rec: dict, expected: float | None, tol_rel: float,
              tol_abs: float) -> tuple[str, float | None]:
-    """記録 + 予測目的値 → (結果分類, obj_rel_err)。"""
+    """記録 + 予測目的値 → (結果分類, obj_rel_err)。
+
+    solver 側の確定分類 (NON_CONVERGED / SOLVER_TIMEOUT / SOLVER_INFEASIBLE /
+    NO_OPT_PROOF) はオラクル有無に非依存で返す — 予測値欠損を理由に
+    NO_ORACLE へ上書きしない (PR#151 P2-2: 上書きは sweep の exit から
+    solver 失敗を消し、timeout/非収束の区別を失わせる)。NO_ORACLE は
+    「Optimal だが比較不能」のみ。オラクルの欠損/使用はランナーが
+    oracle_used フィールドで別に開示する。
+    """
     if rec["run_class"] != "OK":
         return rec["run_class"], None
     st = rec["solver_status"]
@@ -145,14 +158,17 @@ def classify(rec: dict, expected: float | None, tol_rel: float,
     obj = rec["objective"]
     if st == "Optimal" and obj is None:
         return "SOLVER_UNKNOWN_no_objective", None
-    if expected is None or obj is None:
-        return "NO_ORACLE", None
-    denom = max(1.0, abs(expected))
-    rel = abs(obj - expected) / denom
-    ok = rel <= tol_rel or abs(obj - expected) <= tol_abs
+    if expected is not None and obj is not None:
+        denom = max(1.0, abs(expected))
+        rel = abs(obj - expected) / denom
+        if cls is not None:
+            return cls, rel
+        ok = rel <= tol_rel or abs(obj - expected) <= tol_abs
+        return ("OK" if ok else "OBJ_MISMATCH"), rel
+    # 比較不能 (オラクルまたは solver 値が欠損)。失敗状態はそのまませる。
     if cls is not None:
-        return cls, rel
-    return ("OK" if ok else "OBJ_MISMATCH"), rel
+        return cls, None
+    return "NO_ORACLE", None
 
 
 def _read_env(path: Path) -> dict:

@@ -17,6 +17,9 @@ measure_report.py 流儀の JSONL + CSV + md 表を出力する独立ランナ�
   OK / OBJ_MISMATCH / NO_OPT_PROOF / NON_CONVERGED / SOLVER_TIMEOUT /
   SOLVER_INFEASIBLE / PARSE_ERROR / UNSUPPORTED / EXTERNAL_TIMEOUT /
   MEMCG_OOM / CRASH / KILLED_UNKNOWN / MISSING_RUN / NO_ORACLE
+  (NO_ORACLE = Optimal だがオラクル値欠損で比較不能のみ。solver 失敗は
+  オラクル欠損でも上の失敗分類として exit 1 を返す。オラクル有無の開示は
+  JSONL の oracle_used フィールド)
 
 Usage:
   python3 scripts/run_conic_sweep.py --suite-root data/conic_bench \
@@ -87,6 +90,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "scale": p["scale"], "seed": p["seed"],
                     "nnz": p["nnz"], "n_vars": p["n_vars"],
                     "known_objective": p["objective"],
+                    # オラクル有無は分類と独立な開示フィールド (P2-2)。
+                    # 欠損時の「比較不能」は result=NO_ORACLE に載るが、
+                    # solver 失敗が NO_ORACLE に化けることはない。
+                    "oracle_used": p["objective"] is not None,
                     "oracle_status": p["oracle_status"]})
         cls, rel = classify(rec, p["objective"], tol_rel, tol_abs)
         rec["result"] = cls
