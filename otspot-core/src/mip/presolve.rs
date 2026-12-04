@@ -663,12 +663,44 @@ fn worklist_should_fullscan(queued: u64, m: u64) -> bool {
     queued * WORKLIST_FULLSCAN_ROWS_DEN > m * WORKLIST_FULLSCAN_ROWS_NUM
 }
 
+/// Cap on the raw (pre-dedup) pending frontier before it is sort/dedup
+/// flushed mid-round (issue 111, review finding on #145).
+///
+/// A round re-queues every row sharing a tightened column; when many rows
+/// tighten the same columns the raw buffer grows as (rows x fan-out) until
+/// the round-end dedup — the reported shape (N=R=1000) reaches ~10^9
+/// entries (8 GB) before the end-of-round dedup or the dense fallback can
+/// run. Flushing every `CAP` appends bounds the buffer at `CAP` entries
+/// (256 KiB, L2-resident) and amortises the sorts to O(log CAP) per entry;
+/// legitimate sparse frontiers never reach it (they are bounded by the
+/// 1/8-of-rows dense gate, which on the measured suites is << CAP rows).
+const WORKLIST_PENDING_DEDUP_CAP: usize = 32_768;
+
+/// Sort/dedup a pending frontier buffer in place, keeping it ascending so
+/// the round's examination order stays deterministic regardless of how many
+/// flushes preceded the round end.
+fn worklist_flush_dedup(buf: &mut Vec<usize>) {
+    buf.sort_unstable();
+    buf.dedup();
+}
+
+/// Counts mid-round enqueue flushes only (the round-end and seed dedups are
+/// not counted): the issue-111 test `pending_frontier_flushes_mid_round_on_
+/// fanout_shape` asserts the hand-computed flush count for a fan-out shape,
+/// which pins the cap wiring rather than the always-present round-end dedup.
+#[cfg(test)]
+pub(crate) static WORKLIST_PENDING_FLUSHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Per-node worklist state threaded through the capped inner runs (the
 /// seeded analogue of a fresh `bounds.to_vec()` restart per full inner run).
 struct WorklistState {
     /// Rows to examine in the next round (deduplicated row ids, ascending).
     frontier: Vec<usize>,
-    /// Scratch buffer for the next round's (pre-dedup) frontier.
+    /// Scratch buffer for the next round's frontier: appended raw and
+    /// sort/dedup flushed every [`WORKLIST_PENDING_DEDUP_CAP`] entries, so
+    /// it is ascending with at most one duplicate run below the cap at any
+    /// time (final dedup at the round end).
     next: Vec<usize>,
     /// Scratch buffer for `tighten_row` changed columns.
     changed: Vec<usize>,
@@ -802,20 +834,26 @@ fn worklist_inner_core(
                 Some(&mut state.changed),
             ) {
                 Some(t) if t > 0 => {
-                    // Re-queue every row sharing a tightened column. Duplicate
-                    // row ids are collapsed by the sort/dedup below, so a
-                    // column touched by several tightened rows this round is
-                    // still re-examined once next round (stamp-free dedup).
+                    // Re-queue every row sharing a tightened column. Rows
+                    // already pending this round are collapsed by the capped
+                    // flush below, so a column touched by several tightened
+                    // rows this round is still re-examined exactly once next
+                    // round, and the raw buffer never grows as rows x fan-out.
                     for &j in &state.changed {
                         state.next.extend_from_slice(rows.cols.rows_of(j));
+                        if state.next.len() >= WORKLIST_PENDING_DEDUP_CAP {
+                            worklist_flush_dedup(&mut state.next);
+                            #[cfg(test)]
+                            WORKLIST_PENDING_FLUSHES
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
                 Some(_) => {}
                 None => return InnerEnd::Aborted(NodePropStop::Infeasible),
             }
         }
-        state.next.sort_unstable();
-        state.next.dedup();
+        worklist_flush_dedup(&mut state.next);
         if worklist_should_fullscan(state.next.len() as u64, m) {
             // Dense frontier: this node switches to sequential full passes for
             // its remaining rounds (sticky). The rows examined so far stand
@@ -889,9 +927,11 @@ pub(crate) fn tighten_bounds_at_node_worklist(
     // all rows) go straight to full mode before doing any worklist work.
     for &j in seed_cols {
         state.frontier.extend_from_slice(rows.cols.rows_of(j));
+        if state.frontier.len() >= WORKLIST_PENDING_DEDUP_CAP {
+            worklist_flush_dedup(&mut state.frontier);
+        }
     }
-    state.frontier.sort_unstable();
-    state.frontier.dedup();
+    worklist_flush_dedup(&mut state.frontier);
     if worklist_should_fullscan(state.frontier.len() as u64, m) {
         state.full_mode = true;
         state.frontier.clear();
@@ -2212,6 +2252,83 @@ mod tests {
             wl_examined < 2 * 30,
             "one-frontier cascade ({wl_examined}) must stay below two full \
              passes over 30 rows (60)"
+        );
+    }
+
+    /// Mid-round pending flush (review finding on #145, compressed shape
+    /// from the report): 4 driver rows `t + sum(x) <= 5` with `t` fixed to 1
+    /// as the seed — the seed frontier is 4 of 364 rows, under the 1/8 dense
+    /// gate, so the node is worked by the worklist — each driver tightens
+    /// all 200 `x` columns to ub 4, and every `x` column is shared by all
+    /// 364 rows (360 untightenable filler rows `sum(x) <= 1e6`). Round 1
+    /// appends 200 x 364 = 72,800 raw pending entries before the end-of-round
+    /// dedup; at the reported N=R=1000 scale that is ~10^9 entries (8 GB),
+    /// exactly the growth the flush cap bounds at 32,768 entries per buffer.
+    /// The hand-computed flush count is floor(72800/32768) = 2 mid-round
+    /// flushes; removing the mid-round flush drops the delta to 0 and the
+    /// assert fails (red side proven by partial revert, see commit message;
+    /// no `/// sentinel:` marker because the test drives a cfg(test) counter
+    /// in this production file).
+    #[test]
+    fn pending_frontier_flushes_mid_round_on_fanout_shape() {
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        let mut v = Vec::new();
+        for i in 0..4usize {
+            r.push(i);
+            c.push(0);
+            v.push(1.0);
+            for j in 0..200usize {
+                r.push(i);
+                c.push(1 + j);
+                v.push(1.0);
+            }
+        }
+        for k in 0..360usize {
+            for j in 0..200usize {
+                r.push(4 + k);
+                c.push(1 + j);
+                v.push(1.0);
+            }
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 364, 201).unwrap();
+        let mut b = vec![1e6; 364];
+        b[..4].fill(5.0);
+        let ct = vec![ConstraintType::Le; 364];
+        let rows = LinearRows::build(201, &a, 364);
+        let mask = vec![true; 201];
+        let mut box_bounds = [(0.0, 10.0); 201];
+        box_bounds[0] = (1.0, 1.0);
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+
+        let before = WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let delta = WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(
+            delta >= 2,
+            "72,800 raw pending entries must fire the hand-counted 2 mid-round \
+             dedup flushes (floor(72800/32768)); got {delta} — the buffer was \
+             only deduplicated at the round end"
+        );
+        assert!(
+            wl[1..].iter().all(|&(_, u)| u == 4.0),
+            "driver rows must close at x ub = 4 (hand-computed)"
+        );
+        assert_eq!(
+            wl, full,
+            "flushed worklist must equal the full-scan closure"
         );
     }
 
