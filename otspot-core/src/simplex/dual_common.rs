@@ -579,12 +579,20 @@ pub(super) fn mint_optimal_after_fresh_reverify(
     m: usize,
     options: &SolverOptions,
 ) -> SimplexOutcome {
-    basis_mgr.force_refactor_timed(a, basis, options.deadline);
-    if basis_mgr.refactor_failed {
-        if basis_mgr.singular_basis {
-            return SimplexOutcome::SingularBasis;
+    // Duplicate-factorization skip (issue 140, mirrors
+    // `bounded_core::mint_bounded_optimal_after_fresh_reverify`): etas are
+    // appended only by `LuBasis::update` and cleared only by a refactor of
+    // the current basis, so `eta_count() == 0` means the live LU is already
+    // the exact factorization of `basis` — a second refactorization there
+    // recomputes the identical LU. The fresh FTRAN below is the verification.
+    if basis_mgr.eta_count() > 0 {
+        basis_mgr.force_refactor_timed(a, basis, options.deadline);
+        if basis_mgr.refactor_failed {
+            if basis_mgr.singular_basis {
+                return SimplexOutcome::SingularBasis;
+            }
+            return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
         }
-        return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
     }
     x_b.copy_from_slice(b_rhs);
     basis_mgr.ftran_dense(x_b);

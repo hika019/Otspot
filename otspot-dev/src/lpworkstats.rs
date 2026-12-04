@@ -30,6 +30,7 @@ pub fn print_snapshot() {
     println!("lpw_ftran_flip_calls: {}", w.ftran_flip_calls);
     println!("lpw_ftran_eta_calls: {}", w.ftran_eta_calls);
     println!("lpw_ftran_reverify_calls: {}", w.ftran_reverify_calls);
+    println!("lpw_reverify_refactor_calls: {}", w.reverify_refactor_calls);
     println!("lpw_pivot_commits: {}", w.pivot_commits);
     println!("lpw_price_cols_scanned: {}", w.price_cols_scanned);
     println!("lpw_price_nnz_visited: {}", w.price_nnz_visited);

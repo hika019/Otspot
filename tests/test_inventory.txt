@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3611 testcases, 45 ignored
+# totals: 3613 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1759,6 +1759,7 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::bland_entering_returns_
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_breaks_ties_by_smallest_index	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_tie_band_excludes_non_exact_near_ties	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_dual_work_counters_count_loop_sites_exactly	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_mint_refactor_guard_both_sides	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_dual_le_only_terminates_immediately	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_state_from_bsf_has_consistent_dimensions	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::dse_expired_deadline_returns_timeout_before_gamma_init	active
@@ -2179,6 +2180,7 @@ otspot-core::linalg_par_sentinel	ipm_threads_2_par_rayon_budget_sentinel	active
 otspot-core::linalg_ruiz_integration	ruiz_disabled_preserves_legacy_qp_solution	active
 otspot-core::linalg_ruiz_integration	ruiz_scaled_and_unscaled_qp_agree	active
 otspot-core::lp_bounded_dual_work_counters	bounded_dual_work_counters_track_public_lp_solve	active
+otspot-core::lp_bounded_dual_work_counters	bounded_mint_reuses_fresh_factorization_when_no_pivots	active
 otspot-core::lp_component_split	basis_dependent_options_skip_split	active
 otspot-core::lp_component_split	connected_problem_not_split	active
 otspot-core::lp_component_split	copy_block_split_on_off_objective_match	active

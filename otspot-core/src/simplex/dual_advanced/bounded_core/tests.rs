@@ -2971,3 +2971,91 @@ fn bounded_dual_work_counters_count_loop_sites_exactly() {
         };
     assert_eq!(strip(g), strip(s));
 }
+
+/// 重複因子化スキップ (issue 140) の両側 sentinel。
+///
+/// 終端 mint を test-window から直接駆動する:
+/// * eta 空 (cold 基底のまま): `iterate` が構築済みの fresh 因子分解を
+///   再利用しなければならず、mint 内の LU 再因子分解は 0 回。ガードの
+///   skip 文を revert すると refactor == 1 で落ちる。
+/// * eta 非空 (pivot を 1 回 `update` でコミット済み): reverify 1 回に
+///   つき再因子分解ちょうど 1 回。ガードを「常に skip」へ悪用すると
+///   refactor == 0 で落ちる。eta を手で積むのは、production 経路が
+///   mint 時点で eta 非空になれないため (issue 139 実測: priced loop が
+///   全 corpus で 0 pivot)。fresh 再計算が bound 違反なら outcome は
+///   Timeout になるが、refactor/reverify の対応関係は変わらない。
+#[test]
+fn bounded_mint_refactor_guard_both_sides() {
+    let fx = fixture_one_row_two_boxed();
+    let bsf = build_bounded_standard_form(&fx.problem);
+    let opts = SolverOptions::default();
+
+    // -- eta 空: mint は既存因子分解を再利用する --
+    reset_lp_bounded_dual_work_counters();
+    let mut state = BoundedDualState::cold(&bsf, &bsf.b);
+    let mut bm = LuBasis::new_timed(&bsf.a, &state.basis, opts.max_etas, None).unwrap();
+    let outcome = iterate::mint_bounded_optimal_for_test(
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &bsf.c,
+        &bsf.upper_bounds,
+        &mut state,
+        &mut bm,
+        bsf.m,
+        &opts,
+    );
+    let s = lp_bounded_dual_work_snapshot();
+    assert!(
+        matches!(outcome, BoundedOutcome::Optimal(..)),
+        "cold slack basis is fresh-feasible; mint must mint Optimal, got {outcome:?}"
+    );
+    assert_eq!(
+        s.ftran_reverify_calls, 1,
+        "one mint → one fresh FTRAN (s{s:?})"
+    );
+    assert_eq!(
+        s.reverify_refactor_calls, 0,
+        "eta 空の mint は再因子分解してはならない (s{s:?})"
+    );
+
+    // -- eta 非空: 再因子分解は走る --
+    reset_lp_bounded_dual_work_counters();
+    let (col_rows, col_vals) = bsf.a.column(0);
+    let mut alpha_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), bsf.m);
+    bm.ftran(&mut alpha_sv);
+    bm.update(0, 0, &alpha_sv).expect("hand pivot must commit");
+    assert_eq!(bm.eta_count(), 1, "eta must be non-empty at the mint");
+    state.basis[0] = 0;
+    state.is_basic[0] = true;
+    state.is_basic[fx.problem.num_vars] = false;
+    state.x_b[0] = 0.0;
+    let outcome = iterate::mint_bounded_optimal_for_test(
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &bsf.c,
+        &bsf.upper_bounds,
+        &mut state,
+        &mut bm,
+        bsf.m,
+        &opts,
+    );
+    let s = lp_bounded_dual_work_snapshot();
+    assert!(
+        matches!(
+            outcome,
+            BoundedOutcome::Optimal(..) | BoundedOutcome::Timeout(..)
+        ),
+        "synthetic basis must mint Optimal or honest Timeout, got {outcome:?}"
+    );
+    assert!(s.ftran_reverify_calls >= 1, "mint ran once (s{s:?})");
+    assert_eq!(
+        s.reverify_refactor_calls, s.ftran_reverify_calls,
+        "eta 非空なら reverify ごとに再因子分解 1 回 (s{s:?})"
+    );
+    assert!(
+        s.reverify_refactor_calls >= 1,
+        "eta 非空の mint は必ず再因子分解する (s{s:?})"
+    );
+}
