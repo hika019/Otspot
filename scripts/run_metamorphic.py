@@ -19,6 +19,9 @@ seed 横断で同じ optimum ではなく「全 seed が各自の独立オラク
 変換はスクリプト側 (cbflib) で行い、変換後 CBF にも独立オラクル (cvxpy) を
 走らせて二重に検証する: otspot と予測値の一致だけでなく、変換後ファイルの
 オラクル値自体が予測変換に等しいことも確認する (harness 側のバグを分離)。
+変換後オラクルが値を返さなかった場合は OK と見なさず UNVERIFIED として
+exit 1 (無検証を 100% OK にしない — PR#151 P2-3)。明示的な
+--skip-variant-oracle のみ SKIPPED としてサマリに開示し exit 0 のまま。
 
 Usage:
   python3 scripts/run_metamorphic.py --suite-root data/conic_bench \
@@ -129,27 +132,38 @@ def cmd_run(args: argparse.Namespace) -> int:
                         unit_prefix="cnmeta", mem_max=args.mem_max,
                         ext_timeout=args.timeout, eps=args.eps)
         cls, rel = classify(rec, predicted, tol_rel, tol_abs)
-        oracle_val, oracle_st, _ = (None, "skipped", 0.0)
-        if not args.skip_variant_oracle:
+        # harness 検証の状態は 4 値 (PR#151 P2-3):
+        #   OK                         変換後オラクルが予測変換と一致
+        #   HARNESS_PREDICTION_MISMATCH 変換後オラクルが予測変換と不一致
+        #   UNVERIFIED                 オラクルが値を返さなかった (cvxpy 欠損/
+        #                              solve 失敗/time limit) — 無検証を OK に
+        #                              見せない。exit 1 対象。
+        #   SKIPPED                    --skip-variant-oracle の明示指定のみ。
+        #                              サマリに件数を開示し exit には含めない。
+        if args.skip_variant_oracle:
+            oracle_val, oracle_st, harness_state = None, "skipped", "SKIPPED"
+        else:
             oracle_val, oracle_st, _ = gcb.oracle_objective(
                 parse_cbf_text(vpath.read_text()), args.oracle_time_limit)
-        harness_ok = True
-        if oracle_val is not None and predicted != 0.0:
-            orel = abs(oracle_val - predicted) / max(1.0, abs(predicted))
-            harness_ok = orel <= max(tol_rel * 10, 1e-6)
+            if oracle_val is None:
+                harness_state = "UNVERIFIED"
+            else:
+                # predicted==0 は分母 1.0 で絶対差比較 (旧実装の「0 のとき
+                # 評価を黙ってスキップ」は無検証 OK の穴だったので撤去)。
+                orel = abs(oracle_val - predicted) / max(1.0, abs(predicted))
+                harness_state = ("OK" if orel <= max(tol_rel * 10, 1e-6)
+                                 else "HARNESS_PREDICTION_MISMATCH")
         rec.update({"problem": vname, "base": p["problem"],
                     "family": p["family"], "scale": p["scale"],
                     "seed": p["seed"], "predicted_objective": predicted,
                     "factor": factor,
                     "variant_oracle": oracle_val,
                     "variant_oracle_status": oracle_st,
-                    "harness_prediction_check": "OK" if harness_ok else
-                    "HARNESS_PREDICTION_MISMATCH",
+                    "harness_prediction_check": harness_state,
                     "known_objective": p["objective"],
                     "result": cls})
         print(f"[metamorphic] {vname}: {cls} "
-              f"(harness={'ok' if harness_ok else 'MISMATCH'})",
-              file=sys.stderr)
+              f"(harness={harness_state})", file=sys.stderr)
         return rec
 
     t0 = time.perf_counter()
@@ -175,29 +189,38 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     by_class: dict[str, int] = {}
     by_tr: dict[str, dict] = {}
+    harness_counts: dict[str, int] = {}
     fails = []
     for r in records:
         tr = r["problem"].split("__")[-1]
         by_class[r["result"]] = by_class.get(r["result"], 0) + 1
+        h = r["harness_prediction_check"]
+        harness_counts[h] = harness_counts.get(h, 0) + 1
         g = by_tr.setdefault(tr, {"n": 0, "ok": 0})
         g["n"] += 1
         g["ok"] += (r["result"] == "OK")
-        if r["result"] != "OK" or r["harness_prediction_check"] != "OK":
-            fails.append((r["problem"], r["result"],
-                          r["harness_prediction_check"]))
+        # SKIPPED (明示 skip) は FAIL ではないが、UNVERIFIED (暗黙のオラクル
+        # 欠損/失敗) は「検証されていない」ので FAIL として exit 1 (P2-3)。
+        if r["result"] != "OK" or h not in ("OK", "SKIPPED"):
+            fails.append((r["problem"], r["result"], h))
+    n_unverified = harness_counts.get("UNVERIFIED", 0)
+    n_skipped = harness_counts.get("SKIPPED", 0)
     lines = [f"# metamorphic summary ({time.perf_counter() - t0:.1f}s, "
              f"jobs={args.jobs})",
              "", f"- base: {len(bases)} 問題 × transform {transforms}",
+             f"- harness 検証状態: {json.dumps(harness_counts, ensure_ascii=False)}"
+             " (OK/MISMATCH/UNVERIFIED/SKIPPED。UNVERIFIED>0 は exit 1;"
+             " SKIPPED は --skip-variant-oracle 明示の開示のみ、exit 対象外)",
              f"- 変換換算オラクル一致 (harness 検証) 対象: "
              f"{sum(1 for r in records if r['variant_oracle'] is not None)} / "
-             f"{len(records)}",
+             f"{len(records)}  unverified={n_unverified} skipped={n_skipped}",
              "", "| transform | n | OK | OK率 |", "|---|---|---|---|"]
     for tr in sorted(by_tr):
         g = by_tr[tr]
         lines.append(f"| {tr} | {g['n']} | {g['ok']} | "
                      f"{100.0 * g['ok'] / g['n']:.0f}% |")
     lines += ["", "分類内訳: " + json.dumps(by_class, ensure_ascii=False),
-              "", "FAIL 一覧 (otspot≠予測 or harness 予測≠オラクル):"]
+              "", "FAIL 一覧 (otspot≠予測 / harness 予測≠オラクル / UNVERIFIED):"]
     lines += [f"- {p}: otspot={c} harness={h}" for p, c, h in fails] or \
         ["- (なし)"]
     table = "\n".join(lines) + "\n"

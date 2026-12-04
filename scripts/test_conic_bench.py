@@ -322,6 +322,76 @@ def test_no_oracle_does_not_mask_solver_failure():
     print("[ok] test_no_oracle_does_not_mask_solver_failure")
 
 
+def test_metamorphic_unverified_oracle_fails():
+    """P2-3: 変換後オラクル欠損時に harness_prediction_check=OK を出さないこと。
+
+    旧実装は harness_ok=True 初期値 + oracle_val None のとき評価を黙って
+    スキップするため、
+    1 変換も独立検証せずに 100% OK summary / exit 0 になり得た。修正後は
+    オラクル欠損/失敗は UNVERIFIED として exit != 0、明示的
+    --skip-variant-oracle のみ SKIPPED 開示で exit 0。旧実装では両ケース
+    exit 0 で最初の assert が赤。
+    """
+    import gen_conic_bench as gcb
+    import run_metamorphic as rm
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        suite = td / "suite"
+        suite.mkdir()
+        base_name = "fake_socp_ball_s1_b1000"
+        doc = _toy_socp()
+        (suite / f"{base_name}.cbf").write_text(emit_cbf(doc))
+        manifest = {
+            "crosscheck": {"tol_rel": 1e-4, "tol_abs": 1e-7},
+            "problems": [{"problem": base_name, "family": "socp_ball",
+                          "scale": 1000, "seed": 1, "file":
+                          f"{base_name}.cbf", "n_vars": doc.n, "nnz": doc.nnz,
+                          "objective": 1.23, "oracle_status": "manual"}],
+        }
+        (suite / "manifest.json").write_text(json.dumps(manifest))
+        fake_bin = td / "fake_solve_cbf.py"
+        # 変換後ファイル名 (base__perm) で Optimal・予測値一致の行を出す。
+        fake_bin.write_text("#!/usr/bin/env python3\n"
+                            f"print('{base_name}__perm,Optimal,1.23,10,0.01')\n")
+        fake_bin.chmod(0o755)
+
+        def _ns(**over):
+            ns = argparse.Namespace(
+                suite_root=str(suite), out_root=str(td / "out"),
+                jsonl=str(td / "meta.jsonl"), table_out=str(td / "meta.md"),
+                transforms="perm", max_scale=10000, seeds="1", jobs=1,
+                timeout=30.0, eps="1e-6", mem_max="2G", binary=str(fake_bin),
+                obj_tol_rel=1e-5, obj_tol_abs=1e-8,
+                skip_variant_oracle=False, oracle_time_limit=5.0)
+            for k, v in over.items():
+                setattr(ns, k, v)
+            return ns
+
+        orig = gcb.oracle_objective
+        # オラクルを「不在/失敗」に化かす (cvxpy 欠損・solve 失敗相当)。
+        gcb.oracle_objective = lambda doc, tl: (
+            None, "oracle_error: patched", 0.0)
+        try:
+            rc = rm.cmd_run(_ns())
+            assert rc != 0, "オラクル全件欠損で exit 0 (無検証 OK のまま)"
+            recs = [json.loads(line) for line in
+                    (td / "meta.jsonl").read_text().splitlines()[1:]]
+            assert len(recs) == 1
+            assert recs[0]["harness_prediction_check"] == "UNVERIFIED", recs[0]
+            md = (td / "meta.md").read_text()
+            assert "UNVERIFIED" in md and "1" in md
+        finally:
+            gcb.oracle_objective = orig
+        # 明示 skip は SKIPPED 開示で exit 0 のまま (暗黙欠損とは区別)。
+        rc2 = rm.cmd_run(_ns(skip_variant_oracle=True))
+        assert rc2 == 0, "明示 --skip-variant-oracle が exit != 0"
+        recs2 = [json.loads(line) for line in
+                 (td / "meta.jsonl").read_text().splitlines()[1:]]
+        assert recs2[0]["harness_prediction_check"] == "SKIPPED", recs2[0]
+        assert "SKIPPED" in (td / "meta.md").read_text()
+    print("[ok] test_metamorphic_unverified_oracle_fails")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -330,6 +400,7 @@ def main() -> int:
     test_generator_manifest()
     test_seed_determinism_across_processes()
     test_no_oracle_does_not_mask_solver_failure()
+    test_metamorphic_unverified_oracle_fails()
     print("ALL GREEN")
     return 0
 
