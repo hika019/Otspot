@@ -167,16 +167,24 @@ def test_generator_manifest():
         rc = subprocess.run(
             [sys.executable, str(HERE / "gen_conic_bench.py"),
              "--out", str(out), "--scales", "300,2000", "--seeds", "7",
-             "--families", "qcqp_ball,qcqp_portfolio", "--no-reference"],
+             "--families", "socp_ball,socp_portfolio,qcqp_ball,qcqp_portfolio",
+             "--no-reference"],
             capture_output=True, text=True)
         assert rc.returncode == 0, rc.stderr + rc.stdout
         man = json.loads((out / "manifest.json").read_text())
-        assert len(man["problems"]) == 4
+        assert len(man["problems"]) == 8
         for p in man["problems"]:
             assert p["objective"] is None  # --no-reference
             assert p["nnz"] > 0 and p["n_vars"] > 0 and p["n_cones"] >= 1
             assert (out / p["file"]).exists()
             assert man["crosscheck"]["tol_rel"] > 0
+            # 被覆 sentinel: 全列が何らかの制約に現れること。帯開始の格子化
+            # バグ (初回実測) は n > d*band の列を制約から消し、qcqp_ball を
+            # 真に非有界化させた — 旧実装ではこの assert が決定的に fail。
+            doc = parse_cbf_text((out / p["file"]).read_text())
+            covered = {c for (_, c) in doc.a_coord}
+            assert covered == set(range(doc.n)), \
+                f"{p['problem']}: {doc.n - len(covered)} uncovered columns"
         # 内部点検証 (python 側再評価) — 円錐厳密余白 >0 / 領域 >=0 を全問題で。
         import gen_conic_bench as g
         for p in man["problems"]:

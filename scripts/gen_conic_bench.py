@@ -56,10 +56,16 @@ EQ_RESID_TOL = 1e-9
 
 
 def band_rows(rng: random.Random, d: int, n: int):
-    """d×n の band-sparse 行リスト {col: coeff} を返す (行は n 内でずらす)。"""
+    """d×n の band-sparse 行リスト {col: coeff}。帯の開始は行ごとに
+    rng で完全ランダム: 開始を floor(i*n/d) の格子にすると全ブロックで
+    同一の被覆集合になり、n が帯総幅 (d*BAND_NNZ) を超えた列がどの
+    制約にも現れない (負目的係数と組み合わさり問題が真に非有界化する —
+    初回実測で qcqp_ball b10^4 以上が oracle_unbounded、b10^3 が
+    通路可という形で表面化した)。ランダム開始なら被覆の穴は
+    (1-5/n)^(dk) で指数的に消える。"""
     rows = []
-    for i in range(d):
-        start = int(i * n / max(1, d))
+    for _ in range(d):
+        start = rng.randrange(n)
         cols = {}
         for k in range(BAND_NNZ):
             c = (start + k) % n
@@ -154,7 +160,7 @@ def gen_socp_portfolio(budget: int, seed: int) -> tuple[CbfDoc, dict]:
         # t の内部点を ||F x0|| + 1 (厳密余白) に置く (slack=0 だと円錐
         # 境界上の点になり IPM 開始可能性の検証が偽失敗する)。
         1.0 + math.sqrt(sum(
-            sum(a_coord[(q0 + 1 + i, j)] * x0[j] for j in range(n)) ** 2
+            sum(a_coord.get((q0 + 1 + i, j), 0.0) * x0[j] for j in range(n)) ** 2
             for i in range(k + n)))]}
 
 
