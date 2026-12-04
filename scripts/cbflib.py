@@ -364,16 +364,32 @@ def scale_rows(doc: CbfDoc, alpha: float) -> CbfDoc:
 def cbf2cvxpy(doc: CbfDoc):
     """CbfDoc を cvxpy の等価モデルへ (独立オラクル用、import cvxpy 前提)。
 
-    意味論は cbflib docstring の通り。Q/QR の head が定数行 (ACOORD なし +
-    BCOORD) でも、変数 head でも同じ式を立てる。QR は
+    意味論は cbflib docstring の通り。QR は
     `(u+v)/sqrt(2) >= ||(w, (u-v)/sqrt(2))||` の標準円錐等価へ変換する
     (cvxpy の DCP は rotate 円錐アトムに素直に反応しないため、常に標準
     norm で書く)。
+
+    行式は (row, col) ごとに Python 側で足し込まず、単一の scipy 稀疏
+    行列を 1 回 `A @ x` にコンパイルしてスライスで取る。10^5 nnz 級で
+    行あたり数千項の add chain を作ると cvxpy の式構築自体が数分オーダー
+    に化ける (10^6 smoke で実測)。
     """
     import cvxpy as cp
     import numpy as np
+    from scipy.sparse import coo_matrix
 
     x = cp.Variable(doc.n)
+    if doc.a_coord:
+        keys = list(doc.a_coord)
+        A = coo_matrix(([doc.a_coord[k] for k in keys],
+                        ([k[0] for k in keys], [k[1] for k in keys])),
+                       shape=(doc.m, doc.n)).tocsr()
+    else:
+        A = coo_matrix((doc.m, doc.n)).tocsr()
+    b = np.zeros(doc.m)
+    for r, v in doc.b_coord.items():
+        b[r] = v
+    Ax = A @ x + b
     cons = []
     for v, kind in enumerate(doc.var_domain()):
         if kind == "L+":
@@ -382,34 +398,27 @@ def cbf2cvxpy(doc: CbfDoc):
             cons.append(x[v] <= 0)
         elif kind == "L=":
             cons.append(x[v] == 0)
-
-    def row_expr(r: int):
-        e = doc.b_coord.get(r, 0.0)
-        for (rr, c), val in doc.a_coord.items():
-            if rr == r:
-                e = e + val * x[c]
-        return e
-
+    inv = 1.0 / math.sqrt(2.0)
     for kind, start, end in doc.con_row_blocks():
-        rows = list(range(start, end))
         if kind == "F":
             continue
         if kind == "L+":
-            cons += [row_expr(r) >= 0 for r in rows]
+            cons.append(Ax[start:end] >= 0)
         elif kind == "L-":
-            cons += [row_expr(r) <= 0 for r in rows]
+            cons.append(Ax[start:end] <= 0)
         elif kind == "L=":
-            cons += [row_expr(r) == 0 for r in rows]
+            cons.append(Ax[start:end] == 0)
         elif kind == "Q":
-            head = row_expr(rows[0])
-            tail = [row_expr(r) for r in rows[1:]]
-            cons.append(cp.norm(cp.hstack(tail)) <= head if tail else head >= 0)
+            head = Ax[start]
+            if end - start > 1:
+                cons.append(cp.norm(Ax[start + 1:end]) <= head)
+            else:
+                cons.append(head >= 0)
         elif kind == "QR":
-            u, v = row_expr(rows[0]), row_expr(rows[1])
-            w = [row_expr(r) for r in rows[2:]]
-            inv = 1.0 / math.sqrt(2.0)
-            tail = w + [(u - v) * inv] if w else [ (u - v) * inv ]
-            cons.append(cp.norm(cp.hstack(tail)) <= (u + v) * inv)
+            u, v = Ax[start], Ax[start + 1]
+            w = Ax[start + 2:end]
+            tail = cp.hstack([w, (u - v) * inv])
+            cons.append(cp.norm(tail) <= (u + v) * inv)
     cvec = np.zeros(doc.n)
     for v, val in doc.obj_a.items():
         cvec[v] = val
