@@ -49,6 +49,9 @@ pub mod diag {
         lp_bounded_dual_work_snapshot, lp_bounded_dual_work_stats_enabled,
         reset_lp_bounded_dual_work_counters, LpBoundedDualWorkSnapshot,
     };
+    pub use crate::simplex::mint_work::{
+        lp_mint_work_snapshot, reset_lp_mint_work_counters, LpMintWorkSnapshot,
+    };
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct SimplexFallbackSnapshot {

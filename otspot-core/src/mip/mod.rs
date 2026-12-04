@@ -75,9 +75,13 @@ pub(crate) trait Relaxation {
     }
     /// Return constraint data for per-node bound propagation, or `None` to skip it.
     ///
-    /// MILP returns `Some((&A, &b, &constraint_types))` so the B&B driver can call
-    /// [`presolve::tighten_bounds_at_node`] before each LP solve. MIQP returns `None`
-    /// because it relies on per-node Ruiz scaling (presolve) for conditioning instead.
+    /// MILP and pure MIQP return `Some((&A, &b, &constraint_types))` so the B&B
+    /// driver calls [`presolve::tighten_bounds_at_node`] before each node solve
+    /// (#111 / #131: propagation reads only the linear rows and the node box,
+    /// so it is independent of the LP/QP objective and applies to both).
+    /// Relaxations without a sound linear row set — e.g. an MIQCP instance
+    /// whose rows carry quadratic terms — keep the default `None` and skip
+    /// node propagation.
     ///
     /// Contract: the returned matrix/rhs/types must stay identical for the whole
     /// search (`root_presolve` runs before the tree exists; in-tree cuts are
@@ -804,7 +808,8 @@ pub(crate) struct SearchCtx<'a> {
     use_reliability: bool,
     /// Row lists for per-node bound propagation, built once per solve by
     /// [`prepare_search_inputs`] and borrowed by every node (`None` when the
-    /// relaxation has no `propagation_data`, e.g. MIQP). Sound to share
+    /// relaxation has no `propagation_data`, e.g. a relaxation without linear
+    /// rows or an MIQCP with quadratic rows). Sound to share
     /// across all nodes and workers because the relaxation matrix is
     /// immutable for the whole search — see `LinearRows`' doc.
     prop_rows: Option<&'a presolve::LinearRows>,
@@ -1105,8 +1110,9 @@ fn solve_node_relaxation<R: Relaxation>(
     (res, node_options)
 }
 
-/// Per-node bound propagation (MILP only; MIQP's `propagation_data` returns
-/// `None`, so this is always `Ok(None)` for MIQP).
+/// Per-node bound propagation for every relaxation exposing
+/// [`Relaxation::propagation_data`] (MILP and pure MIQP, #111 / #131;
+/// `Ok(None)` when the relaxation exposes none).
 /// `Err(Infeasible)` means propagation proved the node's bounds infeasible;
 /// the caller must count it pruned and `continue`. `Err(Interrupted)` means
 /// the search's deadline/cancel fired mid-propagation: partial bounds are
