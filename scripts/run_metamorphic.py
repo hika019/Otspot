@@ -22,6 +22,9 @@ seed 横断で同じ optimum ではなく「全 seed が各自の独立オラク
 変換後オラクルが値を返さなかった場合は OK と見なさず UNVERIFIED として
 exit 1 (無検証を 100% OK にしない — PR#151 P2-3)。明示的な
 --skip-variant-oracle のみ SKIPPED としてサマリに開示し exit 0 のまま。
+変換自体が入力を拒否した場合 (VAR 側 Q/QR 円錐 + perm、PR#151 N2) や
+変換後構造が不正な場合も黙って除外せず TRANSFORM_REJECTED の失敗として
+計上し exit に反映する (検証 0 件の green exit 不可)。
 
 Usage:
   python3 scripts/run_metamorphic.py --suite-root data/conic_bench \
@@ -41,7 +44,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cbflib import (emit_cbf, parse_cbf_text, apply_permutation,
-                    scale_objective, scale_rows, check_cbf_structure)  # noqa: E402
+                    scale_objective, scale_rows, check_cbf_structure,
+                    has_var_side_cones, CbfError)  # noqa: E402
 from conic_harness import (classify, default_binary, binary_provenance,
                            solve_one)  # noqa: E402
 import gen_conic_bench as gcb  # オラクル関数の再利用  # noqa: E402
@@ -79,6 +83,21 @@ def build_variants(doc, base_name: str, transforms: list[str], seed: int):
     return out
 
 
+def _rejected_record(vname: str, reason: str, result: str) -> dict:
+    """変換が入力自体を reject / 変換後構造が不正な場合の失敗記録。
+
+    黙って continue で落とすと jobs が減り、全件拒否なら検証 0 件で
+    green exit になり得る (PR#151 P2-3 の教訓)。harness_prediction_check
+    =TRANSFORM_REJECTED の失敗記録として JSONL/md/exit に残す。"""
+    return {"problem": vname, "base": vname.split("__")[0],
+            "family": None, "scale": None, "seed": None,
+            "predicted_objective": None, "factor": None,
+            "variant_oracle": None, "variant_oracle_status": "not_run",
+            "harness_prediction_check": "TRANSFORM_REJECTED",
+            "reject_reason": reason,
+            "known_objective": None, "result": result}
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     suite = Path(args.suite_root)
     out_root = Path(args.out_root)
@@ -106,21 +125,40 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"[metamorphic] {len(bases)} base problems × {len(transforms)} "
           f"transforms; binary sha256={str(prov['sha256'])[:12]}…")
 
-    # 変換文書の展開と変換後オラクル (harness 側検証)。
+    # 変換文書の展開と変換後オラクル (harness 側検証)。reject/構造不正は
+    # 黙って落とさず失敗記録にする (_rejected_record、PR#151 N2)。
     jobs = []
+    pre_records: list[dict] = []
     for p in bases:
         text = (suite / p["file"]).read_text()
         doc = parse_cbf_text(text)
         base_obj = p["objective"]
-        for vname, ndoc, factor in build_variants(doc, p["problem"],
-                                                  transforms, p["seed"]):
-            errs = check_cbf_structure(ndoc)
-            if errs:
-                print(f"[metamorphic] {vname}: STRUCT {errs}", file=sys.stderr)
+        for tr in transforms:
+            try:
+                variants = build_variants(doc, p["problem"], [tr], p["seed"])
+            except CbfError as exc:
+                # 入力ドメインの reject (VAR 側円錐 + perm) だけ失敗記録に
+                # 化かし、内部エラーの偽装隠しにしない。
+                if not has_var_side_cones(doc):
+                    raise
+                print(f"[metamorphic] {p['problem']}__{tr}: REJECT {exc}",
+                      file=sys.stderr)
+                pre_records.append(_rejected_record(
+                    f"{p['problem']}__{tr}", str(exc),
+                    "TRANSFORM_UNSUPPORTED_INPUT"))
                 continue
-            vpath = derived / f"{vname}.cbf"
-            vpath.write_text(emit_cbf(ndoc, header_comment=f"metamorphic {vname}"))
-            jobs.append((p, vname, vpath, base_obj * factor, factor))
+            for vname, ndoc, factor in variants:
+                errs = check_cbf_structure(ndoc)
+                if errs:
+                    print(f"[metamorphic] {vname}: STRUCT {errs}",
+                          file=sys.stderr)
+                    pre_records.append(_rejected_record(
+                        vname, "; ".join(errs), "STRUCT_INVALID"))
+                    continue
+                vpath = derived / f"{vname}.cbf"
+                vpath.write_text(emit_cbf(
+                    ndoc, header_comment=f"metamorphic {vname}"))
+                jobs.append((p, vname, vpath, base_obj * factor, factor))
 
     measure_solve = HERE / "measure_solve.py"
 
@@ -132,7 +170,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         unit_prefix="cnmeta", mem_max=args.mem_max,
                         ext_timeout=args.timeout, eps=args.eps)
         cls, rel = classify(rec, predicted, tol_rel, tol_abs)
-        # harness 検証の状態は 4 値 (PR#151 P2-3):
+        # harness 検証の状態は 5 値 (PR#151 P2-3 / N2):
         #   OK                         変換後オラクルが予測変換と一致
         #   HARNESS_PREDICTION_MISMATCH 変換後オラクルが予測変換と不一致
         #   UNVERIFIED                 オラクルが値を返さなかった (cvxpy 欠損/
@@ -140,6 +178,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         #                              見せない。exit 1 対象。
         #   SKIPPED                    --skip-variant-oracle の明示指定のみ。
         #                              サマリに件数を開示し exit には含めない。
+        #   TRANSFORM_REJECTED         変換自体が入力を拒否・構造不正で検証
+        #                              不能 (VAR 側円錐 + perm 等)。失敗として
+        #                              exit 1 対象 (0 件 green 化の穴を塞ぐ)。
         if args.skip_variant_oracle:
             oracle_val, oracle_st, harness_state = None, "skipped", "SKIPPED"
         else:
@@ -168,7 +209,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     t0 = time.perf_counter()
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        records = list(pool.map(run_one, jobs))
+        solve_records = list(pool.map(run_one, jobs))
+    records = pre_records + solve_records
 
     # seed metamorphic: 基準 suite 自体は run_conic_sweep が覆盖済みだが、
     # 「全 seed が各自オラクルと一致」をここで再主張できる (--include-base)。
@@ -209,8 +251,9 @@ def cmd_run(args: argparse.Namespace) -> int:
              f"jobs={args.jobs})",
              "", f"- base: {len(bases)} 問題 × transform {transforms}",
              f"- harness 検証状態: {json.dumps(harness_counts, ensure_ascii=False)}"
-             " (OK/MISMATCH/UNVERIFIED/SKIPPED。UNVERIFIED>0 は exit 1;"
-             " SKIPPED は --skip-variant-oracle 明示の開示のみ、exit 対象外)",
+             " (OK/MISMATCH/UNVERIFIED/SKIPPED/TRANSFORM_REJECTED。"
+             "UNVERIFIED>0 と TRANSFORM_REJECTED は exit 1; SKIPPED は"
+             " --skip-variant-oracle 明示の開示のみ、exit 対象外)",
              f"- 変換換算オラクル一致 (harness 検証) 対象: "
              f"{sum(1 for r in records if r['variant_oracle'] is not None)} / "
              f"{len(records)}  unverified={n_unverified} skipped={n_skipped}",
@@ -220,7 +263,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         lines.append(f"| {tr} | {g['n']} | {g['ok']} | "
                      f"{100.0 * g['ok'] / g['n']:.0f}% |")
     lines += ["", "分類内訳: " + json.dumps(by_class, ensure_ascii=False),
-              "", "FAIL 一覧 (otspot≠予測 / harness 予測≠オラクル / UNVERIFIED):"]
+              "", "FAIL 一覧 (otspot≠予測 / harness 予測≠オラクル / "
+              "UNVERIFIED / 変換拒否・構造不正):"]
     lines += [f"- {p}: otspot={c} harness={h}" for p, c, h in fails] or \
         ["- (なし)"]
     table = "\n".join(lines) + "\n"

@@ -20,9 +20,13 @@ ACOORD, BCOORD、円錐種 F/L+/L-/L=/Q/QR。PSD/EXP/POW 系は例外 (Unsupport
   parse 経路・otspot conic IPM ともに toy で受理を確認済み (issue 132 第1R)。
 
 変換 (metamorphic) は予測変換が数学的に成立するものだけ:
-* perm  : 行・列の置換。円錐構造を保つ (列は全ブロック横断で同時、L 系行は
-  同種の間で、Q ブロックは head を固定し tail 内部のみ、QR は u,v を固定し
-  tail 内部のみ、ブロック境界は動かさない)。最適値は不変。
+* perm  : 行・列の置換。円錐構造を保つ (CON ブロック変換として: 列は全
+  ブロック横断で同時、L 系行は同種の間で、Q ブロックは head を固定し tail
+  内部のみ、QR は u,v を固定し tail 内部のみ、ブロック境界は動かさない)。
+  最適値は不変。VAR 側に Q/QR 円錐を持つ入力は apply_permutation が
+  ValueError で明示 reject する (VAR 円錐の head/block 帰属を保つ置換群は
+  未実装 — 対象需要がなく、kind グループ化のみは偽 metamorphic FAIL の
+  源。README 既知の限界参照、PR#151 N2)。
 * objscale(alpha>0): 目的関数係数 (OBJACOORD と OBJBCOORD) を alpha 倍。
   最適値は alpha 倍。
 * rowsscale(alpha>0): 制約の ACOORD/BCOORD を alpha 倍。実現可能集合が
@@ -47,8 +51,10 @@ UNSUPPORTED_SECTIONS = {
 }
 
 
-class CbfError(Exception):
-    """CBF の読み書き・構造検証の失敗 (Rust 側の CbfError 対応物)。"""
+class CbfError(ValueError):
+    """CBF の読み書き・構造検証・サポート範囲の失敗 (Rust 側の CbfError
+    対応物)。ValueError 由来 — 入力ドメイン違反を呼び出し側が通常の
+    引数エラーとして捕捉できる (PR#151 N2/N3 の明示 reject 契約)。"""
 
 
 @dataclass
@@ -270,6 +276,16 @@ def _clone(doc: CbfDoc) -> CbfDoc:
                   maximize=doc.maximize, version=doc.version)
 
 
+def has_var_side_cones(doc: CbfDoc) -> bool:
+    """VAR block に Q/QR を含むか (変数領域そのものが円錐)。
+
+    perm (apply_permutation) とオラクル (cbf2cvxpy) の両者がこの入力を
+    明示 reject する根拠の共通判定 (PR#151 N2/N3)。自己生成 suite の全
+    家族は VAR が L+/F のみ (CON 形) で、この判定は偽となる。
+    """
+    return any(kind in ("Q", "QR") for kind, _ in doc.var_blocks)
+
+
 def cone_respecting_row_perm(doc: CbfDoc, rng: random.Random) -> list[int]:
     """CON 行の置換 (new_of_old を返す)。円錐構造を保つルール:
     * F/L+/L-/L= の行は同種行间でのみ移動 (意味の变化なし)。
@@ -309,8 +325,9 @@ def cone_respecting_row_perm(doc: CbfDoc, rng: random.Random) -> list[int]:
 
 
 def col_perm(doc: CbfDoc, rng: random.Random) -> list[int]:
-    """変数の全置換 (new_of_old)。VAR 領域は同一種の並びのみ許容
-    (L+ 列は L+ 列へ、F 列は F 列へ。Q/QR の VAR 領域は生成器では使わない)。"""
+    """変数の全置換 (new_of_old)。VAR 領域は直交種 (L+/L-/L=/F) のみ想定。
+    (kind 別グループ化が安全なのは直交領域だけ — VAR 側 Q/QR は呼び出し側
+    の apply_permutation が has_var_side_cones で先に reject する)。"""
     domains = doc.var_domain()
     groups: dict[str, list[int]] = {}
     for v, kind in enumerate(domains):
@@ -325,7 +342,19 @@ def col_perm(doc: CbfDoc, rng: random.Random) -> list[int]:
 
 
 def apply_permutation(doc: CbfDoc, seed: int) -> CbfDoc:
-    """行・列置換を同時適用した新文書 (最適値は不変が予測)。"""
+    """行・列置換を同時適用した新文書 (最適値は不変が予測)。
+
+    VAR 側に Q/QR 円錐を持つ入力は ValueError で明示 reject する
+    (PR#151 N2)。円錐保存置換は CON ブロック変換のみサポート — kind
+    グループ化のみの列置換は VAR 円錐の head を tail へ動かし block を
+    跨げる (bot 実測: optimum 1 の入力が optimum -1 の偽問題になり
+    structure check も素通り = 偽 metamorphic FAIL)。VAR 円錐の
+    head/block 帰属を保つ置換群は対象需要がないため不採用 (README 既知の
+    限界)。VAR 側円錐入力には perm 変換を使わないこと。
+    """
+    if has_var_side_cones(doc):
+        raise CbfError("円錐保存置換は CON ブロック変換のみサポート。"
+                       "VAR 側 Q/QR 円錐入力には perm 変換を使わないこと")
     rng = random.Random(seed)
     rmap = cone_respecting_row_perm(doc, rng)
     cmap = col_perm(doc, rng)

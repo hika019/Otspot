@@ -599,6 +599,63 @@ def test_invalid_args_preserve_existing_suite():
     print("[ok] test_invalid_args_preserve_existing_suite")
 
 
+def test_perm_rejects_var_side_cones():
+    """PR#151 N2: perm は VAR 側 Q/QR 円錐入力を明示 reject すること。
+
+    旧実装は列を円錐 kind だけでグループ化し、VAR 円錐の head を tail へ
+    動かす・block を跨ぐ置換を無検証で通した (bot 再現: _var_cone_fixture
+    — optimum 1 — に apply_permutation(seed=9000001) を当てると x0=1・
+    min x1 の optimum -1 の偽問題になり structure check も素通り = 偽
+    metamorphic FAIL)。方針は明示 reject (円錐保存置換は CON ブロック
+    変換のみ)。runner 側は reject を失敗として計上し exit に反映する
+    (黙って落として 0 件 green は不可 — P2-3 の教訓)。
+    旧実装は part1 の assert が赤 (例外なしに素通り)。
+    """
+    import run_metamorphic as rm
+    doc = _var_cone_fixture()
+    assert check_cbf_structure(doc) == []
+    try:
+        apply_permutation(doc, seed=9_000_001)
+        raise AssertionError("VAR 側円錐入力に対する perm が reject されていない")
+    except ValueError:
+        pass
+    # runner: reject は「失敗 1 件」として JSONL/md/exit に現れること。
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        suite = td / "suite"
+        suite.mkdir()
+        base_name = "imported_var_cone_s1_b1000"
+        (suite / f"{base_name}.cbf").write_text(emit_cbf(doc))
+        manifest = {
+            "crosscheck": {"tol_rel": 1e-4, "tol_abs": 1e-7},
+            "problems": [{"problem": base_name, "family": "imported",
+                          "scale": 1000, "seed": 1, "file":
+                          f"{base_name}.cbf", "n_vars": doc.n, "nnz": doc.nnz,
+                          "objective": 1.0, "oracle_status": "external"}],
+        }
+        (suite / "manifest.json").write_text(json.dumps(manifest))
+        fake_bin = td / "fake_solve_cbf.py"
+        fake_bin.write_text("#!/usr/bin/env python3\n"
+                            "print('unused,Optimal,1.0,1,0.01')\n")
+        fake_bin.chmod(0o755)
+        ns = argparse.Namespace(
+            suite_root=str(suite), out_root=str(td / "out"),
+            jsonl=str(td / "meta.jsonl"), table_out=str(td / "meta.md"),
+            transforms="perm", max_scale=10000, seeds="1", jobs=1,
+            timeout=30.0, eps="1e-6", mem_max="2G", binary=str(fake_bin),
+            obj_tol_rel=1e-5, obj_tol_abs=1e-8,
+            skip_variant_oracle=True, oracle_time_limit=5.0)
+        rc = rm.cmd_run(ns)
+        assert rc != 0, "VAR 側円錐入力の perm reject が exit に未反映"
+        recs = [json.loads(line) for line in
+                (td / "meta.jsonl").read_text().splitlines()[1:]]
+        assert len(recs) == 1, f"reject 件数が記録に残らない: {recs}"
+        assert recs[0]["result"] == "TRANSFORM_UNSUPPORTED_INPUT", recs[0]
+        md = (td / "meta.md").read_text()
+        assert "TRANSFORM_UNSUPPORTED_INPUT" in md, md
+    print("[ok] test_perm_rejects_var_side_cones")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -613,6 +670,7 @@ def main() -> int:
     test_interior_point_row_accumulation()
     test_status_class_matches_solver_display()
     test_invalid_args_preserve_existing_suite()
+    test_perm_rejects_var_side_cones()
     print("ALL GREEN")
     return 0
 
