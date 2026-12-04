@@ -455,6 +455,62 @@ def test_sweep_generator_failure_exits_nonzero():
     print("[ok] test_sweep_generator_failure_exits_nonzero")
 
 
+def test_interior_point_row_accumulation():
+    """P2-6: check_interior_point の行値を 1-pass 累積で算出 (値は旧実装と同値)。
+
+    旧 ev(r) は行ごとに a_coord 全体を走査する O(nnz×m) (実測 10^4 nnz で
+    0.009s → 10^5 で 0.893s、行数 × nnz の二次成長)。行別の値を 1 pass で
+    累積した後、円錐残差は行値から O(1) で計算する。加算順は旧実装と同一
+    (b_coord を初期値、a_coord を挿入順に 1 回だけ加算) なのでビットレベル
+    で同一値 — 期待値は 2 進精確 (dyadic 係数) の手で検算できる小問題を
+    ハードコードする。旧実装でもこのテストは green (値の同一性そのものを
+    検算しているため) — リファクタ前後で同じ出力が出ることが新旧突合になる。
+    """
+    import gen_conic_bench as g
+    # n=2 (L+ 2 変数)、x0=(1,1):
+    #   L= row0: x0+x1-2 = 0                → eq_max_abs  = 0.0
+    #   L+ row1: 2*x0 + 0.5 = 2.5           → 円錐余白候補 2.5
+    #   Q  rows2-4: head=13 (b のみ)、tail=(3*x0, 4*x1)=(3,4)
+    #                                     → 13 - 5     = 8
+    #   QR rows5-8: u=x0+1=2、v=2 (b のみ)、w=(0.5*x1, 0.25*x0)=(0.5,0.25)
+    #             2uv - ||w||^2 = 8 - (0.25+0.0625)    = 7.6875 (2進精確)
+    doc = CbfDoc(n=2, var_blocks=[("L+", 2)], m=9,
+                 con_blocks=[("L=", 1), ("L+", 1), ("Q", 3), ("QR", 4)],
+                 obj_a={0: 1.0},
+                 a_coord={(0, 0): 1.0, (0, 1): 1.0, (1, 0): 2.0,
+                          (3, 0): 3.0, (4, 1): 4.0, (5, 0): 1.0,
+                          (7, 1): 0.5, (8, 0): 0.25},
+                 b_coord={0: -2.0, 1: 0.5, 2: 13.0, 6: 2.0})
+    assert check_cbf_structure(doc) == []
+    rep = g.check_interior_point(doc, [1.0, 1.0])
+    assert rep["eq_max_abs"] == 0.0, rep
+    assert rep["conic_slack"] == 2.5, rep        # min(2.5, 8, 7.6875)
+    assert rep["domain_min"] == 1.0, rep
+    # x0=(0.5, 0.25): L= = 0.5+0.25-2 = -1.25 → eq_max_abs 1.25
+    #   L+ = 2*0.5+0.5 = 1.5; Q tail (1.5, 1.0) → 13-sqrt(3.25) ≈ 11.20;
+    #   QR: u=1.5, v=2, w=(0.125, 0.125) → 6 - 0.03125 = 5.96875
+    #   → conic = min(1.5, 13-sqrt(3.25), 5.96875) = 1.5
+    rep2 = g.check_interior_point(doc, [0.5, 0.25])
+    assert rep2["eq_max_abs"] == 1.25, rep2
+    assert rep2["conic_slack"] == 1.5, rep2
+    assert rep2["domain_min"] == 0.25, rep2
+    # 規模報告 (時間の assert はしない — 正しさのみ assert)。
+    scales = []
+    for b in (10000, 100000):
+        d, aux = g.gen_qcqp_ball(b, 1)
+        t0 = time.perf_counter()
+        repb = g.check_interior_point(d, aux["x0"])
+        dt = time.perf_counter() - t0
+        assert g.interior_point_ok(repb), f"b={b}: {repb}"
+        scales.append((d.nnz, d.m, dt))
+        print(f"[report] check_interior_point nnz={d.nnz} rows={d.m}: "
+              f"{dt:.4f}s")
+    # 旧実装の測定値: nnz 10^4 で 0.009s、10^5 で 0.893s (O(nnz×m))。
+    print(f"[report] 旧実装実測 0.009s/0.893s に対し "
+          f"{scales[0][2]:.4f}s/{scales[1][2]:.4f}s")
+    print("[ok] test_interior_point_row_accumulation")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -466,6 +522,7 @@ def main() -> int:
     test_metamorphic_unverified_oracle_fails()
     test_oracle_deadline_enforced()
     test_sweep_generator_failure_exits_nonzero()
+    test_interior_point_row_accumulation()
     print("ALL GREEN")
     return 0
 

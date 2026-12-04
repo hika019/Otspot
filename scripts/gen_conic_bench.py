@@ -376,12 +376,18 @@ def check_interior_point(doc: CbfDoc, x0: list[float]):
         elif kind == "L=":
             domain = min(domain, -abs(x0[v]))
 
+    # 行別の仿射値 a·x0 + b を 1 pass で累積 (P2-6)。旧実装の ev(r) は行の
+    # たびに a_coord 全体を歩く O(nnz×m) で、10^5 nnz × 2.16 万行の qcqp_ball
+    # で 68s/件 (実測) かかっていた。累積の加算順は旧実装と同一 (b_coord を
+    # 初期値に、a_coord を挿入順に 1 回だけ加算) なので結果はビットレベルで
+    # 一致する (test_interior_point_row_accumulation が手で検算できる期望値
+    # で固定)。
+    rowval: dict[int, float] = dict(doc.b_coord)
+    for (r, c), val in doc.a_coord.items():
+        rowval[r] = rowval.get(r, 0.0) + val * x0[c]
+
     def ev(r):
-        e = doc.b_coord.get(r, 0.0)
-        for (rr, cc), val in doc.a_coord.items():
-            if rr == r:
-                e += val * x0[cc]
-        return e
+        return rowval.get(r, 0.0)
 
     for kind, start, end in doc.con_row_blocks():
         rows = list(range(start, end))
