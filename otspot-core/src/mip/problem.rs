@@ -266,7 +266,8 @@ impl Relaxation for MiqpProblem {
     /// `None` (no node propagation); pure-MIQP instances (all rows linear)
     /// share the MILP infrastructure. The matrix/rhs/types are immutable for
     /// the whole search, satisfying the [`Relaxation::propagation_data`]
-    /// contract.
+    /// contract. The gate tests stored-entry counts (`nnz`), so a row with a
+    /// stored-but-zero triplet also keeps `None` — conservative, sound side.
     ///
     /// [`Relaxation::propagation_data`]: super::Relaxation::propagation_data
     fn propagation_data(
