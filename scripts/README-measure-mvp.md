@@ -136,3 +136,12 @@ swap 分だけ低く出た可能性があることを考慮すること (QP 行�
 行の引き継ぎ (据え置き) は JSONL 行のマージで行う: 再生成・再 solve した
 family の行のみ新計測分に置換し、他 family の行 (計測時 commit を含む) は
 そのまま残すこと。
+
+## 拡張: SOCP/QCQP・metamorphic・規模 sweep (issue 132 第 1 ラウンド)
+
+conic 系統の known-reference ベンチ (CBF 生成 + cvxpy/CLARABEL 独立オラクル
+manifest)、metamorphic 検証 (行・列置換 / 目的 scale / 制約 row scale / seed)、
+規模 sweep ランナーは **`scripts/README-bench-infra.md`** を参照。本 MVP の
+harness (measure_solve.py の scope + 分類、null 規律) を共有するが、
+`bench_parallel.sh` / Measure MVP workflow / 本 README の計測手順は
+無変更・独立 (新スクリプト追加のみ)。
