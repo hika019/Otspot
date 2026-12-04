@@ -7,8 +7,8 @@
 //! grep/awk aggregation. Attribution is exact at `--threads 1`.
 
 use otspot_core::diag::{
-    lp_bounded_dual_work_snapshot, lp_bounded_dual_work_stats_enabled,
-    reset_lp_bounded_dual_work_counters,
+    lp_bounded_dual_work_snapshot, lp_bounded_dual_work_stats_enabled, lp_mint_work_snapshot,
+    reset_lp_bounded_dual_work_counters, reset_lp_mint_work_counters,
 };
 
 /// Whether the `OTSPOT_LP_WORK_STATS` gate is active.
@@ -19,6 +19,7 @@ pub fn enabled() -> bool {
 /// Zero the counters (call right before the measured solve).
 pub fn reset() {
     reset_lp_bounded_dual_work_counters();
+    reset_lp_mint_work_counters();
 }
 
 /// Print the current snapshot as `lpw_*: <u64>` key lines.
@@ -31,6 +32,23 @@ pub fn print_snapshot() {
     println!("lpw_ftran_eta_calls: {}", w.ftran_eta_calls);
     println!("lpw_ftran_reverify_calls: {}", w.ftran_reverify_calls);
     println!("lpw_reverify_refactor_calls: {}", w.reverify_refactor_calls);
+    let m = lp_mint_work_snapshot();
+    println!(
+        "lpw_dual_reverify_ftran_calls: {}",
+        m.dual_reverify_ftran_calls
+    );
+    println!(
+        "lpw_dual_reverify_refactor_calls: {}",
+        m.dual_reverify_refactor_calls
+    );
+    println!(
+        "lpw_primal_reverify_ftran_calls: {}",
+        m.primal_reverify_ftran_calls
+    );
+    println!(
+        "lpw_primal_reverify_refactor_calls: {}",
+        m.primal_reverify_refactor_calls
+    );
     println!("lpw_pivot_commits: {}", w.pivot_commits);
     println!("lpw_price_cols_scanned: {}", w.price_cols_scanned);
     println!("lpw_price_nnz_visited: {}", w.price_nnz_visited);

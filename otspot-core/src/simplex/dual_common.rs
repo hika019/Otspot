@@ -587,6 +587,7 @@ pub(super) fn mint_optimal_after_fresh_reverify(
     // recomputes the identical LU. The fresh FTRAN below is the verification.
     if basis_mgr.eta_count() > 0 {
         basis_mgr.force_refactor_timed(a, basis, options.deadline);
+        super::mint_work::note_dual_mint_refactor();
         if basis_mgr.refactor_failed {
             if basis_mgr.singular_basis {
                 return SimplexOutcome::SingularBasis;
@@ -596,6 +597,7 @@ pub(super) fn mint_optimal_after_fresh_reverify(
     }
     x_b.copy_from_slice(b_rhs);
     basis_mgr.ftran_dense(x_b);
+    super::mint_work::note_dual_mint_ftran();
     for v in x_b.iter_mut() {
         if v.abs() < options.clamp_tol {
             *v = 0.0;

@@ -437,6 +437,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 // clean factorization without the redundant re-factorization.
                 if basis_mgr.eta_count() > 0 {
                     basis_mgr.force_refactor_timed(a, basis, options.deadline);
+                    crate::simplex::mint_work::note_primal_verify_refactor();
                     if basis_mgr.refactor_failed {
                         // Cannot recompute x_b to verify the vertex; never claim
                         // Optimal on a stale x_b.
@@ -448,6 +449,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 }
                 x_b.copy_from_slice(b_rhs);
                 basis_mgr.ftran_dense(x_b);
+                crate::simplex::mint_work::note_primal_verify_ftran();
                 for v in x_b.iter_mut() {
                     if v.abs() < options.clamp_tol {
                         *v = 0.0;
