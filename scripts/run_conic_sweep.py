@@ -6,7 +6,9 @@ measure_report.py 流儀の JSONL + CSV + md 表を出力する独立ランナ�
 
 流れ:
   1. gen_conic_bench.py を起動して suite (CBF + オラクル manifest) を生成
-     (--skip-generate で既存 suite の再 solve 可)
+     (--skip-generate で既存 suite の再 solve 可)。generator rc!=0 は
+     握り潰さない: manifest が要求の family/scale/seed 集合を完全カバー
+     しない限り即 exit 1 (PR#151 P2-5 — 旧 manifest 流用の green exit 禁止)
   2. 各問題を measure_solve.py 経由 (systemd scope + 外部 timeout) で
      solve_cbf 実行。--jobs 並列 (既定 4)、--timeout は solver 外側の
      実時間上限 → 超過は EXTERNAL_TIMEOUT として記録 (クラッシュ/OOM と区別)
@@ -45,23 +47,67 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
 
+def manifest_covers_request(manifest: dict, scales: set, seeds: set,
+                            fams: set) -> tuple[bool, str]:
+    """generator 失敗時に旧 manifest の続行を許すか (PR#151 P2-5)。
+
+    要求した family×scale×seed 組合せを manifest が完全カバーし、
+    failed_generation が空で、本生成器が書いた manifest のときだけ続行可。
+    綴り誤りの --families のように generator が manifest を更新せずに
+    終了したケースは要求集合と不一致になり必ず fail (旧 manifest で
+    0 問 green exit を許さない)。scale >= 10^6 は生成器の規定どおり
+    smoke 1 問のみ (同一 scale の存在のみ要求)。
+    """
+    if not str(manifest.get("generated_by", "")).startswith(
+            "scripts/gen_conic_bench.py"):
+        return False, f"generated_by={manifest.get('generated_by')!r}"
+    if manifest.get("failed_generation"):
+        return False, f"failed_generation={manifest['failed_generation']}"
+    probs = manifest.get("problems", [])
+    for sc in sorted(scales):
+        sub = [p for p in probs if p["scale"] == sc]
+        if sc >= 1_000_000:
+            if not sub:
+                return False, f"scale {sc}: manifest に 0 問"
+            continue
+        got_f = {p["family"] for p in sub}
+        got_s = {p["seed"] for p in sub}
+        if got_f != fams or got_s != seeds:
+            return False, (f"scale {sc}: manifest families={sorted(got_f)} "
+                           f"seeds={sorted(got_s)} / 要求 "
+                           f"families={sorted(fams)} seeds={sorted(seeds)}")
+    return True, ""
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     suite = Path(args.suite_root)
     run_root = Path(args.run_root)
     run_root.mkdir(parents=True, exist_ok=True)
+    scales = {int(float(s)) for s in args.scales.split(",")}
+    seeds = {int(s) for s in args.seeds.split(",")}
+    fams = {f.strip() for f in args.families.split(",")}
+    gen_rc = 0
     if not args.skip_generate:
         gen = [sys.executable, str(HERE / "gen_conic_bench.py"),
                "--out", str(suite), "--scales", args.scales,
                "--seeds", args.seeds, "--families", args.families]
-        rc = subprocess.run(gen).returncode
-        if rc != 0:
-            print("[sweep] generator reported failures; continuing with the "
-                  "manifest it wrote", file=sys.stderr)
+        gen_rc = subprocess.run(gen).returncode
     mpath = suite / "manifest.json"
     if not mpath.exists():
         print(f"[sweep] no manifest at {mpath}", file=sys.stderr)
         return 2
     manifest = json.loads(mpath.read_text())
+    if gen_rc != 0:
+        # P2-5: 生成失敗を「旧 manifest で続行」で green にしない。
+        # 続行は manifest が要求集合を完全カバーする場合のみ (不一致は即 fail)。
+        ok, why = manifest_covers_request(manifest, scales, seeds, fams)
+        if not ok:
+            print(f"[sweep] generator failed (rc={gen_rc}) and manifest "
+                  f"does not cover the request: {why}", file=sys.stderr)
+            return 1
+        print(f"[sweep] generator rc={gen_rc}; manifest fully covers the "
+              f"requested family/scale/seed set — continuing",
+              file=sys.stderr)
     tol_rel = max(args.obj_tol_rel, manifest["crosscheck"]["tol_rel"])
     tol_abs = max(args.obj_tol_abs, manifest["crosscheck"]["tol_abs"])
     binary = Path(args.binary) if args.binary else default_binary()
@@ -70,9 +116,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     prov = binary_provenance(binary, REPO)
     problems = manifest["problems"]
-    scales = {int(float(s)) for s in args.scales.split(",")}
-    seeds = {int(s) for s in args.seeds.split(",")}
-    fams = {f.strip() for f in args.families.split(",")}
     problems = [p for p in problems
                 if p["scale"] in scales and p["seed"] in seeds
                 and p["family"] in fams]

@@ -432,6 +432,29 @@ def test_oracle_deadline_enforced():
     print("[ok] test_oracle_deadline_enforced")
 
 
+def test_sweep_generator_failure_exits_nonzero():
+    """P2-5: generator rc!=0 のとき旧 manifest で green exit しないこと。
+
+    旧実装は rc!=0 でも「continuing with the manifest it wrote」で進み、
+    綴り誤りの --families では generator が manifest を書き換えず終了 →
+    旧 manifest が要求 family 0 問にフィルタされて FAIL ゼロ・exit 0
+    (レビュー再現)。修正後は rc!=0 のとき manifest の family/scale/seed
+    集合が要求を完全カバーする場合のみ続行可、不一致は exit != 0。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        suite, run_root, fake_bin = _write_fake_solve_env(
+            td, objective=1.23, status="Optimal")
+        import run_conic_sweep as rcs
+        # 綴り誤り family (generator は rc=2 で manifest を更新しない)。
+        # rc=0・manifest 完全一致の正例は実生成が走るため回帰テストでは
+        # 検証しない (rc==0 の進行は既存の全 sweep 実測が通る通路)。
+        rc = rcs.cmd_run(_sweep_ns(suite, run_root, fake_bin, td,
+                                   skip_generate=False, families="socp_bll"))
+        assert rc != 0, "誤 family 名の生成失敗が exit 0 (旧 manifest 流用)"
+    print("[ok] test_sweep_generator_failure_exits_nonzero")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -442,6 +465,7 @@ def main() -> int:
     test_no_oracle_does_not_mask_solver_failure()
     test_metamorphic_unverified_oracle_fails()
     test_oracle_deadline_enforced()
+    test_sweep_generator_failure_exits_nonzero()
     print("ALL GREEN")
     return 0
 
