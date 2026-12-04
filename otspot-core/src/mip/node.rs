@@ -30,9 +30,23 @@ pub(crate) struct MipNode {
     /// Parent solution value at `branch_var`; used to derive fractionality for
     /// per-unit pseudocost normalization. `0.0` when `branch_var` is `None`.
     pub branch_parent_val: f64,
+    /// Differential node-propagation seed (issue 111): columns whose bounds
+    /// differ between this node's bounds and the parent's *propagated* bounds
+    /// (branch cut plus reduced-cost fixings taken at split time). `Some` for
+    /// every branched/split child, `None` at the root and for nodes pushed
+    /// without a recorded diff — `None` keeps the full-scan propagation path
+    /// (see `presolve::tighten_bounds_at_node_diff`).
+    pub prop_seed: Option<Vec<usize>>,
 }
 
 impl MipNode {
+    /// Attach a differential-propagation seed (builder style, see
+    /// [`MipNode::prop_seed`]).
+    pub fn with_seed(mut self, seed: Vec<usize>) -> Self {
+        self.prop_seed = Some(seed);
+        self
+    }
+
     pub fn root(var_bounds: VarBounds, lower_bound: f64) -> Self {
         Self {
             var_bounds,
@@ -43,6 +57,7 @@ impl MipNode {
             branch_up: false,
             parent_obj: f64::NEG_INFINITY,
             branch_parent_val: 0.0,
+            prop_seed: None,
         }
     }
 
@@ -65,6 +80,7 @@ impl MipNode {
             branch_up: false,
             parent_obj: f64::NEG_INFINITY,
             branch_parent_val: 0.0,
+            prop_seed: None,
         }
     }
 
@@ -87,6 +103,7 @@ impl MipNode {
             branch_up,
             parent_obj,
             branch_parent_val,
+            prop_seed: None,
         }
     }
 }

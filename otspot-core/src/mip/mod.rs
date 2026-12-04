@@ -16,11 +16,13 @@ pub(crate) mod parallel;
 pub(crate) mod presolve;
 mod problem;
 pub(crate) mod queue;
+mod rc_fixing;
 pub(crate) mod root_presolve;
 pub(crate) mod stats;
 pub(crate) mod symmetry;
 
 pub use problem::{MilpProblem, MipProblemError, MiqpProblem};
+pub(crate) use rc_fixing::reduced_cost_fixing;
 pub use stats::MipStats;
 
 use crate::options::{MipBranching, MipConfig, SolverOptions, WarmStartBasis};
@@ -902,12 +904,16 @@ fn apply_node_outcome<R: Relaxation>(
             node_lb,
             down,
             up,
+            seeds,
             kind,
             end_dive,
         } => {
             if end_dive && s.q.is_diving() {
                 s.q.end_dive();
             }
+            // Push order (down first, then up) is unchanged from the
+            // pre-#111 driver: the node queue is not stable-sorted, so any
+            // reordering would itself change the traversal.
             match kind {
                 ChildKind::Branched {
                     jb,
@@ -916,14 +922,20 @@ fn apply_node_outcome<R: Relaxation>(
                     down_ws,
                     up_ws,
                 } => {
+                    let (down_seed, up_seed) = *seeds;
                     s.q.push(
-                        node.child_branched(down, node_lb, down_ws, jb, false, res_obj, jb_val),
+                        node.child_branched(down, node_lb, down_ws, jb, false, res_obj, jb_val)
+                            .with_seed(down_seed),
                     );
-                    s.q.push(node.child_branched(up, node_lb, up_ws, jb, true, res_obj, jb_val));
+                    s.q.push(
+                        node.child_branched(up, node_lb, up_ws, jb, true, res_obj, jb_val)
+                            .with_seed(up_seed),
+                    );
                 }
                 ChildKind::Split => {
-                    s.q.push(node.child(down, node_lb));
-                    s.q.push(node.child(up, node_lb));
+                    let (down_seed, up_seed) = *seeds;
+                    s.q.push(node.child(down, node_lb).with_seed(down_seed));
+                    s.q.push(node.child(up, node_lb).with_seed(up_seed));
                 }
             }
         }
@@ -1119,11 +1131,12 @@ fn propagate_node_bounds<R: Relaxation>(
                 deadline: ctx.deadline,
                 cancel: ctx.shared.cancel_flag.as_deref(),
             };
-            presolve::tighten_bounds_at_node(
+            presolve::tighten_bounds_at_node_diff(
                 rows,
                 prop_b,
                 prop_ct,
                 &node.var_bounds,
+                node.prop_seed.as_deref(),
                 ctx.mask,
                 control,
             )
@@ -1207,7 +1220,7 @@ fn check_stop_conditions(
 /// `nodes_done` — see [`check_stop_conditions`].
 fn run_node<R: Relaxation>(
     problem: &R,
-    node: MipNode,
+    mut node: MipNode,
     ctx: &SearchCtx<'_>,
     s: &mut SearchState,
     nodes_done: usize,
@@ -1285,7 +1298,22 @@ fn run_node<R: Relaxation>(
             return NodeLoop::Break;
         }
     };
-    let solve_bounds: &[(f64, f64)] = tightened.as_deref().unwrap_or(&node.var_bounds);
+    // Write the propagated bounds back into the node: the node box IS its
+    // propagated box from here on (LP solve, branching, conflict learning all
+    // read the tightened box). Bound propagation is sound — it only removes
+    // values no integer-feasible point of this subproblem can take — so
+    // replacing the box preserves its integer-feasible set while making it
+    // tighter everywhere. This is also what makes the issue-111 differential
+    // seed well-defined: every child inherits the parent's propagated box, so
+    // at the child's propagation entry every row outside the seed's incidence
+    // closure is already tight when the parent converged; after a
+    // budget-truncated parent the worklist may merely miss some tightenings
+    // (sound side only — see
+    // `presolve::tighten_bounds_at_node_worklist`).
+    if let Some(t) = tightened {
+        node.var_bounds = t;
+    }
+    let solve_bounds: &[(f64, f64)] = &node.var_bounds;
 
     let is_root = node.depth == 0;
     let (mut res, node_options) = solve_node_relaxation(
@@ -1619,6 +1647,12 @@ enum NodeAction {
         node_lb: f64,
         down: Vec<(f64, f64)>,
         up: Vec<(f64, f64)>,
+        /// Differential-propagation seeds per child `(down, up)`: columns
+        /// whose bounds differ from this node's *propagated* bounds (issue
+        /// 111, see `MipNode::prop_seed`). Boxed: the pair is passed whole
+        /// into `with_seed`, and inline it would push this variant over
+        /// clippy's `large_enum_variant` threshold.
+        seeds: Box<(Vec<usize>, Vec<usize>)>,
         kind: ChildKind,
         end_dive: bool,
     },
@@ -2109,6 +2143,12 @@ fn process_node_outcome<R: Relaxation>(
         let end_dive = node.depth >= dive_start_depth + MAX_DIVE_DEPTH;
 
         // Reduced-cost fixing: tighten integer-variable bounds for children.
+        // Snapshot the parent's (propagated) bounds first: children inherit
+        // the rc fixings too, so the differential-propagation seed (issue 111)
+        // must cover them, not just the branch cut. The snapshot is one
+        // Vec copy per branching node — strictly cheaper than the full
+        // `bounds.to_vec()` restarts the propagation fixpoints already pay.
+        let prop_box = node.var_bounds.clone();
         if let Some(inc_obj) = state.incumbent_obj {
             stats.rc_vars_fixed +=
                 reduced_cost_fixing(res, inc_obj, &mut node.var_bounds, problem.integer_vars());
@@ -2139,6 +2179,8 @@ fn process_node_outcome<R: Relaxation>(
                 .min(u128::from(u64::MAX)) as u64,
         );
         let (down, up) = branch_bounds(&node.var_bounds, jb, res.solution[jb]);
+        let down_seed = bound_diff_cols(&prop_box, &down);
+        let up_seed = bound_diff_cols(&prop_box, &up);
         let child_ws = res.warm_start_basis.clone();
         let down_ws = if bound_layout_changes(&node.var_bounds, &down, jb) {
             None
@@ -2154,6 +2196,7 @@ fn process_node_outcome<R: Relaxation>(
             node_lb,
             down,
             up,
+            seeds: Box::new((down_seed, up_seed)),
             kind: ChildKind::Branched {
                 jb,
                 res_obj: res.objective,
@@ -2175,8 +2218,14 @@ fn process_node_outcome<R: Relaxation>(
             Some(jb) => {
                 let end_dive = node.depth >= dive_start_depth + MAX_DIVE_DEPTH;
                 let (down, up) = split_integer_box(&node.var_bounds, jb);
+                // No incumbent/rc-fixing on this path: the seed is exactly
+                // the bisected column (child bounds are parent bounds + cut).
                 NodeAction::PushChildren {
                     node_lb,
+                    seeds: Box::new((
+                        bound_diff_cols(&node.var_bounds, &down),
+                        bound_diff_cols(&node.var_bounds, &up),
+                    )),
                     down,
                     up,
                     kind: ChildKind::Split,
@@ -2277,6 +2326,21 @@ fn round_integers(mut sol: Vec<f64>, integer_vars: &[usize]) -> Vec<f64> {
     sol
 }
 
+/// Columns whose bounds differ between `parent` and `child` (issue 111
+/// differential-propagation seed). Exact comparison, not a `ZERO_TOL`
+/// epsilon: child bounds are produced by *assignment* (branch cuts, rc
+/// fixings), never by arithmetic, so any real change shows up bit-exactly,
+/// and a spurious sub-`ZERO_TOL` difference in the seed only adds a row to
+/// the initial frontier — extra work, never a missed row.
+fn bound_diff_cols(parent: &[(f64, f64)], child: &[(f64, f64)]) -> Vec<usize> {
+    parent
+        .iter()
+        .zip(child)
+        .enumerate()
+        .filter_map(|(j, (p, c))| (p != c).then_some(j))
+        .collect()
+}
+
 /// Returns `true` when tightening var `j`'s bound changes the standard-form
 /// column layout vs the parent. An infinite bound becoming finite (ub: ∞→boxed,
 /// or lb: free→lower-bounded) changes the number of structural columns or adds
@@ -2299,81 +2363,6 @@ fn no_solution_result(status: SolveStatus) -> SolverResult {
         solution: vec![],
         ..Default::default()
     }
-}
-
-/// Maximum distance from a variable value to a bound for it to be considered "at" that bound.
-///
-/// Used in reduced-cost fixing to decide whether `x[j]` is at its lower or upper bound.
-/// Matches typical LP primal feasibility tolerances.
-const BOUND_AT_TOL: f64 = 1e-8;
-
-/// Apply reduced-cost fixing to variable bounds in preparation for branching.
-///
-/// For each integer variable `j` where the LP value is at a bound and the
-/// reduced cost exceeds the MIP gap, `x[j]` cannot improve on the incumbent
-/// by moving away from that bound — so we fix it there:
-///
-/// - `x[j] ≈ lb[j]` and `rc[j] > gap`:  fix `x[j] = ceil(lb)`
-/// - `x[j] ≈ ub[j]` and `-rc[j] > gap`: fix `x[j] = floor(ub)`
-///
-/// Bounds are rounded to the nearest feasible integer before fixing. If the
-/// rounded bounds are inconsistent (`ceil(lb) > floor(ub)`), the fix is skipped.
-///
-/// `gap = incumbent_obj - lp_result.objective` (must be positive).
-/// Returns the number of variables fixed.
-pub(crate) fn reduced_cost_fixing(
-    lp_result: &SolverResult,
-    incumbent_obj: f64,
-    node_bounds: &mut [(f64, f64)],
-    integer_vars: &[usize],
-) -> usize {
-    if lp_result.reduced_costs.is_empty() || lp_result.solution.is_empty() {
-        return 0;
-    }
-    assert_eq!(
-        lp_result.reduced_costs.len(),
-        node_bounds.len(),
-        "reduced-cost fixing requires one reduced cost per variable"
-    );
-    assert_eq!(
-        lp_result.solution.len(),
-        node_bounds.len(),
-        "reduced-cost fixing requires one solution value per variable"
-    );
-    let gap = incumbent_obj - lp_result.objective;
-    if gap <= 0.0 {
-        return 0;
-    }
-    let rc = &lp_result.reduced_costs;
-    let x = &lp_result.solution;
-    let mut count = 0usize;
-    for &j in integer_vars {
-        assert!(
-            j < node_bounds.len(),
-            "integer variable index {} out of range for {} variables",
-            j,
-            node_bounds.len()
-        );
-        let (lb, ub) = node_bounds[j];
-        if (lb - ub).abs() < BOUND_AT_TOL {
-            continue; // already fixed
-        }
-        let int_lb = lb.ceil();
-        let int_ub = ub.floor();
-        if int_lb > int_ub + BOUND_AT_TOL {
-            continue; // empty integer range after rounding
-        }
-        let xj = x[j];
-        let rcj = rc[j];
-        if (xj - lb).abs() <= BOUND_AT_TOL && rcj > gap {
-            node_bounds[j] = (int_lb, int_lb);
-            count += 1;
-        } else if (xj - ub).abs() <= BOUND_AT_TOL && -rcj > gap {
-            node_bounds[j] = (int_ub, int_ub);
-            count += 1;
-        }
-    }
-    count
 }
 
 /// Incumbent (best integer-feasible upper bound) tracking.

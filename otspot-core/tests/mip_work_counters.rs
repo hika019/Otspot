@@ -100,3 +100,95 @@ fn build_rows_work_counters_track_public_milp_solve_exactly() {
         "work counters must be deterministic for a deterministic solve"
     );
 }
+
+/// Branching fixture: min −x0−x1−x2 s.t. x0+x1+x2 ≤ 2.5, all integer [0,2].
+/// The root LP optimum 2.5 is fractional AND stays strictly below the best
+/// integer value 2 by more than any pruning tolerance, so the children
+/// cannot be incumbent-pruned before they are popped: node propagation must
+/// actually run on a differential (worklist) seed for them.
+fn branching_milp() -> MilpProblem {
+    let a = CscMatrix::from_triplets(&[0, 0, 0], &[0, 1, 2], &[1.0, 1.0, 1.0], 1, 3).unwrap();
+    let lp = LpProblem::new_general(
+        vec![-1.0, -1.0, -1.0],
+        a,
+        vec![2.5],
+        vec![ConstraintType::Le],
+        vec![(0.0, 2.0), (0.0, 2.0), (0.0, 2.0)],
+        None,
+    )
+    .unwrap();
+    MilpProblem::new(lp, vec![0, 1, 2]).unwrap()
+}
+
+/// issue 111 construction + propagation-work contracts on the PUBLIC path:
+/// the column→row incidence is built exactly once per search-input
+/// preparation (this single-search fixture pins `== 1`; heuristic sub-MIPs
+/// prepare their own search inputs and each adds one construction, so the
+/// process-global counter legitimately exceeds 1 on large instances), node
+/// propagation actually runs on more than the root (children get their
+/// differential seed), and every node-prop counter is deterministic across
+/// identical solves.
+///
+/// Sentinel: reintroducing a per-node incidence rebuild (or dropping the
+/// `INCIDENCE_BUILDS` bump) breaks the `== 1` assert; removing the child
+/// seed wiring collapses `node_prop_calls` back to the root-only count and
+/// breaks the ≥-child assert against the recorded baseline delta.
+#[test]
+fn incidence_and_node_prop_counters_track_public_milp_solve() {
+    let opts = SolverOptions::default();
+    assert_eq!(opts.threads, 1, "attribution contract is threads=1");
+    let prob = branching_milp();
+
+    reset_mip_presolve_work_counters();
+    let (res, _stats) = solve_milp_with_stats(&prob, &opts, &MipConfig::default());
+    assert_eq!(res.status, SolveStatus::Optimal, "fixture must solve");
+    let snap = mip_presolve_work_snapshot();
+    assert_eq!(
+        snap.incidence_builds, 1,
+        "the col→row incidence must be built once per search-input \
+         preparation, on the same single-owner site as the row lists \
+         (got {snap:?})"
+    );
+    assert!(
+        snap.node_prop_calls >= 2,
+        "root AND at least one child must run node propagation (got {snap:?})"
+    );
+    assert!(
+        snap.node_prop_inner_calls >= snap.node_prop_calls,
+        "every outer propagation call runs at least one inner run"
+    );
+    assert!(
+        snap.node_prop_rows_examined > 0,
+        "node propagation examined rows (counting must be live)"
+    );
+    assert!(
+        snap.node_prop_visited_nnz >= snap.node_prop_rows_examined,
+        "each examined row visits at least one stored coefficient here"
+    );
+    assert!(
+        snap.node_prop_outer_exhausted <= snap.node_prop_calls,
+        "outer-exhausted is a subset counter of the calls"
+    );
+
+    reset_mip_presolve_work_counters();
+    let (res2, _) = solve_milp_with_stats(&prob, &opts, &MipConfig::default());
+    assert_eq!(res2.status, SolveStatus::Optimal);
+    let snap2 = mip_presolve_work_snapshot();
+    assert_eq!(
+        (
+            snap2.incidence_builds,
+            snap2.node_prop_calls,
+            snap2.node_prop_inner_calls,
+            snap2.node_prop_rows_examined,
+            snap2.node_prop_visited_nnz,
+        ),
+        (
+            snap.incidence_builds,
+            snap.node_prop_calls,
+            snap.node_prop_inner_calls,
+            snap.node_prop_rows_examined,
+            snap.node_prop_visited_nnz,
+        ),
+        "node-prop work counters must be deterministic for a deterministic solve"
+    );
+}

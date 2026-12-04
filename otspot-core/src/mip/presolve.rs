@@ -178,13 +178,71 @@ pub struct MipPresolveWorkSnapshot {
     pub build_rows_calls: u64,
     /// Total CSC entries visited by those invocations.
     pub build_rows_scanned_nnz: u64,
+    /// Node-propagation calls (`tighten_bounds_at_node`) since the last reset.
+    pub node_prop_calls: u64,
+    /// Node-propagation calls whose outer round budget ended while still
+    /// tightening (see `NODE_PROP_OUTER_EXHAUSTED`).
+    pub node_prop_outer_exhausted: u64,
+    /// Inner tightening runs (`tighten_inner`) since the last reset.
+    pub node_prop_inner_calls: u64,
+    /// Inner runs that spent their round budget while still tightening.
+    pub node_prop_inner_exhausted: u64,
+    /// Rows examined by node propagation since the last reset.
+    pub node_prop_rows_examined: u64,
+    /// Stored row coefficients visited by node propagation since the last
+    /// reset (see `NODE_PROP_NNZ` for the counting convention).
+    pub node_prop_visited_nnz: u64,
+    /// `ColRows` column-to-row incidence constructions (see
+    /// `INCIDENCE_BUILDS` — one construction per search-input preparation on
+    /// the B&B path, gated exactly like `build_rows_calls`).
+    pub incidence_builds: u64,
 }
+
+/// Process-global work counters for the per-node propagation machinery
+/// (issue 111 Phase A; same instrumentation contract as `BUILD_ROWS_*`: the
+/// hot loops bump a register-class local and the atomics are touched once per
+/// logical unit, so the always-on cost is a few instructions with no env
+/// gate. Exact attribution only at `threads = 1`, as for build-row counts).
+///
+/// * `NODE_PROP_CALLS` — `tighten_bounds_at_node` invocations (node popped
+///   with propagation data available; the driver's unit of propagation).
+/// * `NODE_PROP_OUTER_EXHAUSTED` — calls whose outer fixpoint spent all
+///   [`MAX_PROPAGATION_PASSES`] inner runs (`PipelineStop::PassLimit`).
+/// * `NODE_PROP_INNER_CALLS` — `tighten_inner` runs (each up to
+///   [`MAX_PRESOLVE_ROUNDS`] full row passes).
+/// * `NODE_PROP_INNER_EXHAUSTED` — inner runs ending in round-budget
+///   exhaustion while still tightening (`InnerTighten::Exhausted`).
+/// * `NODE_PROP_ROWS` / `NODE_PROP_NNZ` — rows examined / stored row
+///   coefficients visited by `node_propagation_pass` (an entry counts once
+///   per row examination: the monotone "coefficients touched" proxy the
+///   differential propagation is compared against, not a memory count).
+/// * `INCIDENCE_BUILDS` — [`LinearRows::build`] sites that materialized the
+///   [`ColRows`] sibling; the "row lists and incidence each built once"
+///   contract with `BUILD_ROWS_CALLS`.
+static NODE_PROP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_OUTER_EXHAUSTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_INNER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_INNER_EXHAUSTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NODE_PROP_NNZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INCIDENCE_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Reads the `build_rows` work counters (relaxed loads).
 pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
     MipPresolveWorkSnapshot {
         build_rows_calls: BUILD_ROWS_CALLS.load(std::sync::atomic::Ordering::Relaxed),
         build_rows_scanned_nnz: BUILD_ROWS_SCANNED_NNZ.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_calls: NODE_PROP_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_outer_exhausted: NODE_PROP_OUTER_EXHAUSTED
+            .load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_inner_calls: NODE_PROP_INNER_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_inner_exhausted: NODE_PROP_INNER_EXHAUSTED
+            .load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_rows_examined: NODE_PROP_ROWS.load(std::sync::atomic::Ordering::Relaxed),
+        node_prop_visited_nnz: NODE_PROP_NNZ.load(std::sync::atomic::Ordering::Relaxed),
+        incidence_builds: INCIDENCE_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -193,6 +251,13 @@ pub fn mip_presolve_work_snapshot() -> MipPresolveWorkSnapshot {
 pub fn reset_mip_presolve_work_counters() {
     BUILD_ROWS_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
     BUILD_ROWS_SCANNED_NNZ.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_OUTER_EXHAUSTED.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_INNER_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_INNER_EXHAUSTED.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_NNZ.store(0, std::sync::atomic::Ordering::Relaxed);
+    INCIDENCE_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Env gate for *printing* the work counters (`1` or `true`). The counters
@@ -203,8 +268,24 @@ pub fn mip_work_stats_enabled() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
+/// The two transposed adjacency lists produced by [`build_rows_impl`]:
+/// stored row entries (`(col, value)` per row) and, when requested, the
+/// column→row incidence (row ids per column). Named to keep the signature
+/// readable (clippy::type_complexity).
+type BuiltRowStructures = (Vec<Vec<(usize, f64)>>, Vec<Vec<usize>>);
+
+/// Scan the CSC once into row lists, optionally also filling the column-to-
+/// row incidence (`want_cols`). Both directions see exactly the same stored
+/// entries (`|a| >= ZERO_TOL` filter applied once), so the col lists are the
+/// exact transpose of the row lists by construction. The counter pair is
+/// bumped once per call regardless of direction.
+fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltRowStructures {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+    let mut cols: Vec<Vec<usize>> = if want_cols {
+        vec![Vec::new(); n]
+    } else {
+        Vec::new()
+    };
     // Non-atomic scan counter: the per-entry cost must stay at a plain add.
     let mut scanned: u64 = 0;
     for j in 0..n {
@@ -214,12 +295,36 @@ fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
             scanned += 1;
             if val.abs() >= ZERO_TOL {
                 rows[row].push((j, val));
+                if want_cols {
+                    cols[j].push(row);
+                }
             }
         }
     }
     BUILD_ROWS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     BUILD_ROWS_SCANNED_NNZ.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
-    rows
+    (rows, cols)
+}
+
+fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
+    build_rows_impl(n, a, m, false).0
+}
+
+/// Column-to-row incidence lists: the sibling of [`LinearRows`]' row lists,
+/// produced by the same single CSC scan and owned by the same single-owner
+/// struct (design decision 127-#1). `rows_of(j)` lists the rows keeping a
+/// stored entry in column `j`. Node propagation's differential seeding reads
+/// rows touched by a bound-change diff through this direction; the row
+/// direction stays the driving side of the propagation itself.
+pub(crate) struct ColRows {
+    col_rows: Vec<Vec<usize>>,
+}
+
+impl ColRows {
+    /// Rows containing column `j` (ascending row ids in CSC scan order).
+    pub(crate) fn rows_of(&self, j: usize) -> &[usize] {
+        &self.col_rows[j]
+    }
 }
 
 /// Row incidence lists shared by every node propagation of one solve.
@@ -242,16 +347,22 @@ fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
 /// [`Relaxation::separate_tree_cuts`]: super::Relaxation::separate_tree_cuts
 pub(crate) struct LinearRows {
     rows: Vec<Vec<(usize, f64)>>,
+    /// Column-to-row incidence built by the same scan (see [`ColRows`]).
+    cols: ColRows,
 }
 
 impl LinearRows {
-    /// Build the row lists for one solve (the single counted construction
-    /// site: node propagation never rebuilds, it only borrows this result).
+    /// Build the row lists and col incidence for one solve (the single
+    /// counted construction site for BOTH directions: node propagation never
+    /// rebuilds, it only borrows this result).
     pub(crate) fn build(n: usize, a: &CscMatrix, m: usize) -> Self {
         #[cfg(test)]
         test_record_row_list_build();
+        let (rows, col_rows) = build_rows_impl(n, a, m, true);
+        INCIDENCE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            rows: build_rows(n, a, m),
+            rows,
+            cols: ColRows { col_rows },
         }
     }
 }
@@ -259,18 +370,29 @@ impl LinearRows {
 /// Tighten bounds from one row and apply the implied updates. `None` means
 /// the row's implied bounds contradict the current domain (infeasible).
 /// Returns the number of variables tightened beyond [`ZERO_TOL`].
+///
+/// `changed_out` (worklist path) receives exactly those variables `j` whose
+/// bounds moved beyond `ZERO_TOL` — the same predicate that drives the pass
+/// "did this round tighten anything" continuation, so re-seeding rows through
+/// the col incidence from this list is consistent with the round-continuation
+/// rule. Bounds moved within `ZERO_TOL` are still applied (unchanged existing
+/// behavior) but do not count as a change to propagate.
 fn tighten_row(
     row: &[(usize, f64)],
     constraint_type: ConstraintType,
     rhs: f64,
     bounds: &mut [(f64, f64)],
     integer_mask: &[bool],
+    mut changed_out: Option<&mut Vec<usize>>,
 ) -> Option<usize> {
     let updates = propagate_row_bounds(row, bounds, constraint_type, rhs, Some(integer_mask))?;
     let mut tightened = 0usize;
     for (j, new_lb, new_ub) in updates {
         if (new_lb - bounds[j].0).abs() > ZERO_TOL || (new_ub - bounds[j].1).abs() > ZERO_TOL {
             tightened += 1;
+            if let Some(out) = changed_out.as_deref_mut() {
+                out.push(j);
+            }
         }
         bounds[j] = (new_lb, new_ub);
     }
@@ -294,7 +416,7 @@ pub(super) fn propagation_pass(
 ) -> Option<usize> {
     let mut tightened = 0usize;
     for (i, row) in rows.iter().enumerate() {
-        tightened += tighten_row(row, constraint_types[i], b[i], bounds, integer_mask)?;
+        tightened += tighten_row(row, constraint_types[i], b[i], bounds, integer_mask, None)?;
     }
     Some(tightened)
 }
@@ -337,17 +459,30 @@ fn node_propagation_pass(
         "row lists, rhs and types must come from the same relaxation data"
     );
     let mut tightened = 0usize;
+    // Work accounting locals: one add per examined row, committed as a single
+    // atomic pair on every return path (see the NODE_PROP_* statics doc).
+    let mut visited_nnz = 0u64;
+    let commit = |visited_nnz: u64, examined: u64| {
+        NODE_PROP_ROWS.fetch_add(examined, std::sync::atomic::Ordering::Relaxed);
+        NODE_PROP_NNZ.fetch_add(visited_nnz, std::sync::atomic::Ordering::Relaxed);
+    };
     for (i, row) in rows.iter().enumerate() {
+        visited_nnz += row.len() as u64;
         #[cfg(test)]
         test_record_node_row_examined();
         if control.check().is_err() {
+            commit(visited_nnz, (i + 1) as u64);
             return NodePass::Interrupted;
         }
-        match tighten_row(row, constraint_types[i], b[i], bounds, integer_mask) {
+        match tighten_row(row, constraint_types[i], b[i], bounds, integer_mask, None) {
             Some(t) => tightened += t,
-            None => return NodePass::Infeasible,
+            None => {
+                commit(visited_nnz, (i + 1) as u64);
+                return NodePass::Infeasible;
+            }
         }
     }
+    commit(visited_nnz, rows.len() as u64);
     NodePass::Tightened(tightened)
 }
 
@@ -386,6 +521,7 @@ fn tighten_inner(
     integer_mask: &[bool],
     control: SolveControl<'_>,
 ) -> InnerTighten {
+    NODE_PROP_INNER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut new_bounds = bounds.to_vec();
     let stop = run_fixpoint(
         MAX_PRESOLVE_ROUNDS,
@@ -405,7 +541,10 @@ fn tighten_inner(
     );
     match stop {
         Ok(PipelineStop::Stable) => InnerTighten::Converged(new_bounds),
-        Ok(PipelineStop::PassLimit) => InnerTighten::Exhausted(new_bounds),
+        Ok(PipelineStop::PassLimit) => {
+            NODE_PROP_INNER_EXHAUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            InnerTighten::Exhausted(new_bounds)
+        }
         Ok(PipelineStop::Interrupted) => InnerTighten::Aborted(NodePropStop::Interrupted),
         Err(s) => InnerTighten::Aborted(s),
     }
@@ -472,6 +611,7 @@ pub(crate) fn tighten_bounds_at_node(
     control: SolveControl<'_>,
 ) -> Result<Vec<(f64, f64)>, NodePropStop> {
     let mut current = bounds.to_vec();
+    NODE_PROP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stop = run_fixpoint(MAX_PROPAGATION_PASSES, control, |_| {
         #[cfg(test)]
         test_record_node_tighten_call();
@@ -489,8 +629,410 @@ pub(crate) fn tighten_bounds_at_node(
     });
     match stop {
         Ok(PipelineStop::Interrupted) => Err(NodePropStop::Interrupted),
+        Ok(PipelineStop::PassLimit) => {
+            NODE_PROP_OUTER_EXHAUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(current)
+        }
         Ok(_) => Ok(current),
         Err(s) => Err(s),
+    }
+}
+
+/// Threshold to abandon the worklist for full row scans on one node (issue
+/// 111 differential propagation): if the set of rows the worklist would
+/// examine in a round exceeds this fraction of all rows, the bookkeeping
+/// (queue, dedup sort) and the scattered memory access cost more than a
+/// single sequential `node_propagation_pass` over every row, so the node
+/// switches to the full-scan path for its remaining rounds.
+///
+/// Rationale (issue 111 Phase A/B): on the sparse branch-and-bound shapes
+/// the seed frontier of a branch node is the branching column's rows plus a
+/// short cascade — a small fraction of `m` — so legitimate worklist rounds
+/// never approach this fraction; frontiers at 1/8 of all rows occur exactly
+/// on the dense-row / dense-mix shapes (sentinel
+/// `dense_seed_falls_back_to_full_scan_result`) where a full pass costs at
+/// most 8x the frontier and reads sequentially. Kept as integer
+/// numerator/denominator (no float compare on the hot path); 1/8 leaves the
+/// measured sparse headroom above ×4 margin while bounding the
+/// abandoned-worklist waste per node.
+const WORKLIST_FULLSCAN_ROWS_NUM: u64 = 1;
+const WORKLIST_FULLSCAN_ROWS_DEN: u64 = 8;
+
+/// True when `queued` rows exceed the full-scan fraction of `m` total rows.
+fn worklist_should_fullscan(queued: u64, m: u64) -> bool {
+    queued * WORKLIST_FULLSCAN_ROWS_DEN > m * WORKLIST_FULLSCAN_ROWS_NUM
+}
+
+/// Cap on the raw (pre-dedup) pending frontier before it is sort/dedup
+/// flushed mid-round (issue 111, review finding on #145).
+///
+/// A round re-queues every row sharing a tightened column; when many rows
+/// tighten the same columns the raw buffer grows as (rows x fan-out) until
+/// the round-end dedup — the reported shape (N=R=1000) reaches ~10^9
+/// entries (8 GB) before the end-of-round dedup or the dense fallback can
+/// run. Flushing every `CAP` raw appends (re-armed after each flush at
+/// `len + CAP`, so the trigger measures the raw entry rate, not the buffer
+/// size) bounds memory at `distinct + CAP` entries and makes the total sort
+/// cost proportional to the raw entries; legitimate sparse frontiers never
+/// reach it (they are bounded by the 1/8-of-rows dense gate, which on the
+/// measured suites is << CAP rows). If a flush leaves DISTINCT pending
+/// beyond that dense gate, the node switches to sticky full passes mid-round
+/// instead of flushing further — repeated sorts of a buffer that can no
+/// longer shrink are the failure mode the second review round flagged.
+const WORKLIST_PENDING_DEDUP_CAP: usize = 32_768;
+
+/// Sort/dedup a pending frontier buffer in place, keeping it ascending so
+/// the round's examination order stays deterministic regardless of how many
+/// flushes preceded the round end.
+fn worklist_flush_dedup(buf: &mut Vec<usize>) {
+    buf.sort_unstable();
+    buf.dedup();
+}
+
+/// Counts mid-round enqueue flushes only (the round-end and seed dedups are
+/// not counted): the issue-111 test `pending_frontier_flushes_mid_round_on_
+/// fanout_shape` asserts the hand-computed flush count for a fan-out shape,
+/// which pins the cap wiring rather than the always-present round-end dedup.
+#[cfg(test)]
+pub(crate) static WORKLIST_PENDING_FLUSHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Counts distinct-pending mid-round switches to full mode (review P2-2 on
+/// #145): `oversized_distinct_pending_switches_to_full_scan_mid_round`
+/// asserts the hand-computed switch count for a duplicate-free fan-out
+/// shape where repeated flushing cannot shrink the buffer below the cap.
+#[cfg(test)]
+pub(crate) static WORKLIST_MIDROUND_SWITCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Per-node worklist state threaded through the capped inner runs (the
+/// seeded analogue of a fresh `bounds.to_vec()` restart per full inner run).
+struct WorklistState {
+    /// Rows to examine in the next round (deduplicated row ids, ascending).
+    frontier: Vec<usize>,
+    /// Scratch buffer for the next round's frontier: appended raw and
+    /// sort/dedup flushed every [`WORKLIST_PENDING_DEDUP_CAP`] entries, so
+    /// it is ascending with at most one duplicate run below the cap at any
+    /// time (final dedup at the round end).
+    next: Vec<usize>,
+    /// Scratch buffer for `tighten_row` changed columns.
+    changed: Vec<usize>,
+    /// Raw entries at which `next` is next flushed; after a flush it is
+    /// re-armed to `next.len() + CAP`, so flushes are proportional to the
+    /// raw entry rate (not the buffer size) and an already-distinct buffer
+    /// at or above the cap is not re-sorted on every enqueue.
+    pending_watermark: usize,
+    /// Sticky: the frontier crossed [`WORKLIST_FULLSCAN_ROWS_NUM`] over
+    /// [`WORKLIST_FULLSCAN_ROWS_DEN`] and all remaining rounds are full
+    /// `node_propagation_pass` runs on this node.
+    full_mode: bool,
+}
+
+/// How one worklist inner run ended (payload-free analogue of the
+/// [`InnerTighten`] variants: bounds are threaded in place through `current`).
+enum InnerEnd {
+    /// The frontier emptied: every row has seen the current bounds since its
+    /// members last changed, i.e. the same fixed point a full-scan `Stable`
+    /// pass proves.
+    Converged,
+    /// The round budget ran out while the frontier was still non-empty (or
+    /// full-mode passes were still tightening) — continuation is warranted.
+    Exhausted,
+    /// Infeasible or interrupted; `current` is not trustworthy.
+    Aborted(NodePropStop),
+}
+
+/// One inner run of the differential propagation: drain frontier rounds,
+/// re-queueing through the column incidence, within the same
+/// [`MAX_PRESOLVE_ROUNDS`] round budget as [`tighten_inner`].
+///
+/// Round semantics (the capped-semantics contract of
+/// [`tighten_bounds_at_node_worklist`], restated here for the loop): round r
+/// examines each frontier row once, in ascending order, against the
+/// partially-updated bounds (Gauss-Seidel, exactly like a full pass); a row
+/// enters round r+1's frontier iff one of its member columns tightened
+/// beyond `ZERO_TOL` during round r. A row outside the frontier is tight:
+/// its last examination saw the current bounds and no member column changed
+/// since. An empty frontier is therefore "every row is locally tight", the
+/// same predicate that ends a full-scan fixpoint at `Stable`; `Exhausted`
+/// keeps its meaning of "budget spent while rows were still dirty".
+#[allow(clippy::too_many_arguments)]
+fn worklist_inner(
+    rows: &LinearRows,
+    b: &[f64],
+    constraint_types: &[ConstraintType],
+    current: &mut [(f64, f64)],
+    state: &mut WorklistState,
+    integer_mask: &[bool],
+    control: SolveControl<'_>,
+) -> InnerEnd {
+    NODE_PROP_INNER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Work committed as one atomic pair per inner run (register-class locals
+    // in the hot loop — same contract as node_propagation_pass).
+    let mut rows_seen = 0u64;
+    let mut nnz_seen = 0u64;
+    let end = worklist_inner_core(
+        rows,
+        b,
+        constraint_types,
+        current,
+        state,
+        integer_mask,
+        control,
+        &mut rows_seen,
+        &mut nnz_seen,
+    );
+    NODE_PROP_ROWS.fetch_add(rows_seen, std::sync::atomic::Ordering::Relaxed);
+    NODE_PROP_NNZ.fetch_add(nnz_seen, std::sync::atomic::Ordering::Relaxed);
+    if matches!(end, InnerEnd::Exhausted) {
+        NODE_PROP_INNER_EXHAUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worklist_inner_core(
+    rows: &LinearRows,
+    b: &[f64],
+    constraint_types: &[ConstraintType],
+    current: &mut [(f64, f64)],
+    state: &mut WorklistState,
+    integer_mask: &[bool],
+    control: SolveControl<'_>,
+    rows_seen: &mut u64,
+    nnz_seen: &mut u64,
+) -> InnerEnd {
+    let m = rows.rows.len() as u64;
+    'round: for _round in 0..MAX_PRESOLVE_ROUNDS {
+        if state.frontier.is_empty() {
+            return InnerEnd::Converged;
+        }
+        if control.check().is_err() {
+            return InnerEnd::Aborted(NodePropStop::Interrupted);
+        }
+        if state.full_mode {
+            // Full pass over every row; its row/nnz work commits inside
+            // node_propagation_pass itself, so the run counters stay exact
+            // for both modes without double counting here.
+            match node_propagation_pass(
+                &rows.rows,
+                constraint_types,
+                b,
+                current,
+                integer_mask,
+                control,
+            ) {
+                NodePass::Tightened(t) => {
+                    if t == 0 {
+                        return InnerEnd::Converged;
+                    }
+                }
+                NodePass::Infeasible => return InnerEnd::Aborted(NodePropStop::Infeasible),
+                NodePass::Interrupted => return InnerEnd::Aborted(NodePropStop::Interrupted),
+            }
+            continue;
+        }
+        state.next.clear();
+        state.pending_watermark = WORKLIST_PENDING_DEDUP_CAP;
+        for &i in &state.frontier {
+            let row = &rows.rows[i];
+            *rows_seen += 1;
+            *nnz_seen += row.len() as u64;
+            #[cfg(test)]
+            test_record_node_row_examined();
+            if control.check().is_err() {
+                return InnerEnd::Aborted(NodePropStop::Interrupted);
+            }
+            state.changed.clear();
+            match tighten_row(
+                row,
+                constraint_types[i],
+                b[i],
+                current,
+                integer_mask,
+                Some(&mut state.changed),
+            ) {
+                Some(t) if t > 0 => {
+                    // Re-queue every row sharing a tightened column. Rows
+                    // already pending this round are collapsed by the capped
+                    // flush below, so a column touched by several tightened
+                    // rows this round is still re-examined exactly once next
+                    // round, and the raw buffer never grows as rows x fan-out.
+                    for &j in &state.changed {
+                        state.next.extend_from_slice(rows.cols.rows_of(j));
+                        if state.next.len() >= state.pending_watermark {
+                            worklist_flush_dedup(&mut state.next);
+                            state.pending_watermark = state.next.len() + WORKLIST_PENDING_DEDUP_CAP;
+                            #[cfg(test)]
+                            WORKLIST_PENDING_FLUSHES
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if worklist_should_fullscan(state.next.len() as u64, m) {
+                                // The distinct pending set alone crossed the
+                                // dense gate: dedup can no longer shrink the
+                                // buffer below the cap, so every further
+                                // enqueue would re-sort the whole frontier.
+                                // Switch now (sticky, same contract as the
+                                // round-end gate): rows examined so far stand,
+                                // the remaining frontier is covered by the
+                                // full passes, and `next` is dead state.
+                                state.full_mode = true;
+                                state.next.clear();
+                                state.frontier.clear();
+                                state.frontier.push(usize::MAX);
+                                #[cfg(test)]
+                                WORKLIST_MIDROUND_SWITCHES
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue 'round;
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => return InnerEnd::Aborted(NodePropStop::Infeasible),
+            }
+        }
+        worklist_flush_dedup(&mut state.next);
+        if worklist_should_fullscan(state.next.len() as u64, m) {
+            // Dense frontier: this node switches to sequential full passes for
+            // its remaining rounds (sticky). The rows examined so far stand
+            // (they are sound tightenings); a full pass from here re-checks
+            // every row anyway, so no dirty-row information is lost. In full
+            // mode the frontier degrades to a "work pending" marker (the ids
+            // are never used) so the round-loop's emptiness test keeps the
+            // Converged/Exhausted meaning identical across modes. usize::MAX
+            // is a deliberate tripwire: indexing it panics if the guard
+            // above it ever regresses. The gate reads the DEDUPLICATED
+            // frontier because that set is exactly next round's row
+            // examinations — the quantity the cost argument bounds.
+            state.full_mode = true;
+            state.frontier.clear();
+            state.frontier.push(usize::MAX);
+            continue;
+        }
+        std::mem::swap(&mut state.frontier, &mut state.next);
+    }
+    if state.frontier.is_empty() {
+        InnerEnd::Converged
+    } else {
+        InnerEnd::Exhausted
+    }
+}
+
+/// Multi-pass bound tightening at a B&B node, seeded differential variant
+/// (issue 111): re-examines only rows that can still tighten.
+///
+/// # Seed and dirty-row contract
+/// `seed_cols` are columns whose bounds differ between the parent's
+/// *propagated* bounds and this node's (the driver diffs at child
+/// creation). Children keep "var_bounds = parent propagation ∩ branch",
+/// so rows outside the seed's incidence closure are tight at entry when
+/// the parent ended Converged/Stable; after a budget-truncated parent
+/// some may stay loose and the worklist merely omits their tightening
+/// (sound side only — missing tightening never removes integer-feasible
+/// points). Bound changes re-queue member rows within the inner run.
+///
+/// # Capped semantics
+/// One round = one ascending pass over the frontier (a row re-enters iff
+/// a member column tightened beyond `ZERO_TOL`). Caps are numerically the
+/// same as [`tighten_bounds_at_node`]; end states keep meaning. Bit-level
+/// agreement with the full scan is NOT promised (decision 127-#4:
+/// rounding is order-dependent); the subset keeps per-inner work ≤ scan.
+///
+/// # Fallback and stop
+/// A seed or frontier above [`WORKLIST_FULLSCAN_ROWS_NUM`] over
+/// [`WORKLIST_FULLSCAN_ROWS_DEN`] of all rows switches the node to sticky
+/// full passes; a stop (per-row/round `control.check()`) surfaces as
+/// [`NodePropStop::Interrupted`], discarding partial bounds (not pruned).
+pub(crate) fn tighten_bounds_at_node_worklist(
+    rows: &LinearRows,
+    b: &[f64],
+    constraint_types: &[ConstraintType],
+    bounds: &[(f64, f64)],
+    seed_cols: &[usize],
+    integer_mask: &[bool],
+    control: SolveControl<'_>,
+) -> Result<Vec<(f64, f64)>, NodePropStop> {
+    let m = rows.rows.len() as u64;
+    NODE_PROP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut state = WorklistState {
+        frontier: Vec::new(),
+        next: Vec::new(),
+        changed: Vec::new(),
+        pending_watermark: WORKLIST_PENDING_DEDUP_CAP,
+        full_mode: false,
+    };
+    // Seed frontier (deduplicated before the full-scan gate, mirroring the
+    // round loop). Degenerate shapes (seed touching a large fraction of
+    // all rows) go straight to full mode before doing any worklist work.
+    let mut seed_watermark = WORKLIST_PENDING_DEDUP_CAP;
+    for &j in seed_cols {
+        state.frontier.extend_from_slice(rows.cols.rows_of(j));
+        if state.frontier.len() >= seed_watermark {
+            worklist_flush_dedup(&mut state.frontier);
+            seed_watermark = state.frontier.len() + WORKLIST_PENDING_DEDUP_CAP;
+            if worklist_should_fullscan(state.frontier.len() as u64, m) {
+                break;
+            }
+        }
+    }
+    worklist_flush_dedup(&mut state.frontier);
+    if worklist_should_fullscan(state.frontier.len() as u64, m) {
+        state.full_mode = true;
+        state.frontier.clear();
+        state.frontier.push(usize::MAX);
+    }
+    let mut current = bounds.to_vec();
+    let stop = run_fixpoint(MAX_PROPAGATION_PASSES, control, |_| {
+        #[cfg(test)]
+        test_record_node_tighten_call();
+        match worklist_inner(
+            rows,
+            b,
+            constraint_types,
+            &mut current,
+            &mut state,
+            integer_mask,
+            control,
+        ) {
+            InnerEnd::Converged => Ok::<_, NodePropStop>(false),
+            InnerEnd::Exhausted => Ok::<_, NodePropStop>(true),
+            InnerEnd::Aborted(s) => Err(s),
+        }
+    });
+    match stop {
+        Ok(PipelineStop::Interrupted) => Err(NodePropStop::Interrupted),
+        Ok(PipelineStop::PassLimit) => {
+            NODE_PROP_OUTER_EXHAUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(current)
+        }
+        Ok(_) => Ok(current),
+        Err(s) => Err(s),
+    }
+}
+
+/// Driver-facing node propagation entry: routes to the differential
+/// (worklist) path when the child recorded a bound diff seed, and to the
+/// untouched full-scan path when the seed is `None` (root node, MIQP-style
+/// callers, future #131 wiring).
+pub(crate) fn tighten_bounds_at_node_diff(
+    rows: &LinearRows,
+    b: &[f64],
+    constraint_types: &[ConstraintType],
+    bounds: &[(f64, f64)],
+    seed_cols: Option<&[usize]>,
+    integer_mask: &[bool],
+    control: SolveControl<'_>,
+) -> Result<Vec<(f64, f64)>, NodePropStop> {
+    match seed_cols {
+        Some(seed) => tighten_bounds_at_node_worklist(
+            rows,
+            b,
+            constraint_types,
+            bounds,
+            seed,
+            integer_mask,
+            control,
+        ),
+        None => tighten_bounds_at_node(rows, b, constraint_types, bounds, integer_mask, control),
     }
 }
 
@@ -1570,5 +2112,562 @@ mod tests {
             Some(NodePropStop::Infeasible),
             "rounding contradiction must keep the prune-shaped verdict"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // issue 111 sentinels: differential (worklist) node propagation
+    // -----------------------------------------------------------------------
+
+    /// Two-block fixture: block A (rows/cols 0..16) and block B (rows/cols
+    /// 16..32) are disconnected; each block is `xa ≤ 0.6`, `xb − xa ≤ 0`,
+    /// `xb + xc ≥ 1` over integer [0,1] boxes plus thirteen filler rows
+    /// `x ≤ 5` on dedicated columns that no tightening can touch. The
+    /// cascade inside a seeded block forces (0,0),(0,0),(1,1). 32 rows total
+    /// keep every frontier (at most the 3 cascade rows, 3·8 = 24 ≤ 32) below
+    /// the full-scan fallback gate so the worklist path is exercised.
+    /// Hand-computed oracle: seeded block ends at (0,0)/(0,0)/(1,1)/rest (0,1).
+    fn twin_blocks_rows() -> (LinearRows, Vec<f64>, Vec<ConstraintType>, Vec<bool>) {
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        let mut v = Vec::new();
+        for base in [0usize, 16usize] {
+            // xa ≤ 0.6
+            r.push(base);
+            c.push(base);
+            v.push(1.0);
+            // xb − xa ≤ 0
+            r.extend([base + 1, base + 1]);
+            c.extend([base + 1, base]);
+            v.extend([1.0, -1.0]);
+            // xb + xc ≥ 1
+            r.extend([base + 2, base + 2]);
+            c.extend([base + 1, base + 2]);
+            v.extend([1.0, 1.0]);
+            // thirteen filler rows x_j ≤ 5 on dedicated columns (never
+            // tighten within the [0,1] box, never share a column with A/B)
+            for k in 3..16usize {
+                r.push(base + k);
+                c.push(base + k);
+                v.push(1.0);
+            }
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 32, 32).unwrap();
+        let mut b = vec![5.0; 32];
+        b[0] = 0.6;
+        b[16] = 0.6;
+        b[1] = 0.0;
+        b[17] = 0.0;
+        b[2] = 1.0;
+        b[18] = 1.0;
+        let mut ct = vec![ConstraintType::Le; 32];
+        ct[2] = ConstraintType::Ge;
+        ct[18] = ConstraintType::Ge;
+        (LinearRows::build(32, &a, 32), b, ct, vec![true; 32])
+    }
+
+    /// Core issue-111 contract: a seed confined to block A makes the worklist
+    /// examine ONLY block A's rows, while the untouched full-scan pass walks
+    /// every row of both blocks — and the cascade inside A still reaches the
+    /// hand-computed fixpoint (0,0),(0,0),(1,1).
+    ///
+    /// The seeded block B staying at its raw input bounds is correct, not a
+    /// miss: on the search path a child's untouched rows are tight w.r.t. the
+    /// parent's propagated box (the invariant `tighten_bounds_at_node_worklist`
+    /// documents), and re-tightening them here would be the wasted work this
+    /// issue removes.
+    ///
+    /// Sentinel (measured, see PR #111 notes): routing `Some(seed)` back to
+    /// the full-scan `tighten_bounds_at_node` makes `wl_examined == full` and
+    /// the block-B equality fail → this test fails on revert.
+    #[test]
+    fn worklist_examines_only_seed_reachable_rows() {
+        let (rows, b, ct, mask) = twin_blocks_rows();
+        let box_bounds = [(0.0, 1.0); 32];
+
+        test_reset_node_prop_counters();
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+        let full_examined = test_node_rows_examined();
+
+        test_reset_node_prop_counters();
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let wl_examined = test_node_rows_examined();
+
+        // Hand-computed work oracle: worklist rounds examine {r0,r1},
+        // {r0,r1,r2}, {r2} = 6 rows; the full scan walks all 32 rows in two
+        // passes = 64 examinations before Stable.
+        assert_eq!(
+            wl_examined, 6,
+            "seeded cascade must examine exactly the hand-counted 6 rows"
+        );
+        assert_eq!(
+            full_examined, 64,
+            "full-scan closure must examine exactly the hand-counted 64 rows"
+        );
+        assert!(
+            wl_examined < full_examined,
+            "differential propagation on a 1-block seed ({wl_examined} rows) must \
+             examine strictly fewer rows than a full-scan pass over both blocks \
+             ({full_examined})"
+        );
+        // Block A: hand-computed cascade fixpoint.
+        assert_eq!((&wl[0..3]), &[(0.0, 0.0), (0.0, 0.0), (1.0, 1.0)][..]);
+        // Block A result matches the full-scan closure exactly.
+        assert_eq!((&wl[0..3]), &full[0..3]);
+        // Everything outside the seed's incidence closure (block B,
+        // fillers): never examined, never touched.
+        assert!(
+            wl[3..32].iter().all(|&(l, u)| l == 0.0 && u == 1.0),
+            "unseeded columns must keep their raw input bounds, got {:?}",
+            &wl[3..32]
+        );
+    }
+
+    /// Transitive cascade through re-queued rows: `x0 ≤ 0.6` plus a 20-link
+    /// chain `x_i − x_{i-1} ≤ 0` over integer [0,1] boxes, seeded at `x0`
+    /// alone. The hand-computed closure forces every ub to 0 (21 zeros); a
+    /// missing re-queue strands the chain after its first link, and the
+    /// per-inner round cap (`MAX_PRESOLVE_ROUNDS`) is smaller than the chain,
+    /// so the state must also survive the Exhausted → next-inner handoff.
+    /// The worklist still examines strictly fewer rows than two full passes.
+    #[test]
+    fn worklist_chain_cascade_matches_full_scan_closure() {
+        // rows 0: x0 ≤ 0.6; rows 1..=20: x_i − x_{i-1} ≤ 0; rows 24..30:
+        // six filler rows on columns 21..27 (dedicated, untightenable,
+        // m inflation for the gate and to keep fillers off the cascade cols).
+        let mut r = vec![0];
+        let mut c = vec![0];
+        let mut v = vec![1.0];
+        for i in 1..=20usize {
+            r.extend([i, i]);
+            c.extend([i, i - 1]);
+            v.extend([1.0, -1.0]);
+        }
+        for k in 0..6usize {
+            r.push(24 + k);
+            c.push(21 + k);
+            v.push(1.0);
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 30, 27).unwrap();
+        let mut b = vec![0.0; 30];
+        b[0] = 0.6;
+        b[24..].fill(5.0);
+        let ct = vec![ConstraintType::Le; 30];
+        let rows = LinearRows::build(27, &a, 30);
+        // Chain columns are integer; filler columns continuous (their ≤ 5
+        // rows can never cut the [0,1] box).
+        let mut mask = vec![false; 27];
+        mask[..21].fill(true);
+        let box_bounds = [(0.0, 1.0); 27];
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+        assert!(
+            full[..21].iter().all(|&(_, u)| u == 0.0),
+            "hand-computed closure forces every chain ub to 0"
+        );
+
+        test_reset_node_prop_counters();
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let wl_examined = test_node_rows_examined();
+        assert_eq!(wl, full, "the cascade closure must equal the full scan");
+        assert!(
+            wl_examined < 2 * 30,
+            "one-frontier cascade ({wl_examined}) must stay below two full \
+             passes over 30 rows (60)"
+        );
+    }
+
+    /// Mid-round pending flush (review finding on #145, compressed shape
+    /// from the report): 4 driver rows `t + sum(x) <= 5` with `t` fixed to 1
+    /// as the seed — the seed frontier is 4 of 364 rows, under the 1/8 dense
+    /// gate, so the node is worked by the worklist — each driver tightens
+    /// all 200 `x` columns to ub 4, and every `x` column is shared by all
+    /// 364 rows (360 untightenable filler rows `sum(x) <= 1e6`). Round 1
+    /// appends 200 x 364 = 72,800 raw pending entries before the end-of-round
+    /// dedup; at the reported N=R=1000 scale that is ~10^9 entries (8 GB),
+    /// exactly the growth the flush cap bounds at 32,768 entries per buffer.
+    /// The distinct buffer at the first flush (364 rows) already crosses the
+    /// 1/8 dense gate, so the hand-computed wiring fires 1 mid-round flush
+    /// and 1 mid-round full-mode switch; removing the flush wiring drops both
+    /// deltas to 0 (red side proven by partial revert, see commit message;
+    /// no `/// sentinel:` marker because the test drives a cfg(test) counter
+    /// in this production file).
+    #[test]
+    fn pending_frontier_flushes_mid_round_on_fanout_shape() {
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        let mut v = Vec::new();
+        for i in 0..4usize {
+            r.push(i);
+            c.push(0);
+            v.push(1.0);
+            for j in 0..200usize {
+                r.push(i);
+                c.push(1 + j);
+                v.push(1.0);
+            }
+        }
+        for k in 0..360usize {
+            for j in 0..200usize {
+                r.push(4 + k);
+                c.push(1 + j);
+                v.push(1.0);
+            }
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 364, 201).unwrap();
+        let mut b = vec![1e6; 364];
+        b[..4].fill(5.0);
+        let ct = vec![ConstraintType::Le; 364];
+        let rows = LinearRows::build(201, &a, 364);
+        let mask = vec![true; 201];
+        let mut box_bounds = [(0.0, 10.0); 201];
+        box_bounds[0] = (1.0, 1.0);
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+
+        let before_flush = WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+        let before_switch = WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let flushes =
+            WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed) - before_flush;
+        let switches =
+            WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed) - before_switch;
+        assert!(
+            flushes >= 1 && switches >= 1,
+            "72,800 raw pending entries must fire the mid-round flush and the \
+             distinct-pending full-mode switch (364 distinct > 364/8 gate); got \
+             {flushes} flushes / {switches} switches — the buffer was only \
+             deduplicated at the round end"
+        );
+        assert!(
+            wl[1..].iter().all(|&(_, u)| u == 4.0),
+            "driver rows must close at x ub = 4 (hand-computed)"
+        );
+        assert_eq!(
+            wl, full,
+            "flushed worklist must equal the full-scan closure"
+        );
+    }
+
+    /// Distinct-pending mid-round switch (second review finding on #145):
+    /// one driver row `t + sum(x) <= 1` over N binary x, plus N rows
+    /// `x_j + y_j <= 1` so every x column has incidence degree 2 and no
+    /// duplicates are enqueued at all. Branching `t = 1` seeds the driver
+    /// alone; examining it tightens all N x columns and appends 2N distinct
+    /// row ids. At N = 17,000 the raw buffer first crosses the 32,768 cap
+    /// while its DISTINCT content (16,384 rows) is already 7.7x the 1/8
+    /// dense gate (2,125 of 17,001 rows) — dedup cannot shrink it below the
+    /// cap, so without the distinct-pending gate every later enqueue re-
+    /// sorts the whole buffer (the reported 44.8 s enqueue loop at N=80,000
+    /// on a linear-size matrix). Hand-computed: exactly 1 switch; after the
+    /// switch the node runs full passes and must return the full-scan
+    /// closure (x ub 0). No `/// sentinel:` marker: cfg(test) counter in a
+    /// production file (see issue-111 flush test note).
+    #[test]
+    fn oversized_distinct_pending_switches_to_full_scan_mid_round() {
+        const N: usize = 17_000;
+        let mut r = Vec::with_capacity(3 * N);
+        let mut c = Vec::with_capacity(3 * N);
+        let mut v = Vec::with_capacity(3 * N);
+        r.push(0);
+        c.push(0);
+        v.push(1.0);
+        for j in 0..N {
+            r.push(0);
+            c.push(1 + j);
+            v.push(1.0);
+        }
+        for j in 0..N {
+            r.push(1 + j);
+            c.push(1 + j);
+            v.push(1.0);
+            r.push(1 + j);
+            c.push(1 + N + j);
+            v.push(1.0);
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, N + 1, 2 * N + 1).unwrap();
+        let b = vec![1.0; N + 1];
+        let ct = vec![ConstraintType::Le; N + 1];
+        let rows = LinearRows::build(2 * N + 1, &a, N + 1);
+        let mask = vec![true; 2 * N + 1];
+        let mut box_bounds = [(0.0, 1.0); { 2 * N + 1 }];
+        box_bounds[0] = (1.0, 1.0);
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+
+        let before = WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let delta = WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(
+            delta, 1,
+            "a duplicate-free 2N enqueue must switch to full mode exactly once \
+             at the first flush whose distinct set crosses the dense gate; got {delta}"
+        );
+        assert_eq!(
+            wl, full,
+            "mid-round switch must return the full-scan closure"
+        );
+        assert!(
+            wl[1..=N].iter().all(|&(l, u)| l == 0.0 && u == 0.0),
+            "hand-computed closure forces every x to 0"
+        );
+    }
+
+    /// Dense-seed fallback: a seed whose incidence degree crosses
+    /// [`WORKLIST_FULLSCAN_ROWS_NUM`] / [`WORKLIST_FULLSCAN_ROWS_DEN`] of all
+    /// rows switches the node to sticky full passes; the RESULT must stay the
+    /// full-scan closure (only the bookkeeping is skipped), and the predicate
+    /// boundary itself is asserted against its hand-computed values.
+    #[test]
+    fn dense_seed_falls_back_to_full_scan_result() {
+        assert!(!worklist_should_fullscan(0, 8));
+        assert!(
+            !worklist_should_fullscan(1, 8),
+            "exactly 1/8 of the rows is still the worklist side of the gate"
+        );
+        assert!(
+            worklist_should_fullscan(2, 8),
+            "beyond 1/8 switches to full"
+        );
+        assert!(
+            !worklist_should_fullscan(0, 0),
+            "an empty frontier is never full"
+        );
+
+        // col 0 stored in 4 of 16 rows: seed_degree 4 > 16/8 = 2 → full mode.
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        let mut v = Vec::new();
+        for i in 0..16usize {
+            r.push(i);
+            c.push(0);
+            v.push(1.0);
+            r.push(i);
+            c.push(1 + i % 8);
+            v.push(1.0);
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, 16, 9).unwrap();
+        let b = vec![0.6; 16];
+        let ct = vec![ConstraintType::Le; 16];
+        let mask = vec![true; 9];
+        let rows = LinearRows::build(9, &a, 16);
+        let box_bounds = [(0.0, 2.0); 9];
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        assert_eq!(wl, full, "full-mode fallback must reproduce the full scan");
+        assert_eq!(
+            wl[0],
+            (0.0, 0.0),
+            "x0 + · ≤ 0.6 over integer [0,2] closes x0 to 0"
+        );
+    }
+
+    /// Brute-force soundness (bounds oracle = full integer enumeration):
+    /// every integer point feasible for the rows ∩ input box must remain
+    /// inside the box returned by EITHER propagation path. The fixture mixes
+    /// Le/Ge/Eq rows, negative coefficients, integer rounding, and ±∞ bound
+    /// sides (x2 lb = −∞, x3 ub = +∞), and the instance is feasible — so an
+    /// `Err(Infeasible)` from any path is itself the assertion failure.
+    ///
+    /// Sentinel: any unsound tightening (e.g. dropping the sign flip for
+    /// negative coefficients, or rounding inward instead of outward) excludes
+    /// at least one enumerated point → fails.
+    #[test]
+    fn worklist_and_full_scan_never_exclude_integer_feasible_points() {
+        // rows: r0: 2x0 + x1 + 2x2 + 3x3 ≤ 2.5
+        //       r1: x0 + x1 + x3 ≥ 1
+        //       r2: x1 − x2 + x3 = 0
+        let r = [0, 0, 0, 0, 1, 1, 1, 2, 2, 2];
+        let c = [0, 1, 2, 3, 0, 1, 3, 1, 2, 3];
+        let v = [2.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0];
+        let a = CscMatrix::from_triplets(&r, &c, &v, 3, 4).unwrap();
+        let b = vec![2.5, 1.0, 0.0];
+        let ct = vec![ConstraintType::Le, ConstraintType::Ge, ConstraintType::Eq];
+        let mask = vec![true; 4];
+        let box_bounds = [
+            (0.0, 2.0),
+            (-1.0, 1.5),
+            (f64::NEG_INFINITY, 4.0),
+            (-2.0, f64::INFINITY),
+        ];
+        let rows = LinearRows::build(4, &a, 3);
+
+        // Dense coefficient oracle written BY HAND from the row definitions
+        // (independent of the CSC builder, so a triplet/row mix-up cannot
+        // hide behind itself).
+        #[rustfmt::skip]
+        let d = [[2.0f64, 1.0, 2.0, 3.0], [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, -1.0, 1.0]];
+        let row_value =
+            |i: usize, x: &[f64; 4]| -> f64 { d[i].iter().zip(x).map(|(a, xv)| a * xv).sum() };
+        let mut checked = 0usize;
+        for x0 in 0..=2 {
+            for x1 in -1..=1 {
+                for x2 in -20..=4 {
+                    for x3 in -2..=20 {
+                        let x = [x0 as f64, x1 as f64, x2 as f64, x3 as f64];
+                        if x[0] < box_bounds[0].0
+                            || x[1] < box_bounds[1].0
+                            || x[1] > box_bounds[1].1
+                        {
+                            continue;
+                        }
+                        let ok = row_value(0, &x) <= 2.5 + 1e-9
+                            && row_value(1, &x) >= 1.0 - 1e-9
+                            && (row_value(2, &x) - 0.0).abs() <= 1e-9;
+                        if !ok {
+                            continue;
+                        }
+                        checked += 1;
+                        for j in 0..4 {
+                            assert!(
+                                x[j] >= box_bounds[j].0 - 1e-9 && x[j] <= box_bounds[j].1 + 1e-9,
+                                "enumerated point {x:?} outside its own box at {j}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "fixture must be feasible (enumeration found {checked} points)"
+        );
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("a feasible box must never be proved infeasible");
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[1usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("a feasible box must never be proved infeasible");
+        for (path, out) in [("full", &full), ("worklist", &wl)] {
+            for x0 in 0..=2 {
+                for x1 in -1..=1 {
+                    for x2 in -20..=4 {
+                        for x3 in -2..=20 {
+                            let x = [x0 as f64, x1 as f64, x2 as f64, x3 as f64];
+                            if x[0] < box_bounds[0].0
+                                || x[1] < box_bounds[1].0
+                                || x[1] > box_bounds[1].1
+                            {
+                                continue;
+                            }
+                            let ok = row_value(0, &x) <= 2.5 + 1e-9
+                                && row_value(1, &x) >= 1.0 - 1e-9
+                                && (row_value(2, &x) - 0.0).abs() <= 1e-9;
+                            if !ok {
+                                continue;
+                            }
+                            for j in 0..4 {
+                                assert!(
+                                    x[j] >= out[j].0 - 1e-9 && x[j] <= out[j].1 + 1e-9,
+                                    "{path} propagation excluded feasible integer point \
+                                     {x:?} at var {j}: out box {out:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The col incidence is the EXACT transpose of the row lists, including
+    /// the `ZERO_TOL` filter (an entry strictly below it must vanish from
+    /// BOTH directions), plus a hand-computed asymmetric layout. Sentinel:
+    /// `want_cols` drifting onto a different filter (or a second build
+    /// site) breaks the transpose or the counted-once contract.
+    #[test]
+    fn col_rows_is_exact_transpose_of_row_lists() {
+        // (row, col, val): col0 → rows {0,1,2}; col1 → rows {0,1} (its row-2
+        // slot holds 1e-13 < ZERO_TOL and must be filtered from BOTH lists).
+        let a = CscMatrix::from_triplets(
+            &[0, 0, 1, 1, 2, 2],
+            &[0, 1, 0, 1, 0, 1],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 1e-13],
+            3,
+            2,
+        )
+        .unwrap();
+        let rows = LinearRows::build(2, &a, 3);
+        // Row direction: the tiny entry is filtered out of row 2 col 1.
+        assert_eq!(rows.rows[2], vec![(0, 5.0)]);
+        // Col direction must agree exactly (transpose invariant, hand-oracle):
+        assert_eq!(rows.cols.col_rows[0], vec![0, 1, 2]);
+        assert_eq!(rows.cols.col_rows[1], vec![0, 1]);
+        // Generic transpose cross-check against the row lists themselves.
+        for (j, col) in rows.cols.col_rows.iter().enumerate() {
+            let mut from_rows: Vec<usize> = (0..rows.rows.len())
+                .filter(|&i| rows.rows[i].iter().any(|&(c, _)| c == j))
+                .collect();
+            from_rows.sort_unstable();
+            assert_eq!(col, &from_rows, "col {j} must be the exact transpose");
+        }
+
+        // Asymmetric hand-computed layout: rows {(1)}, {(0,2),(1,3)}-style.
+        let a2 = CscMatrix::from_triplets(&[0, 1, 1], &[1, 0, 1], &[1.0, 2.0, 3.0], 2, 2).unwrap();
+        let rows2 = LinearRows::build(2, &a2, 2);
+        assert_eq!(rows2.cols.col_rows[0], vec![1]);
+        assert_eq!(rows2.cols.col_rows[1], vec![0, 1]);
     }
 }
