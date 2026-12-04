@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""issue 132 conic bench 基盤の回帰テスト (stdlib; cvxpy があれば数値検証も)。
+
+    実行: python3 scripts/test_conic_bench.py   (exit 0 = green)
+
+張り付いている不変条件:
+
+1) cbflib round-trip: emit → parse → emit がテキスト同値 (ACOORD 全順序)。
+   生成器とオラクルが「同じファイル」を見ていることの担保。
+2) 変換の不変条件: perm は bijection・円錐 head 不動・nnz 保存、
+   objscale/rowsscale は対象キーのみ倍化。
+3) QR 円錐 = 回転二次円錐 (2uv >= ||w||^2) の意味論がオラクル側で正しい:
+   ||x-c||^2 <= r (定数 head) と解析的最適值 -(Σc_i ± ...) が一致する toy。
+   (issue 132 の QCQP 表現はこれに依存 — revert で決定的に fail する。)
+4) metamorphic 数値等価 (cvxpy がある環境のみ): perm / objscale / rowsscale の
+   オラクル optimum が予測変換 (不変 / alpha 倍 / 不変) に従う。
+5) 生成器 manifest: --no-reference でも構造フィールドが揃い、内部点検証が
+   全問題 positive slack を報告する。
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import cbflib  # noqa: E402
+from cbflib import (CbfDoc, emit_cbf, parse_cbf_text, apply_permutation,
+                    scale_objective, scale_rows, check_cbf_structure)  # noqa: E402
+
+HAS_CVXPY = True
+try:
+    import cvxpy  # noqa: F401
+except ImportError:
+    HAS_CVXPY = False
+
+
+def _toy_socp() -> CbfDoc:
+    """min -x0-x1、||(x0-1, x1-2)||_2 <= 1 (Q head 定数)、x >= 0。
+    解析的最適值: -(3 + sqrt(2))。"""
+    doc = CbfDoc(n=2, var_blocks=[("L+", 2)], m=3, con_blocks=[("Q", 3)],
+                 obj_a={0: -1.0, 1: -1.0},
+                 a_coord={(1, 0): 1.0, (2, 1): 1.0},
+                 b_coord={0: 1.0, 1: -1.0, 2: -2.0})
+    return doc
+
+
+def _toy_qcqp() -> CbfDoc:
+    """同一可行域を QR (u=1 定数、v=0.5 定数) で表現。optimum も同一。"""
+    return CbfDoc(n=2, var_blocks=[("L+", 2)], m=4, con_blocks=[("QR", 4)],
+                  obj_a={0: -1.0, 1: -1.0},
+                  a_coord={(2, 0): 1.0, (3, 1): 1.0},
+                  b_coord={0: 1.0, 1: 0.5, 2: -1.0, 3: -2.0})
+
+
+def test_roundtrip():
+    for doc in (_toy_socp(), _toy_qcqp()):
+        t1 = emit_cbf(doc)
+        back = parse_cbf_text(t1)
+        t2 = emit_cbf(back)
+        assert t1 == t2, "emit/parse roundtrip not text-stable"
+        assert back.n == doc.n and back.m == doc.m
+        assert back.a_coord == doc.a_coord
+        assert back.b_coord == doc.b_coord
+        assert back.obj_a == doc.obj_a
+        assert check_cbf_structure(back) == []
+    # 重複エントリは parse が弾く (Rust parser と同じ契約)。ACOORD セクション
+    # の宣言カウントを 1 増やし、実エントリを 1 行 appended した不正文書。
+    lines = emit_cbf(_toy_socp()).splitlines()
+    ai = lines.index("ACOORD")
+    lines[ai + 1] = str(int(lines[ai + 1]) + 1)
+    bi = lines.index("BCOORD")
+    lines.insert(bi, "1 0 5.0")
+    bad = "\n".join(lines) + "\n"
+    try:
+        parse_cbf_text(bad)
+        raise AssertionError("duplicate ACOORD not rejected")
+    except cbflib.CbfError:
+        pass
+    # 宣言カウントと実語数がずれた入力も CbfError (IndexError を漏らさない)。
+    try:
+        parse_cbf_text(bad.replace("ACOORD\n3", "ACOORD\n9"))
+        raise AssertionError("short ACOORD section not rejected")
+    except cbflib.CbfError:
+        pass
+    print("[ok] test_roundtrip")
+
+
+def test_transforms_structural():
+    doc = _toy_socp()
+    doc.a_coord[(1, 1)] = 0.5   # tail 行を 2 列に伸ばす
+    doc.b_coord[0] = 2.0
+    perm = apply_permutation(doc, seed=11)
+    assert len(perm.a_coord) == len(doc.a_coord), "perm must preserve nnz"
+    assert perm.b_coord.keys() == doc.b_coord.keys()
+    # Q head (row 0) の仿射式は集合として残る (係数は列置換で写像)。
+    assert abs(perm.b_coord[0] - doc.b_coord[0]) < 1e-15
+    o2 = scale_objective(doc, 2.0)
+    assert all(abs(o2.obj_a[k] - 2.0 * v) < 1e-15 for k, v in doc.obj_a.items())
+    assert o2.a_coord == doc.a_coord
+    r2 = scale_rows(doc, 0.5)
+    assert all(abs(r2.a_coord[k] - 0.5 * v) < 1e-16 for k, v in doc.a_coord.items())
+    assert r2.obj_a == doc.obj_a
+    try:
+        scale_objective(doc, -1.0)
+        raise AssertionError("negative obj scale accepted")
+    except cbflib.CbfError:
+        pass
+    print("[ok] test_transforms_structural")
+
+
+def _oracle(doc):
+    import gen_conic_bench as g
+    val, st, _dt = g.oracle_objective(doc, 60.0)
+    assert st == "optimal", f"toy oracle status {st}"
+    assert val is not None, "optimal but no value"
+    return val
+
+
+def test_qr_semantics_against_analytic():
+    if not HAS_CVXPY:
+        print("[skip] test_qr_semantics_against_analytic (cvxpy 不在)")
+        return
+    expect = -(3.0 + math.sqrt(2.0))
+    for name, doc in (("socp-Q", _toy_socp()), ("qcqp-QR", _toy_qcqp())):
+        got = _oracle(doc)
+        assert abs(got - expect) < 1e-6, f"{name}: oracle {got} != {expect}"
+    print("[ok] test_qr_semantics_against_analytic")
+
+
+def test_metamorphic_numerical():
+    if not HAS_CVXPY:
+        print("[skip] test_metamorphic_numerical (cvxpy 不在)")
+        return
+    rng_doc = CbfDoc(
+        n=4, var_blocks=[("L+", 4)],
+        m=6, con_blocks=[("Q", 3), ("QR", 3)],
+        obj_a={0: 1.0, 1: -0.4, 2: 0.8, 3: 0.3},
+        a_coord={(1, 0): 1.0, (1, 2): -0.5, (2, 1): 1.0, (2, 3): 0.7,
+                 (5, 0): 0.6, (5, 3): -0.8},
+        # Q: t=2 (定数 head) >= ||(x0-0.5x2+0.3, x1+0.7x3-0.2)||;
+        # QR: u=0.25, v=0.5 (定数 head), w=0.6x0-0.8x3-0.1。x=0 で厳密内部。
+        b_coord={0: 2.0, 1: 0.3, 2: -0.2, 3: 0.25, 4: 0.5, 5: -0.1})
+    base = _oracle(rng_doc)
+    assert math.isfinite(base)
+    perm_obj = _oracle(apply_permutation(rng_doc, seed=5))
+    assert abs(perm_obj - base) <= 1e-6 * max(1.0, abs(base)), "perm changed opt"
+    for alpha in (2.0, 0.5):
+        got = _oracle(scale_objective(rng_doc, alpha))
+        assert abs(got - alpha * base) <= 1e-6 * max(1.0, abs(base)), \
+            f"objscale {alpha}: {got} != {alpha * base}"
+        got = _oracle(scale_rows(rng_doc, alpha))
+        assert abs(got - base) <= 1e-6 * max(1.0, abs(base)), \
+            f"rowsscale {alpha}: {got} != {base}"
+    print("[ok] test_metamorphic_numerical")
+
+
+def test_generator_manifest():
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "suite"
+        rc = subprocess.run(
+            [sys.executable, str(HERE / "gen_conic_bench.py"),
+             "--out", str(out), "--scales", "300,2000", "--seeds", "7",
+             "--families", "qcqp_ball,qcqp_portfolio", "--no-reference"],
+            capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stderr + rc.stdout
+        man = json.loads((out / "manifest.json").read_text())
+        assert len(man["problems"]) == 4
+        for p in man["problems"]:
+            assert p["objective"] is None  # --no-reference
+            assert p["nnz"] > 0 and p["n_vars"] > 0 and p["n_cones"] >= 1
+            assert (out / p["file"]).exists()
+            assert man["crosscheck"]["tol_rel"] > 0
+        # 内部点検証 (python 側再評価) — 円錐厳密余白 >0 / 領域 >=0 を全問題で。
+        import gen_conic_bench as g
+        for p in man["problems"]:
+            doc = parse_cbf_text((out / p["file"]).read_text())
+            fam = getattr(g, "gen_" + p["family"])
+            doc2, aux = fam(p["scale"], p["seed"])
+            rep = g.check_interior_point(doc2, aux["x0"])
+            assert g.interior_point_ok(rep), f"{p['problem']}: {rep}"
+    print("[ok] test_generator_manifest")
+
+
+def main() -> int:
+    test_roundtrip()
+    test_transforms_structural()
+    test_qr_semantics_against_analytic()
+    test_metamorphic_numerical()
+    test_generator_manifest()
+    print("ALL GREEN")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
