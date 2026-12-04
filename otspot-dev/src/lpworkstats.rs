@@ -25,11 +25,6 @@ pub fn reset() {
 /// Print the current snapshot as `lpw_*: <u64>` key lines.
 pub fn print_snapshot() {
     let w = lp_bounded_dual_work_snapshot();
-    println!("lpw_btran_calls: {}", w.btran_calls);
-    println!("lpw_ftran_alpha_calls: {}", w.ftran_alpha_calls);
-    println!("lpw_ftran_sigma_calls: {}", w.ftran_sigma_calls);
-    println!("lpw_ftran_flip_calls: {}", w.ftran_flip_calls);
-    println!("lpw_ftran_eta_calls: {}", w.ftran_eta_calls);
     println!("lpw_ftran_reverify_calls: {}", w.ftran_reverify_calls);
     println!("lpw_reverify_refactor_calls: {}", w.reverify_refactor_calls);
     let m = lp_mint_work_snapshot();
@@ -49,19 +44,7 @@ pub fn print_snapshot() {
         "lpw_primal_reverify_refactor_calls: {}",
         m.primal_reverify_refactor_calls
     );
-    println!("lpw_pivot_commits: {}", w.pivot_commits);
-    println!("lpw_price_cols_scanned: {}", w.price_cols_scanned);
-    println!("lpw_price_nnz_visited: {}", w.price_nnz_visited);
-    println!("lpw_price_deadline_checks: {}", w.price_deadline_checks);
     println!("lpw_ubscan_deadline_checks: {}", w.ubscan_deadline_checks);
-    println!("lpw_atupper_refresh_cols: {}", w.atupper_refresh_cols);
-    println!("lpw_rc_cols_updated: {}", w.rc_cols_updated);
-    println!("lpw_rho_iters: {}", w.rho_iters);
-    println!("lpw_rho_nnz_sum: {}", w.rho_nnz_sum);
-    println!("lpw_rho_nnz_max: {}", w.rho_nnz_max);
-    println!("lpw_rho_hypersparse_iters: {}", w.rho_hypersparse_iters);
-    println!("lpw_rho_mid_iters: {}", w.rho_mid_iters);
-    println!("lpw_rho_dense_iters: {}", w.rho_dense_iters);
 }
 
 /// Reset for one measured solve and return the gate state (mirror of

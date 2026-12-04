@@ -1,25 +1,21 @@
-//! Public-path sentinels for the bounded-dual work counters (issue 118).
+//! Public-path sentinels for the bounded-dispatch terminal-verification
+//! counters (issues 118 / 140).
 //!
-//! The counters instrument the `bounded_core::iterate` loop (BTRAN/FTRAN
-//! call sites, pricing scan widths, deadline-check frequency, rho support)
+//! The counters instrument `bounded_core::iterate`'s terminal verification
+//! (fresh-reverify FTRAN, mint refactorizations, ub-scan deadline checks)
 //! as THREAD-LOCAL cells. This file anchors the wiring on the PUBLIC solve
 //! path in the file's own integration-test process with `threads = 1`
 //! (same attribution contract as `mip_work_counters.rs`).
 //!
-//! What the Phase A corpus measurement (issue 118) established: on a cold
-//! bounded-dispatch solve the loop MINTS Optimal after its first iteration
-//! — the cold BSF basis carries no primal infeasibility to repair, so the
-//! priced path (BTRAN/PRICE/at_upper/RC) never runs. The strict per
-//! priced-iteration counter equalities therefore live in the inline unit
-//! test `bounded_dual_work_counters_count_loop_sites_exactly` (which drives
-//! `iterate` directly with an injected infeasibility), while this file
-//! proves (a) the mint-side counter fires through the public path, and
-//! (b) the priced-side counters stay exactly zero for this cold solve —
-//! the no-op proof for the dispatch-policy observation above.
+//! Issue 149 removed the priced dual iteration body (BTRAN/PRICE/BFRT/eta/
+//! rho counters included — issue 139 measured `pivot_commits = 0` on the
+//! full corpus), so the remaining fields measure exactly the pass that
+//! runs on every bounded-dispatch LP solve: (a) the mint's fresh-reverify
+//! FTRAN fires, and (b) the ub-violation scan completes one full row scan.
 //!
 //! Revert-fail story: removing the reverify increment makes (a) fail;
-//! moving any priced-side increment to a site that runs before a priced
-//! iteration exists (e.g. hoisting it out of its loop) makes (b) fail.
+//! reverting the `eta_count() > 0` fresh-factorization reuse in the mint
+//! makes the refactor guard sentinel fail.
 
 use otspot_core::diag::{
     lp_bounded_dual_work_snapshot, lp_bounded_dual_work_stats_enabled,
@@ -97,32 +93,11 @@ fn bounded_dual_work_counters_track_public_lp_solve() {
         a.ftran_reverify_calls >= 1,
         "bounded Optimal mint must fire on the public path (snapshot {a:?})"
     );
-    // (b) First-exit proof of the bounded-dispatch observation: a cold
-    // bounded solve with a primal-feasible initial x_B exits the dual loop
-    // in its first iteration (`leaving_row.is_none()` right after the
-    // ub-scan), so every *priced-side* counter stays 0. The ub-violation
-    // scan runs before the leaving selection and completes, so it honestly
-    // contributes one full row scan (its deadline-check count is > 0 even
-    // though the iteration mints Optimal without pricing).
-    assert_eq!(
-        a.btran_calls, 0,
-        "cold feasible start must not price (snapshot {a:?})"
-    );
-    assert_eq!(a.price_cols_scanned, 0);
-    assert_eq!(a.price_deadline_checks, 0);
-    assert_eq!(a.atupper_refresh_cols, 0);
+    // (b) The ub-violation scan runs on the verification pass and completes
+    // a full row scan even when the pass mints Optimal.
     assert!(
         a.ubscan_deadline_checks > 0,
-        "the terminal iteration completes its ub row scan (snapshot {a:?})"
-    );
-    assert_eq!(a.ftran_alpha_calls, 0);
-    assert_eq!(a.ftran_eta_calls, 0);
-    assert_eq!(a.pivot_commits, 0);
-    assert_eq!(a.rc_cols_updated, 0);
-    // Env gate: without OTSPOT_LP_WORK_STATS the O(m) rho scan never runs.
-    assert_eq!(
-        a.rho_iters, 0,
-        "rho scan must stay off without the env gate"
+        "the verification pass completes its ub row scan (snapshot {a:?})"
     );
 
     // Determinism: same input, same build → identical counter snapshots.
@@ -135,8 +110,8 @@ fn bounded_dual_work_counters_track_public_lp_solve() {
     );
 }
 
-/// Issue 140 sentinel (public path): the cold bounded solve commits zero
-/// pivots, so `eta_count() == 0` at the terminal mint and the fresh
+/// Issue 140 sentinel (public path): the cold bounded solve carries no LU
+/// etas at the terminal mint, so `eta_count() == 0` and the fresh
 /// factorization `iterate` already built must be *reused* — no LU
 /// refactorization may run inside the mint. Reverting the `eta_count() > 0`
 /// guard in `mint_bounded_optimal_after_fresh_reverify` makes the last
@@ -151,7 +126,6 @@ fn bounded_mint_reuses_fresh_factorization_when_no_pivots() {
         s.ftran_reverify_calls >= 1,
         "premise: the mint ran (snapshot {s:?})"
     );
-    assert_eq!(s.pivot_commits, 0, "premise: no eta was ever appended");
     assert_eq!(
         s.reverify_refactor_calls, 0,
         "zero-eta mint must not re-factorize (snapshot {s:?})"

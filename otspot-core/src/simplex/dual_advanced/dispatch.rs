@@ -4,10 +4,7 @@ use super::bounded_core::{
     bump_eq_ub_dispatch_count, iterate as bounded_iterate, solve_bounded_dual, BoundedDualState,
 };
 use super::pipeline::{finish_bounded, run_phase1_then_phase2};
-use super::{
-    fallback_profile_enabled, make_leaving_strategy, warm_basis_is_dual_feasible,
-    CRASH_INFEASIBLE_FALLBACKS,
-};
+use super::{fallback_profile_enabled, warm_basis_is_dual_feasible, CRASH_INFEASIBLE_FALLBACKS};
 use crate::basis::{BasisManager, LuBasis};
 use crate::presolve::{LpEquilibration, LpScalingResult};
 use crate::problem::{LpProblem, SolverResult};
@@ -36,7 +33,8 @@ fn scale_bounded_standard_form(
     }
 }
 
-/// Try to solve a Le-only bounded LP via the BFRT-aware dual+primal path.
+/// Try to solve a bounded (finite-UB) LP via the bounded terminal-verify +
+/// primal Phase 2 path.
 ///
 /// Returns `Some(result)` on success or definite failure (Infeasible / Timeout /
 /// NumericalError). Returns `None` when `BoundedOutcome::UbViolationOutOfScope`
@@ -69,13 +67,15 @@ pub(super) fn try_bounded(
                 let mut x_b_sv = SparseVec::from_dense(&b);
                 basis_mgr.ftran(&mut x_b_sv);
                 let x_b = x_b_sv.to_dense();
-                // Bounded path warm-start: has_lb_violation 時は cold-start fallback。
-                // Reason: bounded_core::iterate の BFRT は lower-bound 列のみ選択、
-                // sign flip equivalent なし → lb_violation は repair 不可、cycle→timeout
-                // (見つかったのは過去のレビューパス)。真因対処 (`WarmStartBasis` に
-                // `at_upper` field を追加 + bounded core repair algorithm) は未実装で、
-                // 追跡先も存在しない (この repo に GitHub issue はゼロ件)。それまでは
-                // この cold-start fallback が正。
+                // Bounded-path warm-start: has_lb_violation 時は cold-start fallback。
+                // Reason: bounded dual `iterate` は終端検証 + mint 専用で、lb 違反を
+                // 修復する機構を持たない (issue 149 で priced iteration 本体を削除;
+                // 削除前の BFRT も lower-bound 列のみ選択・sign flip equivalent なしで
+                // lb_violation を repair 不可、cycle→timeout — 過去のレビューパスで
+                // 確認済み)。真因対処 (`WarmStartBasis` に `at_upper` field を追加 +
+                // bounded core repair algorithm) は未実装で、追跡先も存在しない (この
+                // repo に GitHub issue はゼロ件)。それまではこの cold-start fallback
+                // が正。
                 //
                 // Also fall through when the warm basis is dual-infeasible under
                 // the new cost vector c: the dual simplex would exit immediately as
@@ -105,14 +105,12 @@ pub(super) fn try_bounded(
                         basis: warm.basis.clone(),
                         at_upper: vec![false; bsf.n_total],
                         x_b,
-                        reduced_costs: vec![0.0; bsf.n_total],
                         is_basic: is_basic_bounded,
                         iterations: 0,
                         price_start: 0,
                     };
-                    let mut leaving = make_leaving_strategy(options.dual_pricing, bsf.m);
                     let (dual_out, dual_state) =
-                        bounded_iterate(state, bsf, &a, &b, &c, options, &ubs, leaving.as_mut());
+                        bounded_iterate(state, bsf, &a, &b, &c, options, &ubs);
                     total_iters = dual_state.iterations;
                     let result = finish_bounded(
                         dual_out,
@@ -139,9 +137,7 @@ pub(super) fn try_bounded(
     }
 
     // Cold start.
-    let mut leaving = make_leaving_strategy(options.dual_pricing, bsf.m);
-    let (dual_out, dual_state) =
-        solve_bounded_dual(bsf, &a, &b, &c, options, &ubs, leaving.as_mut());
+    let (dual_out, dual_state) = solve_bounded_dual(bsf, &a, &b, &c, options, &ubs);
     total_iters = dual_state.iterations;
     finish_bounded(
         dual_out,
