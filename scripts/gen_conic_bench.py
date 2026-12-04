@@ -35,6 +35,7 @@ import hashlib
 import json
 import math
 import random
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -266,27 +267,91 @@ FAMILIES = {
     "qcqp_portfolio": gen_qcqp_portfolio,
 }
 
+# オラクル worker 起動コマンド (このスクリプト自身の --oracle-worker モード)。
+# テストは monkeypatch で偽 worker (sleep) に差し替えて kill 通路を検証する。
+ORACLE_WORKER_CMD: list[str] = [sys.executable,
+                                str(Path(__file__).resolve()),
+                                "--oracle-worker"]
+# オラクル kill 締切の wall グレース (--oracle-time-limit に加算)。
+# 根拠: worker の solve 外固定費 = python+cvxpy import (最小問題の実測 wall
+# 0.9s が下限) + CBF parse/reduction (nnz とともに増大; 10^6 smoke の
+# oracle_solve_s に含まれ README-bench-infra に来歴として残す)。既定 limit
+# 180s に対し 30s は import 固定費の ~30 倍で、大規模の非-solve 部を
+# ハング誤判定しない範囲 (fake worker の kill 通路はテストで個別検証)。
+ORACLE_PROCESS_GRACE_S = 30.0
 
-def oracle_objective(doc: CbfDoc, time_limit_s: float):
-    """書き出した CBF 相当の文書に対する独立オラクル値 (cvxpy+CLARABEL)。"""
+
+def oracle_objective(doc: CbfDoc, time_limit_s: float, *,
+                     grace_s: float | None = None):
+    """書き出した CBF 相当の文書に対する独立オラクル値 (cvxpy+CLARABEL)。
+
+    時間制約は 2 段で実行中に強制する (PR#151 P2-4 — 旧実装は solve 完了後に
+    経過を比較するだけで、遅い/停止したオラクルが生成・metamorphic を無限に
+    ブロックできた):
+      1) solve 内: worker が CLARABEL `time_limit=` を渡す (solver 反復自体が
+         limit で止まり status=user_limit → oracle_time_limit_* に写像)。
+      2) wall: worker をサブプロセスで走らせ subprocess timeout=
+         limit + grace_s で kill (time_limit が効かない経路 — 起動ハング・
+         reduction 滞留・time_limit 無視の実装 — を oracle_external_timeout_*
+         として区別可能な失敗にする。値は None、0 埋めしない)。
+    返す (value, status, elapsed)。worker には disk の実ファイルと同一の
+    text (emit(parse(text)) の roundtrip 安定は test_roundtrip 検証済み) を
+    stdin で渡す。grace_s 省略時は ORACLE_PROCESS_GRACE_S (テスト seam)。
+    """
+    grace = ORACLE_PROCESS_GRACE_S if grace_s is None else grace_s
+    cmd = list(ORACLE_WORKER_CMD) + ["--oracle-time-limit", str(time_limit_s)]
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, input=emit_cbf(doc), capture_output=True,
+                              text=True, timeout=time_limit_s + grace)
+    except subprocess.TimeoutExpired:
+        return None, f"oracle_external_timeout_{time_limit_s}s", \
+            time.perf_counter() - t0
+    dt = time.perf_counter() - t0
+    if proc.returncode != 0:
+        return None, (f"oracle_worker_error_rc{proc.returncode}: "
+                      f"{proc.stderr[-200:]}"), dt
+    try:
+        out = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, f"oracle_worker_bad_output: {proc.stdout[-200:]}", dt
+    val = out.get("value")
+    st = out.get("status", "oracle_worker_no_status")
+    return (float(val) if val is not None else None), st, dt
+
+
+def _oracle_worker_run(time_limit_s: float) -> int:
+    """--oracle-worker モード: stdin の CBF を解き stdout に JSON 1 個。
+
+    stdout は JSON のみ (cvxpy の warning 等は stderr — 呼び出し側が素読み
+    する)。失敗は value=null + 区別可能な status で開示する (0 埋め禁止)。
+    time_limit は CLARABEL の solve 内予算として渡す (wall 側 kill は
+    oracle_objective の subprocess timeout が担う — 2 段構え、P2-4)。
+    """
+    t0 = time.perf_counter()
+    out = {"value": None, "status": "oracle_worker_unknown", "solve_s": 0.0}
     try:
         import cvxpy as cp
         from cbflib import cbf2cvxpy
+        doc = parse_cbf_text(sys.stdin.read())
         _x, prob = cbf2cvxpy(doc)
-        t0 = time.perf_counter()
         try:
-            val = prob.solve(solver=cp.CLARABEL)
+            val = prob.solve(solver=cp.CLARABEL, time_limit=time_limit_s)
         except Exception:
-            val = prob.solve(solver=cp.CLARABEL,
-                             ignore_dpp=True, verbose=False)
-        dt = time.perf_counter() - t0
-        if dt > time_limit_s:
-            return None, f"oracle_time_limit_{time_limit_s}s", dt
-        if prob.status not in ("optimal", "optimal_inaccurate"):
-            return None, f"oracle_{prob.status}", dt
-        return float(val), prob.status, dt
+            val = prob.solve(solver=cp.CLARABEL, ignore_dpp=True,
+                             verbose=False, time_limit=time_limit_s)
+        if prob.status == "user_limit":
+            out["status"] = f"oracle_time_limit_{time_limit_s}s"
+        elif prob.status not in ("optimal", "optimal_inaccurate"):
+            out["status"] = f"oracle_{prob.status}"
+        else:
+            out["value"] = float(val)
+            out["status"] = prob.status
     except Exception as exc:  # オラクル不在は None で開示 (0 埋めしない)
-        return None, f"oracle_error: {type(exc).__name__}: {exc}", 0.0
+        out["status"] = f"oracle_error: {type(exc).__name__}: {exc}"
+    out["solve_s"] = round(time.perf_counter() - t0, 3)
+    sys.stdout.write(json.dumps(out))
+    return 0
 
 
 def check_interior_point(doc: CbfDoc, x0: list[float]):
@@ -366,7 +431,12 @@ def main() -> int:
     ap.add_argument("--no-verify", action="store_true",
                     help="内部点の残差検証を省略")
     ap.add_argument("--oracle-time-limit", type=float, default=180.0)
+    ap.add_argument("--oracle-worker", action="store_true",
+                    help=argparse.SUPPRESS)  # oracle_objective の内部起動専用
     args = ap.parse_args()
+    if args.oracle_worker:
+        # 生成側の副作用 (out の stale 削除) に触れる前に分岐する。
+        return _oracle_worker_run(args.oracle_time_limit)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

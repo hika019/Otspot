@@ -392,6 +392,46 @@ def test_metamorphic_unverified_oracle_fails():
     print("[ok] test_metamorphic_unverified_oracle_fails")
 
 
+def test_oracle_deadline_enforced():
+    """P2-4: oracle-time-limit は solve 実行中に強制効く (滞留させない)。
+
+    旧実装は prob.solve() 完了後に perf_counter を比較するだけで、solve 中の
+    deadline を渡さなかった (レビュー再現: mock 0.2s solve + 0.01s limit が
+    0.2s ブロックしてから timeout 報告)。修正実装は worker サブプロセス化 +
+    solve 内 (CLARABEL time_limit) + wall 側 subprocess timeout の 2 段。
+    遅延を模擬する fake worker (sleep) で、所定時間内に制御が戻り
+    oracle_external_timeout として区別されることを検証する。旧実装では
+    worker seam が存在せず本物 solve が走って assert が赤。
+    """
+    import gen_conic_bench as g
+    doc = _toy_socp()
+    orig_cmd = getattr(g, "ORACLE_WORKER_CMD", None)
+    orig_grace = getattr(g, "ORACLE_PROCESS_GRACE_S", None)
+    try:
+        # kill 通路検証用の fake worker (cvxpy import がないので grace を
+        # 短くしてよい — grace はテスト seam)。
+        g.ORACLE_WORKER_CMD = [sys.executable, "-c",
+                               "import time; time.sleep(30)"]
+        g.ORACLE_PROCESS_GRACE_S = 0.5
+        t0 = time.perf_counter()
+        val, st, _dt = g.oracle_objective(doc, 0.2)
+        elapsed = time.perf_counter() - t0
+        assert val is None, f"timeout なのに値を返した: {val}"
+        assert "external_timeout" in st, f"区別不能な status: {st}"
+        assert elapsed < 5.0, f"kill deadline 未強制: {elapsed:.1f}s 滞留"
+    finally:
+        if orig_cmd is not None:
+            g.ORACLE_WORKER_CMD = orig_cmd
+        if orig_grace is not None:
+            g.ORACLE_PROCESS_GRACE_S = orig_grace
+    # 実 worker 通路の意味論は不変 (toy analytic 値)。cvxpy 不在なら省略。
+    if HAS_CVXPY:
+        val, st, _dt = g.oracle_objective(doc, 30.0)
+        assert st == "optimal", f"worker 経路 status {st}"
+        assert val is not None and abs(val + (3.0 + math.sqrt(2.0))) < 1e-6
+    print("[ok] test_oracle_deadline_enforced")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -401,6 +441,7 @@ def main() -> int:
     test_seed_determinism_across_processes()
     test_no_oracle_does_not_mask_solver_failure()
     test_metamorphic_unverified_oracle_fails()
+    test_oracle_deadline_enforced()
     print("ALL GREEN")
     return 0
 
