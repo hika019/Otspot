@@ -2221,6 +2221,8 @@ fn bounded_mint_refactor_guard_both_sides() {
 /// assertion: Timeout obj == bounded_obj、iterations == 0) を、DSE gamma init
 /// 除去後の現機構 (早期 deadline ガード) に対してそのまま表現し直す。
 /// live deadline では Optimal (no-op proof)。
+/// sentinel: deadline 期限切れの早期終了 (Timeout・iterations==0) — 早期
+/// deadline ガードを外すと検証パスが走り iterations/obj の assert が fail。
 #[test]
 fn expired_deadline_early_exits_before_verification_with_bounded_obj() {
     let fx = fixture_one_row_two_boxed();
@@ -2284,6 +2286,8 @@ fn expired_deadline_early_exits_before_verification_with_bounded_obj() {
 // で priced ループを回すテストだったが、priced ループ自体が削除されたため、
 /// 到達する検証パス側の同じ契約 (iterations 加算 → cap 照会 → Timeout) を
 /// 独立に検証する。
+/// sentinel: 検証パスの max_iters cap 遵守 (cap 地点で厳密 Timeout) — cap 照会
+/// を外すと検証が完走し Timeout が返らず fail。
 #[test]
 fn verify_pass_honours_max_iters_cap() {
     let fx = fixture_one_row_two_boxed();
@@ -2339,6 +2343,8 @@ fn verify_pass_honours_max_iters_cap() {
 /// pricing で依然到達するため、到達する呼び出し口 (partial pricing sweep)
 /// から同じ契約を検証する。per-column へ revert すると checks == n となり
 /// fail (no-op FAIL)。
+/// sentinel: RC window の deadline 照会チャンク化 (checks ≪ n) — per-column
+/// 照会へ戻すと checks == n で fail。
 #[test]
 fn rc_window_deadline_checks_are_chunked_not_per_column() {
     let n_synthetic = DEADLINE_CHECK_INTERVAL * 4 + 100;
