@@ -430,17 +430,26 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 // true feasible vertex — return an honest Timeout incumbent rather
                 // than a false-Optimal. Phase I feasibility is reconciled by its
                 // caller.
-                basis_mgr.force_refactor_timed(a, basis, options.deadline);
-                if basis_mgr.refactor_failed {
-                    // Cannot recompute x_b to verify the vertex; never claim
-                    // Optimal on a stale x_b.
-                    if basis_mgr.singular_basis {
-                        return SimplexOutcome::SingularBasis;
+                // Duplicate-factorization skip (issue 140, mirrors
+                // `dual_common::mint_optimal_after_fresh_reverify`): with an
+                // empty eta file the live LU already is the exact
+                // factorization of `basis`, so the FTRAN below runs on a
+                // clean factorization without the redundant re-factorization.
+                if basis_mgr.eta_count() > 0 {
+                    basis_mgr.force_refactor_timed(a, basis, options.deadline);
+                    crate::simplex::mint_work::note_primal_verify_refactor();
+                    if basis_mgr.refactor_failed {
+                        // Cannot recompute x_b to verify the vertex; never claim
+                        // Optimal on a stale x_b.
+                        if basis_mgr.singular_basis {
+                            return SimplexOutcome::SingularBasis;
+                        }
+                        return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
                     }
-                    return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
                 }
                 x_b.copy_from_slice(b_rhs);
                 basis_mgr.ftran_dense(x_b);
+                crate::simplex::mint_work::note_primal_verify_ftran();
                 for v in x_b.iter_mut() {
                     if v.abs() < options.clamp_tol {
                         *v = 0.0;

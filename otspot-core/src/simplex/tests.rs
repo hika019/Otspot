@@ -2293,3 +2293,205 @@ fn batch_pivot_out_cleans_uncommitted_matched_rows_sequentially() {
         "all degenerate artificials must be pivoted out; got basis={basis:?}"
     );
 }
+
+// ── mint 重複因子化スキップ: dual / primal ガード専用 sentinel (issue 140 m2) ──
+
+/// Dual 側 sentinel: `dual_common::mint_optimal_after_fresh_reverify` を
+/// 直接駆動し、eta 空 (= `LuBasis::new_timed` 直後) では呼び出し側が構築
+/// 済みの fresh 因子分解を再利用して mint 内の LU 再因子分解が 0 回、eta
+/// 非空 (手で 1 回 `update` コミット) では reverify につき refactor ちょうど
+/// 1 回であることを専用カウンタで張る。ガードを常時 refactor へ revert すると
+/// eta 空側の `dual_reverify_refactor_calls == 0` が、常時 skip へ悪用すると
+/// eta 非空側の `== 1` が落ちる。bounded 側 sentinel とは別カウンタ
+/// (`lp_mint_work_snapshot`) なので bounded ガードの revert では赤にならない
+/// (独立性は赤緑実測で確認済み)。マーカーなしは 4b663426 の bounded 側
+/// 前例踏襲: カウンタ API 自体が本 PR の新規なので base overlay は red で
+/// はなくビルドエラーになり、真の revert-fail は surgical revert 実測で
+/// 提示する。
+#[test]
+fn dual_mint_reverify_refactor_guard_both_sides() {
+    use crate::basis::{BasisManager, LuBasis};
+    use crate::diag::{lp_mint_work_snapshot, reset_lp_mint_work_counters, LpMintWorkSnapshot};
+    use crate::simplex::dual_common::mint_optimal_after_fresh_reverify;
+    use otspot_num::sparse::SparseVec;
+
+    let opts = SolverOptions::default();
+    reset_lp_mint_work_counters();
+    assert_eq!(
+        lp_mint_work_snapshot(),
+        LpMintWorkSnapshot::default(),
+        "reset must zero every shared-mint counter"
+    );
+
+    // -- eta 空: 1x1、B = [a0] = [1]、x_b = B⁻¹b = 1 ≥ 0 → Optimal(obj 0)。
+    //    独立オラクル: B も B⁻¹ も [1] なので再因子分解は完全に冗長。--
+    let a1 = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
+    let c1 = vec![0.0];
+    let b1 = vec![1.0];
+    let basis1 = vec![0usize];
+    let mut x_b1 = vec![1.0];
+    let mut bm1 = LuBasis::new_timed(&a1, &basis1, opts.max_etas, None).unwrap();
+    assert_eq!(bm1.eta_count(), 0, "premise: eta file empty");
+    let outcome =
+        mint_optimal_after_fresh_reverify(&a1, &mut x_b1, &c1, &b1, &basis1, &mut bm1, 1, &opts);
+    let s = lp_mint_work_snapshot();
+    assert!(
+        matches!(&outcome, SimplexOutcome::Optimal(obj, _) if (obj - 0.0).abs() < 1e-9),
+        "hand oracle: x_b = 1, c_B = 0 → Optimal(obj 0); got {outcome:?}"
+    );
+    assert_eq!(
+        s.dual_reverify_ftran_calls, 1,
+        "premise: the mint ran its verification FTRAN (s{s:?})"
+    );
+    assert_eq!(
+        s.dual_reverify_refactor_calls, 0,
+        "eta 空の mint は再因子分解してはならない (s{s:?})"
+    );
+    assert_eq!(s.primal_reverify_ftran_calls, 0);
+    assert_eq!(
+        s.primal_reverify_refactor_calls, 0,
+        "dual mint must not touch primal cells"
+    );
+
+    // -- eta 非空: 1x2、min −x0 s.t. x0 + x1 = 1。slack 基底 [x1] から手ピボット
+    //    (col 0 enter, row 0 leave) で eta 1 本。独立オラクル: B = [a0] = [1]、
+    //    再計算 x_b = 1、obj = −1。--
+    reset_lp_mint_work_counters();
+    let a2 = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+    let c2 = vec![-1.0, 0.0];
+    let b2 = vec![1.0];
+    let mut bm2 = LuBasis::new_timed(&a2, &[1usize], opts.max_etas, None).unwrap();
+    let (col_rows, col_vals) = a2.column(0);
+    let mut alpha_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), 1);
+    bm2.ftran(&mut alpha_sv);
+    bm2.update(0, 0, &alpha_sv).expect("hand pivot must commit");
+    assert_eq!(
+        bm2.eta_count(),
+        1,
+        "premise: eta file non-empty at the mint"
+    );
+    let basis2 = vec![0usize];
+    let mut x_b2 = vec![1.0];
+    let outcome =
+        mint_optimal_after_fresh_reverify(&a2, &mut x_b2, &c2, &b2, &basis2, &mut bm2, 1, &opts);
+    let s = lp_mint_work_snapshot();
+    assert!(
+        matches!(&outcome, SimplexOutcome::Optimal(obj, _) if (obj - (-1.0)).abs() < 1e-9),
+        "hand oracle: x0 = 1 → Optimal(obj −1); got {outcome:?}"
+    );
+    assert_eq!(
+        s.dual_reverify_ftran_calls, 1,
+        "one mint → one fresh FTRAN (s{s:?})"
+    );
+    assert_eq!(
+        s.dual_reverify_refactor_calls, 1,
+        "eta 非空なら reverify ごとに再因子分解ちょうど 1 回 (s{s:?})"
+    );
+}
+
+/// Primal 側 sentinel: `primal::core::revised_simplex_core` の Optimal 検証
+/// 分岐を直接駆動する。eta 空 (初回反復で entering なし) では refactor 0 回、
+/// 1 ピボット後は refactor 1 回。ガードの常時 refactor revert は eta 空側の
+/// `primal_reverify_refactor_calls == 0` を、常時 skip 悪用は eta 非空側の
+/// `== 1` を落とす。dual 側・bounded 側とは別カウンタで独立に赤になる。
+/// マーカーなしの理由は `dual_mint_reverify_refactor_guard_both_sides` と同じ。
+#[test]
+fn primal_verify_refactor_guard_both_sides() {
+    use crate::diag::{lp_mint_work_snapshot, reset_lp_mint_work_counters, LpMintWorkSnapshot};
+    use crate::simplex::pricing::DantzigPricing;
+
+    let opts = SolverOptions::default();
+    reset_lp_mint_work_counters();
+    assert_eq!(
+        lp_mint_work_snapshot(),
+        LpMintWorkSnapshot::default(),
+        "reset must zero every shared-mint counter"
+    );
+
+    // -- eta 空: 1x1、c = 0 → rc = 0 で初回から entering なし → 検証分岐。
+    //    独立オラクル: x_b = 1 ≥ 0 なので Optimal(obj 0)、B = [1] の
+    //    再因子分解は冗長。--
+    let a1 = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
+    let c1 = vec![0.0];
+    let b1 = vec![1.0];
+    let mut basis1 = vec![0usize];
+    let mut x_b1 = vec![1.0];
+    let mut pricing1 = DantzigPricing;
+    let mut iters = 0usize;
+    let outcome = revised_simplex_core(
+        &a1,
+        &mut x_b1,
+        &c1,
+        &b1,
+        &mut basis1,
+        1,
+        1,
+        1,
+        &mut pricing1,
+        &opts,
+        &mut iters,
+        false,
+        None,
+        false,
+        None,
+    );
+    let s = lp_mint_work_snapshot();
+    assert!(
+        matches!(&outcome, SimplexOutcome::Optimal(obj, _) if (obj - 0.0).abs() < 1e-9),
+        "hand oracle: x_b = 1 feasible, c_B = 0 → Optimal(obj 0); got {outcome:?}"
+    );
+    assert_eq!(
+        s.primal_reverify_ftran_calls, 1,
+        "premise: the verify branch ran its fresh FTRAN (s{s:?})"
+    );
+    assert_eq!(
+        s.primal_reverify_refactor_calls, 0,
+        "eta 空の検証は再因子分解してはならない (s{s:?})"
+    );
+    assert_eq!(s.dual_reverify_ftran_calls, 0);
+    assert_eq!(
+        s.dual_reverify_refactor_calls, 0,
+        "primal verify must not touch dual cells"
+    );
+
+    // -- eta 非空: 1x2、min −x0 s.t. x0 + x1 = 1、基底 [x1]。初回に col 0 が
+    //    entering (rc = −1) → 1 ピボットで eta 1 本 → 2 回目 entering なし →
+    //    検証分岐。独立オラクル: 最適点 x0 = 1、obj = −1、検証 refactor 1 回。--
+    reset_lp_mint_work_counters();
+    let a2 = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+    let c2 = vec![-1.0, 0.0];
+    let b2 = vec![1.0];
+    let mut basis2 = vec![1usize];
+    let mut x_b2 = vec![1.0];
+    let mut pricing2 = DantzigPricing;
+    let outcome = revised_simplex_core(
+        &a2,
+        &mut x_b2,
+        &c2,
+        &b2,
+        &mut basis2,
+        1,
+        2,
+        2,
+        &mut pricing2,
+        &opts,
+        &mut iters,
+        false,
+        None,
+        false,
+        None,
+    );
+    let s = lp_mint_work_snapshot();
+    assert!(
+        matches!(&outcome, SimplexOutcome::Optimal(obj, _) if (obj - (-1.0)).abs() < 1e-9),
+        "hand oracle: x0 = 1 → Optimal(obj −1); got {outcome:?}"
+    );
+    assert_eq!(
+        s.primal_reverify_ftran_calls, 1,
+        "one verify → one fresh FTRAN (s{s:?})"
+    );
+    assert_eq!(
+        s.primal_reverify_refactor_calls, 1,
+        "eta 非空なら検証ごとに再因子分解ちょうど 1 回 (s{s:?})"
+    );
+}

@@ -134,3 +134,26 @@ fn bounded_dual_work_counters_track_public_lp_solve() {
         "two identical solves must produce identical counters"
     );
 }
+
+/// Issue 140 sentinel (public path): the cold bounded solve commits zero
+/// pivots, so `eta_count() == 0` at the terminal mint and the fresh
+/// factorization `iterate` already built must be *reused* — no LU
+/// refactorization may run inside the mint. Reverting the `eta_count() > 0`
+/// guard in `mint_bounded_optimal_after_fresh_reverify` makes the last
+/// assertion fail (refactors would equal the reverify mint count ≥ 1).
+#[test]
+fn bounded_mint_reuses_fresh_factorization_when_no_pivots() {
+    std::env::remove_var("OTSPOT_LP_WORK_STATS");
+    reset_lp_bounded_dual_work_counters();
+    solve_once();
+    let s = lp_bounded_dual_work_snapshot();
+    assert!(
+        s.ftran_reverify_calls >= 1,
+        "premise: the mint ran (snapshot {s:?})"
+    );
+    assert_eq!(s.pivot_commits, 0, "premise: no eta was ever appended");
+    assert_eq!(
+        s.reverify_refactor_calls, 0,
+        "zero-eta mint must not re-factorize (snapshot {s:?})"
+    );
+}

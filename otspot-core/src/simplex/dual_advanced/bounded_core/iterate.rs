@@ -611,6 +611,9 @@ thread_local! {
     static FTRAN_ETA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Terminal fresh-reverify FTRAN (`mint_bounded_optimal_after_fresh_reverify`).
     static FTRAN_REVERIFY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// LU refactorizations actually executed inside the terminal reverify mint
+    /// (issue 140: zero exactly when the mint reused the fresh factorization).
+    static REVERIFY_REFACTORS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Successful `LuBasis::update` commits (accepted pivots).
     static PIVOT_COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Non-basic columns dot-priced (PRICE `trow` loop).
@@ -655,6 +658,10 @@ pub struct LpBoundedDualWorkSnapshot {
     pub ftran_eta_calls: u64,
     /// Terminal reverify FTRAN invocations.
     pub ftran_reverify_calls: u64,
+    /// LU refactorizations executed inside the terminal reverify mint. Zero
+    /// means every mint reused the factorization its `iterate` already built
+    /// (fresh-basis mint skip, issue 140).
+    pub reverify_refactor_calls: u64,
     /// Accepted pivot commits.
     pub pivot_commits: u64,
     /// Non-basic columns dot-priced.
@@ -693,6 +700,7 @@ pub fn lp_bounded_dual_work_snapshot() -> LpBoundedDualWorkSnapshot {
         ftran_flip_calls: FTRAN_FLIP_CALLS.get(),
         ftran_eta_calls: FTRAN_ETA_CALLS.get(),
         ftran_reverify_calls: FTRAN_REVERIFY_CALLS.get(),
+        reverify_refactor_calls: REVERIFY_REFACTORS.get(),
         pivot_commits: PIVOT_COMMITS.get(),
         price_cols_scanned: PRICE_COLS_SCANNED.get(),
         price_nnz_visited: PRICE_NNZ_VISITED.get(),
@@ -718,6 +726,7 @@ pub fn reset_lp_bounded_dual_work_counters() {
     FTRAN_FLIP_CALLS.set(0);
     FTRAN_ETA_CALLS.set(0);
     FTRAN_REVERIFY_CALLS.set(0);
+    REVERIFY_REFACTORS.set(0);
     PIVOT_COMMITS.set(0);
     PRICE_COLS_SCANNED.set(0);
     PRICE_NNZ_VISITED.set(0);
@@ -884,12 +893,26 @@ fn mint_bounded_optimal_after_fresh_reverify(
     m: usize,
     options: &SolverOptions,
 ) -> BoundedOutcome {
-    basis_mgr.force_refactor_timed(a, &state.basis, options.deadline);
-    if basis_mgr.refactor_failed {
-        if basis_mgr.singular_basis {
-            return BoundedOutcome::SingularBasis;
+    // Duplicate-factorization guard: `force_refactor_timed` re-factorizes
+    // unconditionally, but the etas are appended only by `LuBasis::update`
+    // (pivot commit) and cleared only by a refactor against the *current*
+    // basis — so `eta_count() == 0` means the live LU is already the exact
+    // factorization of `state.basis` (iterate's `LuBasis::new_timed`). A
+    // refactor there recomputes the identical LU. The cold-start first-exit
+    // mint always lands in exactly that state (no pivots are possible, see
+    // issue 140 measurement), so this skip removes one full LU factorization
+    // per bounded-dispatch LP solve. The fresh FTRAN below still recomputes
+    // `x_b` from scratch on the clean factorization — verification strength
+    // is unchanged whenever any eta was ever applied.
+    if basis_mgr.eta_count() > 0 {
+        basis_mgr.force_refactor_timed(a, &state.basis, options.deadline);
+        REVERIFY_REFACTORS.set(REVERIFY_REFACTORS.get() + 1);
+        if basis_mgr.refactor_failed {
+            if basis_mgr.singular_basis {
+                return BoundedOutcome::SingularBasis;
+            }
+            return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
         }
-        return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
     }
     let mut rhs = b_rhs.to_vec();
     for (j, &at_ub) in state.at_upper.iter().enumerate() {
@@ -925,6 +948,35 @@ fn mint_bounded_optimal_after_fresh_reverify(
     let mut y = vec![0.0; m];
     compute_dual_vars_into(c_perturbed, basis_mgr, &state.basis, &mut y);
     BoundedOutcome::Optimal(obj, y)
+}
+
+/// Test-only window onto the terminal mint so the refactor guard can be
+/// driven with a hand-committed eta (production routing cannot reach a
+/// non-empty eta file at the mint — issue 139 measurement).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mint_bounded_optimal_for_test(
+    a: &CscMatrix,
+    b_rhs: &[f64],
+    c: &[f64],
+    c_perturbed: &[f64],
+    ubs: &[f64],
+    state: &mut BoundedDualState,
+    basis_mgr: &mut LuBasis,
+    m: usize,
+    options: &SolverOptions,
+) -> BoundedOutcome {
+    mint_bounded_optimal_after_fresh_reverify(
+        a,
+        b_rhs,
+        c,
+        c_perturbed,
+        ubs,
+        state,
+        basis_mgr,
+        m,
+        options,
+    )
 }
 
 /// FTRAN a column of `a` and dump into `out` (length `m`).
