@@ -511,6 +511,34 @@ def test_interior_point_row_accumulation():
     print("[ok] test_interior_point_row_accumulation")
 
 
+def test_status_class_matches_solver_display():
+    """STATUS_CLASS のキーは SolveStatus Display 文字列と一致すること (P2-2 横展開)。
+
+    旧表は Display に無い "Numerical"/"TimeLimit" を持ち、実文字列
+    "NumericalError" は SOLVER_UNKNOWN_* に落ちていた (24 問再実測で
+    qcqp_ball_s2_b100000 が実際に返した)。キー集合を Rust 側 Display 実装
+    から regex で抽出して突合 — 分類表の drift を静的に張る。
+    """
+    import conic_harness as ch
+    import re
+    src = (HERE.parent / "otspot-core" / "src" / "problem" / "mod.rs")
+    text = src.read_text()
+    words = set(re.findall(
+        r'SolveStatus::\w+\s*=>\s*write!\(f,\s*"(\w+)"\)', text))
+    assert "NumericalError" in words and "FeasiblePoint" in words, \
+        "Display 抽出 regex が壊れた (TestInvariant)"
+    stale = set(ch.STATUS_CLASS) - words
+    assert not stale, f"STATUS_CLASS に Display へ出ない死キー: {sorted(stale)}"
+    assert ch.STATUS_CLASS["NumericalError"] == "NON_CONVERGED"
+    assert ch.STATUS_CLASS["FeasiblePoint"] == "NO_OPT_PROOF"
+    assert ch.STATUS_CLASS["ResourceExhausted"] == "NON_CONVERGED"
+    rec = {"run_class": "OK", "solver_status": "NumericalError",
+           "objective": -1.0}
+    got, _ = ch.classify(rec, -1.0, 1e-4, 1e-7)
+    assert got == "NON_CONVERGED", got
+    print("[ok] test_status_class_matches_solver_display")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -523,6 +551,7 @@ def main() -> int:
     test_oracle_deadline_enforced()
     test_sweep_generator_failure_exits_nonzero()
     test_interior_point_row_accumulation()
+    test_status_class_matches_solver_display()
     print("ALL GREEN")
     return 0
 

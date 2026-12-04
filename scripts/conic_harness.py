@@ -33,19 +33,23 @@ import subprocess
 import sys
 from pathlib import Path
 
-# solver status 文字列 → 分類 (solve_cbf は SolveStatus.to_string() を CSV に
-# 出す。未知の文字列は SOLVER_UNKNOWN_* として素通しし OK に寄えない)。
+# solver status 文字列 → 分類 (solve_cbf は SolveStatus を Display した文字列を
+# CSV に出す。キーは otspot-core/src/problem/mod.rs の Display 実装と厳密一致
+# させ、未知の文字列は SOLVER_UNKNOWN_* として素通しし OK に寄えない)。
+# 旧キー "Numerical"/"TimeLimit" は Display に存在しない死キーで、実際の
+# "NumericalError" が SOLVER_UNKNOWN_* に化けていた (PR#151 P2-2 の横展開)。
 STATUS_CLASS = {
     "Optimal": None,  # None = 目的値比較に進む
     "SuboptimalSolution": "NO_OPT_PROOF",
     "LocallyOptimal": "NO_OPT_PROOF",
+    "FeasiblePoint": "NO_OPT_PROOF",  # 実行可能点あり・最適性証明なし (③)
     "MaxIterations": "NON_CONVERGED",
     "Stalled": "NON_CONVERGED",
+    "NumericalError": "NON_CONVERGED",  # 数値的非収束 (⑥)
+    "ResourceExhausted": "NON_CONVERGED",  # solver 側リソース枯渇 (⑥側)
     "Timeout": "SOLVER_TIMEOUT",
-    "TimeLimit": "SOLVER_TIMEOUT",
     "Infeasible": "SOLVER_INFEASIBLE",
     "Unbounded": "SOLVER_INFEASIBLE",
-    "Numerical": "NON_CONVERGED",
 }
 
 
