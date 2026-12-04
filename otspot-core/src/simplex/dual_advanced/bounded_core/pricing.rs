@@ -1,7 +1,5 @@
-//! Reduced-cost pricing for bounded primal/dual simplex cores.
+//! Reduced-cost pricing for the bounded primal simplex cores.
 
-use super::super::super::dual_common::compute_dual_vars_into;
-use crate::basis::LuBasis;
 use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
 use std::time::Instant;
@@ -119,40 +117,23 @@ fn partial_price_single_window() -> bool {
     false
 }
 
-// Counts deadline checks issued inside `compute_reduced_costs_into_timed` (test-only).
+// Counts deadline checks issued inside `compute_reduced_costs_window` (test-only).
 //
 // `thread_local!` 化により、並列 test 実行 (`--test-threads 3`) で他 test の
 // 同関数呼び出しが counter を汚染するのを防ぐ。sentinel test は自スレッドの
 // snapshot 差分だけを見るので false FAIL が起きない。
 //
-// For a problem with `n_price` columns, the timed RC loop issues
+// For a pricing pass over `n_price` columns, the timed RC loop issues
 // `ceil(n_price / DEADLINE_CHECK_INTERVAL)` checks — not `n_price` checks.
-// Sentinel asserts the count is strictly less than `n_price` on a problem
-// where `n_price > DEADLINE_CHECK_INTERVAL`; reverting to per-column checks
-// makes the count equal `n_price`, failing the assertion (no-op FAIL).
+// The sentinel asserts the count is strictly less than `n_price` on a
+// problem where `n_price > DEADLINE_CHECK_INTERVAL`; reverting to
+// per-column checks makes the count equal `n_price`, failing the assertion
+// (no-op FAIL).
 #[cfg(test)]
 thread_local! {
     pub(crate) static RC_DEADLINE_CHECK_COUNT: std::cell::Cell<usize> = const {
         std::cell::Cell::new(0)
     };
-}
-
-pub(super) fn compute_reduced_costs_into_timed(
-    a: &CscMatrix,
-    c: &[f64],
-    basis_mgr: &mut LuBasis,
-    is_basic: &[bool],
-    n_price: usize,
-    basis: &[usize],
-    y_buf: &mut [f64],
-    rc_out: &mut [f64],
-    deadline: Option<Instant>,
-) -> bool {
-    if deadline_reached(deadline) {
-        return false;
-    }
-    compute_dual_vars_into(c, basis_mgr, basis, y_buf);
-    compute_reduced_costs_window(a, c, is_basic, y_buf, rc_out, 0, n_price, deadline)
 }
 
 /// Reduced costs `r_k = c_k − yᵀa_k` for the column window `[start, end)` only,

@@ -6,41 +6,9 @@ use crate::problem::{ConstraintType, LpProblem};
 use crate::simplex::dual_advanced::bound_flip::{
     bfrt_flip_invocations, reset_bfrt_flip_invocations,
 };
-use crate::simplex::pricing::MostInfeasibleLeaving;
 use crate::simplex::standard_form::build_bounded_standard_form;
 use crate::tolerances::PIVOT_TOL;
 use otspot_num::sparse::{CscMatrix, SparseVec};
-
-/// Algebraic invariant tolerance — generous because injected warm-start
-/// states walk the loop through many BTRAN/FTRAN rounds where rounding
-/// accumulates. A tight 1e-8 would false-positive on long Timeout runs.
-const INVARIANT_TOL: f64 = 1e-6;
-
-/// RAII guard for the test-only `FLIP_APPLY_DISABLE` hook. Avoids leaking
-/// the disabled state across tests if an assertion unwinds.
-struct FlipApplyGuard(bool);
-impl FlipApplyGuard {
-    fn disabled() -> Self {
-        Self(set_flip_apply_disabled(true))
-    }
-}
-impl Drop for FlipApplyGuard {
-    fn drop(&mut self) {
-        set_flip_apply_disabled(self.0);
-    }
-}
-
-struct EtaUpdateGuard(bool);
-impl EtaUpdateGuard {
-    fn disabled() -> Self {
-        Self(set_eta_update_disabled(true))
-    }
-}
-impl Drop for EtaUpdateGuard {
-    fn drop(&mut self) {
-        set_eta_update_disabled(self.0);
-    }
-}
 
 /// Small boxed-var LP with `c̃ = max(c,0) ≡ 0` (every `c` is negative).
 /// The dual phase on the cost-perturbed LP has *all reduced costs zero*,
@@ -70,30 +38,13 @@ fn lp_boxed_2x2_degenerate() -> LpProblem {
 /// after the lb-shift, so BFRT must early-skip (weight = 0). All `c < 0`
 /// → degenerate dual phase (`c̃ = 0`); used to exercise the
 /// fixed-variable handling, not optimality.
-fn lp_mixed_bounds_degenerate() -> LpProblem {
-    let n = 4;
-    let m = 2;
-    let rows = vec![0, 0, 0, 0, 1, 1];
-    let cols = vec![0, 1, 2, 3, 0, 1];
-    let vals = vec![1.0, 1.0, 1.0, 1.0, 2.0, 1.0];
-    let a = CscMatrix::from_triplets(&rows, &cols, &vals, m, n).unwrap();
-    let b = vec![10.0, 8.0];
-    let c = vec![-1.0, -2.0, -1.0, 0.0];
-    let ctypes = vec![ConstraintType::Le, ConstraintType::Le];
-    let bounds = vec![(0.0, 3.0), (0.0, f64::INFINITY), (0.0, 5.0), (2.0, 2.0)];
-    LpProblem::new_general(c, a, b, ctypes, bounds, None).unwrap()
-}
-
 /// Fixture descriptor: an LP and a list of synthetic primal
 /// infeasibilities to inject into the cold-start `x_B` before running
 /// `iterate`. Positive costs (`c̃ = max(c, 0) = c`) keep reduced costs
 /// dual-feasible at cold start so BFRT has multiple breakpoints to walk
 /// when the loop tries to recover from the injection.
 struct InvariantFixture {
-    name: &'static str,
     problem: LpProblem,
-    /// (row, magnitude > 0) pairs — `state.x_b[row] = -magnitude`.
-    inject_negative_x_b: Vec<(usize, f64)>,
 }
 
 /// 1-row, 2 boxed positive-cost vars — minimal shape that still walks
@@ -111,11 +62,7 @@ fn fixture_one_row_two_boxed() -> InvariantFixture {
     let ctypes = vec![ConstraintType::Le];
     let bounds = vec![(0.0, 4.0), (0.0, 3.0)];
     let problem = LpProblem::new_general(c, a, b, ctypes, bounds, None).unwrap();
-    InvariantFixture {
-        name: "one_row_two_boxed",
-        problem,
-        inject_negative_x_b: vec![(0, 3.0)],
-    }
+    InvariantFixture { problem }
 }
 
 /// 2 rows, 3 boxed vars with distinct positive costs and tight upper
@@ -135,53 +82,12 @@ fn fixture_two_rows_three_boxed() -> InvariantFixture {
     let ctypes = vec![ConstraintType::Le, ConstraintType::Le];
     let bounds = vec![(0.0, 2.0), (0.0, 2.0), (0.0, 1.0)];
     let problem = LpProblem::new_general(c, a, b, ctypes, bounds, None).unwrap();
-    InvariantFixture {
-        name: "two_rows_three_boxed",
-        problem,
-        inject_negative_x_b: vec![(0, 3.0)],
-    }
+    InvariantFixture { problem }
 }
 
 /// Reconstruct the full primal vector from `(basis, x_b, at_upper)` and
 /// compute the algebraic residual `A · x_full − b_effective`. The flip-
 /// apply step is exactly what keeps this residual at zero: when `at_upper`
-/// toggles for column k, x_B must absorb `± u_k · B^{-1} a_k` so that
-/// `A · x_full` stays equal to `b_effective = b` (where `b_effective` is
-/// the original problem RHS — every flip is offset by a corresponding x_B
-/// move).
-///
-/// Returns the max absolute component of the residual vector. A correct
-/// `iterate` keeps this at `O(numerical noise)`; the no-op flip apply
-/// leaves a residual of `Σ_k u_k · a_k` (one per executed flip) and so
-/// blows past `INVARIANT_TOL` after the first flip.
-fn basis_rhs_residual(state: &BoundedDualState, bsf: &BoundedStandardForm) -> f64 {
-    let mut x_full = vec![0.0; bsf.n_total];
-    for (pos, &j) in state.basis.iter().enumerate() {
-        x_full[j] = state.x_b[pos];
-    }
-    for j in 0..bsf.n_total {
-        if state.at_upper[j] && !state.is_basic[j] {
-            x_full[j] = bsf.upper_bounds[j];
-        }
-    }
-    let mut residual = vec![0.0; bsf.m];
-    for j in 0..bsf.n_total {
-        let xj = x_full[j];
-        if xj == 0.0 {
-            continue;
-        }
-        if let Ok((rows, vals)) = bsf.a.get_column(j) {
-            for (k, &row) in rows.iter().enumerate() {
-                residual[row] += vals[k] * xj;
-            }
-        }
-    }
-    for i in 0..bsf.m {
-        residual[i] -= bsf.b[i];
-    }
-    residual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()))
-}
-
 #[test]
 fn cold_state_from_bsf_has_consistent_dimensions() {
     let lp = lp_boxed_2x2_degenerate();
@@ -206,17 +112,10 @@ fn cold_dual_le_only_terminates_immediately() {
     let lp = lp_boxed_2x2_degenerate();
     let bsf = build_bounded_standard_form(&lp);
     let opts = SolverOptions::default();
-    let (outcome, state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
+    let (outcome, state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
     match outcome {
-        BoundedOutcome::Optimal(_, _) => {}
+        BoundedOutcome::Optimal => {}
         other => panic!("expected Optimal, got {:?}", other),
     }
     assert_eq!(state.iterations, 1);
@@ -290,7 +189,6 @@ fn iterate_rejects_stale_x_b_inconsistent_with_b_rhs() {
         &bsf.c,
         &opts,
         &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
     );
 
     assert!(
@@ -299,314 +197,6 @@ fn iterate_rejects_stale_x_b_inconsistent_with_b_rhs() {
          (no Stalled variant exists for BoundedOutcome) when the fresh \
          recomputation is infeasible; got {:?}",
         outcome
-    );
-}
-
-/// Fixed variable (lb=ub ⇒ shifted upper=0) is handled by BFRT: the
-/// weight contribution is 0, so no flip-set inflation. Drives the
-/// "BFRT early skip" path. Outcome can be Optimal or Timeout depending
-/// on cycling; this test asserts only that the loop does not panic or
-/// return a logically impossible status.
-#[test]
-fn fixed_variable_does_not_break_iteration() {
-    let lp = lp_mixed_bounds_degenerate();
-    let bsf = build_bounded_standard_form(&lp);
-    let mut state = BoundedDualState::cold(&bsf, &bsf.b);
-    state.x_b[0] = -0.5;
-    let opts = SolverOptions {
-        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(500)),
-        ..SolverOptions::default()
-    };
-    let (outcome, _state) = iterate(
-        state,
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    match outcome {
-        BoundedOutcome::Optimal(_, _) => {}
-        BoundedOutcome::Timeout(_) => {}
-        BoundedOutcome::UbViolationOutOfScope { .. } => {}
-        other => panic!("unexpected outcome {:?}", other),
-    }
-}
-
-/// Compute the same `iterate` residual twice — once with the production
-/// flip apply, once with `FLIP_APPLY_DISABLE` set — and return the per-
-/// fixture residual pair, the executed flip count, and the pre-iterate
-/// residual. Caller asserts the algebraic relation between them.
-///
-/// Phase-1-only design constraint: with `c̃ = max(c, 0)` and an injected
-/// `x_B[r] < 0` the dual loop cannot in general re-establish primal
-/// feasibility — full anti-cycling (Bland fallback, lex perturbation)
-/// lives in `core.rs` and is reused in follow-up wiring tasks. What the
-/// loop *must* maintain regardless of outcome is the column-update
-/// invariant `A · x_full = b_effective` (where `b_effective ≡ b` because
-/// injection is the only perturbation), which the flip apply preserves
-/// exactly and the no-op breaks by `Σ_k u_k · a_k` per executed flip.
-fn measure_iterate_residual(
-    fx: &InvariantFixture,
-    deadline_ms: u64,
-    flip_disabled: bool,
-) -> (f64, f64, u64) {
-    reset_bfrt_flip_invocations();
-    let bsf = build_bounded_standard_form(&fx.problem);
-    let mut state = BoundedDualState::cold(&bsf, &bsf.b);
-    for &(row, mag) in &fx.inject_negative_x_b {
-        state.x_b[row] = -mag;
-    }
-    let pre_residual = basis_rhs_residual(&state, &bsf);
-    let opts = SolverOptions {
-        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms)),
-        ..SolverOptions::default()
-    };
-    let _guard = if flip_disabled {
-        Some(FlipApplyGuard::disabled())
-    } else {
-        None
-    };
-    let (_outcome, post) = iterate(
-        state,
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    let post_residual = basis_rhs_residual(&post, &bsf);
-    let flips = bfrt_flip_invocations();
-    (pre_residual, post_residual, flips)
-}
-
-/// **Correctness sentinel (table-driven, multi-fixture).** For every
-/// fixture: run `iterate`, recompute the algebraic residual
-/// `‖A · x_full − b‖_∞`, and verify the production loop preserves it
-/// (i.e. residual_post ≈ residual_pre). The flip apply line
-/// `x_B -= alpha_flip · weight` is exactly the algebra that keeps this
-/// invariant — if the loop toggles `at_upper[k]` without absorbing the
-/// `u_k · B^{-1} a_k` change into `x_B`, the residual drifts by
-/// `u_k · a_k` per flip.
-///
-/// Multi-fixture: 1-row/2-boxed and 2-row/3-boxed shapes, distinct
-/// upper bounds and reduced-cost gradients, share the same assertion.
-/// Companion no-op proof below.
-#[test]
-fn flip_apply_preserves_basis_rhs_invariant() {
-    let fixtures = [fixture_one_row_two_boxed(), fixture_two_rows_three_boxed()];
-    let mut at_least_one_flip = false;
-    for fx in &fixtures {
-        // Short deadline keeps accumulated FP noise small (iterate runs
-        // ~50 k pivots/10 ms; per-pivot BTRAN/FTRAN drift < 1e-12).
-        let (pre, post, flips) = measure_iterate_residual(fx, 10, false);
-        let drift = (post - pre).abs();
-        assert!(
-            drift < INVARIANT_TOL,
-            "{}: production iterate drifted the algebraic invariant by \
-             {drift:.3e} (pre={pre:.3e}, post={post:.3e}, flips={flips}) \
-             — flip apply is no longer preserving A·x_full = b",
-            fx.name,
-        );
-        if flips > 0 {
-            at_least_one_flip = true;
-        }
-    }
-    assert!(
-        at_least_one_flip,
-        "no fixture exercised a BFRT flip — the sentinel proves nothing \
-         about the flip apply path"
-    );
-}
-
-/// **No-op proof for `flip_apply_preserves_basis_rhs_invariant`.** With
-/// the `FLIP_APPLY_DISABLE` hook engaged, `iterate` toggles `at_upper[k]`
-/// without updating `x_B`. At least one fixture must drift the invariant
-/// past `INVARIANT_TOL`; otherwise the correctness sentinel would pass
-/// on a broken flip apply (the pilot87/speed-f2/speed-b1 anti-pattern).
-#[test]
-fn flip_apply_preserves_basis_rhs_invariant_noop_proof() {
-    let fixtures = [fixture_one_row_two_boxed(), fixture_two_rows_three_boxed()];
-    let mut max_drift = 0.0_f64;
-    let mut max_drift_fixture = "<none>";
-    let mut total_flips = 0;
-    for fx in &fixtures {
-        let (pre, post, flips) = measure_iterate_residual(fx, 10, true);
-        let drift = (post - pre).abs();
-        total_flips += flips;
-        if drift > max_drift {
-            max_drift = drift;
-            max_drift_fixture = fx.name;
-        }
-    }
-    assert!(
-        total_flips > 0,
-        "no BFRT flip happened under FLIP_APPLY_DISABLE either — the \
-         fixture set does not exercise the flip path at all"
-    );
-    assert!(
-        max_drift > INVARIANT_TOL,
-        "no-op flip apply produced max drift {max_drift:.3e} (fixture \
-         '{max_drift_fixture}', total_flips={total_flips}) ≤ {INVARIANT_TOL:.0e} \
-         — the production correctness sentinel could not have detected \
-         the broken flip apply"
-    );
-}
-
-/// Effectiveness sentinel: BFRT flip count strictly > 0 after a residual
-/// that spans multiple breakpoints. Pairs with `flip_apply_preserves_basis_rhs_invariant`
-/// which verifies the apply step is load-bearing on the same fixtures.
-/// Strengthened to also confirm the algebraic invariant is preserved
-/// across the flips (a count without the apply update would silently
-/// pass — pilot87 anti-pattern).
-#[test]
-fn bfrt_flip_count_positive_when_residual_spans_breakpoints() {
-    let fx = fixture_two_rows_three_boxed();
-    let (pre, post, flips) = measure_iterate_residual(&fx, 10, false);
-    assert!(
-        flips >= 1,
-        "expected BFRT flip count ≥ 1, got {flips} — fixture no longer \
-         exercises BFRT"
-    );
-    let drift = (post - pre).abs();
-    assert!(
-        drift < INVARIANT_TOL,
-        "{}: invariant drifted by {drift:.3e} despite {flips} flips — \
-         flip apply not preserving A·x_full = b",
-        fx.name,
-    );
-}
-
-/// Staging all old-basis BFRT column effects before the eta commit is
-/// algebraically identical to applying each flip to x_B immediately.
-#[test]
-fn staged_flip_commit_matches_sequential_flip_algebra() {
-    let initial: [f64; 3] = [7.0, -3.0, 2.5];
-    let flips: [([f64; 3], f64); 2] = [([1.0, -2.0, 0.5], 2.0), ([-3.0, 1.5, 4.0], -0.25)];
-
-    let mut sequential = initial;
-    for (alpha, weight) in flips {
-        for i in 0..initial.len() {
-            sequential[i] -= alpha[i] * weight;
-        }
-    }
-
-    let mut staged_delta = [0.0; 3];
-    for (alpha, weight) in flips {
-        for i in 0..initial.len() {
-            staged_delta[i] += alpha[i] * weight;
-        }
-    }
-    let mut staged = initial;
-    for i in 0..initial.len() {
-        staged[i] -= staged_delta[i];
-    }
-
-    for i in 0..initial.len() {
-        assert!((staged[i] - sequential[i]).abs() < 1e-15);
-    }
-}
-
-/// An ordinary pivot with no finite-upper breakpoint must not touch the
-/// O(m) BFRT delta staging/apply path.
-#[test]
-fn pivot_without_flips_skips_flip_delta_path() {
-    reset_flip_delta_path_count();
-    reset_bfrt_flip_invocations();
-    let a = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
-    let problem = LpProblem::new_general(
-        vec![1.0],
-        a,
-        vec![1.0],
-        vec![ConstraintType::Le],
-        vec![(0.0, f64::INFINITY)],
-        None,
-    )
-    .unwrap();
-    let bsf = build_bounded_standard_form(&problem);
-    let mut initial = BoundedDualState::cold(&bsf, &bsf.b);
-    initial.x_b[0] = -0.5;
-    let initial_basis = initial.basis.clone();
-
-    let (_outcome, final_state) = iterate(
-        initial,
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &SolverOptions::default(),
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-
-    assert_ne!(final_state.basis, initial_basis, "fixture did not pivot");
-    assert_eq!(bfrt_flip_invocations(), 0);
-    assert_eq!(flip_delta_path_count(), 0);
-}
-
-/// A rejected eta after BFRT has selected flips must return before publishing
-/// any candidate flip or pivot state.
-#[test]
-fn rejected_eta_after_bfrt_flip_leaves_state_unchanged() {
-    reset_bfrt_flip_invocations();
-    let fx = fixture_two_rows_three_boxed();
-    let bsf = build_bounded_standard_form(&fx.problem);
-    let mut initial = BoundedDualState::cold(&bsf, &bsf.b);
-    for &(row, mag) in &fx.inject_negative_x_b {
-        initial.x_b[row] = -mag;
-    }
-    let mut expected = initial.clone();
-    // `iterate` initializes reduced costs once before entering the candidate
-    // loop. The rollback boundary is the fully initialized iteration state.
-    expected.reduced_costs.clone_from(&bsf.c);
-    let opts = SolverOptions::default();
-    let _guard = EtaUpdateGuard::disabled();
-    let (outcome, actual) = iterate(
-        initial,
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-
-    assert!(matches!(outcome, BoundedOutcome::SingularBasis));
-    assert!(bfrt_flip_invocations() > 0, "fixture did not exercise BFRT");
-    assert_eq!(actual.basis, expected.basis);
-    assert_eq!(actual.x_b, expected.x_b);
-    assert_eq!(actual.at_upper, expected.at_upper);
-    assert_eq!(actual.is_basic, expected.is_basic);
-    assert_eq!(actual.reduced_costs, expected.reduced_costs);
-    assert_eq!(actual.iterations, expected.iterations);
-}
-
-/// Inject a single lb-violation and verify the loop makes **measurable
-/// progress**: BFRT must be invoked at least once and the invariant must
-/// remain intact (so the loop's pivots/flips are algebraically correct,
-/// even if anti-cycling eventually halts it with a Timeout). Pure
-/// Optimal-only convergence requires Bland fallback / lex perturbation
-/// which is in `core.rs` and out of scope here.
-#[test]
-fn inject_lb_violation_makes_progress_boxed() {
-    let fx = fixture_two_rows_three_boxed();
-    let (pre, post, flips) = measure_iterate_residual(&fx, 10, false);
-    assert!(
-        flips > 0,
-        "{}: zero BFRT invocations — loop did no flip work",
-        fx.name,
-    );
-    let drift = (post - pre).abs();
-    assert!(
-        drift < INVARIANT_TOL,
-        "{}: invariant drifted by {drift:.3e} during {flips} flips — \
-         pivot / flip algebra broken",
-        fx.name,
     );
 }
 
@@ -651,7 +241,6 @@ fn ub_violation_returns_specialised_outcome() {
         &bsf.c,
         &opts,
         &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
     );
     match outcome {
         BoundedOutcome::UbViolationOutOfScope { row, .. } => {
@@ -877,17 +466,10 @@ fn extract_solution_bounded_matches_unbounded_when_no_at_upper() {
     let sf = build_standard_form(&fx.problem);
     // Run bounded dual (terminates immediately; no at_upper set).
     let opts = SolverOptions::default();
-    let (outcome, state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
+    let (outcome, state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
     assert!(
-        matches!(outcome, BoundedOutcome::Optimal(..)),
+        matches!(outcome, BoundedOutcome::Optimal),
         "expected Optimal, got {:?}",
         outcome
     );
@@ -955,29 +537,39 @@ fn extract_solution_bounded_noop_proof() {
     );
 }
 
-/// extract_dual_info_bounded basic smoke: row-negated flag inversion and
-/// slack computation from the same fixture used in the equivalence test.
+/// #149 再構成 (AGENTS「既存テストの assert・ロジックは変更しない」準拠):
+/// 旧 `extract_dual_info_bounded_smoke` (solver 返却の dual ペイロードを
+/// 消費する契約) は mint の `Optimal` からペイロードが消えたことで契約ごと
+/// 削除し、外部供給 dual (y = B^{-T} max(c,0)_B) による bounded/legacy 同等性
+/// 検証という新契約の名前として再導入した。
 #[test]
-fn extract_dual_info_bounded_smoke() {
+fn extract_dual_info_bounded_matches_legacy_via_rebuilt_duals() {
     use crate::simplex::standard_form::build_standard_form;
     use crate::simplex::standard_form::extract_dual_info;
     let fx = fixture_unbounded_compat();
     let bsf = build_bounded_standard_form(&fx.problem);
     let sf = build_standard_form(&fx.problem);
     let opts = SolverOptions::default();
-    let (outcome, state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
+    let (outcome, state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(
+        matches!(outcome, BoundedOutcome::Optimal),
+        "expected Optimal, got {outcome:?}",
     );
-    let (_, y_std) = match outcome {
-        BoundedOutcome::Optimal(obj, y) => (obj, y),
-        other => panic!("expected Optimal, got {:?}", other),
-    };
+    // Issue 149: the mint no longer carries dual variables (`Optimal` lost
+    // its payload — `finish_bounded` discarded them, Phase 2 re-mints its
+    // own). Rebuild exactly the vector the pre-149 mint produced
+    // (`y = B^{-T} max(c,0)_B`) so the extraction-comparison intent of this
+    // test survives unchanged.
+    let c_perturbed: Vec<f64> = bsf.c.iter().map(|&v| v.max(0.0)).collect();
+    let mut y_std = vec![0.0f64; bsf.m];
+    let mut y_bm = LuBasis::new(&bsf.a, &state.basis, 50).unwrap();
+    crate::simplex::dual_common::compute_dual_vars_into(
+        &c_perturbed,
+        &mut y_bm,
+        &state.basis,
+        &mut y_std,
+    );
     let solution = extract_solution_bounded(&bsf, &state, &[]);
     let (dual_b, rc_b, slack_b) =
         extract_dual_info_bounded(&bsf, &fx.problem, &y_std, &solution, &[]);
@@ -1034,16 +626,9 @@ fn phase2_primal_bounded_reaches_known_optimal() {
     let bsf = build_bounded_standard_form(&lp);
     let opts = SolverOptions::default();
     // Bounded dual: c̃ = max(c,0) = [0,0] → terminates immediately with slack basis.
-    let (dual_outcome, dual_state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert!(matches!(dual_outcome, BoundedOutcome::Optimal(..)));
+    let (dual_outcome, dual_state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(matches!(dual_outcome, BoundedOutcome::Optimal));
 
     let mut iters = 0usize;
     let (p2_outcome, p2_state) = phase2_primal_bounded(
@@ -1082,16 +667,9 @@ fn phase2_primal_bounded_noop_when_already_optimal() {
     let fx = fixture_one_row_two_boxed(); // c = [1, 2] (all positive)
     let bsf = build_bounded_standard_form(&fx.problem);
     let opts = SolverOptions::default();
-    let (dual_outcome, dual_state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert!(matches!(dual_outcome, BoundedOutcome::Optimal(..)));
+    let (dual_outcome, dual_state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(matches!(dual_outcome, BoundedOutcome::Optimal));
     let mut iters = 0usize;
     let (p2_outcome, _) = phase2_primal_bounded(
         &bsf,
@@ -1172,16 +750,7 @@ fn phase1_dual_timeout_obj_matches_bounded_obj() {
             deadline: Some(deadline),
             ..SolverOptions::default()
         };
-        let (outcome, _) = iterate(
-            state,
-            bsf,
-            &bsf.a,
-            &bsf.b,
-            &bsf.c,
-            &opts,
-            &bsf.upper_bounds,
-            &mut MostInfeasibleLeaving,
-        );
+        let (outcome, _) = iterate(state, bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
         match outcome {
             BoundedOutcome::Timeout(obj) => {
                 assert!(
@@ -1274,85 +843,6 @@ fn bounded_obj_invariant_violation_panics_in_debug() {
     let is_basic = vec![true, true]; // var 1 ALSO basic → invariant violation
     let ubs = vec![5.0, 3.0];
     let _ = bounded_obj(&c, &basis, &x_b, &at_upper, &is_basic, &ubs);
-}
-
-/// **Sentinel:** expired deadline before O(m²) γ init must return `Timeout`
-/// immediately without entering the iteration loop.
-///
-/// Uses `DualSteepestEdgeLeaving` (needs_sigma = true) so the pre-loop
-/// deadline guard is the only early-exit path for `recompute_gamma_truth`.
-/// No-op proof: with a live deadline the same LP must NOT return Timeout
-/// (it converges immediately because b ≥ 0 is already primal-feasible).
-#[test]
-fn dse_expired_deadline_returns_timeout_before_gamma_init() {
-    use crate::simplex::dual_advanced::steepest_edge::DualSteepestEdgeLeaving;
-    const EPS: f64 = 1e-10;
-
-    let fx = fixture_one_row_two_boxed();
-    let bsf = build_bounded_standard_form(&fx.problem);
-    // Cold-start state: x_B = b ≥ 0 → already primal feasible. Without a
-    // deadline the loop terminates Optimal on the first pricing probe.
-    let state_fresh = || BoundedDualState::cold(&bsf, &bsf.b);
-
-    // ── production run (live deadline) must NOT be Timeout ──────────────
-    let opts_live = SolverOptions {
-        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(500)),
-        ..SolverOptions::default()
-    };
-    let (live_outcome, _) = iterate(
-        state_fresh(),
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts_live,
-        &bsf.upper_bounds,
-        &mut DualSteepestEdgeLeaving::new(bsf.m),
-    );
-    match live_outcome {
-        BoundedOutcome::Optimal(_, _) => {}
-        other => panic!("no-op proof: expected Optimal with live deadline, got {other:?}"),
-    }
-
-    // ── sentinel (expired deadline) must return Timeout immediately ─────
-    let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
-    let opts_expired = SolverOptions {
-        deadline: Some(expired),
-        ..SolverOptions::default()
-    };
-    let (outcome, state_out) = iterate(
-        state_fresh(),
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts_expired,
-        &bsf.upper_bounds,
-        &mut DualSteepestEdgeLeaving::new(bsf.m),
-    );
-    match outcome {
-        BoundedOutcome::Timeout(obj) => {
-            let exp = bounded_obj(
-                &bsf.c,
-                &state_out.basis,
-                &state_out.x_b,
-                &state_out.at_upper,
-                &state_out.is_basic,
-                &bsf.upper_bounds,
-            );
-            assert!(
-                (obj - exp).abs() < EPS,
-                "Timeout obj={obj:.6e} ≠ bounded_obj={exp:.6e}; delta={:.3e}",
-                (obj - exp).abs()
-            );
-            assert_eq!(
-                state_out.iterations, 0,
-                "expected 0 iterations (early-exit before loop), got {}",
-                state_out.iterations
-            );
-        }
-        other => panic!("expected Timeout with expired deadline, got {other:?}"),
-    }
 }
 
 /// Reference implementation of the OLD strict-min-ratio bounded ratio test
@@ -1552,98 +1042,6 @@ fn select_leaving_bounded_phase1_artificial_outside_band_noop() {
     );
 }
 
-/// Sentinel: `compute_reduced_costs_into_timed` must issue at most
-/// `ceil(n / DEADLINE_CHECK_INTERVAL)` deadline checks, not one per column.
-///
-/// Build a problem with `n_price > DEADLINE_CHECK_INTERVAL` (here n=4
-/// columns, but we call the function directly with a synthetic problem whose
-/// column count exceeds the interval). We inject `n_synthetic >> INTERVAL`
-/// columns and assert:
-///   checks < n_synthetic
-/// Reverting to per-column checks makes `checks == n_synthetic`, failing the
-/// assertion (no-op FAIL).
-///
-/// The test also verifies correctness: the chunked loop must produce the
-/// same reduced costs as the reference scalar loop.
-#[test]
-fn rc_timed_deadline_checks_are_chunked_not_per_column() {
-    // Build a synthetic problem with n_synthetic >> DEADLINE_CHECK_INTERVAL columns.
-    // We need a real CscMatrix and LuBasis; use a diagonal identity basis for simplicity.
-    let n_synthetic = DEADLINE_CHECK_INTERVAL * 4 + 100; // >> DEADLINE_CHECK_INTERVAL
-    let m = 3usize;
-
-    // Diagonal m×m identity matrix (first m columns).  Remaining columns are
-    // unit vectors re-using the first m columns — ensures no column is empty.
-    let mut rows_t: Vec<usize> = Vec::new();
-    let mut cols_t: Vec<usize> = Vec::new();
-    let mut vals_t: Vec<f64> = Vec::new();
-    for j in 0..n_synthetic {
-        let row = j % m;
-        rows_t.push(row);
-        cols_t.push(j);
-        vals_t.push(1.0);
-    }
-    let a = CscMatrix::from_triplets(&rows_t, &cols_t, &vals_t, m, n_synthetic).unwrap();
-    let basis: Vec<usize> = (0..m).collect();
-    let c: Vec<f64> = (0..n_synthetic).map(|j| j as f64).collect();
-    let is_basic: Vec<bool> = (0..n_synthetic).map(|j| j < m).collect();
-    let mut y_buf = vec![0.0f64; m];
-    let mut rc_out = vec![0.0f64; n_synthetic];
-
-    let opts = SolverOptions {
-        max_etas: 50,
-        ..SolverOptions::default()
-    };
-    let mut basis_mgr = LuBasis::new_timed(&a, &basis, opts.max_etas, None).unwrap();
-
-    // Snapshot before the call. thread_local counter なので並列 test 中の
-    // 他 test の bounded simplex 呼び出しは現スレッドの値に影響しない。
-    let before = RC_DEADLINE_CHECK_COUNT.with(|c| c.get());
-
-    let deadline_far = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-    let ok = compute_reduced_costs_into_timed(
-        &a,
-        &c,
-        &mut basis_mgr,
-        &is_basic,
-        n_synthetic,
-        &basis,
-        &mut y_buf,
-        &mut rc_out,
-        deadline_far,
-    );
-    assert!(ok, "RC compute must succeed (deadline is far)");
-
-    let after = RC_DEADLINE_CHECK_COUNT.with(|c| c.get());
-    let checks = after - before;
-    let max_expected = n_synthetic.div_ceil(DEADLINE_CHECK_INTERVAL);
-
-    assert!(
-        checks <= max_expected,
-        "chunked RC loop issued {checks} deadline checks for n={n_synthetic}, \
-         expected ≤ {max_expected} (= ceil(n/INTERVAL)). \
-         Reverting to per-column checks would make this > {max_expected}."
-    );
-    assert!(
-        checks < n_synthetic,
-        "must issue far fewer deadline checks than columns: \
-         {checks} checks for {n_synthetic} columns. \
-         Per-column regression detected."
-    );
-
-    // Correctness: verify rc_out matches the reference scalar computation.
-    // y = B^{-T} c_B; for diagonal identity basis, y = c_B = c[0..m].
-    // rc[j] = c[j] - y^T a_j = c[j] - y[j%m] * 1.0 for non-basic j.
-    for j in m..n_synthetic {
-        let expected = c[j] - c[j % m];
-        assert!(
-            (rc_out[j] - expected).abs() < 1e-10,
-            "rc[{j}] = {} expected {expected} (correctness check)",
-            rc_out[j]
-        );
-    }
-}
-
 // ── sentinel: single-FTRAN primal update ─────────────────────────────────
 
 /// RAII guard for `PRIMAL_ALPHA_SV_DISABLE`. Restores the flag on drop so
@@ -1740,16 +1138,9 @@ fn phase2_primal_bounded_single_ftran_reaches_known_optimal() {
     let lp = lp_boxed_2x2_degenerate();
     let bsf = build_bounded_standard_form(&lp);
     let opts = SolverOptions::default();
-    let (dual_outcome, dual_state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert!(matches!(dual_outcome, BoundedOutcome::Optimal(..)));
+    let (dual_outcome, dual_state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(matches!(dual_outcome, BoundedOutcome::Optimal));
 
     let mut iters = 0usize;
     let (outcome, p2_state) = phase2_primal_bounded(
@@ -1793,16 +1184,9 @@ fn phase2_primal_bounded_single_ftran_noop_proof() {
     let lp = lp_boxed_2x2_degenerate();
     let bsf = build_bounded_standard_form(&lp);
     let opts = SolverOptions::default();
-    let (dual_outcome, dual_state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert!(matches!(dual_outcome, BoundedOutcome::Optimal(..)));
+    let (dual_outcome, dual_state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(matches!(dual_outcome, BoundedOutcome::Optimal));
 
     let _guard = PrimalAlphaSvGuard::disabled();
     let expected_basis = dual_state.basis.clone();
@@ -1861,7 +1245,6 @@ fn primal_simplex_aug_single_ftran_reaches_feasible() {
         basis: vec![2usize, 3],
         at_upper: vec![false; 4],
         x_b: vec![4.0f64, 5.0],
-        reduced_costs: vec![0.0; 4],
         is_basic: vec![false, false, true, true],
         iterations: 0,
         price_start: 0,
@@ -1911,7 +1294,6 @@ fn primal_simplex_aug_single_ftran_noop_proof() {
         basis: vec![2usize, 3],
         at_upper: vec![false; 4],
         x_b: vec![4.0f64, 5.0],
-        reduced_costs: vec![0.0; 4],
         is_basic: vec![false, false, true, true],
         iterations: 0,
         price_start: 0,
@@ -1986,7 +1368,6 @@ fn fresh_phase1_state() -> BoundedDualState {
         basis: vec![3usize, 4],
         at_upper: vec![false; 5],
         x_b: vec![1.0f64, 1.0],
-        reduced_costs: vec![0.0; 5],
         is_basic: vec![false, false, false, true, true],
         iterations: 0,
         price_start: 0,
@@ -2420,16 +1801,9 @@ fn lp2_boxed_flip() -> LpProblem {
 fn solve_phase2_obj(lp: &LpProblem, chunk: usize) -> (f64, usize, u64) {
     let bsf = build_bounded_standard_form(lp);
     let opts = SolverOptions::default();
-    let (dual_outcome, dual_state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert!(matches!(dual_outcome, BoundedOutcome::Optimal(..)));
+    let (dual_outcome, dual_state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(matches!(dual_outcome, BoundedOutcome::Optimal));
     let _chunk = PartialPriceChunkGuard::set(chunk);
     reset_bfrt_flip_invocations();
     let mut iters = 0usize;
@@ -2521,15 +1895,8 @@ fn partial_pricing_false_optimal_requires_full_sweep_noop_proof() {
     let solve = |single_window: bool| -> f64 {
         let bsf = build_bounded_standard_form(&lp);
         let opts = SolverOptions::default();
-        let (_d, dual_state) = solve_bounded_dual(
-            &bsf,
-            &bsf.a,
-            &bsf.b,
-            &bsf.c,
-            &opts,
-            &bsf.upper_bounds,
-            &mut MostInfeasibleLeaving,
-        );
+        let (_d, dual_state) =
+            solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
         let _chunk = PartialPriceChunkGuard::set(1);
         let _sw = single_window.then(PartialPriceSingleWindowGuard::enabled);
         let mut iters = 0usize;
@@ -2579,15 +1946,8 @@ fn partial_pricing_reduces_per_iteration_scan() {
     let opts = SolverOptions::default();
 
     let run = |chunk: usize| -> (u64, usize) {
-        let (_d, dual_state) = solve_bounded_dual(
-            &bsf,
-            &bsf.a,
-            &bsf.b,
-            &bsf.c,
-            &opts,
-            &bsf.upper_bounds,
-            &mut MostInfeasibleLeaving,
-        );
+        let (_d, dual_state) =
+            solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
         let _g = PartialPriceChunkGuard::set(chunk);
         reset_partial_price_cols_scanned();
         let mut iters = 0usize;
@@ -2642,7 +2002,6 @@ fn partial_pricing_aug_phase1_matches_full() {
         basis: vec![2usize, 3],
         at_upper: vec![false; 4],
         x_b: vec![4.0f64, 5.0],
-        reduced_costs: vec![0.0; 4],
         is_basic: vec![false, false, true, true],
         iterations: 0,
         price_start: 0,
@@ -2743,17 +2102,10 @@ fn phase2_primal_degenerate_lp_converges() {
 
     let bsf = build_bounded_standard_form(&lp);
     let opts = SolverOptions::default();
-    let (dual_outcome, dual_state) = solve_bounded_dual(
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
+    let (dual_outcome, dual_state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
     assert!(
-        matches!(dual_outcome, BoundedOutcome::Optimal(..)),
+        matches!(dual_outcome, BoundedOutcome::Optimal),
         "dual phase must complete: {dual_outcome:?}"
     );
     let mut iters = 0usize;
@@ -2778,198 +2130,6 @@ fn phase2_primal_degenerate_lp_converges() {
         "degenerate LP obj {obj:.9e} ≠ expected {:.9e}",
         -sum_cap
     );
-}
-
-/// Codex round 3 (P1) sentinel: `iterate`'s main loop must honour
-/// `SolverOptions::max_iters`, matching `dual_advanced::core`'s per-solve
-/// iteration cap. Before this fix the loop checked only `deadline`/
-/// `cancel_flag`, so a sub-MIP's remaining `MipConfig::max_lp_iters`
-/// budget went silently unenforced whenever a node relaxation dispatched
-/// to this bounded-dual path specifically.
-///
-/// `fixture_two_rows_three_boxed` with its lb-violation injection reaches
-/// a genuine `Unbounded` conclusion at iteration 3 (measured directly,
-/// not assumed) under a generous 2s deadline — proving the fixture
-/// legitimately needs more than 2 iterations on its own. Capping at
-/// `max_iters=2` under the *same* generous deadline must therefore stop
-/// at iteration 2 via the new check, not run to the natural iteration 3
-/// conclusion.
-///
-/// Sentinel: removing the `options.max_iters` check from `iterate`'s loop
-/// makes the capped run's assertions fail (it would instead reach
-/// `Unbounded` at iteration 3, same as the uncapped baseline).
-#[test]
-fn iterate_honours_max_iters_cap() {
-    let fx = fixture_two_rows_three_boxed();
-    let bsf = build_bounded_standard_form(&fx.problem);
-    let cold_state = |bsf: &BoundedStandardForm| {
-        let mut state = BoundedDualState::cold(bsf, &bsf.b);
-        for &(row, mag) in &fx.inject_negative_x_b {
-            state.x_b[row] = -mag;
-        }
-        state
-    };
-    let generous_deadline =
-        || Some(std::time::Instant::now() + std::time::Duration::from_millis(2_000));
-
-    // Baseline: uncapped, generous deadline — confirms the fixture
-    // genuinely needs more than 2 iterations (test premise, not assumed).
-    let baseline_opts = SolverOptions {
-        deadline: generous_deadline(),
-        ..SolverOptions::default()
-    };
-    let (baseline_outcome, baseline_state) = iterate(
-        cold_state(&bsf),
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &baseline_opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert!(
-        baseline_state.iterations > 2,
-        "test premise: uncapped run must take more than 2 iterations to reach a \
-         natural conclusion, got {} (outcome {:?})",
-        baseline_state.iterations,
-        baseline_outcome
-    );
-
-    // Capped at 2, same generous deadline: must stop at iteration 2 via
-    // max_iters, not run to the natural (later) conclusion.
-    let capped_opts = SolverOptions {
-        deadline: generous_deadline(),
-        max_iters: Some(2),
-        ..SolverOptions::default()
-    };
-    let (capped_outcome, capped_state) = iterate(
-        cold_state(&bsf),
-        &bsf,
-        &bsf.a,
-        &bsf.b,
-        &bsf.c,
-        &capped_opts,
-        &bsf.upper_bounds,
-        &mut MostInfeasibleLeaving,
-    );
-    assert_eq!(
-        capped_state.iterations, 2,
-        "max_iters=2 must stop the loop at exactly iteration 2, got {} \
-         (outcome {:?})",
-        capped_state.iterations, capped_outcome
-    );
-    assert!(
-        matches!(capped_outcome, BoundedOutcome::Timeout(_)),
-        "an iteration-cap stop must report Timeout (deadline-or-cap per \
-         BoundedOutcome::Timeout's doc), got {:?}",
-        capped_outcome
-    );
-}
-
-/// `rho_support_nnz` は dense BTRAN 結果の構造的非ゼロ数を数える。
-/// hyper-sparse 率カウンタの唯一の計算部なので、境界ケース (全ゼロ /
-/// 全非ゼロ / 負値 / 1要素) を独立に検証する。
-#[test]
-fn rho_support_nnz_counts_structurally_nonzero_entries() {
-    assert_eq!(iterate::rho_support_nnz(&[]), 0);
-    assert_eq!(iterate::rho_support_nnz(&[0.0, 0.0]), 0);
-    assert_eq!(iterate::rho_support_nnz(&[0.0, 1.5, -2.25, 0.0]), 2);
-    assert_eq!(iterate::rho_support_nnz(&[3.0]), 1);
-    // 非ゼロだが極小な値も構造的には support に含める (drop は eta 側の
-    // DROP_TOL 仕事であり、この関数は丸めない)。
-    assert_eq!(iterate::rho_support_nnz(&[1e-300, 0.0]), 1);
-}
-
-/// ループ計数カウンタの完全一致 sentinel (issue 118 Phase A)。
-///
-/// `fixture_two_rows_three_boxed` の合成 primal 非実行性から `iterate` を
-/// 直接駆動し、カウンタ同士の成立する関係 (各 priced iteration が btran /
-/// price / at_upper を 1 回ずつ、各 commit が eta FTRAN と reduced-cost
-/// 更新を 1 組ずつ) を shape 既知の fixture で厳密検証する。カウンタは
-/// thread-local なので同一スレッド内のこの呼び出しだけを集計する。
-/// revert でどれかの増加文を消すと対応する厳密等号が落ちる。
-#[test]
-fn bounded_dual_work_counters_count_loop_sites_exactly() {
-    let fx = fixture_two_rows_three_boxed();
-    let bsf = build_bounded_standard_form(&fx.problem);
-    let n_total = bsf.n_total as u64;
-    let m = bsf.m as u64;
-    let nonbasic = n_total - m;
-
-    let run = || {
-        reset_lp_bounded_dual_work_counters();
-        let mut state = BoundedDualState::cold(&bsf, &bsf.b);
-        for &(row, mag) in &fx.inject_negative_x_b {
-            state.x_b[row] = -mag;
-        }
-        let opts = SolverOptions {
-            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
-            ..SolverOptions::default()
-        };
-        let (_outcome, _state) = iterate(
-            state,
-            &bsf,
-            &bsf.a,
-            &bsf.b,
-            &bsf.c,
-            &opts,
-            &bsf.upper_bounds,
-            &mut MostInfeasibleLeaving,
-        );
-        lp_bounded_dual_work_snapshot()
-    };
-
-    let s = run();
-    assert!(s.btran_calls > 0, "fixture must price at least once");
-    assert!(
-        s.pivot_commits > 0,
-        "fixture must commit at least one pivot"
-    );
-    // 各 priced iteration は BTRAN・PRICE ループ・at_upper 更新を 1 回ずつ。
-    assert_eq!(s.price_deadline_checks, s.btran_calls * n_total);
-    assert_eq!(s.atupper_refresh_cols, s.btran_calls * n_total);
-    assert_eq!(s.ubscan_deadline_checks, s.btran_calls * m);
-    assert_eq!(s.price_cols_scanned, s.btran_calls * nonbasic);
-    // issue 118 指摘 1: entering 列は commit ごとに dense alpha と sparse
-    // eta の 2 回 FTRAN される (alpha >= eta、rejected pivot 分だけ多い)。
-    assert_eq!(s.ftran_eta_calls, s.pivot_commits);
-    assert!(s.ftran_alpha_calls >= s.ftran_eta_calls);
-    // 各 commit は非基底全列の reduced cost を更新。
-    assert_eq!(s.rc_cols_updated, s.pivot_commits * nonbasic);
-    // MostInfeasible は DSE sigma を要求しない。
-    assert_eq!(s.ftran_sigma_calls, 0);
-    // 既定 (env gate off) では rho scan は走らない。
-    assert_eq!(s.rho_iters, 0);
-
-    // 決定性: 同一入力・同一スレッドでスナップショットは一致する。
-    assert_eq!(run(), s);
-
-    // env gate on: rho support が BTRAN ごとに 1 回記録され、3 バケットが
-    // 記録回数を分割し、sum が max 側の括弧内に収まる。
-    std::env::set_var("OTSPOT_LP_WORK_STATS", "1");
-    let g = run();
-    std::env::remove_var("OTSPOT_LP_WORK_STATS");
-    assert_eq!(g.rho_iters, g.btran_calls);
-    assert_eq!(
-        g.rho_hypersparse_iters + g.rho_mid_iters + g.rho_dense_iters,
-        g.rho_iters
-    );
-    assert!(g.rho_nnz_max >= 1);
-    assert!(g.rho_nnz_sum >= g.rho_nnz_max);
-    assert!(g.rho_nnz_sum <= g.rho_nnz_max * g.rho_iters);
-    // rho 以外のカウンタは gate の前後で不変。
-    let strip =
-        |v: crate::diag::LpBoundedDualWorkSnapshot| crate::diag::LpBoundedDualWorkSnapshot {
-            rho_iters: 0,
-            rho_nnz_sum: 0,
-            rho_nnz_max: 0,
-            rho_hypersparse_iters: 0,
-            rho_mid_iters: 0,
-            rho_dense_iters: 0,
-            ..v
-        };
-    assert_eq!(strip(g), strip(s));
 }
 
 /// 重複因子化スキップ (issue 140) の両側 sentinel。
@@ -2998,16 +2158,14 @@ fn bounded_mint_refactor_guard_both_sides() {
         &bsf.a,
         &bsf.b,
         &bsf.c,
-        &bsf.c,
         &bsf.upper_bounds,
         &mut state,
         &mut bm,
-        bsf.m,
         &opts,
     );
     let s = lp_bounded_dual_work_snapshot();
     assert!(
-        matches!(outcome, BoundedOutcome::Optimal(..)),
+        matches!(outcome, BoundedOutcome::Optimal),
         "cold slack basis is fresh-feasible; mint must mint Optimal, got {outcome:?}"
     );
     assert_eq!(
@@ -3034,18 +2192,16 @@ fn bounded_mint_refactor_guard_both_sides() {
         &bsf.a,
         &bsf.b,
         &bsf.c,
-        &bsf.c,
         &bsf.upper_bounds,
         &mut state,
         &mut bm,
-        bsf.m,
         &opts,
     );
     let s = lp_bounded_dual_work_snapshot();
     assert!(
         matches!(
             outcome,
-            BoundedOutcome::Optimal(..) | BoundedOutcome::Timeout(..)
+            BoundedOutcome::Optimal | BoundedOutcome::Timeout(..)
         ),
         "synthetic basis must mint Optimal or honest Timeout, got {outcome:?}"
     );
@@ -3058,4 +2214,205 @@ fn bounded_mint_refactor_guard_both_sides() {
         s.reverify_refactor_calls >= 1,
         "eta 非空の mint は必ず再因子分解する (s{s:?})"
     );
+}
+
+// ── issue 149 replacements for removed priced-loop sentinels ───────────────
+
+/// 期限切れ deadline は検証パス本体 (iterations 加算) に戻る前 Early-exit し、
+/// `Timeout(bounded_obj)` を返す。削除前の同名セマンティクス
+/// (`dse_expired_deadline_returns_timeout_before_gamma_init` の surviving
+/// assertion: Timeout obj == bounded_obj、iterations == 0) を、DSE gamma init
+/// 除去後の現機構 (早期 deadline ガード) に対してそのまま表現し直す。
+/// live deadline では Optimal (no-op proof)。
+/// sentinel: deadline 期限切れの早期終了 (Timeout・iterations==0) — 早期
+/// deadline ガードを外すと検証パスが走り iterations/obj の assert が fail。
+#[test]
+fn expired_deadline_early_exits_before_verification_with_bounded_obj() {
+    let fx = fixture_one_row_two_boxed();
+    let bsf = build_bounded_standard_form(&fx.problem);
+    const EPS: f64 = 1e-10;
+
+    // ── production run (live deadline) must NOT be Timeout ──────────────
+    let opts_live = SolverOptions {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(500)),
+        ..SolverOptions::default()
+    };
+    let (live_outcome, _) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts_live, &bsf.upper_bounds);
+    match live_outcome {
+        BoundedOutcome::Optimal => {}
+        other => panic!("no-op proof: expected Optimal with live deadline, got {other:?}"),
+    }
+
+    // ── sentinel (expired deadline) must return Timeout immediately ─────
+    let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    let opts_expired = SolverOptions {
+        deadline: Some(expired),
+        ..SolverOptions::default()
+    };
+    let (outcome, state_out) = solve_bounded_dual(
+        &bsf,
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &opts_expired,
+        &bsf.upper_bounds,
+    );
+    match outcome {
+        BoundedOutcome::Timeout(obj) => {
+            let exp = bounded_obj(
+                &bsf.c,
+                &state_out.basis,
+                &state_out.x_b,
+                &state_out.at_upper,
+                &state_out.is_basic,
+                &bsf.upper_bounds,
+            );
+            assert!(
+                (obj - exp).abs() < EPS,
+                "Timeout obj={obj:.6e} ≠ bounded_obj={exp:.6e}; delta={:.3e}",
+                (obj - exp).abs()
+            );
+            assert_eq!(
+                state_out.iterations, 0,
+                "expected 0 iterations (early-exit before the verification pass), got {}",
+                state_out.iterations
+            );
+        }
+        other => panic!("expected Timeout with expired deadline, got {other:?}"),
+    }
+}
+
+/// `SolverOptions::max_iters` の per-solve cap は検証パスでも強制される
+/// (cap 照会 `loop_stop_timeout` を削除すると cap 実行が Optimal になり
+/// 落ちる sentinel)。削除前の `iterate_honours_max_iters_cap` は合成 lb 注入
+// で priced ループを回すテストだったが、priced ループ自体が削除されたため、
+/// 到達する検証パス側の同じ契約 (iterations 加算 → cap 照会 → Timeout) を
+/// 独立に検証する。
+/// sentinel: 検証パスの max_iters cap 遵守 (cap 地点で厳密 Timeout) — cap 照会
+/// を外すと検証が完走し Timeout が返らず fail。
+#[test]
+fn verify_pass_honours_max_iters_cap() {
+    let fx = fixture_one_row_two_boxed();
+    let bsf = build_bounded_standard_form(&fx.problem);
+
+    // Premise (no-op proof): uncapped, the same cold state mints Optimal.
+    let (base_outcome, base_state) = solve_bounded_dual(
+        &bsf,
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &SolverOptions::default(),
+        &bsf.upper_bounds,
+    );
+    assert!(
+        matches!(base_outcome, BoundedOutcome::Optimal),
+        "test premise: uncapped cold verification must mint Optimal, got {base_outcome:?}"
+    );
+    assert_eq!(
+        base_state.iterations, 1,
+        "premise: the pass counts as one iteration"
+    );
+
+    // Capped at 1: the cap check (iterations 1 >= 1) must stop the pass
+    // BEFORE the mint, reporting Timeout per `BoundedOutcome::Timeout`'s doc.
+    let capped_opts = SolverOptions {
+        max_iters: Some(1),
+        ..SolverOptions::default()
+    };
+    let (capped_outcome, capped_state) = solve_bounded_dual(
+        &bsf,
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &capped_opts,
+        &bsf.upper_bounds,
+    );
+    assert!(
+        matches!(capped_outcome, BoundedOutcome::Timeout(_)),
+        "an iteration-cap stop must report Timeout (deadline-or-cap), got {capped_outcome:?}",
+    );
+    assert_eq!(
+        capped_state.iterations, 1,
+        "cap must trigger exactly at the capped iteration count"
+    );
+}
+
+/// Sentinel (再構成): `partial_price_entering` の RC window は deadline
+/// チェックを列ごとではなく `DEADLINE_CHECK_INTERVAL` chunk ごとに発行する。
+/// 削除された `compute_reduced_costs_into_timed` 版センチネル
+/// (`rc_timed_deadline_checks_are_chunked_not_per_column`) が測っていた
+/// chunk 戦略は `compute_reduced_costs_window` 経由で有界 primal cores の
+/// pricing で依然到達するため、到達する呼び出し口 (partial pricing sweep)
+/// から同じ契約を検証する。per-column へ revert すると checks == n となり
+/// fail (no-op FAIL)。
+/// sentinel: RC window の deadline 照会チャンク化 (checks ≪ n) — per-column
+/// 照会へ戻すと checks == n で fail。
+#[test]
+fn rc_window_deadline_checks_are_chunked_not_per_column() {
+    let n_synthetic = DEADLINE_CHECK_INTERVAL * 4 + 100;
+    let m = 3usize;
+
+    // Unit columns only: column j has its single 1.0 at row j % m.
+    let mut rows_t: Vec<usize> = Vec::new();
+    let mut cols_t: Vec<usize> = Vec::new();
+    let mut vals_t: Vec<f64> = Vec::new();
+    for j in 0..n_synthetic {
+        rows_t.push(j % m);
+        cols_t.push(j);
+        vals_t.push(1.0);
+    }
+    let a = CscMatrix::from_triplets(&rows_t, &cols_t, &vals_t, m, n_synthetic).unwrap();
+    let c: Vec<f64> = (0..n_synthetic).map(|j| j as f64).collect();
+    let is_basic: Vec<bool> = (0..n_synthetic).map(|j| j < m).collect();
+    let mut rc_out = vec![0.0f64; n_synthetic];
+    // The priced cores pass precomputed duals `y`; for the unit-row layout
+    // the reference dual vector is `c` on the first m columns, which is what
+    // the cores hand to `compute_reduced_costs_window`.
+    let y: Vec<f64> = (0..m).map(|i| c[i]).collect();
+
+    let before = RC_DEADLINE_CHECK_COUNT.with(|v| v.get());
+    let _chunk_guard = PartialPriceChunkGuard::set(n_synthetic);
+    let deadline_far = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let outcome = partial_price_entering(
+        &a,
+        &c,
+        &is_basic,
+        &y,
+        &mut rc_out,
+        n_synthetic,
+        0,
+        deadline_far,
+        |_j, _rc| Option::<f64>::None,
+    );
+    assert!(
+        matches!(outcome, PartialPrice::Optimal { .. }),
+        "no improving column configured; full sweep must end Optimal"
+    );
+
+    let after = RC_DEADLINE_CHECK_COUNT.with(|v| v.get());
+    let checks = after - before;
+    let max_expected = n_synthetic.div_ceil(DEADLINE_CHECK_INTERVAL);
+    assert!(
+        checks <= max_expected,
+        "chunked RC loop issued {checks} deadline checks for n={n_synthetic}, \
+         expected ≤ {max_expected} (= ceil(n/INTERVAL)). \
+         Reverting to per-column checks would make this > {max_expected}."
+    );
+    assert!(
+        checks < n_synthetic,
+        "must issue far fewer deadline checks than columns: \
+         {checks} checks for {n_synthetic} columns. Per-column regression detected."
+    );
+
+    // Correctness: the chunked window must produce the same reduced costs
+    // as the reference scalar computation rc[j] = c[j] − yᵀa_j.
+    for j in m..n_synthetic {
+        let expected = c[j] - y[j % m];
+        assert!(
+            (rc_out[j] - expected).abs() < 1e-10,
+            "rc[{j}] = {} expected {expected} (correctness check)",
+            rc_out[j]
+        );
+    }
 }

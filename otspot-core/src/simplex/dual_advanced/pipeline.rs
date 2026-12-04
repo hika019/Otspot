@@ -87,7 +87,6 @@ where
         basis,
         at_upper: vec![false; n_aug],
         x_b,
-        reduced_costs: vec![0.0; n_aug],
         is_basic,
         iterations: 0,
         price_start: 0,
@@ -255,16 +254,6 @@ pub(super) fn finish_bounded(
             }
             None
         }
-        BoundedOutcome::Unbounded => Some(SolverResult {
-            status: SolveStatus::Infeasible,
-            objective: f64::INFINITY,
-            solution: vec![],
-            dual_solution: vec![],
-            reduced_costs: vec![],
-            slack: vec![],
-            warm_start_basis: None,
-            ..Default::default()
-        }),
         BoundedOutcome::Timeout(obj) => {
             let solution = extract_solution_bounded(bsf, &dual_state, col_scale);
             Some(honest_stall_result(
@@ -275,7 +264,7 @@ pub(super) fn finish_bounded(
             ))
         }
         BoundedOutcome::SingularBasis => Some(SolverResult::numerical_error()),
-        BoundedOutcome::Optimal(_, _) => {
+        BoundedOutcome::Optimal => {
             let (p2_out, mut p2_state) =
                 phase2_primal_bounded(bsf, dual_state, a, c, options, total_iters, ubs);
             let p2_out = match p2_out {

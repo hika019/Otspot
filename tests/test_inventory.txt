@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3618 testcases, 45 ignored
+# totals: 3589 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1741,41 +1741,18 @@ otspot-core	simplex::dual::tests::test_dual_simplex_timeout	active
 otspot-core	simplex::dual::tests::test_dual_singular_basis_not_optimal	active
 otspot-core	simplex::dual::tests::test_dual_warm_start_preserves_dual_feasibility	active
 otspot-core	simplex::dual::tests::test_dual_warm_start_rhs_change	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_beats_harris_on_bounded_chain	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_entering_never_exceeds_its_own_upper_bound	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_falls_back_to_last_breakpoint_when_capacity_is_exhausted	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_flip_counter_increments_only_when_flipping	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_flips_past_small_breakpoint	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_flips_three_then_enters_at_infinite	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_handles_at_upper_columns	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_no_finite_upper_matches_harris	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_returns_none_when_no_compatible_column	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_skips_basic_columns	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_skips_negative_breakpoints	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_tie_excludes_infinite_upper	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_tie_filters_only_infinite_upper	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_tie_fixture_ratios_are_bit_exact	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_tie_loser_at_selected_breakpoint_is_not_flip	active
-otspot-core	simplex::dual_advanced::bound_flip::tests::bfrt_tie_prefers_larger_pivot	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::bfrt_flip_count_positive_when_residual_spans_breakpoints	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_entering_returns_smallest_improving_index	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_breaks_ties_by_smallest_index	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_tie_band_excludes_non_exact_near_ties	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_dual_work_counters_count_loop_sites_exactly	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_mint_refactor_guard_both_sides	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_dual_le_only_terminates_immediately	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_state_from_bsf_has_consistent_dimensions	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::dse_expired_deadline_returns_timeout_before_gamma_init	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::extract_dual_info_bounded_smoke	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::expired_deadline_early_exits_before_verification_with_bounded_obj	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::extract_dual_info_bounded_matches_legacy_via_rebuilt_duals	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_matches_unbounded_when_no_at_upper	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_multi_fixture	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_noop_proof	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::fixed_variable_does_not_break_iteration	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::flip_apply_preserves_basis_rhs_invariant	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::flip_apply_preserves_basis_rhs_invariant_noop_proof	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::force_bland_reaches_same_optimum_as_devex	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::inject_lb_violation_makes_progress_boxed	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::iterate_honours_max_iters_cap	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::iterate_rejects_stale_x_b_inconsistent_with_b_rhs	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::obj_plateau_bail_advances_by_check_interval_per_sampled_call	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::obj_plateau_bail_fires_exactly_at_trigger_with_frozen_objective	active
@@ -1794,20 +1771,17 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::phase2_primal_bounded_s
 otspot-core	simplex::dual_advanced::bounded_core::tests::phase2_primal_bounded_single_ftran_reaches_known_optimal	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::phase2_primal_degenerate_lp_converges	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::phase2_primal_timeout_obj_matches_bounded_obj	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::pivot_without_flips_skips_flip_delta_path	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::primal_ftran_alpha_sv_numerical_equiv	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::primal_simplex_aug_single_ftran_noop_proof	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::primal_simplex_aug_single_ftran_reaches_feasible	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::rc_timed_deadline_checks_are_chunked_not_per_column	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::rc_window_deadline_checks_are_chunked_not_per_column	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::reduced_cost_projection_zeros_inactive_bound_duals	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::rejected_eta_after_bfrt_flip_leaves_state_unchanged	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::rho_support_nnz_counts_structurally_nonzero_entries	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_phase1_artificial_outside_band_noop	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_phase1_prefers_artificial	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_picks_large_pivot_at_upper_bound	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_picks_large_pivot_under_degeneracy	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::staged_flip_commit_matches_sequential_flip_algebra	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::ub_violation_returns_specialised_outcome	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::verify_pass_honours_max_iters_cap	active
 otspot-core	simplex::dual_advanced::core::tests::b4_perturb_x_false_does_not_modify_xb	active
 otspot-core	simplex::dual_advanced::core::tests::basis_cycle_detector_flags_repeated_basis_and_clear_resets	active
 otspot-core	simplex::dual_advanced::core::tests::basis_cycle_detector_hash_key_matches_reference_impl	active
@@ -2184,8 +2158,8 @@ otspot-core::linalg_par_sentinel	ipm_threads_1_par_seq_budget_sentinel	active
 otspot-core::linalg_par_sentinel	ipm_threads_2_par_rayon_budget_sentinel	active
 otspot-core::linalg_ruiz_integration	ruiz_disabled_preserves_legacy_qp_solution	active
 otspot-core::linalg_ruiz_integration	ruiz_scaled_and_unscaled_qp_agree	active
-otspot-core::lp_bounded_dual_work_counters	bounded_dual_work_counters_track_public_lp_solve	active
-otspot-core::lp_bounded_dual_work_counters	bounded_mint_reuses_fresh_factorization_when_no_pivots	active
+otspot-core::lp_bounded_dual_work_counters	bounded_cold_mint_refactor_guard_zero_refactors	active
+otspot-core::lp_bounded_dual_work_counters	bounded_terminal_verify_counters_track_public_lp_solve	active
 otspot-core::lp_component_split	basis_dependent_options_skip_split	active
 otspot-core::lp_component_split	connected_problem_not_split	active
 otspot-core::lp_component_split	copy_block_split_on_off_objective_match	active
@@ -3288,9 +3262,6 @@ otspot::diag_qp_warm_start_smoke	warm_start_degenerate_inputs_handled	active
 otspot::diag_qp_warm_start_smoke	warm_start_propagates_through_presolve_reduction	active
 otspot::diag_qp_warm_start_smoke	warm_start_propagates_through_q_diag_scaling	active
 otspot::diag_qplib_9002_obj	qplib_9002_objective_and_optimal_claim_are_independently_checked	active
-otspot::diag_simplex_bound_flip	sentinel_bfrt_reduces_pivots_on_bound_rich_lp	active
-otspot::diag_simplex_bound_flip	sentinel_probe_counter_proves_wiring_live	active
-otspot::diag_simplex_bound_flip	sentinel_table_driven_step_size_increases_with_bounds	active
 otspot::diag_simplex_crash_dual_advanced	crash_dual_advanced_eq_ge_network_pattern_a	active
 otspot::diag_simplex_crash_dual_advanced	crash_dual_advanced_eq_ge_network_pattern_b	active
 otspot::diag_simplex_crash_dual_advanced	crash_dual_advanced_eq_ge_network_pattern_c	active

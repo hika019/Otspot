@@ -151,13 +151,12 @@ mod tests {
     }
 }
 
-/// Internal BFRT (Bound-Flipping Ratio Test) primitives for integration tests.
-/// Deferred for removal until typed pipeline restructures the simplex tree.
+/// Bound-flip invocation counter for the bounded primal cores (integration
+/// test visibility; the BFRT entering primitive was removed in issue 149).
 #[doc(hidden)]
 pub mod bound_flip {
     pub use crate::simplex::dual_advanced::bound_flip::{
-        bfrt_flip_invocations, bfrt_select_entering, reset_bfrt_flip_invocations, BfrtResult,
-        ColBound,
+        bfrt_flip_invocations, reset_bfrt_flip_invocations,
     };
 }
 
