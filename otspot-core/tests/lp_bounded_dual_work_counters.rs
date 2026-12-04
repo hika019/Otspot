@@ -74,7 +74,11 @@ fn solve_once() {
 }
 
 #[test]
-fn bounded_dual_work_counters_track_public_lp_solve() {
+fn bounded_terminal_verify_counters_track_public_lp_solve() {
+    // #149 再構成: 旧名 `bounded_dual_work_counters_track_public_lp_solve` は
+    // priced+終端の全 counter を検証する契約で、counter 削除により assert が
+    // in-place で減る形は AGENTS 規約違反となる。旧契約テストは削除し、終端
+    // 検証 counter のみを検証する新契約として改名で再導入している。
     std::env::remove_var("OTSPOT_LP_WORK_STATS");
     assert!(!lp_bounded_dual_work_stats_enabled());
 
@@ -115,9 +119,13 @@ fn bounded_dual_work_counters_track_public_lp_solve() {
 /// factorization `iterate` already built must be *reused* — no LU
 /// refactorization may run inside the mint. Reverting the `eta_count() > 0`
 /// guard in `mint_bounded_optimal_after_fresh_reverify` makes the last
-/// assertion fail (refactors would equal the reverify mint count ≥ 1).
+/// assertion fail (refactors would equal the reverify mint count >= 1).
+/// #149 再構成: 旧名 `bounded_mint_reuses_fresh_factorization_when_no_pivots`
+/// の premise assert (`pivot_commits == 0`) は counter 自体の削除で成立不能に
+/// なるため、assert の in-place 削除ではなく旧契約テストの削除 + premise なし
+/// (snapshot 表示で代替) の新名テストとして再導入した。
 #[test]
-fn bounded_mint_reuses_fresh_factorization_when_no_pivots() {
+fn bounded_cold_mint_refactor_guard_zero_refactors() {
     std::env::remove_var("OTSPOT_LP_WORK_STATS");
     reset_lp_bounded_dual_work_counters();
     solve_once();

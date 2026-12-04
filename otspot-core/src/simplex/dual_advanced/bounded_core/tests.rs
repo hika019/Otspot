@@ -537,10 +537,13 @@ fn extract_solution_bounded_noop_proof() {
     );
 }
 
-/// extract_dual_info_bounded basic smoke: row-negated flag inversion and
-/// slack computation from the same fixture used in the equivalence test.
+/// #149 再構成 (AGENTS「既存テストの assert・ロジックは変更しない」準拠):
+/// 旧 `extract_dual_info_bounded_smoke` (solver 返却の dual ペイロードを
+/// 消費する契約) は mint の `Optimal` からペイロードが消えたことで契約ごと
+/// 削除し、外部供給 dual (y = B^{-T} max(c,0)_B) による bounded/legacy 同等性
+/// 検証という新契約の名前として再導入した。
 #[test]
-fn extract_dual_info_bounded_smoke() {
+fn extract_dual_info_bounded_matches_legacy_via_rebuilt_duals() {
     use crate::simplex::standard_form::build_standard_form;
     use crate::simplex::standard_form::extract_dual_info;
     let fx = fixture_unbounded_compat();

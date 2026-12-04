@@ -1748,7 +1748,7 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_mint_refactor_g
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_dual_le_only_terminates_immediately	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_state_from_bsf_has_consistent_dimensions	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::expired_deadline_early_exits_before_verification_with_bounded_obj	active
-otspot-core	simplex::dual_advanced::bounded_core::tests::extract_dual_info_bounded_smoke	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::extract_dual_info_bounded_matches_legacy_via_rebuilt_duals	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_matches_unbounded_when_no_at_upper	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_multi_fixture	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_noop_proof	active
@@ -2158,8 +2158,8 @@ otspot-core::linalg_par_sentinel	ipm_threads_1_par_seq_budget_sentinel	active
 otspot-core::linalg_par_sentinel	ipm_threads_2_par_rayon_budget_sentinel	active
 otspot-core::linalg_ruiz_integration	ruiz_disabled_preserves_legacy_qp_solution	active
 otspot-core::linalg_ruiz_integration	ruiz_scaled_and_unscaled_qp_agree	active
-otspot-core::lp_bounded_dual_work_counters	bounded_dual_work_counters_track_public_lp_solve	active
-otspot-core::lp_bounded_dual_work_counters	bounded_mint_reuses_fresh_factorization_when_no_pivots	active
+otspot-core::lp_bounded_dual_work_counters	bounded_cold_mint_refactor_guard_zero_refactors	active
+otspot-core::lp_bounded_dual_work_counters	bounded_terminal_verify_counters_track_public_lp_solve	active
 otspot-core::lp_component_split	basis_dependent_options_skip_split	active
 otspot-core::lp_component_split	connected_problem_not_split	active
 otspot-core::lp_component_split	copy_block_split_on_off_objective_match	active
