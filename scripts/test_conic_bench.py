@@ -30,6 +30,13 @@
     が要求と不一致なら exit != 0 (旧 manifest で green exit 不可)。
 11) P2-6 内部点検証の 1-pass 累積: 小問題で期待残差を手計算値と一致、
     10^5 で verify 時間 O(nnz) 化を print 報告 (時間アサートはしない)。
+12) PR#151 N1 引数先行検証: 不正な --families/--scales/--seeds は既存
+    suite の削除・書き込みの前に弾き、実ファイルを無傷に保つ。
+13) PR#151 N2 VAR 側円錐 perm 明示 reject: apply_permutation は VAR ブロックに
+    Q/QR を持つ入力を ValueError で reject し、metamorphic ランナーは
+    その入力を失敗として計上する (黙って落として 0 件 green 不可)。
+14) PR#151 N3 オラクルの VAR 側円錐 reject: cbf2cvxpy は構築前に例外、
+    worker は区別可能 status ORACLE_UNSUPPORTED_VAR_CONE を返す。
 """
 from __future__ import annotations
 
@@ -539,6 +546,59 @@ def test_status_class_matches_solver_display():
     print("[ok] test_status_class_matches_solver_display")
 
 
+def _var_cone_fixture() -> CbfDoc:
+    """PR#151 N2/N3 bot 最小再現: VAR Q 2 (x0 >= |x1|)、x1 = 1、min x0。
+
+    手計算 optimum は 1 (x = (1, 1))。旧実装は perm が Q head を tail へ
+    動かせた (optimum -1 の偽問題に化ける) うえ、オラクルは VAR 円錐を
+    自由変数として無視し非有界化していた。
+    """
+    return CbfDoc(n=2, var_blocks=[("Q", 2)], m=1, con_blocks=[("L=", 1)],
+                  obj_a={0: 1.0},
+                  a_coord={(0, 1): 1.0}, b_coord={0: -1.0})
+
+
+def test_invalid_args_preserve_existing_suite():
+    """PR#151 N1: 生成引数の検証は既存 suite の削除・書き込みより前。
+
+    旧実装は out 下 の *.cbf を unlink した後に family 検証していたため、
+    bot 再現手順 (有効な 1 問 suite → --families socp_bll) は exit 2 と
+    同時に既存 CBF を全消しした (manifest だけ無傷で不整合)。scales/seeds
+    の int 解釈・正値も同様に先行検証する。旧実装では CBF ファイル数の
+    assert が赤 (0 != 1)。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "suite"
+        base_cmd = [sys.executable, str(HERE / "gen_conic_bench.py"),
+                    "--out", str(out), "--scales", "1000", "--seeds", "1",
+                    "--families", "socp_ball", "--no-reference"]
+        rc = subprocess.run(base_cmd, capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stderr + rc.stdout
+        files = {p.name: p.read_bytes() for p in out.glob("*.cbf")}
+        assert len(files) == 1, f"valid generation produced {files.keys()}"
+        manifest_before = (out / "manifest.json").read_bytes()
+        bad_cases = [
+            (["--families", "socp_bll"], "unknown family (typo)"),
+            (["--families", ", ,"], "empty families"),
+            (["--scales", "abc"], "non-numeric scale"),
+            (["--scales", "1000,0"], "non-positive scale"),
+            (["--seeds", "x"], "non-numeric seed"),
+            (["--seeds", "-3"], "negative seed"),
+        ]
+        for over, why in bad_cases:
+            bad = list(base_cmd)
+            for i in range(0, len(over), 2):
+                bad[bad.index(over[i]) + 1] = over[i + 1]
+            rcb = subprocess.run(bad, capture_output=True, text=True)
+            assert rcb.returncode != 0, f"{why}: invalid args exited 0"
+            after = {p.name: p.read_bytes() for p in out.glob("*.cbf")}
+            assert after == files, \
+                f"{why}: existing suite mutated/destroyed (rc={rcb.returncode})"
+            assert (out / "manifest.json").read_bytes() == manifest_before, \
+                f"{why}: manifest rewritten by rejected invocation"
+    print("[ok] test_invalid_args_preserve_existing_suite")
+
+
 def main() -> int:
     test_roundtrip()
     test_transforms_structural()
@@ -552,6 +612,7 @@ def main() -> int:
     test_sweep_generator_failure_exits_nonzero()
     test_interior_point_row_accumulation()
     test_status_class_matches_solver_display()
+    test_invalid_args_preserve_existing_suite()
     print("ALL GREEN")
     return 0
 

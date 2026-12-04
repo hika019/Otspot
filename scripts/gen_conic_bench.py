@@ -425,6 +425,25 @@ def interior_point_ok(rep) -> bool:
     return rep["eq_max_abs"] <= EQ_RESID_TOL
 
 
+def parse_positive_int_list(raw: str, what: str) -> list[int]:
+    """カンマ区切りリストを int 解釈し全項の正値を要求 (失敗は ValueError)。
+
+    --scales は旧実装どおり 1e3 表記を許容するため float 経由の int 化、
+    --seeds も同解釈 (int の部分のみ有効)。空項目・非数・0 以下は
+    ValueError — main() が**いかなる削除・書き込みの前**でも呼ぶ
+    (PR#151 N1: 検証を unlink の後に置くと誤入力が既存 suite を壊す)。
+    """
+    vals: list[int] = []
+    for s in raw.split(","):
+        if not s.strip():
+            raise ValueError(f"--{what}: empty entry in {raw!r}")
+        v = int(float(s))
+        if v <= 0:
+            raise ValueError(f"--{what}: not a positive integer: {s!r}")
+        vals.append(v)
+    return vals
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data/conic_bench")
@@ -444,17 +463,27 @@ def main() -> int:
         # 生成側の副作用 (out の stale 削除) に触れる前に分岐する。
         return _oracle_worker_run(args.oracle_time_limit)
 
+    # 引数検証は mkdir/unlink より前 (PR#151 N1)。未知 family・非数・
+    # 非正値は exit 2、既存 suite と manifest は一切変更しない。
+    try:
+        budgets = parse_positive_int_list(args.scales, "scales")
+        seeds = parse_positive_int_list(args.seeds, "seeds")
+    except ValueError as exc:
+        print(f"[gen_conic_bench] {exc} — 既存 suite は変更していません",
+              file=sys.stderr)
+        return 2
+    fams = [f.strip() for f in args.families.split(",") if f.strip()]
+    unknown = [f for f in fams if f not in FAMILIES]
+    if not fams or unknown:
+        hint = f"unknown {unknown}; " if unknown else ""
+        print(f"[gen_conic_bench] {hint}--families 候補: "
+              f"{', '.join(sorted(FAMILIES))} — 既存 suite は変更していません",
+              file=sys.stderr)
+        return 2
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     for stale in out.glob("*.cbf"):
         stale.unlink()
-    budgets = [int(float(s)) for s in args.scales.split(",")]
-    seeds = [int(s) for s in args.seeds.split(",")]
-    fams = [f.strip() for f in args.families.split(",") if f.strip()]
-    for f in fams:
-        if f not in FAMILIES:
-            print(f"[gen_conic_bench] unknown family {f}", file=sys.stderr)
-            return 2
     problems = []
     failed: list[str] = []
     for budget in budgets:
