@@ -14,7 +14,7 @@ Rust 側の変更なし — 生成・変換・検証はすべて python/harness 
 | `conic_harness.py` | solve_cbf 実行 (measure_solve.py 経由) + 結果分類 + 計測バイナリ来歴 (sha256) |
 | `run_conic_sweep.py` | 規模 sweep を 1 コマンド (生成→solve→JSONL/CSV/md 表)。`--jobs`/`--timeout` 明示 |
 | `run_metamorphic.py` | 行・列置換 / 目的 scale / 制約 row scale の metamorphic 検証ランナー (FAIL 一覧) |
-| `test_conic_bench.py` | 回帰テスト (stdlib; exit 0 = green。cvxpy があれば QR 意味論と変換の数値等価も検証。PR#151 P2 修正 6 件 + 横展開 1 件の revert-fail テストを含む) |
+| `test_conic_bench.py` | 回帰テスト (stdlib; exit 0 = green。cvxpy があれば QR 意味論と変換の数値等価も検証。PR#151 P2 修正 6 件 + 横展開 1 件 + 2 巡目 N1-N3 の revert-fail テストを含む) |
 
 ## 問題形式と入力規約
 
@@ -109,12 +109,16 @@ MEMCG_OOM / CRASH / KILLED_UNKNOWN / MISSING_RUN / NO_ORACLE`
 * 生成失敗の伝播: generator rc!=0 のとき、manifest が要求 family/scale/seed
   集合を完全カバーしない限り sweep は exit 1 (旧 manifest 流用の green
   exit 禁止、PR#151 P2-5)。
+* 生成引数の先行検証: `--families`/`--scales`/`--seeds` は既存 suite の
+  **削除・書き込みの前**に検証する (未知 family 名は候補表示付きで exit 2、
+  非数・非正値も不可。不正な起動は既存 CBF・manifest を一切変更しない —
+  PR#151 N1)。
 
 ## metamorphic 検証の意味論
 
 | 変換 | 予測 optimum | 不変理由 |
 |---|---|---|
-| `perm` (行・列) | 基準値と同一 | 円錐保存置換 (Q/QR head 不動・tail 内部のみ、L 系は同種行间、列は全ブロック同時置換) は same-set 同値 |
+| `perm` (行・列) | 基準値と同一 | 円錐保存置換 (Q/QR head 不動・tail 内部のみ、L 系は同種行间、列は全ブロック同時置換) は same-set 同値。**CON ブロック変換のみ** — VAR 側 Q/QR 円錐入力は reject 計上 (下記「既知の限界」) |
 | `objscale(2 / 0.5)` | alpha 倍 | 目的関数の正スカラー倍 |
 | `rowsscale(2 / 0.5)` | 基準値と同一 | K が円錐なので `α(a·x+b) ∈ K ⟺ a·x+b ∈ K` (α>0) |
 | `seed` | 各 seed が各自のオラクル値に一致 | seed 横断で optimum は一致しない (別 instance)。検証主張は「どの seed でも solver は独立オラクルと一致する」= seed に依存する solver 不安定性の排除 |
@@ -122,11 +126,14 @@ MEMCG_OOM / CRASH / KILLED_UNKNOWN / MISSING_RUN / NO_ORACLE`
 変換後ファイルには otspot solve に加えて **変換換算オラクル** (cvxpy 再 solve)
 を当て、`予測値 == オラクル値` も同時に確認する — harness (変換実装) 側の
 バグと solver 側の FAIL を分離するため。FAIL 一覧は md サマリに出す。
-harness 検証状態は 4 値: `OK / HARNESS_PREDICTION_MISMATCH / UNVERIFIED /
-SKIPPED`。オラクルが値を返さなかった (cvxpy 欠損・solve 失敗・time limit)
-場合は無検証を OK にせず UNVERIFIED として exit 1; 明示的な
-`--skip-variant-oracle` のみ SKIPPED としてサマリに開示し exit 0 のまま
-(PR#151 P2-3)。
+harness 検証状態は 5 値: `OK / HARNESS_PREDICTION_MISMATCH / UNVERIFIED /
+SKIPPED / TRANSFORM_REJECTED`。オラクルが値を返さなかった (cvxpy 欠損・
+solve 失敗・time limit) 場合は無検証を OK にせず UNVERIFIED として exit 1;
+明示的な `--skip-variant-oracle` のみ SKIPPED としてサマリに開示し exit 0
+のまま (PR#151 P2-3)。変換自体が入力を拒否・変換後構造が不正の場合は
+TRANSFORM_REJECTED (`result=TRANSFORM_UNSUPPORTED_INPUT` /
+`STRUCT_INVALID`) の失敗記録として JSONL/md/exit に計上する — 黙って
+除外して検証 0 件 green exit にはしない (PR#151 N2)。
 
 ## 実測の記録
 
@@ -198,5 +205,17 @@ eps=1e-6、jobs=4 (1m smoke は jobs=1)、外部 timeout 300s (1m は 600s)、
 * MISOCP (INT + Q) は本ラウンド対象外 (`check_cbf_structure` が明示 reject)。
 * `perm` は円錐ブロック順序の並べ替えを行わない (ブロック内のみ)。ブロック
   単位の順序置換は次ラウンドで追加可能 (Q/QR 同士の交換は同次元に限る)。
+* **VAR 側円錐 (VAR block の Q/QR) は変換・オラクルとも対象外 — 明示 reject
+  が方針** (PR#151 N2/N3)。`apply_permutation` は ValueError で拒否する
+  (円錐保存置換は CON ブロック変換のみサポート。VAR 円錐に対して kind
+  グループ化のみの列置換を当てると head が tail へ動き block を跨ぎ、
+  偽 metamorphic FAIL の源になる — bot 実測で optimum 1 が -1 に化けた)。
+  `cbf2cvxpy` もオラクル構築前に reject し、oracle worker は値を返さず
+  `ORACLE_UNSUPPORTED_VAR_CONE` を返す (cvxpy の Soc で制約化する案は
+  オラクルの正しさの証明負担が増えるため不採用)。VAR 円錐の head/block
+  帰属を保つ置換群は対象需要がない (自前生成 suite は全て CON 形で VAR は
+  L+/F のみ)。import 経路 (外部 suite) の VAR 側円錐入力は metamorphic
+  で TRANSFORM_REJECTED / UNVERIFIED として失敗計上・exit 反映され、
+  「OK」には絶対にならない。
 * 10^6 規模は smoke 1 問のみ (通路確認)。solve 時間が预算を超過した問題は
   EXTERNAL_TIMEOUT として記録し、規模刻みは manifest から再選択できる。
