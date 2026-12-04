@@ -127,6 +127,16 @@ eps=1e-6、jobs=4 (1m smoke は jobs=1)、外部 timeout 300s (1m は 600s)、
 
 ## 既知の限界・次ラウンド
 
+* 二次参照オラクルは cvxpy/CLARABEL の単一系統 (環境の highspy 1.14 wheel
+  には quadratic API が無く直接 solve 不能)。変換換算オラクルも同系統のため、
+  metamorphic は「変換実装バグ」には感度があるが「manifest モデリング層バグ」
+  には単独では非感度。サンプル数問を別系統 (scipy SLSQP + LP 下限サンドイッチ)
+  で独立確認済み (rel_err ≤ 2.8e-10)。第 2 ソルバ系の導入は次ラウンド課題。
+* 10^6 smoke は solve 通路のみ検証 (OK 実測)。生成器の内部点検証
+  (check_interior_point) は O(nnz×m) でこの規模では実施していない —
+  10^6 級の可行性検証は未実施として扱うこと。
+* `socp_ball` b10^3 は原点角落ち (optimum≈2.8e-10、円錐が仕事をしない退化例)。
+  qcqp_ball 相当の非退化化 (負係数混在) の移植は次ラウンド課題。
 * holdout / 外部データ取得 (cblib 実物の保持 split) と nightly スケジュール
   化は未実施 (issue 132 の後続ラウンド)。
 * MISOCP (INT + Q) は本ラウンド対象外 (`check_cbf_structure` が明示 reject)。
