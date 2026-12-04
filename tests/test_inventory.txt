@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3610 testcases, 45 ignored
+# totals: 3611 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -518,6 +518,7 @@ otspot-core	mip::presolve::tests::multi_pass_terminates	active
 otspot-core	mip::presolve::tests::multi_pass_tightens_chain_that_single_pass_misses	active
 otspot-core	mip::presolve::tests::negative_coeff_le_tightens_lb	active
 otspot-core	mip::presolve::tests::no_constraints_unchanged	active
+otspot-core	mip::presolve::tests::oversized_distinct_pending_switches_to_full_scan_mid_round	active
 otspot-core	mip::presolve::tests::pending_frontier_flushes_mid_round_on_fanout_shape	active
 otspot-core	mip::presolve::tests::probing_detects_infeasibility_both_fixings	active
 otspot-core	mip::presolve::tests::probing_fixes_var_when_one_fixing_is_infeasible	active

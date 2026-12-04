@@ -670,10 +670,15 @@ fn worklist_should_fullscan(queued: u64, m: u64) -> bool {
 /// tighten the same columns the raw buffer grows as (rows x fan-out) until
 /// the round-end dedup — the reported shape (N=R=1000) reaches ~10^9
 /// entries (8 GB) before the end-of-round dedup or the dense fallback can
-/// run. Flushing every `CAP` appends bounds the buffer at `CAP` entries
-/// (256 KiB, L2-resident) and amortises the sorts to O(log CAP) per entry;
-/// legitimate sparse frontiers never reach it (they are bounded by the
-/// 1/8-of-rows dense gate, which on the measured suites is << CAP rows).
+/// run. Flushing every `CAP` raw appends (re-armed after each flush at
+/// `len + CAP`, so the trigger measures the raw entry rate, not the buffer
+/// size) bounds memory at `distinct + CAP` entries and makes the total sort
+/// cost proportional to the raw entries; legitimate sparse frontiers never
+/// reach it (they are bounded by the 1/8-of-rows dense gate, which on the
+/// measured suites is << CAP rows). If a flush leaves DISTINCT pending
+/// beyond that dense gate, the node switches to sticky full passes mid-round
+/// instead of flushing further — repeated sorts of a buffer that can no
+/// longer shrink are the failure mode the second review round flagged.
 const WORKLIST_PENDING_DEDUP_CAP: usize = 32_768;
 
 /// Sort/dedup a pending frontier buffer in place, keeping it ascending so
@@ -691,6 +696,13 @@ fn worklist_flush_dedup(buf: &mut Vec<usize>) {
 #[cfg(test)]
 pub(crate) static WORKLIST_PENDING_FLUSHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Counts distinct-pending mid-round switches to full mode (review P2-2 on
+/// #145): `oversized_distinct_pending_switches_to_full_scan_mid_round`
+/// asserts the hand-computed switch count for a duplicate-free fan-out
+/// shape where repeated flushing cannot shrink the buffer below the cap.
+#[cfg(test)]
+pub(crate) static WORKLIST_MIDROUND_SWITCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Per-node worklist state threaded through the capped inner runs (the
 /// seeded analogue of a fresh `bounds.to_vec()` restart per full inner run).
@@ -704,6 +716,11 @@ struct WorklistState {
     next: Vec<usize>,
     /// Scratch buffer for `tighten_row` changed columns.
     changed: Vec<usize>,
+    /// Raw entries at which `next` is next flushed; after a flush it is
+    /// re-armed to `next.len() + CAP`, so flushes are proportional to the
+    /// raw entry rate (not the buffer size) and an already-distinct buffer
+    /// at or above the cap is not re-sorted on every enqueue.
+    pending_watermark: usize,
     /// Sticky: the frontier crossed [`WORKLIST_FULLSCAN_ROWS_NUM`] over
     /// [`WORKLIST_FULLSCAN_ROWS_DEN`] and all remaining rounds are full
     /// `node_propagation_pass` runs on this node.
@@ -785,7 +802,7 @@ fn worklist_inner_core(
     nnz_seen: &mut u64,
 ) -> InnerEnd {
     let m = rows.rows.len() as u64;
-    for _round in 0..MAX_PRESOLVE_ROUNDS {
+    'round: for _round in 0..MAX_PRESOLVE_ROUNDS {
         if state.frontier.is_empty() {
             return InnerEnd::Converged;
         }
@@ -815,6 +832,7 @@ fn worklist_inner_core(
             continue;
         }
         state.next.clear();
+        state.pending_watermark = WORKLIST_PENDING_DEDUP_CAP;
         for &i in &state.frontier {
             let row = &rows.rows[i];
             *rows_seen += 1;
@@ -841,11 +859,30 @@ fn worklist_inner_core(
                     // round, and the raw buffer never grows as rows x fan-out.
                     for &j in &state.changed {
                         state.next.extend_from_slice(rows.cols.rows_of(j));
-                        if state.next.len() >= WORKLIST_PENDING_DEDUP_CAP {
+                        if state.next.len() >= state.pending_watermark {
                             worklist_flush_dedup(&mut state.next);
+                            state.pending_watermark = state.next.len() + WORKLIST_PENDING_DEDUP_CAP;
                             #[cfg(test)]
                             WORKLIST_PENDING_FLUSHES
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if worklist_should_fullscan(state.next.len() as u64, m) {
+                                // The distinct pending set alone crossed the
+                                // dense gate: dedup can no longer shrink the
+                                // buffer below the cap, so every further
+                                // enqueue would re-sort the whole frontier.
+                                // Switch now (sticky, same contract as the
+                                // round-end gate): rows examined so far stand,
+                                // the remaining frontier is covered by the
+                                // full passes, and `next` is dead state.
+                                state.full_mode = true;
+                                state.next.clear();
+                                state.frontier.clear();
+                                state.frontier.push(usize::MAX);
+                                #[cfg(test)]
+                                WORKLIST_MIDROUND_SWITCHES
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue 'round;
+                            }
                         }
                     }
                 }
@@ -920,15 +957,21 @@ pub(crate) fn tighten_bounds_at_node_worklist(
         frontier: Vec::new(),
         next: Vec::new(),
         changed: Vec::new(),
+        pending_watermark: WORKLIST_PENDING_DEDUP_CAP,
         full_mode: false,
     };
     // Seed frontier (deduplicated before the full-scan gate, mirroring the
     // round loop). Degenerate shapes (seed touching a large fraction of
     // all rows) go straight to full mode before doing any worklist work.
+    let mut seed_watermark = WORKLIST_PENDING_DEDUP_CAP;
     for &j in seed_cols {
         state.frontier.extend_from_slice(rows.cols.rows_of(j));
-        if state.frontier.len() >= WORKLIST_PENDING_DEDUP_CAP {
+        if state.frontier.len() >= seed_watermark {
             worklist_flush_dedup(&mut state.frontier);
+            seed_watermark = state.frontier.len() + WORKLIST_PENDING_DEDUP_CAP;
+            if worklist_should_fullscan(state.frontier.len() as u64, m) {
+                break;
+            }
         }
     }
     worklist_flush_dedup(&mut state.frontier);
@@ -2264,9 +2307,10 @@ mod tests {
     /// appends 200 x 364 = 72,800 raw pending entries before the end-of-round
     /// dedup; at the reported N=R=1000 scale that is ~10^9 entries (8 GB),
     /// exactly the growth the flush cap bounds at 32,768 entries per buffer.
-    /// The hand-computed flush count is floor(72800/32768) = 2 mid-round
-    /// flushes; removing the mid-round flush drops the delta to 0 and the
-    /// assert fails (red side proven by partial revert, see commit message;
+    /// The distinct buffer at the first flush (364 rows) already crosses the
+    /// 1/8 dense gate, so the hand-computed wiring fires 1 mid-round flush
+    /// and 1 mid-round full-mode switch; removing the flush wiring drops both
+    /// deltas to 0 (red side proven by partial revert, see commit message;
     /// no `/// sentinel:` marker because the test drives a cfg(test) counter
     /// in this production file).
     #[test]
@@ -2304,7 +2348,8 @@ mod tests {
             tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
                 .expect("feasible");
 
-        let before = WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+        let before_flush = WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+        let before_switch = WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed);
         let wl = tighten_bounds_at_node_diff(
             &rows,
             &b,
@@ -2315,12 +2360,16 @@ mod tests {
             SolveControl::default(),
         )
         .expect("feasible");
-        let delta = WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let flushes =
+            WORKLIST_PENDING_FLUSHES.load(std::sync::atomic::Ordering::Relaxed) - before_flush;
+        let switches =
+            WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed) - before_switch;
         assert!(
-            delta >= 2,
-            "72,800 raw pending entries must fire the hand-counted 2 mid-round \
-             dedup flushes (floor(72800/32768)); got {delta} — the buffer was \
-             only deduplicated at the round end"
+            flushes >= 1 && switches >= 1,
+            "72,800 raw pending entries must fire the mid-round flush and the \
+             distinct-pending full-mode switch (364 distinct > 364/8 gate); got \
+             {flushes} flushes / {switches} switches — the buffer was only \
+             deduplicated at the round end"
         );
         assert!(
             wl[1..].iter().all(|&(_, u)| u == 4.0),
@@ -2329,6 +2378,81 @@ mod tests {
         assert_eq!(
             wl, full,
             "flushed worklist must equal the full-scan closure"
+        );
+    }
+
+    /// Distinct-pending mid-round switch (second review finding on #145):
+    /// one driver row `t + sum(x) <= 1` over N binary x, plus N rows
+    /// `x_j + y_j <= 1` so every x column has incidence degree 2 and no
+    /// duplicates are enqueued at all. Branching `t = 1` seeds the driver
+    /// alone; examining it tightens all N x columns and appends 2N distinct
+    /// row ids. At N = 17,000 the raw buffer first crosses the 32,768 cap
+    /// while its DISTINCT content (16,384 rows) is already 7.7x the 1/8
+    /// dense gate (2,125 of 17,001 rows) — dedup cannot shrink it below the
+    /// cap, so without the distinct-pending gate every later enqueue re-
+    /// sorts the whole buffer (the reported 44.8 s enqueue loop at N=80,000
+    /// on a linear-size matrix). Hand-computed: exactly 1 switch; after the
+    /// switch the node runs full passes and must return the full-scan
+    /// closure (x ub 0). No `/// sentinel:` marker: cfg(test) counter in a
+    /// production file (see issue-111 flush test note).
+    #[test]
+    fn oversized_distinct_pending_switches_to_full_scan_mid_round() {
+        const N: usize = 17_000;
+        let mut r = Vec::with_capacity(3 * N);
+        let mut c = Vec::with_capacity(3 * N);
+        let mut v = Vec::with_capacity(3 * N);
+        r.push(0);
+        c.push(0);
+        v.push(1.0);
+        for j in 0..N {
+            r.push(0);
+            c.push(1 + j);
+            v.push(1.0);
+        }
+        for j in 0..N {
+            r.push(1 + j);
+            c.push(1 + j);
+            v.push(1.0);
+            r.push(1 + j);
+            c.push(1 + N + j);
+            v.push(1.0);
+        }
+        let a = CscMatrix::from_triplets(&r, &c, &v, N + 1, 2 * N + 1).unwrap();
+        let b = vec![1.0; N + 1];
+        let ct = vec![ConstraintType::Le; N + 1];
+        let rows = LinearRows::build(2 * N + 1, &a, N + 1);
+        let mask = vec![true; 2 * N + 1];
+        let mut box_bounds = [(0.0, 1.0); { 2 * N + 1 }];
+        box_bounds[0] = (1.0, 1.0);
+
+        let full =
+            tighten_bounds_at_node(&rows, &b, &ct, &box_bounds, &mask, SolveControl::default())
+                .expect("feasible");
+
+        let before = WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let wl = tighten_bounds_at_node_diff(
+            &rows,
+            &b,
+            &ct,
+            &box_bounds,
+            Some(&[0usize]),
+            &mask,
+            SolveControl::default(),
+        )
+        .expect("feasible");
+        let delta = WORKLIST_MIDROUND_SWITCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(
+            delta, 1,
+            "a duplicate-free 2N enqueue must switch to full mode exactly once \
+             at the first flush whose distinct set crosses the dense gate; got {delta}"
+        );
+        assert_eq!(
+            wl, full,
+            "mid-round switch must return the full-scan closure"
+        );
+        assert!(
+            wl[1..=N].iter().all(|&(l, u)| l == 0.0 && u == 0.0),
+            "hand-computed closure forces every x to 0"
         );
     }
 
