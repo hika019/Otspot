@@ -52,7 +52,7 @@ jobs:
           grep -hE '^(PARSE_DONE|SOLVE_DONE): .* \([0-9]+\.[0-9]{4,}s\)' \
             /tmp/mmvp-smoke/*/stdout.log >/dev/null \
             || { echo "no microsecond-resolution PARSE_DONE/SOLVE_DONE line"; exit 1; }
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: measure-mvp-ci-smoke
           path: /tmp/mmvp-smoke/baseline.jsonl
