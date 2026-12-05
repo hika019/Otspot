@@ -457,7 +457,16 @@ pub(super) fn build_kkt_caches(
     deadline: Option<Instant>,
 ) -> KktCaches {
     let base = build_skeleton(a, g, blk, n, p);
-    let perm = amd_pinned_aux(&base, deadline);
+    let mut perm = amd_pinned_aux(&base, deadline);
+    if let Some(path) = std::env::var_os("Q153_FORCE_ORDER") {
+        let vec = std::fs::read(path).unwrap();
+        perm = vec.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap()) as usize).collect();
+        assert_eq!(perm.len(), base.total());
+    }
+    if std::env::var_os("Q153_STAGE_DIR").is_some() {
+        let order = perm.iter().map(|&i| i as f64).collect::<Vec<_>>();
+        super::h4_vector("kkt_order", &order);
+    }
     let permuted = base.permute(&perm);
     let n_top = base.n_e();
     KktCaches {
@@ -551,6 +560,19 @@ pub(super) fn factorize_with_retry(
 ) -> Option<ConicFactor> {
     let dg = super::q153diag::diag();
     caches.call_no += 1;
+    if std::env::var_os("Q153_STAGE_DIR").is_some() {
+        if caches.call_no == 1 {
+            let mat = caches.base.materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+            super::h4_csc("initial_kkt", &mat);
+        }
+        if let Ok(calls) = std::env::var("Q153_DUMP_KKT_CALL") {
+            if calls.split(',').any(|v| v.parse::<usize>().unwrap() == caches.call_no) {
+                let mat = caches.base.materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+                super::h4_csc(&format!("call{}_kkt", caches.call_no), &mat);
+                super::h4_vector(&format!("call{}_rhs", caches.call_no), probe_rhs);
+            }
+        }
+    }
     if dg.trace {
         // Adjacent-call movement of the unregularized system input: if the
         // ladder keeps rejecting "the same matrix", ||K_it - K_it-1||/||K||

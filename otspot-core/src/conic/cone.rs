@@ -46,8 +46,9 @@ impl Blocks {
         }
         let mut border_idx = Vec::with_capacity(cone.soc.len());
         let mut n_border = 0usize;
+        let border = std::env::var_os("Q153_BORDER").is_some();
         for &d in &cone.soc {
-            if d >= SOC_BORDER_MIN_DIM {
+            if border || d >= SOC_BORDER_MIN_DIM {
                 border_idx.push(Some(n_border));
                 n_border += 1;
             } else {
@@ -623,8 +624,11 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         let d = blk.soc[bi];
         let sb = &s[off..off + d];
         let zb = &z[off..off + d];
-        let ss = jdet(sb);
-        let zz = jdet(zb);
+        static ACCURATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let accurate = *ACCURATE.get_or_init(|| std::env::var_os("Q153_ACCURATE_JDET").is_some());
+        let det = if accurate { jdet_compensated } else { jdet };
+        let ss = det(sb);
+        let zz = det(zb);
         let ssr = ss.sqrt();
         let zzr = zz.sqrt();
         // Normalised points.
@@ -757,7 +761,12 @@ impl Scaling {
             let d = blk.soc[bi];
             let sc = &self.soc[bi];
             let w: Vec<f64> = sc.wbar.iter().map(|v| v * sc.eta).collect();
-            let det_w = w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>();
+            static WDET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let det_w = match WDET.get_or_init(|| std::env::var("Q153_WDET").ok()).as_deref() {
+                Some("eta") | Some("fused") => sc.eta * sc.eta,
+                Some("compensated") => jdet_compensated(&w),
+                _ => w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>(),
+            };
             for c in 0..d {
                 for r in 0..=c {
                     let j_rc = if r != c {
@@ -767,7 +776,11 @@ impl Scaling {
                     } else {
                         -1.0
                     };
-                    out.push(2.0 * w[r] * w[c] - det_w * j_rc);
+                    if matches!(WDET.get().unwrap().as_deref(), Some("fused")) {
+                        out.push((2.0 * w[r]).mul_add(w[c], -det_w * j_rc));
+                    } else {
+                        out.push(2.0 * w[r] * w[c] - det_w * j_rc);
+                    }
                 }
             }
         }
@@ -808,4 +821,18 @@ impl Scaling {
         }
         out
     }
+}
+
+fn jdet_compensated(v: &[f64]) -> f64 {
+    let mut sum = v[0] * v[0];
+    let mut corr = v[0].mul_add(v[0], -sum);
+    for &x in &v[1..] {
+        let term = -x * x;
+        let next = sum + term;
+        let recovered = next - sum;
+        corr += (sum - (next - recovered)) + (term - recovered);
+        corr += (-x).mul_add(x, -term);
+        sum = next;
+    }
+    sum + corr
 }

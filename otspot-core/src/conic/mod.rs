@@ -301,6 +301,17 @@ pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
     }
     let eq = equil::Equilibrator::compute(problem);
     let scaled = eq.scale_problem(problem);
+
+    for (name, vec) in [("scale_d", &eq.d), ("scale_e_g", &eq.e_g), ("scale_e_a", &eq.e_a),
+                        ("original_c", &problem.c), ("original_h", &problem.h), ("original_b", &problem.b),
+                        ("scaled_c", &scaled.c), ("scaled_h", &scaled.h), ("scaled_b", &scaled.b)] {
+        h4_vector(name, vec);
+    }
+    h4_vector("scale_sigma_c", &[eq.sigma_c]);
+    h4_csc("original_g", &problem.g);
+    h4_csc("original_a", &problem.a);
+    h4_csc("scaled_g", &scaled.g);
+    h4_csc("scaled_a", &scaled.a);
     let res = ipm::solve(&scaled, opts, true);
     #[cfg(test)]
     test_maybe_cancel_after_ipm_solve(opts);
@@ -362,5 +373,26 @@ fn invalid_result(problem: &ConicProblem, status: SolveStatus) -> ConicResult {
         residuals: (0.0, 0.0, 0.0),
         primal_ray: None,
         infeas_cert: None,
+    }
+}
+
+fn h4_vector(name: &str, vec: &[f64]) {
+    use std::io::Write;
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    if let Some(dir) = DIR.get_or_init(|| std::env::var_os("Q153_STAGE_DIR").map(Into::into)) {
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        let mut output = std::io::BufWriter::new(file);
+        for &value in vec {
+            output.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+}
+
+fn h4_csc(name: &str, a: &CscMatrix) {
+    if std::env::var_os("Q153_STAGE_DIR").is_some() {
+        let pos = |index: &[usize]| index.iter().map(|&i| i as f64).collect::<Vec<_>>();
+        h4_vector(&format!("{name}_col"), &pos(a.col_ptr()));
+        h4_vector(&format!("{name}_row"), &pos(a.row_ind()));
+        h4_vector(&format!("{name}_val"), a.values());
     }
 }

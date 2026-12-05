@@ -236,6 +236,9 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     } else {
         false
     };
+    for (name, vec) in [("init_x",&x),("init_y",&y),("init_z",&z),("init_s",&s)] {
+        super::h4_vector(name,vec);
+    }
     if dg.trace {
         eprintln!(
             "[q153m-start] n={n} p={p} m={m} l={} nsoc={} nu={} deg={} mode={:?} theta={step_frac} ladder={:?} dd={} start_ds={}",
@@ -250,7 +253,21 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         );
     }
 
-    for it in 0..opts.max_iter {
+    let resume = std::env::var_os("Q153_RESUME_DIR");
+    let from = std::env::var("Q153_RESUME_IT").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(0);
+    let until = std::env::var("Q153_STOP_AFTER").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(opts.max_iter);
+    if let Some(dir) = resume {
+        let dir = std::path::PathBuf::from(dir);
+        for (name, destination) in [("x",&mut x),("y",&mut y),("z",&mut z),("s",&mut s)] {
+            let path = dir.join(format!("it{from}_{name}"));
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(destination.len() * 8, bytes.len());
+            for (dst, src) in destination.iter_mut().zip(bytes.chunks_exact(8)) {
+                *dst = f64::from_le_bytes(src.try_into().unwrap());
+            }
+        }
+    }
+    for it in from..until {
         let stop_hit = opts.stop_requested();
         // Test-only: force this iteration's deadline check regardless of the
         // real deadline/cancel flag (see `FORCE_TIMEOUT_AFTER_ITER`).
@@ -290,6 +307,12 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         let dres = norm2(&rx) / nc;
         let gap = sz / (1.0 + cx.abs());
         last = (pres, dres, gap);
+        if std::env::var_os("Q153_STAGE_DIR").is_some() {
+            for (name, vec) in [("x",&x),("y",&y),("z",&z),("s",&s),("rx",&rx),("ry",&ry),("rz",&rz)] {
+                super::h4_vector(&format!("it{it}_{name}"),vec);
+            }
+            super::h4_vector(&format!("it{it}_gate"), &[pres,dres,gap,mu]);
+        }
 
         if pres < opts.tol && dres < opts.tol && gap < opts.tol {
             status = SolveStatus::Optimal;
@@ -584,10 +607,18 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             (dx, dy, dz, ds, rel, nrm)
         };
 
+        if std::env::var_os("Q153_STAGE_DIR").is_some() {
+            for (name, vec) in [("dx_a",&dx_a),("dy_a",&dy_a),("dx",&dx),("dy",&dy),("dz",&dz),("ds",&ds),("lambda",&lambda)] {
+                super::h4_vector(&format!("it{it}_{name}"),vec);
+            }
+        }
         // combined step length
         let a_s = cone::max_step(&blk, &s, &ds, 1e16);
         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
         let alpha = (step_frac * a_s.min(a_z)).min(1.0);
+        if std::env::var_os("Q153_STAGE_DIR").is_some() {
+            super::h4_vector(&format!("it{it}_alpha"), &[alpha_aff,alpha]);
+        }
         // #153 diag: blame the block that attains each min (trace item (A)).
         let (bl_s, bs_s) = if dg.trace {
             cone::max_step_blame(&blk, &s, &ds, 1e16)
@@ -823,6 +854,8 @@ fn starting_point(
 
     let mut sol = vec![0.0; total];
     factor.solve(&rhs_primal, &mut sol, deadline).ok()?;
+    super::h4_vector("init_rhs_primal", &rhs_primal);
+    super::h4_vector("init_sol_primal", &sol);
     let x0 = sol[0..n].to_vec();
     // Row `G x - z = h` (W = I) gives `z = G x - h`, so the primal slack that
     // zeroes `rz = G x + s - h` is `s = h - G x = -z`.
@@ -833,6 +866,8 @@ fn starting_point(
         *dst = -ci;
     }
     factor.solve(&rhs_dual, &mut sol, deadline).ok()?;
+    super::h4_vector("init_rhs_dual", &rhs_dual);
+    super::h4_vector("init_sol_dual", &sol);
     let y0 = sol[n_e..n_e + p].to_vec();
     // Row `c + A^T y + G^T z = 0` makes the `dz` component the dual slack `z`.
     let mut z0 = sol[n_e + p..n_e + p + m].to_vec();
