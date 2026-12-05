@@ -762,7 +762,10 @@ impl Scaling {
             let sc = &self.soc[bi];
             let w: Vec<f64> = sc.wbar.iter().map(|v| v * sc.eta).collect();
             static WDET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-            let det_w = match WDET.get_or_init(|| std::env::var("Q153_WDET").ok()).as_deref() {
+            let det_w = match WDET
+                .get_or_init(|| std::env::var("Q153_WDET").ok())
+                .as_deref()
+            {
                 Some("eta") | Some("fused") => sc.eta * sc.eta,
                 Some("compensated") => jdet_compensated(&w),
                 _ => w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>(),
