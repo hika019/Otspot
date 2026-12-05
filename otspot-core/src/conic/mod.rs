@@ -305,6 +305,23 @@ pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
     #[cfg(test)]
     test_maybe_cancel_after_ipm_solve(opts);
     let mut res = eq.unscale_result(problem, opts.tol, res);
+    // #153 diag: the ipm-internal dump is written in the *equilibrated*
+    // space; mirror the final iterate here after `unscale_result` so the
+    // original-space (x, y, z, s) can be evaluated against the untouched
+    // conic data by external tools (path gets an ".unscaled" suffix).
+    {
+        let dg = q153diag::diag();
+        if let Some(path) = &dg.dump_path {
+            q153diag::dump_iterate(
+                &format!("{path}.unscaled"),
+                &res.x,
+                &res.y,
+                &res.z,
+                &res.s,
+                &format!("{:?}", res.status),
+            );
+        }
+    }
     // API 境界 backstop: equilibration/unscale/再検証
     // (`unscale_result`) は `ipm::solve` 内の受理直前チェックより後の、追加の
     // 実処理時間を持つ窓 -- ここで外部停止が観測されていれば、certificate が

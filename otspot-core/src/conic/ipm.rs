@@ -606,7 +606,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
                 "[q153m] it={it} pres={pres:.3e} dres={dres:.3e} gap={gap:.3e} mu={mu:.6e} sz={sz:.6e} cx={cx:.6e} alpha_aff={alpha_aff:.4e} mu_aff={mu_aff:.6e} sigma={sigma:.4e} a_s_aff={a_s_aff:.4e} a_z_aff={a_z_aff:.4e} a_s={a_s:.4e} a_z={a_z:.4e} alpha={alpha:.4e} theta={step_frac} rel_aff={rel_aff:.3e} rel_cor={rel_cor:.3e} nrm_aff={nrm_aff:.3e} nrm_cor={nrm_cor:.3e} gam=[{gam_min:.3e},{gam_max:.3e}] kap_max={kap_max:.3e} kap_arg={kap_arg} kap_runner={kap_runner} eta=[{eta_min:.3e},{eta_max:.3e}] orthw2=[{ow_lo:.3e},{ow_hi:.3e}] ladder={ladder_path} delta={ladder_delta:.1e} nu={nu:.0}",
             );
             eprintln!(
-                "[q153m-blame] it={it} side=s winner=kind{ks}:idx{ix} alpha={bls:.6e} w={ws:.6e} dw={dws:.6e} abc=({aas:.3e},{bbs:.3e},{ccs:.3e}) disc={dscs:.3e} runner={ras:.6e}@{rix} n_near={nns} || side=z winner=kind{kz}:idx{iz} alpha={blz:.6e} w={wz:.6e} dw={dwz:.6e} abc=({aaz:.3e},{bbz:.3e},{ccz:.3e}) disc={dscz:.3e} runner={raz:.6e}@{riz} n_near={nnz}",
+                "[q153m-blame] it={it} side=s winner=kind{ks}:idx{ix} alpha={bls:.17e} w={ws:.17e} dw={dws:.17e} abc=({aas:.17e},{bbs:.17e},{ccs:.17e}) disc={dscs:.17e} runner={ras:.6e}@{rix} n_near={nns} || side=z winner=kind{kz}:idx{iz} alpha={blz:.17e} w={wz:.17e} dw={dwz:.17e} abc=({aaz:.17e},{bbz:.17e},{ccz:.17e}) disc={dscz:.17e} runner={raz:.6e}@{riz} n_near={nnz}",
                 ks = bs_s.kind,
                 ix = bs_s.idx,
                 bls = bl_s,
@@ -631,6 +631,62 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
                 raz = bs_z.runner_alpha,
                 riz = bs_z.runner_idx,
                 nnz = bs_z.n_near,
+            );
+            // Trace item (C-geo): per-iteration jdet / boundary distance of
+            // the tightest SOC blocks (s side) plus the s-side winner, with
+            // the cancellation amplification estimate eps*head^2/jdet(s).
+            let mut cand: Vec<(f64, usize)> = blk
+                .soc_offsets()
+                .iter()
+                .enumerate()
+                .map(|(bi, &o)| {
+                    let d = blk.soc[bi];
+                    let t2: f64 = s[o + 1..o + d].iter().fold(0.0, |a, &v| a + v * v);
+                    (s[o] - t2.sqrt(), bi)
+                })
+                .collect();
+            let k = 4.min(cand.len());
+            let dmin = cand.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            cand.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
+            let mut seen = vec![false; cand.len()];
+            let mut parts = String::new();
+            let emit = |bi: usize, parts: &mut String, seen: &mut [bool]| {
+                if seen[bi] {
+                    return;
+                }
+                seen[bi] = true;
+                let o = blk.soc_offsets()[bi];
+                let d = blk.soc[bi];
+                let s2: f64 = s[o + 1..o + d].iter().fold(0.0, |a, &v| a + v * v);
+                let z2: f64 = z[o + 1..o + d].iter().fold(0.0, |a, &v| a + v * v);
+                let jd_s = s[o] * s[o] - s2;
+                let jd_z = z[o] * z[o] - z2;
+                let amp = if jd_s > 0.0 {
+                    f64::EPSILON * s[o] * s[o] / jd_s
+                } else {
+                    f64::INFINITY
+                };
+                parts.push_str(&format!(
+                    " {bi}:{:.3e}/{:.3e}/{:.3e}/{:.3e}/{:.1e}",
+                    s[o] - s2.sqrt(),
+                    jd_s,
+                    z[o] - z2.sqrt(),
+                    jd_z,
+                    amp
+                ));
+            };
+            for &(dist, bi) in cand.iter().take(k) {
+                let _ = dist;
+                emit(bi, &mut parts, &mut seen);
+            }
+            if bs_s.kind == 1 && bs_s.idx < blk.soc.len() {
+                emit(bs_s.idx, &mut parts, &mut seen);
+            }
+            eprintln!(
+                "[q153m-geo] it={it} dist_s_min={:.3e} n_tight={} blocks={}",
+                dmin,
+                cand.iter().filter(|c| c.0 < 1e-9).count(),
+                parts
             );
         }
         if !alpha.is_finite() || alpha <= 0.0 {
