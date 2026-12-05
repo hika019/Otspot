@@ -10,6 +10,7 @@ mod kkt;
 mod misocp;
 mod nonconvex;
 pub(super) mod q153diag;
+pub(super) mod q153l4;
 mod qcqp;
 mod qcqp_classify;
 mod qcqp_fbbt;
@@ -302,9 +303,17 @@ pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
     let eq = equil::Equilibrator::compute(problem);
     let scaled = eq.scale_problem(problem);
 
-    for (name, vec) in [("scale_d", &eq.d), ("scale_e_g", &eq.e_g), ("scale_e_a", &eq.e_a),
-                        ("original_c", &problem.c), ("original_h", &problem.h), ("original_b", &problem.b),
-                        ("scaled_c", &scaled.c), ("scaled_h", &scaled.h), ("scaled_b", &scaled.b)] {
+    for (name, vec) in [
+        ("scale_d", &eq.d),
+        ("scale_e_g", &eq.e_g),
+        ("scale_e_a", &eq.e_a),
+        ("original_c", &problem.c),
+        ("original_h", &problem.h),
+        ("original_b", &problem.b),
+        ("scaled_c", &scaled.c),
+        ("scaled_h", &scaled.h),
+        ("scaled_b", &scaled.b),
+    ] {
         h4_vector(name, vec);
     }
     h4_vector("scale_sigma_c", &[eq.sigma_c]);

@@ -10,6 +10,7 @@ use std::time::Instant;
 use super::cone::{self, Blocks};
 use super::kkt;
 use super::q153diag::{self, DirMode};
+use super::q153l4;
 use super::{ConicOptions, ConicProblem, ConicResult};
 use crate::problem::SolveStatus;
 use otspot_num::linalg::kkt_solver::{KktConfig, KktError};
@@ -236,8 +237,13 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     } else {
         false
     };
-    for (name, vec) in [("init_x",&x),("init_y",&y),("init_z",&z),("init_s",&s)] {
-        super::h4_vector(name,vec);
+    for (name, vec) in [
+        ("init_x", &x),
+        ("init_y", &y),
+        ("init_z", &z),
+        ("init_s", &s),
+    ] {
+        super::h4_vector(name, vec);
     }
     if dg.trace {
         eprintln!(
@@ -254,11 +260,17 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     }
 
     let resume = std::env::var_os("Q153_RESUME_DIR");
-    let from = std::env::var("Q153_RESUME_IT").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(0);
-    let until = std::env::var("Q153_STOP_AFTER").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(opts.max_iter);
+    let from = std::env::var("Q153_RESUME_IT")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let until = std::env::var("Q153_STOP_AFTER")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(opts.max_iter);
     if let Some(dir) = resume {
         let dir = std::path::PathBuf::from(dir);
-        for (name, destination) in [("x",&mut x),("y",&mut y),("z",&mut z),("s",&mut s)] {
+        for (name, destination) in [("x", &mut x), ("y", &mut y), ("z", &mut z), ("s", &mut s)] {
             let path = dir.join(format!("it{from}_{name}"));
             let bytes = std::fs::read(path).unwrap();
             assert_eq!(destination.len() * 8, bytes.len());
@@ -308,13 +320,24 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         let gap = sz / (1.0 + cx.abs());
         last = (pres, dres, gap);
         if std::env::var_os("Q153_STAGE_DIR").is_some() {
-            for (name, vec) in [("x",&x),("y",&y),("z",&z),("s",&s),("rx",&rx),("ry",&ry),("rz",&rz)] {
-                super::h4_vector(&format!("it{it}_{name}"),vec);
+            for (name, vec) in [
+                ("x", &x),
+                ("y", &y),
+                ("z", &z),
+                ("s", &s),
+                ("rx", &rx),
+                ("ry", &ry),
+                ("rz", &rz),
+            ] {
+                super::h4_vector(&format!("it{it}_{name}"), vec);
             }
-            super::h4_vector(&format!("it{it}_gate"), &[pres,dres,gap,mu]);
+            super::h4_vector(&format!("it{it}_gate"), &[pres, dres, gap, mu]);
         }
 
         if pres < opts.tol && dres < opts.tol && gap < opts.tol {
+            if q153l4::active() {
+                q153l4::death(it, "converged", "");
+            }
             status = SolveStatus::Optimal;
             break;
         }
@@ -428,6 +451,11 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
                 kap_arg = b.bi;
             }
         }
+        // #153 L4-A-1: full-population per-block NT-chain record (env-gated,
+        // inert unless OTSPOT_Q153_L4_DIR is set).
+        if q153l4::active() {
+            q153l4::scan_blocks(&blk, &s, &z, it);
+        }
 
         // ll = lambda o lambda is needed both by the corrector and by the
         // centering-mode forcing term.
@@ -458,6 +486,17 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
                 } else {
                     SolveStatus::NumericalError
                 };
+                if q153l4::active() {
+                    q153l4::death(
+                        it,
+                        "factorize-none",
+                        &format!(
+                            "nonfinite(s,z)=({},{})",
+                            s.iter().filter(|v| !v.is_finite()).count(),
+                            z.iter().filter(|v| !v.is_finite()).count(),
+                        ),
+                    );
+                }
                 if dg.trace {
                     eprintln!(
                         "[q153m] BREAK factorize_with_retry->None it={it} nonfinite(x,s,z)=({},{},{}) smin={:.3e} zmin={:.3e}",
@@ -509,6 +548,9 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         let ((dx_a, dy_a, dz_a, ds_a), rel_aff, nrm_aff) = match solve_res {
             Ok(direction) => direction,
             Err(err) => {
+                if q153l4::active() {
+                    q153l4::death(it, "aff-solve-err", &format!("{err:?}"));
+                }
                 status = kkt_error_status(err, opts);
                 break;
             }
@@ -600,6 +642,13 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             let ((dx, dy, dz, ds), rel, nrm) = match solve_res {
                 Ok(direction) => direction,
                 Err(err) => {
+                    if q153l4::active() {
+                        q153l4::death(
+                            it,
+                            "corr-solve-err",
+                            &format!("{err:?} ladder={ladder_path}"),
+                        );
+                    }
                     status = kkt_error_status(err, opts);
                     break;
                 }
@@ -608,8 +657,16 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         };
 
         if std::env::var_os("Q153_STAGE_DIR").is_some() {
-            for (name, vec) in [("dx_a",&dx_a),("dy_a",&dy_a),("dx",&dx),("dy",&dy),("dz",&dz),("ds",&ds),("lambda",&lambda)] {
-                super::h4_vector(&format!("it{it}_{name}"),vec);
+            for (name, vec) in [
+                ("dx_a", &dx_a),
+                ("dy_a", &dy_a),
+                ("dx", &dx),
+                ("dy", &dy),
+                ("dz", &dz),
+                ("ds", &ds),
+                ("lambda", &lambda),
+            ] {
+                super::h4_vector(&format!("it{it}_{name}"), vec);
             }
         }
         // combined step length
@@ -617,7 +674,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
         let alpha = (step_frac * a_s.min(a_z)).min(1.0);
         if std::env::var_os("Q153_STAGE_DIR").is_some() {
-            super::h4_vector(&format!("it{it}_alpha"), &[alpha_aff,alpha]);
+            super::h4_vector(&format!("it{it}_alpha"), &[alpha_aff, alpha]);
         }
         // #153 diag: blame the block that attains each min (trace item (A)).
         let (bl_s, bs_s) = if dg.trace {
@@ -721,8 +778,30 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             );
         }
         if !alpha.is_finite() || alpha <= 0.0 {
+            if q153l4::active() {
+                q153l4::death(
+                    it,
+                    "alpha-nonprogress",
+                    &format!("alpha={alpha:e} a_s={a_s:e} a_z={a_z:e}"),
+                );
+            }
             status = SolveStatus::NumericalError;
             break;
+        }
+        if q153l4::active() {
+            q153l4::iter_line(
+                it,
+                pres,
+                dres,
+                gap,
+                mu,
+                alpha_aff,
+                alpha,
+                a_s,
+                a_z,
+                kap_max,
+                ladder_path,
+            );
         }
         for i in 0..n {
             x[i] += alpha * dx[i];

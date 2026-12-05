@@ -460,7 +460,10 @@ pub(super) fn build_kkt_caches(
     let mut perm = amd_pinned_aux(&base, deadline);
     if let Some(path) = std::env::var_os("Q153_FORCE_ORDER") {
         let vec = std::fs::read(path).unwrap();
-        perm = vec.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap()) as usize).collect();
+        perm = vec
+            .chunks_exact(8)
+            .map(|v| f64::from_le_bytes(v.try_into().unwrap()) as usize)
+            .collect();
         assert_eq!(perm.len(), base.total());
     }
     if std::env::var_os("Q153_STAGE_DIR").is_some() {
@@ -562,12 +565,19 @@ pub(super) fn factorize_with_retry(
     caches.call_no += 1;
     if std::env::var_os("Q153_STAGE_DIR").is_some() {
         if caches.call_no == 1 {
-            let mat = caches.base.materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+            let mat = caches
+                .base
+                .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
             super::h4_csc("initial_kkt", &mat);
         }
         if let Ok(calls) = std::env::var("Q153_DUMP_KKT_CALL") {
-            if calls.split(',').any(|v| v.parse::<usize>().unwrap() == caches.call_no) {
-                let mat = caches.base.materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+            if calls
+                .split(',')
+                .any(|v| v.parse::<usize>().unwrap() == caches.call_no)
+            {
+                let mat = caches
+                    .base
+                    .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
                 super::h4_csc(&format!("call{}_kkt", caches.call_no), &mat);
                 super::h4_vector(&format!("call{}_rhs", caches.call_no), probe_rhs);
             }
@@ -591,6 +601,25 @@ pub(super) fn factorize_with_retry(
             h,
             caches.prev_base_hash == h,
             reld.unwrap_or(f64::NAN)
+        );
+        // #153 L4-A-1: finiteness / dynamic range of the materialized KKT
+        // (delta=1e-10 base) — separates "assembly produced garbage" from
+        // "finite matrix that the factorization cannot absorb".
+        let n_nonfinite = cur.values().iter().filter(|v| !v.is_finite()).count();
+        let mut max_abs = 0.0_f64;
+        let mut min_abs_nz = f64::INFINITY;
+        for v in cur.values() {
+            if v.is_finite() {
+                let a = v.abs();
+                max_abs = max_abs.max(a);
+                if a > 0.0 {
+                    min_abs_nz = min_abs_nz.min(a);
+                }
+            }
+        }
+        eprintln!(
+            "[q153m-kmat] call={} nonfinite={n_nonfinite} maxabs={max_abs:.3e} minabs_nz={min_abs_nz:.3e}",
+            caches.call_no
         );
         caches.prev_base_hash = h;
         caches.prev_base_vals = Some(cur.values().to_vec());
