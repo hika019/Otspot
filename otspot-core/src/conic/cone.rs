@@ -254,6 +254,286 @@ fn smallest_positive_root(a: f64, b: f64, c: f64) -> Option<f64> {
     best
 }
 
+/// Diagnostics for [`max_step_blame`]: which cone block (and which boundary
+/// expression) attained the minimum step, with the intermediate values of its
+/// boundary-distance formula. Diagnostic-only (issue #153); never used by the
+/// solver itself.
+#[derive(Clone, Copy)]
+pub(super) struct StepBlame {
+    /// 0 = orthant row, 1 = SOC quadratic root, 2 = SOC head `w0 + a*dw0 >= 0`.
+    pub kind: u8,
+    /// Orthant row index or SOC block index of the winner.
+    pub idx: usize,
+    pub alpha: f64,
+    /// Orthant row / SOC head: `w_i` and `dw_i` of the limiting expression.
+    pub w: f64,
+    pub dw: f64,
+    /// SOC root path: coefficients `aa`, `bb`, `cc` and discriminant of the
+    /// boundary quadratic, plus the attained root.
+    pub aa: f64,
+    pub bb: f64,
+    pub cc: f64,
+    pub disc: f64,
+    /// `alpha` of the runner-up block (different block than the winner), for
+    /// "one block limits" vs "many blocks limit jointly".
+    pub runner_alpha: f64,
+    pub runner_idx: usize,
+    /// Number of distinct blocks whose bound is within 1% of the minimum.
+    pub n_near: usize,
+}
+
+impl StepBlame {
+    /// Neutral placeholder used when tracing is off (never printed).
+    pub const IDLE: StepBlame = StepBlame {
+        kind: 9,
+        idx: usize::MAX,
+        alpha: 0.0,
+        w: 0.0,
+        dw: 0.0,
+        aa: 0.0,
+        bb: 0.0,
+        cc: 0.0,
+        disc: 0.0,
+        runner_alpha: f64::NAN,
+        runner_idx: usize::MAX,
+        n_near: 0,
+    };
+}
+
+/// Diagnostic twin of [`max_step`]: same math (kept a literal copy of its
+/// loop bodies), additionally reporting which block attained the minimum.
+/// Only reached when `q153diag` tracing is enabled.
+pub(super) fn max_step_blame(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> (f64, StepBlame) {
+    let mut best: Option<(f64, StepBlame)> = None;
+    let mut note = |a: f64, b: StepBlame| {
+        if let Some((ba, _)) = &best {
+            if *ba <= a {
+                return;
+            }
+        }
+        best = Some((a, b));
+    };
+    for i in 0..blk.l {
+        if dw[i] < 0.0 {
+            let a = -w[i] / dw[i];
+            note(
+                a,
+                StepBlame {
+                    kind: 0,
+                    idx: i,
+                    alpha: a,
+                    w: w[i],
+                    dw: dw[i],
+                    aa: 0.0,
+                    bb: 0.0,
+                    cc: 0.0,
+                    disc: 0.0,
+                    runner_alpha: f64::NAN,
+                    runner_idx: usize::MAX,
+                    n_near: 0,
+                },
+            );
+        }
+    }
+    let offs = blk.soc_offsets();
+    for (bi, &off) in offs.iter().enumerate() {
+        let d = blk.soc[bi];
+        let w0 = w[off];
+        let dw0 = dw[off];
+        let mut aa = dw0 * dw0;
+        let mut bb = 2.0 * w0 * dw0;
+        let mut cc = w0 * w0;
+        for k in 1..d {
+            aa -= dw[off + k] * dw[off + k];
+            bb -= 2.0 * w[off + k] * dw[off + k];
+            cc -= w[off + k] * w[off + k];
+        }
+        let root = smallest_positive_root(aa, bb, cc);
+        if let Some(r) = root {
+            note(
+                r,
+                StepBlame {
+                    kind: 1,
+                    idx: bi,
+                    alpha: r,
+                    w: w0,
+                    dw: dw0,
+                    aa,
+                    bb,
+                    cc,
+                    disc: bb * bb - 4.0 * aa * cc,
+                    runner_alpha: f64::NAN,
+                    runner_idx: usize::MAX,
+                    n_near: 0,
+                },
+            );
+        }
+        if dw0 < 0.0 {
+            let a = -w0 / dw0;
+            note(
+                a,
+                StepBlame {
+                    kind: 2,
+                    idx: bi,
+                    alpha: a,
+                    w: w0,
+                    dw: dw0,
+                    aa: 0.0,
+                    bb: 0.0,
+                    cc: 0.0,
+                    disc: 0.0,
+                    runner_alpha: f64::NAN,
+                    runner_idx: usize::MAX,
+                    n_near: 0,
+                },
+            );
+        }
+    }
+    let alpha = best.map(|(a, _)| a.max(0.0)).unwrap_or(cap);
+    let alpha = alpha.min(cap);
+    let mut blame = match best {
+        Some((_, b)) => b,
+        None => StepBlame {
+            kind: 9,
+            idx: usize::MAX,
+            alpha,
+            w: 0.0,
+            dw: 0.0,
+            aa: 0.0,
+            bb: 0.0,
+            cc: 0.0,
+            disc: 0.0,
+            runner_alpha: f64::NAN,
+            runner_idx: usize::MAX,
+            n_near: 0,
+        },
+    };
+    blame.alpha = alpha;
+    // Runner-up: best bound attained by a *different* block identity.
+    let key = (blame.kind, blame.idx);
+    let mut runner = (f64::INFINITY, usize::MAX);
+    for cand in second_pass(blk, w, dw, cap) {
+        if (cand.1, cand.2) == key {
+            continue;
+        }
+        if cand.0 < runner.0 {
+            runner = (cand.0, cand.2);
+        }
+    }
+    blame.runner_alpha = runner.0;
+    blame.runner_idx = runner.1;
+    blame.n_near = second_pass(blk, w, dw, cap)
+        .iter()
+        .filter(|(a, _, _)| *a <= alpha * 1.01 + 1e-300)
+        .count();
+    (alpha, blame)
+}
+
+/// All per-block bounds of [`max_step_blame`] as `(alpha, kind, idx)` triples.
+fn second_pass(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> Vec<(f64, u8, usize)> {
+    let mut out = Vec::new();
+    for i in 0..blk.l {
+        if dw[i] < 0.0 {
+            out.push((-w[i] / dw[i], 0u8, i));
+        }
+    }
+    for (bi, &off) in blk.soc_offsets().iter().enumerate() {
+        let d = blk.soc[bi];
+        let (w0, dw0) = (w[off], dw[off]);
+        let mut aa = dw0 * dw0;
+        let mut bb = 2.0 * w0 * dw0;
+        let mut cc = w0 * w0;
+        for k in 1..d {
+            aa -= dw[off + k] * dw[off + k];
+            bb -= 2.0 * w[off + k] * dw[off + k];
+            cc -= w[off + k] * w[off + k];
+        }
+        if let Some(r) = smallest_positive_root(aa, bb, cc) {
+            out.push((r, 1u8, bi));
+        }
+        if dw0 < 0.0 {
+            out.push((-w0 / dw0, 2u8, bi));
+        }
+    }
+    out.iter_mut().for_each(|t| t.0 = t.0.min(cap));
+    out
+}
+
+/// Per-cone-block NT-scaling diagnostics for issue #153 tracing.
+#[allow(dead_code)] // fields feed trace lines and offline analysis
+pub(super) struct BlockStat {
+    pub bi: usize,
+    pub jdet_s: f64,
+    pub jdet_z: f64,
+    pub eta: f64,
+    pub gamma: f64,
+    pub dot_sbar_zbar: f64,
+    /// `kappa_2(W^2) = ((wbar0+||wbar1||)/(wbar0-||wbar1||))^2`. Justification:
+    /// `W^2 = P(w)` has eigenvalues `eta^2 * lambda_i(wbar)^2` where
+    /// `lambda(L(wbar)) = {wbar0 +- ||wbar1||, wbar0 (x d-2)}`; with
+    /// `jdet(wbar) = 1` the `+-` pair are reciprocals and dominate, so the
+    /// ratio reduces to the fourth power of the larger one.
+    pub kappa: f64,
+    pub wbar0: f64,
+    pub wbar1nrm: f64,
+}
+
+/// Recomputes the per-SOC quantities from [`nt_scaling`] independently of the
+/// `Scaling` struct (same formulas, re-derived from `s`/`z`) for tracing.
+pub(super) fn nt_block_stats(blk: &Blocks, s: &[f64], z: &[f64]) -> Vec<BlockStat> {
+    let mut out = Vec::with_capacity(blk.soc.len());
+    for (bi, &off) in blk.soc_offsets().iter().enumerate() {
+        let d = blk.soc[bi];
+        let sb = &s[off..off + d];
+        let zb = &z[off..off + d];
+        let (ss, zz) = (jdet(sb), jdet(zb));
+        let (ssr, zzr) = (ss.sqrt(), zz.sqrt());
+        let dot: f64 = sb.iter().zip(zb).map(|(a, b)| (a / ssr) * (b / zzr)).sum();
+        let gamma = ((1.0 + dot) / 2.0).sqrt();
+        let wbar0 = (sb[0] / ssr + zb[0] / zzr) / (2.0 * gamma);
+        let w1: Vec<f64> = (1..d)
+            .map(|k| (sb[k] / ssr - zb[k] / zzr) / (2.0 * gamma))
+            .collect();
+        let w1n = w1.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let kappa = {
+            let lo = (wbar0 - w1n).abs();
+            if lo > 0.0 {
+                ((wbar0 + w1n) / lo).powi(2)
+            } else {
+                f64::INFINITY
+            }
+        };
+        out.push(BlockStat {
+            bi,
+            jdet_s: ss,
+            jdet_z: zz,
+            eta: (ss / zz).powf(0.25),
+            gamma,
+            dot_sbar_zbar: dot,
+            kappa,
+            wbar0,
+            wbar1nrm: w1n,
+        });
+    }
+    out
+}
+
+/// `min`/`max` of the orthant `W^2_ii = s_i/z_i` (diagonal block conditioning).
+pub(super) fn orth_w2_range(blk: &Blocks, s: &[f64], z: &[f64]) -> (f64, f64) {
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.0_f64;
+    for i in 0..blk.l {
+        let v = s[i] / z[i];
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    (lo, hi)
+}
+
 /// Nesterov--Todd scaling `w`/`winv` with `w z = winv s = lambda`: an
 /// orthant diagonal (`O(l)`) plus, per SOC, a normalised NT point `wbar`
 /// and scale `eta` (`O(d_i)`), never a materialised `d_i x d_i` matrix.

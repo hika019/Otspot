@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use super::cone::{self, Blocks};
 use super::kkt;
+use super::q153diag::{self, DirMode};
 use super::{ConicOptions, ConicProblem, ConicResult};
 use crate::problem::SolveStatus;
 use otspot_num::linalg::kkt_solver::{KktConfig, KktError};
@@ -207,13 +208,15 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
 
     let mut kkt_caches = kkt::build_kkt_caches(&problem.a, &problem.g, &blk, n, p, opts.deadline);
     let kkt_cfg = KktConfig::default();
+    let dg = q153diag::diag();
+    let step_frac = dg.theta.unwrap_or(opts.step_frac);
 
     // `starting_point` is an optional acceleration, not a proof-bearing solve.
     // If its health-checked factor cannot solve both initializer RHS vectors,
     // retain the canonical central point above. Every main-loop direction is
     // independently factorized/solved with error propagation, and termination
     // still passes the ordinary residual/certificate gates.
-    if let Some((sx, sy, sz, ss)) = starting_point(
+    let starting_ok = if let Some((sx, sy, sz, ss)) = starting_point(
         problem,
         &blk,
         n,
@@ -229,6 +232,22 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         y = sy;
         z = sz;
         s = ss;
+        true
+    } else {
+        false
+    };
+    if dg.trace {
+        eprintln!(
+            "[q153m-start] n={n} p={p} m={m} l={} nsoc={} nu={} deg={} mode={:?} theta={step_frac} ladder={:?} dd={} start_ds={}",
+            blk.l,
+            blk.soc.len(),
+            nu as usize,
+            problem.cone.degree(),
+            dg.mode,
+            dg.ladder,
+            kkt_cfg.dd_ldl,
+            starting_ok,
+        );
     }
 
     for it in 0..opts.max_iter {
@@ -357,8 +376,49 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         let sc = cone::nt_scaling(&blk, &s, &z);
         let lambda = sc.apply_winv(&blk, &s);
 
-        // ---- affine direction (r_c = -lambda) ----
-        let rc_aff: Vec<f64> = lambda.iter().map(|v| -v).collect();
+        // #153 diag: per-block NT conditioning summary (trace item (C)/(E)).
+        let bs = if dg.trace {
+            cone::nt_block_stats(&blk, &s, &z)
+        } else {
+            Vec::new()
+        };
+        let (ow_lo, ow_hi) = if dg.trace {
+            cone::orth_w2_range(&blk, &s, &z)
+        } else {
+            (0.0, 0.0)
+        };
+        let mut gam_min = f64::INFINITY;
+        let mut gam_max = 0.0_f64;
+        let mut kap_max = 0.0_f64;
+        let mut kap_arg = usize::MAX;
+        let mut kap_runner = usize::MAX;
+        let mut eta_min = f64::INFINITY;
+        let mut eta_max = 0.0_f64;
+        for b in &bs {
+            gam_min = gam_min.min(b.gamma);
+            gam_max = gam_max.max(b.gamma);
+            eta_min = eta_min.min(b.eta);
+            eta_max = eta_max.max(b.eta);
+            if b.kappa > kap_max {
+                kap_max = b.kappa;
+                kap_runner = kap_arg;
+                kap_arg = b.bi;
+            }
+        }
+
+        // ll = lambda o lambda is needed both by the corrector and by the
+        // centering-mode forcing term.
+        let ll = cone::jprod(&blk, &lambda, &lambda);
+
+        // ---- affine direction (r_c = -lambda); centering mode instead uses
+        // the pure-centering forcing term lambda^{-1}(mu*e - ll) and skips the
+        // affine solve entirely (diagnostic experiment (a)). ----
+        let rc_aff: Vec<f64> = if dg.mode == DirMode::Centering {
+            let target: Vec<f64> = (0..m).map(|i| mu * e[i] - ll[i]).collect();
+            cone::jdiv(&blk, &lambda, &target)
+        } else {
+            lambda.iter().map(|v| -v).collect()
+        };
         let probe_rhs = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc_aff);
         let factor = match kkt::factorize_with_retry(
             &mut kkt_caches,
@@ -375,24 +435,55 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
                 } else {
                     SolveStatus::NumericalError
                 };
+                if dg.trace {
+                    eprintln!(
+                        "[q153m] BREAK factorize_with_retry->None it={it} nonfinite(x,s,z)=({},{},{}) smin={:.3e} zmin={:.3e}",
+                        x.iter().filter(|v| !v.is_finite()).count(),
+                        s.iter().filter(|v| !v.is_finite()).count(),
+                        z.iter().filter(|v| !v.is_finite()).count(),
+                        s.iter().fold(f64::INFINITY, |a, &v| a.min(v)),
+                        z.iter().fold(f64::INFINITY, |a, &v| a.min(v)),
+                    );
+                }
                 break;
             }
         };
-        let affine = kkt::solve_dir(
-            &factor,
-            &problem.g,
-            &sc,
-            &blk,
-            n,
-            p,
-            m,
-            &rx,
-            &ry,
-            &rz,
-            &rc_aff,
-            kkt_solve_deadline(opts),
-        );
-        let (_dx_a, _dy_a, dz_a, ds_a) = match affine {
+        let ladder_path = kkt_caches.diag_path;
+        let ladder_delta = kkt_caches.diag_delta;
+        let solve_res = if dg.trace {
+            kkt::solve_dir_traced(
+                &factor,
+                &kkt_caches,
+                &problem.g,
+                &sc,
+                &blk,
+                n,
+                p,
+                m,
+                &rx,
+                &ry,
+                &rz,
+                &rc_aff,
+                kkt_solve_deadline(opts),
+            )
+        } else {
+            kkt::solve_dir(
+                &factor,
+                &problem.g,
+                &sc,
+                &blk,
+                n,
+                p,
+                m,
+                &rx,
+                &ry,
+                &rz,
+                &rc_aff,
+                kkt_solve_deadline(opts),
+            )
+            .map(|d| (d, f64::NAN, f64::NAN))
+        };
+        let ((dx_a, dy_a, dz_a, ds_a), rel_aff, nrm_aff) = match solve_res {
             Ok(direction) => direction,
             Err(err) => {
                 status = kkt_error_status(err, opts);
@@ -401,9 +492,13 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         };
 
         // affine step length
-        let a_s = cone::max_step(&blk, &s, &ds_a, 1e16);
-        let a_z = cone::max_step(&blk, &z, &dz_a, 1e16);
-        let alpha_aff = a_s.min(a_z).min(1.0);
+        let a_s_aff = cone::max_step(&blk, &s, &ds_a, 1e16);
+        let a_z_aff = cone::max_step(&blk, &z, &dz_a, 1e16);
+        let alpha_aff = if dg.mode == DirMode::Centering {
+            0.0
+        } else {
+            a_s_aff.min(a_z_aff).min(1.0)
+        };
         let mut s_aff = vec![0.0; m];
         let mut z_aff = vec![0.0; m];
         for i in 0..m {
@@ -411,43 +506,133 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             z_aff[i] = z[i] + alpha_aff * dz_a[i];
         }
         let mu_aff = dot(&s_aff, &z_aff) / nu;
-        let sigma = if mu > 0.0 { (mu_aff / mu).powi(3) } else { 0.0 };
+        let sigma = if dg.mode == DirMode::Centering {
+            1.0
+        } else if mu > 0.0 {
+            (mu_aff / mu).powi(3)
+        } else {
+            0.0
+        };
+        let sigma = if dg.mode == DirMode::Affine {
+            0.0
+        } else {
+            sigma
+        };
 
         // ---- corrector ----
         let dsw = sc.apply_winv(&blk, &ds_a); // W^{-1} ds
         let dzw = sc.apply_w(&blk, &dz_a); // W dz
-        let corr = cone::jprod(&blk, &dsw, &dzw);
-        let ll = cone::jprod(&blk, &lambda, &lambda);
+        let corr = if dg.mode == DirMode::Centering {
+            vec![0.0; m]
+        } else {
+            cone::jprod(&blk, &dsw, &dzw)
+        };
         let target: Vec<f64> = (0..m)
             .map(|i| sigma * mu * e[i] - ll[i] - corr[i])
             .collect();
         let rc = cone::jdiv(&blk, &lambda, &target);
-        let corrector = kkt::solve_dir(
-            &factor,
-            &problem.g,
-            &sc,
-            &blk,
-            n,
-            p,
-            m,
-            &rx,
-            &ry,
-            &rz,
-            &rc,
-            kkt_solve_deadline(opts),
-        );
-        let (dx, dy, dz, ds) = match corrector {
-            Ok(direction) => direction,
-            Err(err) => {
-                status = kkt_error_status(err, opts);
-                break;
-            }
+        let (dx, dy, dz, ds, rel_cor, nrm_cor) = if dg.mode == DirMode::Affine {
+            (
+                dx_a.clone(),
+                dy_a.clone(),
+                dz_a,
+                ds_a.clone(),
+                rel_aff,
+                nrm_aff,
+            )
+        } else {
+            let solve_res = if dg.trace {
+                kkt::solve_dir_traced(
+                    &factor,
+                    &kkt_caches,
+                    &problem.g,
+                    &sc,
+                    &blk,
+                    n,
+                    p,
+                    m,
+                    &rx,
+                    &ry,
+                    &rz,
+                    &rc,
+                    kkt_solve_deadline(opts),
+                )
+            } else {
+                kkt::solve_dir(
+                    &factor,
+                    &problem.g,
+                    &sc,
+                    &blk,
+                    n,
+                    p,
+                    m,
+                    &rx,
+                    &ry,
+                    &rz,
+                    &rc,
+                    kkt_solve_deadline(opts),
+                )
+                .map(|d| (d, f64::NAN, f64::NAN))
+            };
+            let ((dx, dy, dz, ds), rel, nrm) = match solve_res {
+                Ok(direction) => direction,
+                Err(err) => {
+                    status = kkt_error_status(err, opts);
+                    break;
+                }
+            };
+            (dx, dy, dz, ds, rel, nrm)
         };
 
         // combined step length
         let a_s = cone::max_step(&blk, &s, &ds, 1e16);
         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
-        let alpha = (opts.step_frac * a_s.min(a_z)).min(1.0);
+        let alpha = (step_frac * a_s.min(a_z)).min(1.0);
+        // #153 diag: blame the block that attains each min (trace item (A)).
+        let (bl_s, bs_s) = if dg.trace {
+            cone::max_step_blame(&blk, &s, &ds, 1e16)
+        } else {
+            (a_s, cone::StepBlame::IDLE)
+        };
+        let (bl_z, bs_z) = if dg.trace {
+            cone::max_step_blame(&blk, &z, &dz, 1e16)
+        } else {
+            (a_z, cone::StepBlame::IDLE)
+        };
+        debug_assert!((bl_s - a_s).abs() <= 1e-12 * a_s.max(1.0));
+        debug_assert!((bl_z - a_z).abs() <= 1e-12 * a_z.max(1.0));
+        if dg.trace {
+            eprintln!(
+                "[q153m] it={it} pres={pres:.3e} dres={dres:.3e} gap={gap:.3e} mu={mu:.6e} sz={sz:.6e} cx={cx:.6e} alpha_aff={alpha_aff:.4e} mu_aff={mu_aff:.6e} sigma={sigma:.4e} a_s_aff={a_s_aff:.4e} a_z_aff={a_z_aff:.4e} a_s={a_s:.4e} a_z={a_z:.4e} alpha={alpha:.4e} theta={step_frac} rel_aff={rel_aff:.3e} rel_cor={rel_cor:.3e} nrm_aff={nrm_aff:.3e} nrm_cor={nrm_cor:.3e} gam=[{gam_min:.3e},{gam_max:.3e}] kap_max={kap_max:.3e} kap_arg={kap_arg} kap_runner={kap_runner} eta=[{eta_min:.3e},{eta_max:.3e}] orthw2=[{ow_lo:.3e},{ow_hi:.3e}] ladder={ladder_path} delta={ladder_delta:.1e} nu={nu:.0}",
+            );
+            eprintln!(
+                "[q153m-blame] it={it} side=s winner=kind{ks}:idx{ix} alpha={bls:.6e} w={ws:.6e} dw={dws:.6e} abc=({aas:.3e},{bbs:.3e},{ccs:.3e}) disc={dscs:.3e} runner={ras:.6e}@{rix} n_near={nns} || side=z winner=kind{kz}:idx{iz} alpha={blz:.6e} w={wz:.6e} dw={dwz:.6e} abc=({aaz:.3e},{bbz:.3e},{ccz:.3e}) disc={dscz:.3e} runner={raz:.6e}@{riz} n_near={nnz}",
+                ks = bs_s.kind,
+                ix = bs_s.idx,
+                bls = bl_s,
+                ws = bs_s.w,
+                dws = bs_s.dw,
+                aas = bs_s.aa,
+                bbs = bs_s.bb,
+                ccs = bs_s.cc,
+                dscs = bs_s.disc,
+                ras = bs_s.runner_alpha,
+                rix = bs_s.runner_idx,
+                nns = bs_s.n_near,
+                kz = bs_z.kind,
+                iz = bs_z.idx,
+                blz = bl_z,
+                wz = bs_z.w,
+                dwz = bs_z.dw,
+                aaz = bs_z.aa,
+                bbz = bs_z.bb,
+                ccz = bs_z.cc,
+                dscz = bs_z.disc,
+                raz = bs_z.runner_alpha,
+                riz = bs_z.runner_idx,
+                nnz = bs_z.n_near,
+            );
+        }
         if !alpha.is_finite() || alpha <= 0.0 {
             status = SolveStatus::NumericalError;
             break;
@@ -484,6 +669,9 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     }
 
     let objective = dot(c, &x);
+    if let Some(path) = &dg.dump_path {
+        q153diag::dump_iterate(path, &x, &y, &z, &s, &format!("{status:?}"));
+    }
     ConicResult {
         status,
         objective,

@@ -437,6 +437,15 @@ pub(super) struct KktCaches {
     /// preconditioner's `n_top`.
     n_top: usize,
     hint: EscalationHint,
+    /// #153 diag: `delta` and rung label of the factor the last
+    /// `factorize_with_retry` returned, for the Newton-residual recheck.
+    pub diag_delta: f64,
+    pub diag_path: &'static str,
+    /// #153 diag: materialized values of `K(delta=REG_DELTA_INIT)` from the
+    /// previous `factorize_with_retry` call (adjacent-iteration movement).
+    pub prev_base_vals: Option<Vec<f64>>,
+    pub prev_base_hash: u64,
+    pub call_no: usize,
 }
 
 pub(super) fn build_kkt_caches(
@@ -458,6 +467,11 @@ pub(super) fn build_kkt_caches(
         symbolic: None,
         n_top,
         hint: EscalationHint::Ladder(REG_DELTA_INIT),
+        diag_delta: REG_DELTA_INIT,
+        diag_path: "none",
+        prev_base_vals: None,
+        prev_base_hash: 0,
+        call_no: 0,
     }
 }
 
@@ -535,16 +549,79 @@ pub(super) fn factorize_with_retry(
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
 ) -> Option<ConicFactor> {
+    let dg = super::q153diag::diag();
+    caches.call_no += 1;
+    if dg.trace {
+        // Adjacent-call movement of the unregularized system input: if the
+        // ladder keeps rejecting "the same matrix", ||K_it - K_it-1||/||K||
+        // quantifies how real the change was.
+        let cur = caches
+            .base
+            .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+        let h = super::q153diag::hash_csc(cur.values(), cur.row_ind());
+        let reld = super::q153diag::rel_diff_norm(
+            caches.prev_base_vals.as_deref().unwrap_or(&[]),
+            cur.values(),
+        );
+        eprintln!(
+            "[q153m-kdiff] call={} hash={:016x} hash_eq_prev={} rel_dF={:.3e}",
+            caches.call_no,
+            h,
+            caches.prev_base_hash == h,
+            reld.unwrap_or(f64::NAN)
+        );
+        caches.prev_base_hash = h;
+        caches.prev_base_vals = Some(cur.values().to_vec());
+    }
+    let mut rung_log = |path: &str,
+                        delta: f64,
+                        mat: &CscMatrix,
+                        outcome: &str,
+                        rel: f64,
+                        amp: f64| {
+        if dg.trace {
+            eprintln!(
+                "[q153m-rung] path={} delta={:.3e} hash={:016x} outcome={} rel_resid={:.3e} rel_tol={:.1e} amplif={:.3e} amp_max={:.3e}",
+                path, delta,
+                super::q153diag::hash_csc(mat.values(), mat.row_ind()),
+                outcome, rel, LDL_HEALTH_REL_TOL, amp, 1.0 / f64::EPSILON
+            );
+        }
+    };
+    // Diagnostic experiment (d): single-rung restrictions. Defaults (All)
+    // preserve the production control flow exactly.
+    let sel = dg.ladder;
+    if sel == super::q153diag::LadderSel::MinresOnly {
+        return factorize_minres_only(caches, sc, blk, probe_rhs, deadline, &mut rung_log);
+    }
+
     // A trajectory pinned at the equilibration rung skips the (known-failing)
     // ladder. On equilibration failure the hint is reset and the full ladder
     // below still runs, so this is purely a fast path, never a narrowing.
-    if matches!(caches.hint, EscalationHint::Equilibrated) {
+    if matches!(caches.hint, EscalationHint::Equilibrated)
+        && sel != super::q153diag::LadderSel::F64Only
+    {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
-        if let Some(f) = try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg) {
+        if let Some((f, mat, rel, amp)) =
+            try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg)
+        {
+            rung_log("equil-fast", REG_DELTA_INIT, &mat, "ok", rel, amp);
+            caches.diag_delta = REG_DELTA_INIT;
+            caches.diag_path = "equil";
             return Some(f);
         }
+        rung_log(
+            "equil-fast",
+            REG_DELTA_INIT,
+            &caches
+                .base
+                .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT),
+            "unhealthy-or-err",
+            f64::NAN,
+            f64::NAN,
+        );
         caches.hint = EscalationHint::Ladder(REG_DELTA_INIT);
     }
 
@@ -552,6 +629,17 @@ pub(super) fn factorize_with_retry(
         EscalationHint::Ladder(d) => (d / REG_GROWTH).max(REG_DELTA_INIT),
         EscalationHint::Equilibrated => REG_DELTA_INIT,
     };
+    if sel == super::q153diag::LadderSel::EquilOnly {
+        if let Some((f, mat, rel, amp)) =
+            try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg)
+        {
+            rung_log("equil-only", REG_DELTA_INIT, &mat, "ok", rel, amp);
+            caches.diag_delta = REG_DELTA_INIT;
+            caches.diag_path = "equil";
+            return Some(f);
+        }
+        return None;
+    }
     for _ in 0..REG_RETRY_MAX {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
@@ -572,14 +660,27 @@ pub(super) fn factorize_with_retry(
                 if caches.symbolic.is_none() {
                     caches.symbolic = f.symbolic_arc();
                 }
-                let healthy = probe_kkt_health(&f, &unpermuted, probe_rhs);
+                let (healthy, rel, amp) = probe_kkt_health_diag(&f, &unpermuted, probe_rhs);
                 if healthy {
+                    rung_log("f64ladder", delta, &unpermuted, "ok", rel, amp);
                     caches.hint = EscalationHint::Ladder(delta);
+                    caches.diag_delta = delta;
+                    caches.diag_path = "f64ladder";
                     return Some(ConicFactor::direct(f));
                 }
+                rung_log("f64ladder", delta, &unpermuted, "probe-reject", rel, amp);
             }
             Err(otspot_num::linalg::kkt_solver::KktError::DeadlineExceeded) => return None,
-            Err(_) => {}
+            Err(err) => {
+                rung_log(
+                    "f64ladder",
+                    delta,
+                    &unpermuted,
+                    &format!("factor-err-{err:?}"),
+                    f64::NAN,
+                    f64::NAN,
+                );
+            }
         }
         let next = (delta * REG_GROWTH).min(REG_CEILING);
         if next == delta {
@@ -587,15 +688,33 @@ pub(super) fn factorize_with_retry(
         }
         delta = next;
     }
+    if sel == super::q153diag::LadderSel::F64Only {
+        return None;
+    }
 
     // Jacobi-equilibration escalation (see [`try_equilibrated`]).
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return None;
     }
-    if let Some(f) = try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg) {
+    if let Some((f, mat, rel, amp)) =
+        try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg)
+    {
+        rung_log("equil", REG_DELTA_INIT, &mat, "ok", rel, amp);
         caches.hint = EscalationHint::Equilibrated;
+        caches.diag_delta = REG_DELTA_INIT;
+        caches.diag_path = "equil";
         return Some(f);
     }
+    rung_log(
+        "equil",
+        REG_DELTA_INIT,
+        &caches
+            .base
+            .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT),
+        "unhealthy-or-err",
+        f64::NAN,
+        f64::NAN,
+    );
     // Ladder and equilibration both failed: remember the ceiling so the next
     // iteration reaches the deeper rungs after ~2 ladder tries instead of
     // re-walking every rung. (No hints exist for DD/MINRES: the
@@ -625,7 +744,7 @@ pub(super) fn factorize_with_retry(
             dd_ldl: true,
             ..*kkt_cfg
         };
-        if let Ok(f) = factorize_kkt_with_cached_perm_par(
+        match factorize_kkt_with_cached_perm_par(
             &unpermuted,
             &caches.perm,
             deadline,
@@ -633,16 +752,46 @@ pub(super) fn factorize_with_retry(
             Some(caches.n_top),
             faer::Par::Seq,
         ) {
-            if probe_kkt_health(&f, &unpermuted, probe_rhs) {
-                return Some(ConicFactor::direct(f));
+            Ok(f) => {
+                let (healthy, rel, amp) = probe_kkt_health_diag(&f, &unpermuted, probe_rhs);
+                rung_log(
+                    "dd-ldl",
+                    REG_DELTA_INIT,
+                    &unpermuted,
+                    if healthy { "ok" } else { "probe-reject" },
+                    rel,
+                    amp,
+                );
+                if healthy {
+                    caches.diag_delta = REG_DELTA_INIT;
+                    caches.diag_path = "dd-ldl";
+                    return Some(ConicFactor::direct(f));
+                }
             }
+            Err(err) => rung_log(
+                "dd-ldl",
+                REG_DELTA_INIT,
+                &unpermuted,
+                &format!("factor-err-{err:?}"),
+                f64::NAN,
+                f64::NAN,
+            ),
         }
     }
 
-    // MINRES-on-the-raw-matrix escalation. Both LDL backends factor the
-    // matrix by elimination, and both clamp any pivot below a fixed
-    // magnitude threshold regardless of precision (see above) -- a
-    // structural limitation of no-pivot elimination, not of `f64` precision.
+    factorize_minres_only(caches, sc, blk, probe_rhs, deadline, &mut rung_log)
+}
+
+/// MINRES-on-the-raw-matrix escalation rung, split out so the diagnostic
+/// ladder selector can run it in isolation.
+fn factorize_minres_only(
+    caches: &mut KktCaches,
+    sc: &Scaling,
+    blk: &Blocks,
+    probe_rhs: &[f64],
+    deadline: Option<Instant>,
+    rung_log: &mut dyn FnMut(&str, f64, &CscMatrix, &str, f64, f64),
+) -> Option<ConicFactor> {
     // MINRES instead works directly with the exact stored matrix entries via
     // mat-vec products, so it is not subject to that clamp; the
     // block-diagonal preconditioner (`n_top = caches.n_top`, the `[dx, aux_u]`
@@ -651,6 +800,9 @@ pub(super) fn factorize_with_retry(
     // solve, not the loose inexact-Newton search direction used elsewhere.
     const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
     const MINRES_LAST_RESORT_IR: usize = 2;
+    let unpermuted = caches
+        .base
+        .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
     let minres_matrix = unpermuted.clone();
     let minres = PreconditionedMinres::with_block_diag_inexact(
         unpermuted,
@@ -662,9 +814,35 @@ pub(super) fn factorize_with_retry(
     let minres_result = minres.solve(probe_rhs, &mut probe_sol, deadline);
     if minres_result.is_ok() {
         let factor = KktFactor::Iterative(minres);
-        if probe_kkt_health(&factor, &minres_matrix, probe_rhs) {
+        let (healthy, rel, amp) = probe_kkt_health_diag(&factor, &minres_matrix, probe_rhs);
+        rung_log(
+            "minres",
+            REG_DELTA_INIT,
+            &minres_matrix,
+            if healthy { "ok" } else { "probe-reject" },
+            rel,
+            amp,
+        );
+        if healthy {
+            let _ = &probe_sol;
+            caches.diag_delta = REG_DELTA_INIT;
+            caches.diag_path = "minres";
+            // Hand back the very factor that was probed (`solve` is `&self`
+            // for the iterative backend, so the probe consumed nothing).
             return Some(ConicFactor::direct(factor));
         }
+    } else {
+        let mat = caches
+            .base
+            .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+        rung_log(
+            "minres",
+            REG_DELTA_INIT,
+            &mat,
+            "solve-err",
+            f64::NAN,
+            f64::NAN,
+        );
     }
     None
 }
@@ -691,7 +869,7 @@ fn try_equilibrated(
     probe_rhs: &[f64],
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
-) -> Option<ConicFactor> {
+) -> Option<(ConicFactor, CscMatrix, f64, f64)> {
     let unpermuted = caches
         .base
         .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
@@ -721,9 +899,9 @@ fn try_equilibrated(
         faer::Par::Seq,
     ) {
         let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
-        let healthy = probe_kkt_health(&f, &scaled, &scaled_rhs);
+        let (healthy, rel, amp) = probe_kkt_health_diag(&f, &scaled, &scaled_rhs);
         if healthy {
-            return Some(ConicFactor::equilibrated(f, d));
+            return Some((ConicFactor::equilibrated(f, d), scaled, rel, amp));
         }
     }
     None
@@ -836,21 +1014,30 @@ impl ConicFactor {
 /// eps-independent) (B) `||sol||_inf / ||rhs||_inf <= 1/eps_machine` (cond(K)
 /// stays within f64 range). Mirrors
 /// `qp::ipm_core::ippmm::factorize::probe_ldl_health`.
+#[allow(dead_code)] // kept as the bool-facing twin of probe_kkt_health_diag (used by tests)
 fn probe_kkt_health(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> bool {
+    let (ok, _, _) = probe_kkt_health_diag(f, mat, rhs);
+    ok
+}
+
+/// Numeric twin of [`probe_kkt_health`]: returns `(ok, rel_resid, amplification)`
+/// so the #153 trace can show *how far* a rung was from the thresholds, not
+/// just that it was rejected. The bool semantics are identical.
+fn probe_kkt_health_diag(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> (bool, f64, f64) {
     let dim = mat.nrows();
     if rhs.iter().any(|v| !v.is_finite()) || mat.values().iter().any(|v| !v.is_finite()) {
-        return false;
+        return (false, f64::NAN, f64::NAN);
     }
     let rhs_inf = rhs.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
     if rhs_inf <= 0.0 || !rhs_inf.is_finite() {
-        return true;
+        return (true, 0.0, 0.0);
     }
     let mut sol = vec![0.0_f64; dim];
     if f.solve(rhs, &mut sol).is_err() {
-        return false;
+        return (false, f64::NAN, f64::NAN);
     }
     if sol.iter().any(|v| !v.is_finite()) {
-        return false;
+        return (false, f64::NAN, f64::NAN);
     }
 
     let mut kx = vec![0.0_f64; dim];
@@ -870,16 +1057,104 @@ fn probe_kkt_health(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> bool {
             residual.is_finite().then(|| acc.max(residual))
         });
     let Some(resid_inf) = resid_inf else {
-        return false;
+        return (false, f64::NAN, f64::NAN);
     };
     let rel_resid = resid_inf / rhs_inf;
     let sol_inf = sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let amplification = sol_inf / rhs_inf;
     let f64_precision_ceiling = 1.0 / f64::EPSILON;
-    rel_resid.is_finite()
-        && rel_resid <= LDL_HEALTH_REL_TOL
-        && amplification.is_finite()
-        && amplification <= f64_precision_ceiling
+    (
+        rel_resid.is_finite()
+            && rel_resid <= LDL_HEALTH_REL_TOL
+            && amplification.is_finite()
+            && amplification <= f64_precision_ceiling,
+        rel_resid,
+        amplification,
+    )
+}
+
+/// #153 diag: solve one Newton system and independently recompute
+/// `||rhs - K*sol||_inf / ||rhs||_inf` against the materialized regularized
+/// system `K(caches.diag_delta)`, where `sol` is the *full* solution vector
+/// (including border auxiliaries). Separates factorization health from
+/// direction accuracy (trace item (B)).
+pub(super) fn solve_dir_traced(
+    factor: &ConicFactor,
+    caches: &KktCaches,
+    g: &CscMatrix,
+    sc: &Scaling,
+    blk: &Blocks,
+    n: usize,
+    p: usize,
+    m: usize,
+    rx: &[f64],
+    ry: &[f64],
+    rz: &[f64],
+    rc: &[f64],
+    deadline: Option<Instant>,
+) -> Result<(SearchDirection, f64, f64), KktError> {
+    let rhs = build_rhs(sc, blk, n, p, m, rx, ry, rz, rc);
+    let n_e = n + blk.n_border();
+    let total = n_e + p + m + blk.n_border();
+    let mut sol = vec![0.0; total];
+    factor.solve(&rhs, &mut sol, deadline)?;
+    let delta = caches.diag_delta;
+    let kmat = caches.base.materialize(sc, blk, delta, delta);
+    let mut kx = vec![0.0; total];
+    for col in 0..total {
+        for k in kmat.col_ptr()[col]..kmat.col_ptr()[col + 1] {
+            let row = kmat.row_ind()[k];
+            let val = kmat.values()[k];
+            kx[row] += val * sol[col];
+            if row != col {
+                kx[col] += val * sol[row];
+            }
+        }
+    }
+    let rhs_inf = rhs.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
+    let resid_inf = (0..total)
+        .map(|i| (rhs[i] - kx[i]).abs())
+        .fold(0.0_f64, f64::max);
+    let rel = if rhs_inf > 0.0 {
+        resid_inf / rhs_inf
+    } else {
+        0.0
+    };
+    let sol_norm = sol.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let dir = recover_direction(&sol, g, sc, blk, n, p, m, rz, rc)?;
+    Ok((dir, rel, sol_norm))
+}
+
+/// `solve_dir`'s direction-recovery half, split out for [`solve_dir_traced`].
+fn recover_direction(
+    sol: &[f64],
+    g: &CscMatrix,
+    sc: &Scaling,
+    blk: &Blocks,
+    n: usize,
+    p: usize,
+    m: usize,
+    rz: &[f64],
+    rc: &[f64],
+) -> Result<SearchDirection, KktError> {
+    let n_e = n + blk.n_border();
+    let dx = sol[0..n].to_vec();
+    let dy = sol[n_e..n_e + p].to_vec();
+    let dz = sol[n_e + p..n_e + p + m].to_vec();
+    let w_dz = sc.apply_w(blk, &dz);
+    let scaled_residual: Vec<f64> = rc
+        .iter()
+        .zip(&w_dz)
+        .map(|(rc_i, wdz_i)| rc_i - wdz_i)
+        .collect();
+    let mut ds = sc.apply_w(blk, &scaled_residual);
+    if blk.l < m {
+        let gdx = spmv(g, &dx);
+        for i in blk.l..m {
+            ds[i] = -rz[i] - gdx[i];
+        }
+    }
+    Ok((dx, dy, dz, ds))
 }
 
 /// Builds the augmented-system RHS `(-rx, 0, -ry, -rz - W*rc, 0)` (column

@@ -9,6 +9,7 @@ mod ipm;
 mod kkt;
 mod misocp;
 mod nonconvex;
+pub(super) mod q153diag;
 mod qcqp;
 mod qcqp_classify;
 mod qcqp_fbbt;
