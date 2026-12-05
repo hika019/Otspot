@@ -1,0 +1,1332 @@
+From eef02f35596802aca92a3593f0441e973cab2952 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Sat, 5 Dec 2026 17:32:20 +0900
+Subject: [PATCH 1/6] =?UTF-8?q?diag(#153):=20env-gated=20conic=20IPM=20?=
+ =?UTF-8?q?=E8=A8=88=E8=A3=85=20(fraction-to-boundary=20=E5=BC=B5=E6=9C=AC?=
+ =?UTF-8?q?=E4=BA=BA=E3=83=BBNewton=20=E6=AE=8B=E5=B7=AE=E7=8B=AC=E7=AB=8B?=
+ =?UTF-8?q?=E5=86=8D=E8=A8=88=E7=AE=97=E3=83=BBladder=20rung=20=E6=95=B0?=
+ =?UTF-8?q?=E5=80=A4=E3=83=BBW=C2=B2=20=E6=9D=A1=E4=BB=B6=E6=95=B0?=
+ =?UTF-8?q?=E3=83=BBiterate=20=E3=83=80=E3=83=B3=E3=83=97)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+OTSPOT_Q153_TRACE=1 で [q153m]/[q153m-blame]/[q153m-rung]/[q153m-kdiff]/[q153m-start] 行を
+stderr へ。OTSPOT_Q153_DUMP=<path> で x,y,z,s の最終 iterate を保存。
+OTSPOT_Q153_MODE=centering|affine、OTSPOT_Q153_THETA、OTSPOT_Q153_LADDER=f64only|
+equilonly|minresonly は診断実験用 (デフォルトで本番制御流と完全一致、b30000 で
+Optimal/14 反復・b100000 で NumericalError/23 の再現一致を確認)。
+---
+ otspot-core/src/conic/cone.rs     | 280 +++++++++++++++++++++++++
+ otspot-core/src/conic/ipm.rs      | 278 ++++++++++++++++++++-----
+ otspot-core/src/conic/kkt.rs      | 325 +++++++++++++++++++++++++++---
+ otspot-core/src/conic/mod.rs      |   1 +
+ otspot-core/src/conic/q153diag.rs | 161 +++++++++++++++
+ 5 files changed, 975 insertions(+), 70 deletions(-)
+ create mode 100644 otspot-core/src/conic/q153diag.rs
+
+diff --git a/otspot-core/src/conic/cone.rs b/otspot-core/src/conic/cone.rs
+index bc43f54c..d7ef9b0d 100644
+--- a/otspot-core/src/conic/cone.rs
++++ b/otspot-core/src/conic/cone.rs
+@@ -254,6 +254,286 @@ fn smallest_positive_root(a: f64, b: f64, c: f64) -> Option<f64> {
+     best
+ }
+ 
++/// Diagnostics for [`max_step_blame`]: which cone block (and which boundary
++/// expression) attained the minimum step, with the intermediate values of its
++/// boundary-distance formula. Diagnostic-only (issue #153); never used by the
++/// solver itself.
++#[derive(Clone, Copy)]
++pub(super) struct StepBlame {
++    /// 0 = orthant row, 1 = SOC quadratic root, 2 = SOC head `w0 + a*dw0 >= 0`.
++    pub kind: u8,
++    /// Orthant row index or SOC block index of the winner.
++    pub idx: usize,
++    pub alpha: f64,
++    /// Orthant row / SOC head: `w_i` and `dw_i` of the limiting expression.
++    pub w: f64,
++    pub dw: f64,
++    /// SOC root path: coefficients `aa`, `bb`, `cc` and discriminant of the
++    /// boundary quadratic, plus the attained root.
++    pub aa: f64,
++    pub bb: f64,
++    pub cc: f64,
++    pub disc: f64,
++    /// `alpha` of the runner-up block (different block than the winner), for
++    /// "one block limits" vs "many blocks limit jointly".
++    pub runner_alpha: f64,
++    pub runner_idx: usize,
++    /// Number of distinct blocks whose bound is within 1% of the minimum.
++    pub n_near: usize,
++}
++
++impl StepBlame {
++    /// Neutral placeholder used when tracing is off (never printed).
++    pub const IDLE: StepBlame = StepBlame {
++        kind: 9,
++        idx: usize::MAX,
++        alpha: 0.0,
++        w: 0.0,
++        dw: 0.0,
++        aa: 0.0,
++        bb: 0.0,
++        cc: 0.0,
++        disc: 0.0,
++        runner_alpha: f64::NAN,
++        runner_idx: usize::MAX,
++        n_near: 0,
++    };
++}
++
++/// Diagnostic twin of [`max_step`]: same math (kept a literal copy of its
++/// loop bodies), additionally reporting which block attained the minimum.
++/// Only reached when `q153diag` tracing is enabled.
++pub(super) fn max_step_blame(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> (f64, StepBlame) {
++    let mut best: Option<(f64, StepBlame)> = None;
++    let mut note = |a: f64, b: StepBlame| {
++        if let Some((ba, _)) = &best {
++            if *ba <= a {
++                return;
++            }
++        }
++        best = Some((a, b));
++    };
++    for i in 0..blk.l {
++        if dw[i] < 0.0 {
++            let a = -w[i] / dw[i];
++            note(
++                a,
++                StepBlame {
++                    kind: 0,
++                    idx: i,
++                    alpha: a,
++                    w: w[i],
++                    dw: dw[i],
++                    aa: 0.0,
++                    bb: 0.0,
++                    cc: 0.0,
++                    disc: 0.0,
++                    runner_alpha: f64::NAN,
++                    runner_idx: usize::MAX,
++                    n_near: 0,
++                },
++            );
++        }
++    }
++    let offs = blk.soc_offsets();
++    for (bi, &off) in offs.iter().enumerate() {
++        let d = blk.soc[bi];
++        let w0 = w[off];
++        let dw0 = dw[off];
++        let mut aa = dw0 * dw0;
++        let mut bb = 2.0 * w0 * dw0;
++        let mut cc = w0 * w0;
++        for k in 1..d {
++            aa -= dw[off + k] * dw[off + k];
++            bb -= 2.0 * w[off + k] * dw[off + k];
++            cc -= w[off + k] * w[off + k];
++        }
++        let root = smallest_positive_root(aa, bb, cc);
++        if let Some(r) = root {
++            note(
++                r,
++                StepBlame {
++                    kind: 1,
++                    idx: bi,
++                    alpha: r,
++                    w: w0,
++                    dw: dw0,
++                    aa,
++                    bb,
++                    cc,
++                    disc: bb * bb - 4.0 * aa * cc,
++                    runner_alpha: f64::NAN,
++                    runner_idx: usize::MAX,
++                    n_near: 0,
++                },
++            );
++        }
++        if dw0 < 0.0 {
++            let a = -w0 / dw0;
++            note(
++                a,
++                StepBlame {
++                    kind: 2,
++                    idx: bi,
++                    alpha: a,
++                    w: w0,
++                    dw: dw0,
++                    aa: 0.0,
++                    bb: 0.0,
++                    cc: 0.0,
++                    disc: 0.0,
++                    runner_alpha: f64::NAN,
++                    runner_idx: usize::MAX,
++                    n_near: 0,
++                },
++            );
++        }
++    }
++    let alpha = best.map(|(a, _)| a.max(0.0)).unwrap_or(cap);
++    let alpha = alpha.min(cap);
++    let mut blame = match best {
++        Some((_, b)) => b,
++        None => StepBlame {
++            kind: 9,
++            idx: usize::MAX,
++            alpha,
++            w: 0.0,
++            dw: 0.0,
++            aa: 0.0,
++            bb: 0.0,
++            cc: 0.0,
++            disc: 0.0,
++            runner_alpha: f64::NAN,
++            runner_idx: usize::MAX,
++            n_near: 0,
++        },
++    };
++    blame.alpha = alpha;
++    // Runner-up: best bound attained by a *different* block identity.
++    let key = (blame.kind, blame.idx);
++    let mut runner = (f64::INFINITY, usize::MAX);
++    for cand in second_pass(blk, w, dw, cap) {
++        if (cand.1, cand.2) == key {
++            continue;
++        }
++        if cand.0 < runner.0 {
++            runner = (cand.0, cand.2);
++        }
++    }
++    blame.runner_alpha = runner.0;
++    blame.runner_idx = runner.1;
++    blame.n_near = second_pass(blk, w, dw, cap)
++        .iter()
++        .filter(|(a, _, _)| *a <= alpha * 1.01 + 1e-300)
++        .count();
++    (alpha, blame)
++}
++
++/// All per-block bounds of [`max_step_blame`] as `(alpha, kind, idx)` triples.
++fn second_pass(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> Vec<(f64, u8, usize)> {
++    let mut out = Vec::new();
++    for i in 0..blk.l {
++        if dw[i] < 0.0 {
++            out.push((-w[i] / dw[i], 0u8, i));
++        }
++    }
++    for (bi, &off) in blk.soc_offsets().iter().enumerate() {
++        let d = blk.soc[bi];
++        let (w0, dw0) = (w[off], dw[off]);
++        let mut aa = dw0 * dw0;
++        let mut bb = 2.0 * w0 * dw0;
++        let mut cc = w0 * w0;
++        for k in 1..d {
++            aa -= dw[off + k] * dw[off + k];
++            bb -= 2.0 * w[off + k] * dw[off + k];
++            cc -= w[off + k] * w[off + k];
++        }
++        if let Some(r) = smallest_positive_root(aa, bb, cc) {
++            out.push((r, 1u8, bi));
++        }
++        if dw0 < 0.0 {
++            out.push((-w0 / dw0, 2u8, bi));
++        }
++    }
++    out.iter_mut().for_each(|t| t.0 = t.0.min(cap));
++    out
++}
++
++/// Per-cone-block NT-scaling diagnostics for issue #153 tracing.
++#[allow(dead_code)] // fields feed trace lines and offline analysis
++pub(super) struct BlockStat {
++    pub bi: usize,
++    pub jdet_s: f64,
++    pub jdet_z: f64,
++    pub eta: f64,
++    pub gamma: f64,
++    pub dot_sbar_zbar: f64,
++    /// `kappa_2(W^2) = ((wbar0+||wbar1||)/(wbar0-||wbar1||))^2`. Justification:
++    /// `W^2 = P(w)` has eigenvalues `eta^2 * lambda_i(wbar)^2` where
++    /// `lambda(L(wbar)) = {wbar0 +- ||wbar1||, wbar0 (x d-2)}`; with
++    /// `jdet(wbar) = 1` the `+-` pair are reciprocals and dominate, so the
++    /// ratio reduces to the fourth power of the larger one.
++    pub kappa: f64,
++    pub wbar0: f64,
++    pub wbar1nrm: f64,
++}
++
++/// Recomputes the per-SOC quantities from [`nt_scaling`] independently of the
++/// `Scaling` struct (same formulas, re-derived from `s`/`z`) for tracing.
++pub(super) fn nt_block_stats(blk: &Blocks, s: &[f64], z: &[f64]) -> Vec<BlockStat> {
++    let mut out = Vec::with_capacity(blk.soc.len());
++    for (bi, &off) in blk.soc_offsets().iter().enumerate() {
++        let d = blk.soc[bi];
++        let sb = &s[off..off + d];
++        let zb = &z[off..off + d];
++        let (ss, zz) = (jdet(sb), jdet(zb));
++        let (ssr, zzr) = (ss.sqrt(), zz.sqrt());
++        let dot: f64 = sb.iter().zip(zb).map(|(a, b)| (a / ssr) * (b / zzr)).sum();
++        let gamma = ((1.0 + dot) / 2.0).sqrt();
++        let wbar0 = (sb[0] / ssr + zb[0] / zzr) / (2.0 * gamma);
++        let w1: Vec<f64> = (1..d)
++            .map(|k| (sb[k] / ssr - zb[k] / zzr) / (2.0 * gamma))
++            .collect();
++        let w1n = w1.iter().map(|v| v * v).sum::<f64>().sqrt();
++        let kappa = {
++            let lo = (wbar0 - w1n).abs();
++            if lo > 0.0 {
++                ((wbar0 + w1n) / lo).powi(2)
++            } else {
++                f64::INFINITY
++            }
++        };
++        out.push(BlockStat {
++            bi,
++            jdet_s: ss,
++            jdet_z: zz,
++            eta: (ss / zz).powf(0.25),
++            gamma,
++            dot_sbar_zbar: dot,
++            kappa,
++            wbar0,
++            wbar1nrm: w1n,
++        });
++    }
++    out
++}
++
++/// `min`/`max` of the orthant `W^2_ii = s_i/z_i` (diagonal block conditioning).
++pub(super) fn orth_w2_range(blk: &Blocks, s: &[f64], z: &[f64]) -> (f64, f64) {
++    let mut lo = f64::INFINITY;
++    let mut hi = 0.0_f64;
++    for i in 0..blk.l {
++        let v = s[i] / z[i];
++        if v < lo {
++            lo = v;
++        }
++        if v > hi {
++            hi = v;
++        }
++    }
++    (lo, hi)
++}
++
+ /// Nesterov--Todd scaling `w`/`winv` with `w z = winv s = lambda`: an
+ /// orthant diagonal (`O(l)`) plus, per SOC, a normalised NT point `wbar`
+ /// and scale `eta` (`O(d_i)`), never a materialised `d_i x d_i` matrix.
+diff --git a/otspot-core/src/conic/ipm.rs b/otspot-core/src/conic/ipm.rs
+index f5570a1e..ede39103 100644
+--- a/otspot-core/src/conic/ipm.rs
++++ b/otspot-core/src/conic/ipm.rs
+@@ -9,6 +9,7 @@ use std::time::Instant;
+ 
+ use super::cone::{self, Blocks};
+ use super::kkt;
++use super::q153diag::{self, DirMode};
+ use super::{ConicOptions, ConicProblem, ConicResult};
+ use crate::problem::SolveStatus;
+ use otspot_num::linalg::kkt_solver::{KktConfig, KktError};
+@@ -207,13 +208,15 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+ 
+     let mut kkt_caches = kkt::build_kkt_caches(&problem.a, &problem.g, &blk, n, p, opts.deadline);
+     let kkt_cfg = KktConfig::default();
++    let dg = q153diag::diag();
++    let step_frac = dg.theta.unwrap_or(opts.step_frac);
+ 
+     // `starting_point` is an optional acceleration, not a proof-bearing solve.
+     // If its health-checked factor cannot solve both initializer RHS vectors,
+     // retain the canonical central point above. Every main-loop direction is
+     // independently factorized/solved with error propagation, and termination
+     // still passes the ordinary residual/certificate gates.
+-    if let Some((sx, sy, sz, ss)) = starting_point(
++    let starting_ok = if let Some((sx, sy, sz, ss)) = starting_point(
+         problem,
+         &blk,
+         n,
+@@ -229,6 +232,22 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+         y = sy;
+         z = sz;
+         s = ss;
++        true
++    } else {
++        false
++    };
++    if dg.trace {
++        eprintln!(
++            "[q153m-start] n={n} p={p} m={m} l={} nsoc={} nu={} deg={} mode={:?} theta={step_frac} ladder={:?} dd={} start_ds={}",
++            blk.l,
++            blk.soc.len(),
++            nu as usize,
++            problem.cone.degree(),
++            dg.mode,
++            dg.ladder,
++            kkt_cfg.dd_ldl,
++            starting_ok,
++        );
+     }
+ 
+     for it in 0..opts.max_iter {
+@@ -357,8 +376,49 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+         let sc = cone::nt_scaling(&blk, &s, &z);
+         let lambda = sc.apply_winv(&blk, &s);
+ 
+-        // ---- affine direction (r_c = -lambda) ----
+-        let rc_aff: Vec<f64> = lambda.iter().map(|v| -v).collect();
++        // #153 diag: per-block NT conditioning summary (trace item (C)/(E)).
++        let bs = if dg.trace {
++            cone::nt_block_stats(&blk, &s, &z)
++        } else {
++            Vec::new()
++        };
++        let (ow_lo, ow_hi) = if dg.trace {
++            cone::orth_w2_range(&blk, &s, &z)
++        } else {
++            (0.0, 0.0)
++        };
++        let mut gam_min = f64::INFINITY;
++        let mut gam_max = 0.0_f64;
++        let mut kap_max = 0.0_f64;
++        let mut kap_arg = usize::MAX;
++        let mut kap_runner = usize::MAX;
++        let mut eta_min = f64::INFINITY;
++        let mut eta_max = 0.0_f64;
++        for b in &bs {
++            gam_min = gam_min.min(b.gamma);
++            gam_max = gam_max.max(b.gamma);
++            eta_min = eta_min.min(b.eta);
++            eta_max = eta_max.max(b.eta);
++            if b.kappa > kap_max {
++                kap_max = b.kappa;
++                kap_runner = kap_arg;
++                kap_arg = b.bi;
++            }
++        }
++
++        // ll = lambda o lambda is needed both by the corrector and by the
++        // centering-mode forcing term.
++        let ll = cone::jprod(&blk, &lambda, &lambda);
++
++        // ---- affine direction (r_c = -lambda); centering mode instead uses
++        // the pure-centering forcing term lambda^{-1}(mu*e - ll) and skips the
++        // affine solve entirely (diagnostic experiment (a)). ----
++        let rc_aff: Vec<f64> = if dg.mode == DirMode::Centering {
++            let target: Vec<f64> = (0..m).map(|i| mu * e[i] - ll[i]).collect();
++            cone::jdiv(&blk, &lambda, &target)
++        } else {
++            lambda.iter().map(|v| -v).collect()
++        };
+         let probe_rhs = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc_aff);
+         let factor = match kkt::factorize_with_retry(
+             &mut kkt_caches,
+@@ -375,24 +435,55 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+                 } else {
+                     SolveStatus::NumericalError
+                 };
++                if dg.trace {
++                    eprintln!(
++                        "[q153m] BREAK factorize_with_retry->None it={it} nonfinite(x,s,z)=({},{},{}) smin={:.3e} zmin={:.3e}",
++                        x.iter().filter(|v| !v.is_finite()).count(),
++                        s.iter().filter(|v| !v.is_finite()).count(),
++                        z.iter().filter(|v| !v.is_finite()).count(),
++                        s.iter().fold(f64::INFINITY, |a, &v| a.min(v)),
++                        z.iter().fold(f64::INFINITY, |a, &v| a.min(v)),
++                    );
++                }
+                 break;
+             }
+         };
+-        let affine = kkt::solve_dir(
+-            &factor,
+-            &problem.g,
+-            &sc,
+-            &blk,
+-            n,
+-            p,
+-            m,
+-            &rx,
+-            &ry,
+-            &rz,
+-            &rc_aff,
+-            kkt_solve_deadline(opts),
+-        );
+-        let (_dx_a, _dy_a, dz_a, ds_a) = match affine {
++        let ladder_path = kkt_caches.diag_path;
++        let ladder_delta = kkt_caches.diag_delta;
++        let solve_res = if dg.trace {
++            kkt::solve_dir_traced(
++                &factor,
++                &kkt_caches,
++                &problem.g,
++                &sc,
++                &blk,
++                n,
++                p,
++                m,
++                &rx,
++                &ry,
++                &rz,
++                &rc_aff,
++                kkt_solve_deadline(opts),
++            )
++        } else {
++            kkt::solve_dir(
++                &factor,
++                &problem.g,
++                &sc,
++                &blk,
++                n,
++                p,
++                m,
++                &rx,
++                &ry,
++                &rz,
++                &rc_aff,
++                kkt_solve_deadline(opts),
++            )
++            .map(|d| (d, f64::NAN, f64::NAN))
++        };
++        let ((dx_a, dy_a, dz_a, ds_a), rel_aff, nrm_aff) = match solve_res {
+             Ok(direction) => direction,
+             Err(err) => {
+                 status = kkt_error_status(err, opts);
+@@ -401,9 +492,13 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+         };
+ 
+         // affine step length
+-        let a_s = cone::max_step(&blk, &s, &ds_a, 1e16);
+-        let a_z = cone::max_step(&blk, &z, &dz_a, 1e16);
+-        let alpha_aff = a_s.min(a_z).min(1.0);
++        let a_s_aff = cone::max_step(&blk, &s, &ds_a, 1e16);
++        let a_z_aff = cone::max_step(&blk, &z, &dz_a, 1e16);
++        let alpha_aff = if dg.mode == DirMode::Centering {
++            0.0
++        } else {
++            a_s_aff.min(a_z_aff).min(1.0)
++        };
+         let mut s_aff = vec![0.0; m];
+         let mut z_aff = vec![0.0; m];
+         for i in 0..m {
+@@ -411,43 +506,133 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+             z_aff[i] = z[i] + alpha_aff * dz_a[i];
+         }
+         let mu_aff = dot(&s_aff, &z_aff) / nu;
+-        let sigma = if mu > 0.0 { (mu_aff / mu).powi(3) } else { 0.0 };
++        let sigma = if dg.mode == DirMode::Centering {
++            1.0
++        } else if mu > 0.0 {
++            (mu_aff / mu).powi(3)
++        } else {
++            0.0
++        };
++        let sigma = if dg.mode == DirMode::Affine {
++            0.0
++        } else {
++            sigma
++        };
+ 
+         // ---- corrector ----
+         let dsw = sc.apply_winv(&blk, &ds_a); // W^{-1} ds
+         let dzw = sc.apply_w(&blk, &dz_a); // W dz
+-        let corr = cone::jprod(&blk, &dsw, &dzw);
+-        let ll = cone::jprod(&blk, &lambda, &lambda);
++        let corr = if dg.mode == DirMode::Centering {
++            vec![0.0; m]
++        } else {
++            cone::jprod(&blk, &dsw, &dzw)
++        };
+         let target: Vec<f64> = (0..m)
+             .map(|i| sigma * mu * e[i] - ll[i] - corr[i])
+             .collect();
+         let rc = cone::jdiv(&blk, &lambda, &target);
+-        let corrector = kkt::solve_dir(
+-            &factor,
+-            &problem.g,
+-            &sc,
+-            &blk,
+-            n,
+-            p,
+-            m,
+-            &rx,
+-            &ry,
+-            &rz,
+-            &rc,
+-            kkt_solve_deadline(opts),
+-        );
+-        let (dx, dy, dz, ds) = match corrector {
+-            Ok(direction) => direction,
+-            Err(err) => {
+-                status = kkt_error_status(err, opts);
+-                break;
+-            }
++        let (dx, dy, dz, ds, rel_cor, nrm_cor) = if dg.mode == DirMode::Affine {
++            (
++                dx_a.clone(),
++                dy_a.clone(),
++                dz_a,
++                ds_a.clone(),
++                rel_aff,
++                nrm_aff,
++            )
++        } else {
++            let solve_res = if dg.trace {
++                kkt::solve_dir_traced(
++                    &factor,
++                    &kkt_caches,
++                    &problem.g,
++                    &sc,
++                    &blk,
++                    n,
++                    p,
++                    m,
++                    &rx,
++                    &ry,
++                    &rz,
++                    &rc,
++                    kkt_solve_deadline(opts),
++                )
++            } else {
++                kkt::solve_dir(
++                    &factor,
++                    &problem.g,
++                    &sc,
++                    &blk,
++                    n,
++                    p,
++                    m,
++                    &rx,
++                    &ry,
++                    &rz,
++                    &rc,
++                    kkt_solve_deadline(opts),
++                )
++                .map(|d| (d, f64::NAN, f64::NAN))
++            };
++            let ((dx, dy, dz, ds), rel, nrm) = match solve_res {
++                Ok(direction) => direction,
++                Err(err) => {
++                    status = kkt_error_status(err, opts);
++                    break;
++                }
++            };
++            (dx, dy, dz, ds, rel, nrm)
+         };
+ 
+         // combined step length
+         let a_s = cone::max_step(&blk, &s, &ds, 1e16);
+         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
+-        let alpha = (opts.step_frac * a_s.min(a_z)).min(1.0);
++        let alpha = (step_frac * a_s.min(a_z)).min(1.0);
++        // #153 diag: blame the block that attains each min (trace item (A)).
++        let (bl_s, bs_s) = if dg.trace {
++            cone::max_step_blame(&blk, &s, &ds, 1e16)
++        } else {
++            (a_s, cone::StepBlame::IDLE)
++        };
++        let (bl_z, bs_z) = if dg.trace {
++            cone::max_step_blame(&blk, &z, &dz, 1e16)
++        } else {
++            (a_z, cone::StepBlame::IDLE)
++        };
++        debug_assert!((bl_s - a_s).abs() <= 1e-12 * a_s.max(1.0));
++        debug_assert!((bl_z - a_z).abs() <= 1e-12 * a_z.max(1.0));
++        if dg.trace {
++            eprintln!(
++                "[q153m] it={it} pres={pres:.3e} dres={dres:.3e} gap={gap:.3e} mu={mu:.6e} sz={sz:.6e} cx={cx:.6e} alpha_aff={alpha_aff:.4e} mu_aff={mu_aff:.6e} sigma={sigma:.4e} a_s_aff={a_s_aff:.4e} a_z_aff={a_z_aff:.4e} a_s={a_s:.4e} a_z={a_z:.4e} alpha={alpha:.4e} theta={step_frac} rel_aff={rel_aff:.3e} rel_cor={rel_cor:.3e} nrm_aff={nrm_aff:.3e} nrm_cor={nrm_cor:.3e} gam=[{gam_min:.3e},{gam_max:.3e}] kap_max={kap_max:.3e} kap_arg={kap_arg} kap_runner={kap_runner} eta=[{eta_min:.3e},{eta_max:.3e}] orthw2=[{ow_lo:.3e},{ow_hi:.3e}] ladder={ladder_path} delta={ladder_delta:.1e} nu={nu:.0}",
++            );
++            eprintln!(
++                "[q153m-blame] it={it} side=s winner=kind{ks}:idx{ix} alpha={bls:.6e} w={ws:.6e} dw={dws:.6e} abc=({aas:.3e},{bbs:.3e},{ccs:.3e}) disc={dscs:.3e} runner={ras:.6e}@{rix} n_near={nns} || side=z winner=kind{kz}:idx{iz} alpha={blz:.6e} w={wz:.6e} dw={dwz:.6e} abc=({aaz:.3e},{bbz:.3e},{ccz:.3e}) disc={dscz:.3e} runner={raz:.6e}@{riz} n_near={nnz}",
++                ks = bs_s.kind,
++                ix = bs_s.idx,
++                bls = bl_s,
++                ws = bs_s.w,
++                dws = bs_s.dw,
++                aas = bs_s.aa,
++                bbs = bs_s.bb,
++                ccs = bs_s.cc,
++                dscs = bs_s.disc,
++                ras = bs_s.runner_alpha,
++                rix = bs_s.runner_idx,
++                nns = bs_s.n_near,
++                kz = bs_z.kind,
++                iz = bs_z.idx,
++                blz = bl_z,
++                wz = bs_z.w,
++                dwz = bs_z.dw,
++                aaz = bs_z.aa,
++                bbz = bs_z.bb,
++                ccz = bs_z.cc,
++                dscz = bs_z.disc,
++                raz = bs_z.runner_alpha,
++                riz = bs_z.runner_idx,
++                nnz = bs_z.n_near,
++            );
++        }
+         if !alpha.is_finite() || alpha <= 0.0 {
+             status = SolveStatus::NumericalError;
+             break;
+@@ -484,6 +669,9 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+     }
+ 
+     let objective = dot(c, &x);
++    if let Some(path) = &dg.dump_path {
++        q153diag::dump_iterate(path, &x, &y, &z, &s, &format!("{status:?}"));
++    }
+     ConicResult {
+         status,
+         objective,
+diff --git a/otspot-core/src/conic/kkt.rs b/otspot-core/src/conic/kkt.rs
+index 60c32277..d70fd433 100644
+--- a/otspot-core/src/conic/kkt.rs
++++ b/otspot-core/src/conic/kkt.rs
+@@ -437,6 +437,15 @@ pub(super) struct KktCaches {
+     /// preconditioner's `n_top`.
+     n_top: usize,
+     hint: EscalationHint,
++    /// #153 diag: `delta` and rung label of the factor the last
++    /// `factorize_with_retry` returned, for the Newton-residual recheck.
++    pub diag_delta: f64,
++    pub diag_path: &'static str,
++    /// #153 diag: materialized values of `K(delta=REG_DELTA_INIT)` from the
++    /// previous `factorize_with_retry` call (adjacent-iteration movement).
++    pub prev_base_vals: Option<Vec<f64>>,
++    pub prev_base_hash: u64,
++    pub call_no: usize,
+ }
+ 
+ pub(super) fn build_kkt_caches(
+@@ -458,6 +467,11 @@ pub(super) fn build_kkt_caches(
+         symbolic: None,
+         n_top,
+         hint: EscalationHint::Ladder(REG_DELTA_INIT),
++        diag_delta: REG_DELTA_INIT,
++        diag_path: "none",
++        prev_base_vals: None,
++        prev_base_hash: 0,
++        call_no: 0,
+     }
+ }
+ 
+@@ -535,16 +549,79 @@ pub(super) fn factorize_with_retry(
+     deadline: Option<Instant>,
+     kkt_cfg: &KktConfig,
+ ) -> Option<ConicFactor> {
++    let dg = super::q153diag::diag();
++    caches.call_no += 1;
++    if dg.trace {
++        // Adjacent-call movement of the unregularized system input: if the
++        // ladder keeps rejecting "the same matrix", ||K_it - K_it-1||/||K||
++        // quantifies how real the change was.
++        let cur = caches
++            .base
++            .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
++        let h = super::q153diag::hash_csc(cur.values(), cur.row_ind());
++        let reld = super::q153diag::rel_diff_norm(
++            caches.prev_base_vals.as_deref().unwrap_or(&[]),
++            cur.values(),
++        );
++        eprintln!(
++            "[q153m-kdiff] call={} hash={:016x} hash_eq_prev={} rel_dF={:.3e}",
++            caches.call_no,
++            h,
++            caches.prev_base_hash == h,
++            reld.unwrap_or(f64::NAN)
++        );
++        caches.prev_base_hash = h;
++        caches.prev_base_vals = Some(cur.values().to_vec());
++    }
++    let mut rung_log = |path: &str,
++                        delta: f64,
++                        mat: &CscMatrix,
++                        outcome: &str,
++                        rel: f64,
++                        amp: f64| {
++        if dg.trace {
++            eprintln!(
++                "[q153m-rung] path={} delta={:.3e} hash={:016x} outcome={} rel_resid={:.3e} rel_tol={:.1e} amplif={:.3e} amp_max={:.3e}",
++                path, delta,
++                super::q153diag::hash_csc(mat.values(), mat.row_ind()),
++                outcome, rel, LDL_HEALTH_REL_TOL, amp, 1.0 / f64::EPSILON
++            );
++        }
++    };
++    // Diagnostic experiment (d): single-rung restrictions. Defaults (All)
++    // preserve the production control flow exactly.
++    let sel = dg.ladder;
++    if sel == super::q153diag::LadderSel::MinresOnly {
++        return factorize_minres_only(caches, sc, blk, probe_rhs, deadline, &mut rung_log);
++    }
++
+     // A trajectory pinned at the equilibration rung skips the (known-failing)
+     // ladder. On equilibration failure the hint is reset and the full ladder
+     // below still runs, so this is purely a fast path, never a narrowing.
+-    if matches!(caches.hint, EscalationHint::Equilibrated) {
++    if matches!(caches.hint, EscalationHint::Equilibrated)
++        && sel != super::q153diag::LadderSel::F64Only
++    {
+         if deadline.is_some_and(|d| Instant::now() >= d) {
+             return None;
+         }
+-        if let Some(f) = try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg) {
++        if let Some((f, mat, rel, amp)) =
++            try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg)
++        {
++            rung_log("equil-fast", REG_DELTA_INIT, &mat, "ok", rel, amp);
++            caches.diag_delta = REG_DELTA_INIT;
++            caches.diag_path = "equil";
+             return Some(f);
+         }
++        rung_log(
++            "equil-fast",
++            REG_DELTA_INIT,
++            &caches
++                .base
++                .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT),
++            "unhealthy-or-err",
++            f64::NAN,
++            f64::NAN,
++        );
+         caches.hint = EscalationHint::Ladder(REG_DELTA_INIT);
+     }
+ 
+@@ -552,6 +629,17 @@ pub(super) fn factorize_with_retry(
+         EscalationHint::Ladder(d) => (d / REG_GROWTH).max(REG_DELTA_INIT),
+         EscalationHint::Equilibrated => REG_DELTA_INIT,
+     };
++    if sel == super::q153diag::LadderSel::EquilOnly {
++        if let Some((f, mat, rel, amp)) =
++            try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg)
++        {
++            rung_log("equil-only", REG_DELTA_INIT, &mat, "ok", rel, amp);
++            caches.diag_delta = REG_DELTA_INIT;
++            caches.diag_path = "equil";
++            return Some(f);
++        }
++        return None;
++    }
+     for _ in 0..REG_RETRY_MAX {
+         if deadline.is_some_and(|d| Instant::now() >= d) {
+             return None;
+@@ -572,14 +660,27 @@ pub(super) fn factorize_with_retry(
+                 if caches.symbolic.is_none() {
+                     caches.symbolic = f.symbolic_arc();
+                 }
+-                let healthy = probe_kkt_health(&f, &unpermuted, probe_rhs);
++                let (healthy, rel, amp) = probe_kkt_health_diag(&f, &unpermuted, probe_rhs);
+                 if healthy {
++                    rung_log("f64ladder", delta, &unpermuted, "ok", rel, amp);
+                     caches.hint = EscalationHint::Ladder(delta);
++                    caches.diag_delta = delta;
++                    caches.diag_path = "f64ladder";
+                     return Some(ConicFactor::direct(f));
+                 }
++                rung_log("f64ladder", delta, &unpermuted, "probe-reject", rel, amp);
+             }
+             Err(otspot_num::linalg::kkt_solver::KktError::DeadlineExceeded) => return None,
+-            Err(_) => {}
++            Err(err) => {
++                rung_log(
++                    "f64ladder",
++                    delta,
++                    &unpermuted,
++                    &format!("factor-err-{err:?}"),
++                    f64::NAN,
++                    f64::NAN,
++                );
++            }
+         }
+         let next = (delta * REG_GROWTH).min(REG_CEILING);
+         if next == delta {
+@@ -587,15 +688,33 @@ pub(super) fn factorize_with_retry(
+         }
+         delta = next;
+     }
++    if sel == super::q153diag::LadderSel::F64Only {
++        return None;
++    }
+ 
+     // Jacobi-equilibration escalation (see [`try_equilibrated`]).
+     if deadline.is_some_and(|d| Instant::now() >= d) {
+         return None;
+     }
+-    if let Some(f) = try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg) {
++    if let Some((f, mat, rel, amp)) =
++        try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg)
++    {
++        rung_log("equil", REG_DELTA_INIT, &mat, "ok", rel, amp);
+         caches.hint = EscalationHint::Equilibrated;
++        caches.diag_delta = REG_DELTA_INIT;
++        caches.diag_path = "equil";
+         return Some(f);
+     }
++    rung_log(
++        "equil",
++        REG_DELTA_INIT,
++        &caches
++            .base
++            .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT),
++        "unhealthy-or-err",
++        f64::NAN,
++        f64::NAN,
++    );
+     // Ladder and equilibration both failed: remember the ceiling so the next
+     // iteration reaches the deeper rungs after ~2 ladder tries instead of
+     // re-walking every rung. (No hints exist for DD/MINRES: the
+@@ -625,7 +744,7 @@ pub(super) fn factorize_with_retry(
+             dd_ldl: true,
+             ..*kkt_cfg
+         };
+-        if let Ok(f) = factorize_kkt_with_cached_perm_par(
++        match factorize_kkt_with_cached_perm_par(
+             &unpermuted,
+             &caches.perm,
+             deadline,
+@@ -633,16 +752,46 @@ pub(super) fn factorize_with_retry(
+             Some(caches.n_top),
+             faer::Par::Seq,
+         ) {
+-            if probe_kkt_health(&f, &unpermuted, probe_rhs) {
+-                return Some(ConicFactor::direct(f));
++            Ok(f) => {
++                let (healthy, rel, amp) = probe_kkt_health_diag(&f, &unpermuted, probe_rhs);
++                rung_log(
++                    "dd-ldl",
++                    REG_DELTA_INIT,
++                    &unpermuted,
++                    if healthy { "ok" } else { "probe-reject" },
++                    rel,
++                    amp,
++                );
++                if healthy {
++                    caches.diag_delta = REG_DELTA_INIT;
++                    caches.diag_path = "dd-ldl";
++                    return Some(ConicFactor::direct(f));
++                }
+             }
++            Err(err) => rung_log(
++                "dd-ldl",
++                REG_DELTA_INIT,
++                &unpermuted,
++                &format!("factor-err-{err:?}"),
++                f64::NAN,
++                f64::NAN,
++            ),
+         }
+     }
+ 
+-    // MINRES-on-the-raw-matrix escalation. Both LDL backends factor the
+-    // matrix by elimination, and both clamp any pivot below a fixed
+-    // magnitude threshold regardless of precision (see above) -- a
+-    // structural limitation of no-pivot elimination, not of `f64` precision.
++    factorize_minres_only(caches, sc, blk, probe_rhs, deadline, &mut rung_log)
++}
++
++/// MINRES-on-the-raw-matrix escalation rung, split out so the diagnostic
++/// ladder selector can run it in isolation.
++fn factorize_minres_only(
++    caches: &mut KktCaches,
++    sc: &Scaling,
++    blk: &Blocks,
++    probe_rhs: &[f64],
++    deadline: Option<Instant>,
++    rung_log: &mut dyn FnMut(&str, f64, &CscMatrix, &str, f64, f64),
++) -> Option<ConicFactor> {
+     // MINRES instead works directly with the exact stored matrix entries via
+     // mat-vec products, so it is not subject to that clamp; the
+     // block-diagonal preconditioner (`n_top = caches.n_top`, the `[dx, aux_u]`
+@@ -651,6 +800,9 @@ pub(super) fn factorize_with_retry(
+     // solve, not the loose inexact-Newton search direction used elsewhere.
+     const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
+     const MINRES_LAST_RESORT_IR: usize = 2;
++    let unpermuted = caches
++        .base
++        .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+     let minres_matrix = unpermuted.clone();
+     let minres = PreconditionedMinres::with_block_diag_inexact(
+         unpermuted,
+@@ -662,9 +814,35 @@ pub(super) fn factorize_with_retry(
+     let minres_result = minres.solve(probe_rhs, &mut probe_sol, deadline);
+     if minres_result.is_ok() {
+         let factor = KktFactor::Iterative(minres);
+-        if probe_kkt_health(&factor, &minres_matrix, probe_rhs) {
++        let (healthy, rel, amp) = probe_kkt_health_diag(&factor, &minres_matrix, probe_rhs);
++        rung_log(
++            "minres",
++            REG_DELTA_INIT,
++            &minres_matrix,
++            if healthy { "ok" } else { "probe-reject" },
++            rel,
++            amp,
++        );
++        if healthy {
++            let _ = &probe_sol;
++            caches.diag_delta = REG_DELTA_INIT;
++            caches.diag_path = "minres";
++            // Hand back the very factor that was probed (`solve` is `&self`
++            // for the iterative backend, so the probe consumed nothing).
+             return Some(ConicFactor::direct(factor));
+         }
++    } else {
++        let mat = caches
++            .base
++            .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
++        rung_log(
++            "minres",
++            REG_DELTA_INIT,
++            &mat,
++            "solve-err",
++            f64::NAN,
++            f64::NAN,
++        );
+     }
+     None
+ }
+@@ -691,7 +869,7 @@ fn try_equilibrated(
+     probe_rhs: &[f64],
+     deadline: Option<Instant>,
+     kkt_cfg: &KktConfig,
+-) -> Option<ConicFactor> {
++) -> Option<(ConicFactor, CscMatrix, f64, f64)> {
+     let unpermuted = caches
+         .base
+         .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+@@ -721,9 +899,9 @@ fn try_equilibrated(
+         faer::Par::Seq,
+     ) {
+         let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
+-        let healthy = probe_kkt_health(&f, &scaled, &scaled_rhs);
++        let (healthy, rel, amp) = probe_kkt_health_diag(&f, &scaled, &scaled_rhs);
+         if healthy {
+-            return Some(ConicFactor::equilibrated(f, d));
++            return Some((ConicFactor::equilibrated(f, d), scaled, rel, amp));
+         }
+     }
+     None
+@@ -836,21 +1014,30 @@ impl ConicFactor {
+ /// eps-independent) (B) `||sol||_inf / ||rhs||_inf <= 1/eps_machine` (cond(K)
+ /// stays within f64 range). Mirrors
+ /// `qp::ipm_core::ippmm::factorize::probe_ldl_health`.
++#[allow(dead_code)] // kept as the bool-facing twin of probe_kkt_health_diag (used by tests)
+ fn probe_kkt_health(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> bool {
++    let (ok, _, _) = probe_kkt_health_diag(f, mat, rhs);
++    ok
++}
++
++/// Numeric twin of [`probe_kkt_health`]: returns `(ok, rel_resid, amplification)`
++/// so the #153 trace can show *how far* a rung was from the thresholds, not
++/// just that it was rejected. The bool semantics are identical.
++fn probe_kkt_health_diag(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> (bool, f64, f64) {
+     let dim = mat.nrows();
+     if rhs.iter().any(|v| !v.is_finite()) || mat.values().iter().any(|v| !v.is_finite()) {
+-        return false;
++        return (false, f64::NAN, f64::NAN);
+     }
+     let rhs_inf = rhs.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
+     if rhs_inf <= 0.0 || !rhs_inf.is_finite() {
+-        return true;
++        return (true, 0.0, 0.0);
+     }
+     let mut sol = vec![0.0_f64; dim];
+     if f.solve(rhs, &mut sol).is_err() {
+-        return false;
++        return (false, f64::NAN, f64::NAN);
+     }
+     if sol.iter().any(|v| !v.is_finite()) {
+-        return false;
++        return (false, f64::NAN, f64::NAN);
+     }
+ 
+     let mut kx = vec![0.0_f64; dim];
+@@ -870,16 +1057,104 @@ fn probe_kkt_health(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> bool {
+             residual.is_finite().then(|| acc.max(residual))
+         });
+     let Some(resid_inf) = resid_inf else {
+-        return false;
++        return (false, f64::NAN, f64::NAN);
+     };
+     let rel_resid = resid_inf / rhs_inf;
+     let sol_inf = sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+     let amplification = sol_inf / rhs_inf;
+     let f64_precision_ceiling = 1.0 / f64::EPSILON;
+-    rel_resid.is_finite()
+-        && rel_resid <= LDL_HEALTH_REL_TOL
+-        && amplification.is_finite()
+-        && amplification <= f64_precision_ceiling
++    (
++        rel_resid.is_finite()
++            && rel_resid <= LDL_HEALTH_REL_TOL
++            && amplification.is_finite()
++            && amplification <= f64_precision_ceiling,
++        rel_resid,
++        amplification,
++    )
++}
++
++/// #153 diag: solve one Newton system and independently recompute
++/// `||rhs - K*sol||_inf / ||rhs||_inf` against the materialized regularized
++/// system `K(caches.diag_delta)`, where `sol` is the *full* solution vector
++/// (including border auxiliaries). Separates factorization health from
++/// direction accuracy (trace item (B)).
++pub(super) fn solve_dir_traced(
++    factor: &ConicFactor,
++    caches: &KktCaches,
++    g: &CscMatrix,
++    sc: &Scaling,
++    blk: &Blocks,
++    n: usize,
++    p: usize,
++    m: usize,
++    rx: &[f64],
++    ry: &[f64],
++    rz: &[f64],
++    rc: &[f64],
++    deadline: Option<Instant>,
++) -> Result<(SearchDirection, f64, f64), KktError> {
++    let rhs = build_rhs(sc, blk, n, p, m, rx, ry, rz, rc);
++    let n_e = n + blk.n_border();
++    let total = n_e + p + m + blk.n_border();
++    let mut sol = vec![0.0; total];
++    factor.solve(&rhs, &mut sol, deadline)?;
++    let delta = caches.diag_delta;
++    let kmat = caches.base.materialize(sc, blk, delta, delta);
++    let mut kx = vec![0.0; total];
++    for col in 0..total {
++        for k in kmat.col_ptr()[col]..kmat.col_ptr()[col + 1] {
++            let row = kmat.row_ind()[k];
++            let val = kmat.values()[k];
++            kx[row] += val * sol[col];
++            if row != col {
++                kx[col] += val * sol[row];
++            }
++        }
++    }
++    let rhs_inf = rhs.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
++    let resid_inf = (0..total)
++        .map(|i| (rhs[i] - kx[i]).abs())
++        .fold(0.0_f64, f64::max);
++    let rel = if rhs_inf > 0.0 {
++        resid_inf / rhs_inf
++    } else {
++        0.0
++    };
++    let sol_norm = sol.iter().map(|v| v * v).sum::<f64>().sqrt();
++    let dir = recover_direction(&sol, g, sc, blk, n, p, m, rz, rc)?;
++    Ok((dir, rel, sol_norm))
++}
++
++/// `solve_dir`'s direction-recovery half, split out for [`solve_dir_traced`].
++fn recover_direction(
++    sol: &[f64],
++    g: &CscMatrix,
++    sc: &Scaling,
++    blk: &Blocks,
++    n: usize,
++    p: usize,
++    m: usize,
++    rz: &[f64],
++    rc: &[f64],
++) -> Result<SearchDirection, KktError> {
++    let n_e = n + blk.n_border();
++    let dx = sol[0..n].to_vec();
++    let dy = sol[n_e..n_e + p].to_vec();
++    let dz = sol[n_e + p..n_e + p + m].to_vec();
++    let w_dz = sc.apply_w(blk, &dz);
++    let scaled_residual: Vec<f64> = rc
++        .iter()
++        .zip(&w_dz)
++        .map(|(rc_i, wdz_i)| rc_i - wdz_i)
++        .collect();
++    let mut ds = sc.apply_w(blk, &scaled_residual);
++    if blk.l < m {
++        let gdx = spmv(g, &dx);
++        for i in blk.l..m {
++            ds[i] = -rz[i] - gdx[i];
++        }
++    }
++    Ok((dx, dy, dz, ds))
+ }
+ 
+ /// Builds the augmented-system RHS `(-rx, 0, -ry, -rz - W*rc, 0)` (column
+diff --git a/otspot-core/src/conic/mod.rs b/otspot-core/src/conic/mod.rs
+index 208954ec..232edfbf 100644
+--- a/otspot-core/src/conic/mod.rs
++++ b/otspot-core/src/conic/mod.rs
+@@ -9,6 +9,7 @@ mod ipm;
+ mod kkt;
+ mod misocp;
+ mod nonconvex;
++pub(super) mod q153diag;
+ mod qcqp;
+ mod qcqp_classify;
+ mod qcqp_fbbt;
+diff --git a/otspot-core/src/conic/q153diag.rs b/otspot-core/src/conic/q153diag.rs
+new file mode 100644
+index 00000000..353c47a8
+--- /dev/null
++++ b/otspot-core/src/conic/q153diag.rs
+@@ -0,0 +1,161 @@
++//! Issue #153 stall diagnostics: env-gated tracing and diagnostic-only solve
++//! modes for the conic IPM (`ipm.rs`, `kkt.rs`, `cone.rs`).
++//!
++//! Everything here is inert unless `OTSPOT_Q153_*` environment variables are
++//! set; the production numerics never read these flags except through
++//! `Diag` accessors that default to "off". This module exists to keep the
++//! instrumentation reusable on the `diag/qcqp-153-bench` branch (issue #153
++//! stall investigation) without scattering env reads across the solver.
++//!
++//! Env contract (all read once at first use, process-wide):
++//! * `OTSPOT_Q153_TRACE=1` — per-iteration CSV trace lines on stderr
++//!   (`[q153m]` iteration record, `[q153m-rung]` factorization-ladder record,
++//!   `[q153m-kdiff]` inter-iteration KKT matrix movement).
++//! * `OTSPOT_Q153_DUMP=<path>` — dump the final iterate `x,y,z,s`.
++//! * `OTSPOT_Q153_MODE=centering|affine` — direction-structure experiments.
++//! * `OTSPOT_Q153_THETA=<f>` — override `step_frac`.
++//! * `OTSPOT_Q153_LADDER=f64only|equilonly|minresonly` — restrict the
++//!   [`super::kkt::factorize_with_retry`] escalation ladder to single rungs.
++
++use std::sync::OnceLock;
++
++/// Which directions the IPM loop computes (diagnostic experiment (a)/(b)).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum DirMode {
++    /// Production predictor-corrector.
++    Pc,
++    /// (a) Pure centering: skip the affine solve, sigma fixed to 1.
++    Centering,
++    /// (b) Affine only: skip the corrector solve (sigma = 0).
++    Affine,
++}
++
++/// Rung restriction for the factorization ladder (diagnostic experiment (d)).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum LadderSel {
++    /// Production ladder: f64 delta-ladder -> equilibration -> DD-LDL -> MINRES.
++    All,
++    /// f64 delta-ladder only (no escalation rungs).
++    F64Only,
++    /// Jacobi-equilibration rung only.
++    EquilOnly,
++    /// MINRES-on-raw-matrix rung only.
++    MinresOnly,
++}
++
++/// Immutable view of the `OTSPOT_Q153_*` environment, read once per process.
++pub struct Diag {
++    pub trace: bool,
++    pub dump_path: Option<String>,
++    pub mode: DirMode,
++    pub theta: Option<f64>,
++    pub ladder: LadderSel,
++}
++
++impl Diag {
++    fn from_env() -> Diag {
++        let flag = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
++        let mode = match std::env::var("OTSPOT_Q153_MODE").ok().as_deref() {
++            Some("centering") => DirMode::Centering,
++            Some("affine") => DirMode::Affine,
++            _ => DirMode::Pc,
++        };
++        let theta = std::env::var("OTSPOT_Q153_THETA")
++            .ok()
++            .and_then(|v| v.parse::<f64>().ok())
++            .filter(|t| *t > 0.0 && *t < 1.0);
++        let ladder = match std::env::var("OTSPOT_Q153_LADDER").ok().as_deref() {
++            Some("f64only") => LadderSel::F64Only,
++            Some("equilonly") => LadderSel::EquilOnly,
++            Some("minresonly") => LadderSel::MinresOnly,
++            _ => LadderSel::All,
++        };
++        Diag {
++            trace: flag("OTSPOT_Q153_TRACE"),
++            dump_path: std::env::var("OTSPOT_Q153_DUMP")
++                .ok()
++                .filter(|p| !p.is_empty()),
++            mode,
++            theta,
++            ladder,
++        }
++    }
++}
++
++/// Process-wide diagnostics view.
++pub fn diag() -> &'static Diag {
++    static D: OnceLock<Diag> = OnceLock::new();
++    D.get_or_init(Diag::from_env)
++}
++
++/// FNV-1a over the bit patterns of the CSC values and row indices — a
++/// bit-exact identity test for materialized KKT matrices (ladder rung /
++/// adjacent-iteration input comparison).
++pub fn hash_csc(values: &[f64], row_ind: &[usize]) -> u64 {
++    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
++    let mut mix = |x: u64| {
++        for b in x.to_le_bytes() {
++            h ^= b as u64;
++            h = h.wrapping_mul(0x0000_0100_0000_01b3);
++        }
++    };
++    for v in values {
++        mix(v.to_bits());
++    }
++    for r in row_ind {
++        mix(*r as u64);
++    }
++    h
++}
++
++/// `||a - b||_2 / ||a||_2` over two value vectors of equal length; `None` when
++/// lengths differ (different sparsity, incomparable).
++pub fn rel_diff_norm(a: &[f64], b: &[f64]) -> Option<f64> {
++    if a.len() != b.len() {
++        return None;
++    }
++    let na: f64 = a.iter().map(|v| v * v).sum::<f64>().sqrt();
++    if !(na > 0.0) || !na.is_finite() {
++        return None;
++    }
++    let nd: f64 = a
++        .iter()
++        .zip(b)
++        .map(|(x, y)| (x - y) * (x - y))
++        .sum::<f64>()
++        .sqrt();
++    if !nd.is_finite() {
++        return None;
++    }
++    Some(nd / na)
++}
++
++/// Dump the full primal-dual iterate for the independent dual-feasibility
++/// evaluation (issue #153 evidence (F)). Format: one header line, then one
++/// vector per section, whitespace-separated floats.
++pub fn dump_iterate(path: &str, x: &[f64], y: &[f64], z: &[f64], s: &[f64], status: &str) {
++    use std::fmt::Write as _;
++    let mut out = String::new();
++    let _ = writeln!(
++        out,
++        "# q153m-dump status={status} nx={} ny={} nz={} ns={}",
++        x.len(),
++        y.len(),
++        z.len(),
++        s.len()
++    );
++    for (tag, v) in [("x", x), ("y", y), ("z", z), ("s", s)] {
++        let _ = writeln!(out, "@@ {tag}");
++        let _ = writeln!(
++            out,
++            "{}",
++            v.iter()
++                .map(|f| format!("{f:.17e}"))
++                .collect::<Vec<_>>()
++                .join(" ")
++        );
++    }
++    if let Err(e) = std::fs::write(path, out) {
++        eprintln!("[q153m] dump failed path={path} err={e}");
++    }
++}
+-- 
+2.43.0
+

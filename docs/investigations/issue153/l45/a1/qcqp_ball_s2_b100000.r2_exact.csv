@@ -1,0 +1,2 @@
+prob,it,bi,cls,stage,f64_js,exact_js,f64_jz,exact_jz,exact_det_w,f64_det_w,exact_w2_min_eig,n_nonfin_w2,n_w2,relerr_js
+qcqp_ball_s2_b100000,22,550,zero-clamp,2,0.0,1.4134957176669318e-15,7.030731552504221e-09,7.030732039791934e-09,0.00044838076694026625,nan,6.319476161442352e-17,378,378,-1.0

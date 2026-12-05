@@ -1,0 +1,278 @@
+From 22fa531e74877904f18aaaa86f6938509b05b8b2 Mon Sep 17 00:00:00 2001
+From: hika019 <hkvm584@gmail.com>
+Date: Sun, 6 Dec 2026 02:02:56 +0900
+Subject: [PATCH 3/6] =?UTF-8?q?diag(#153):=20q153-progress=20=E8=A8=88?=
+ =?UTF-8?q?=E8=A3=85=E3=83=91=E3=83=83=E3=83=81=E5=8F=96=E3=82=8A=E8=BE=BC?=
+ =?UTF-8?q?=E3=81=BF=20(=E3=83=81=E3=82=A7=E3=83=83=E3=82=AF=E3=83=9D?=
+ =?UTF-8?q?=E3=82=A4=E3=83=B3=E3=83=88=E5=86=8D=E7=94=9F=E3=83=BB=E5=8E=B3?=
+ =?UTF-8?q?=E5=AF=86jdet=E3=83=BBWdet=E4=BB=8B=E5=85=A5=E3=83=BB=E3=82=B9?=
+ =?UTF-8?q?=E3=83=86=E3=83=BC=E3=82=B8=E3=83=B3=E3=82=B0=E3=83=80=E3=83=B3?=
+ =?UTF-8?q?=E3=83=97)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+diag/issue153-progress の docs/investigations/issue153/patches/instrumentation.patch を
+そのまま適用 (env ゲートのみ、本番数値経路は環境変数未設定で不変)。L4 A-3 の
+介入実験 (Q153_ACCURATE_JDET / Q153_WDET) とチェックポイント再生
+(Q153_RESUME_DIR / Q153_RESUME_IT / Q153_STAGE_DIR) の基盤として必要。
+---
+ otspot-core/src/conic/cone.rs | 37 ++++++++++++++++++++++++++++++-----
+ otspot-core/src/conic/ipm.rs  | 37 ++++++++++++++++++++++++++++++++++-
+ otspot-core/src/conic/kkt.rs  | 24 ++++++++++++++++++++++-
+ otspot-core/src/conic/mod.rs  | 32 ++++++++++++++++++++++++++++++
+ 4 files changed, 123 insertions(+), 7 deletions(-)
+
+diff --git a/otspot-core/src/conic/cone.rs b/otspot-core/src/conic/cone.rs
+index d7ef9b0d..04b328c2 100644
+--- a/otspot-core/src/conic/cone.rs
++++ b/otspot-core/src/conic/cone.rs
+@@ -46,8 +46,9 @@ impl Blocks {
+         }
+         let mut border_idx = Vec::with_capacity(cone.soc.len());
+         let mut n_border = 0usize;
++        let border = std::env::var_os("Q153_BORDER").is_some();
+         for &d in &cone.soc {
+-            if d >= SOC_BORDER_MIN_DIM {
++            if border || d >= SOC_BORDER_MIN_DIM {
+                 border_idx.push(Some(n_border));
+                 n_border += 1;
+             } else {
+@@ -623,8 +624,11 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
+         let d = blk.soc[bi];
+         let sb = &s[off..off + d];
+         let zb = &z[off..off + d];
+-        let ss = jdet(sb);
+-        let zz = jdet(zb);
++        static ACCURATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let accurate = *ACCURATE.get_or_init(|| std::env::var_os("Q153_ACCURATE_JDET").is_some());
++        let det = if accurate { jdet_compensated } else { jdet };
++        let ss = det(sb);
++        let zz = det(zb);
+         let ssr = ss.sqrt();
+         let zzr = zz.sqrt();
+         // Normalised points.
+@@ -757,7 +761,12 @@ impl Scaling {
+             let d = blk.soc[bi];
+             let sc = &self.soc[bi];
+             let w: Vec<f64> = sc.wbar.iter().map(|v| v * sc.eta).collect();
+-            let det_w = w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>();
++            static WDET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
++            let det_w = match WDET.get_or_init(|| std::env::var("Q153_WDET").ok()).as_deref() {
++                Some("eta") | Some("fused") => sc.eta * sc.eta,
++                Some("compensated") => jdet_compensated(&w),
++                _ => w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>(),
++            };
+             for c in 0..d {
+                 for r in 0..=c {
+                     let j_rc = if r != c {
+@@ -767,7 +776,11 @@ impl Scaling {
+                     } else {
+                         -1.0
+                     };
+-                    out.push(2.0 * w[r] * w[c] - det_w * j_rc);
++                    if matches!(WDET.get().unwrap().as_deref(), Some("fused")) {
++                        out.push((2.0 * w[r]).mul_add(w[c], -det_w * j_rc));
++                    } else {
++                        out.push(2.0 * w[r] * w[c] - det_w * j_rc);
++                    }
+                 }
+             }
+         }
+@@ -809,3 +822,17 @@ impl Scaling {
+         out
+     }
+ }
++
++fn jdet_compensated(v: &[f64]) -> f64 {
++    let mut sum = v[0] * v[0];
++    let mut corr = v[0].mul_add(v[0], -sum);
++    for &x in &v[1..] {
++        let term = -x * x;
++        let next = sum + term;
++        let recovered = next - sum;
++        corr += (sum - (next - recovered)) + (term - recovered);
++        corr += (-x).mul_add(x, -term);
++        sum = next;
++    }
++    sum + corr
++}
+diff --git a/otspot-core/src/conic/ipm.rs b/otspot-core/src/conic/ipm.rs
+index 40e5c5cd..92f65f60 100644
+--- a/otspot-core/src/conic/ipm.rs
++++ b/otspot-core/src/conic/ipm.rs
+@@ -236,6 +236,9 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+     } else {
+         false
+     };
++    for (name, vec) in [("init_x",&x),("init_y",&y),("init_z",&z),("init_s",&s)] {
++        super::h4_vector(name,vec);
++    }
+     if dg.trace {
+         eprintln!(
+             "[q153m-start] n={n} p={p} m={m} l={} nsoc={} nu={} deg={} mode={:?} theta={step_frac} ladder={:?} dd={} start_ds={}",
+@@ -250,7 +253,21 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+         );
+     }
+ 
+-    for it in 0..opts.max_iter {
++    let resume = std::env::var_os("Q153_RESUME_DIR");
++    let from = std::env::var("Q153_RESUME_IT").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(0);
++    let until = std::env::var("Q153_STOP_AFTER").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(opts.max_iter);
++    if let Some(dir) = resume {
++        let dir = std::path::PathBuf::from(dir);
++        for (name, destination) in [("x",&mut x),("y",&mut y),("z",&mut z),("s",&mut s)] {
++            let path = dir.join(format!("it{from}_{name}"));
++            let bytes = std::fs::read(path).unwrap();
++            assert_eq!(destination.len() * 8, bytes.len());
++            for (dst, src) in destination.iter_mut().zip(bytes.chunks_exact(8)) {
++                *dst = f64::from_le_bytes(src.try_into().unwrap());
++            }
++        }
++    }
++    for it in from..until {
+         let stop_hit = opts.stop_requested();
+         // Test-only: force this iteration's deadline check regardless of the
+         // real deadline/cancel flag (see `FORCE_TIMEOUT_AFTER_ITER`).
+@@ -290,6 +307,12 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+         let dres = norm2(&rx) / nc;
+         let gap = sz / (1.0 + cx.abs());
+         last = (pres, dres, gap);
++        if std::env::var_os("Q153_STAGE_DIR").is_some() {
++            for (name, vec) in [("x",&x),("y",&y),("z",&z),("s",&s),("rx",&rx),("ry",&ry),("rz",&rz)] {
++                super::h4_vector(&format!("it{it}_{name}"),vec);
++            }
++            super::h4_vector(&format!("it{it}_gate"), &[pres,dres,gap,mu]);
++        }
+ 
+         if pres < opts.tol && dres < opts.tol && gap < opts.tol {
+             status = SolveStatus::Optimal;
+@@ -584,10 +607,18 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool)
+             (dx, dy, dz, ds, rel, nrm)
+         };
+ 
++        if std::env::var_os("Q153_STAGE_DIR").is_some() {
++            for (name, vec) in [("dx_a",&dx_a),("dy_a",&dy_a),("dx",&dx),("dy",&dy),("dz",&dz),("ds",&ds),("lambda",&lambda)] {
++                super::h4_vector(&format!("it{it}_{name}"),vec);
++            }
++        }
+         // combined step length
+         let a_s = cone::max_step(&blk, &s, &ds, 1e16);
+         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
+         let alpha = (step_frac * a_s.min(a_z)).min(1.0);
++        if std::env::var_os("Q153_STAGE_DIR").is_some() {
++            super::h4_vector(&format!("it{it}_alpha"), &[alpha_aff,alpha]);
++        }
+         // #153 diag: blame the block that attains each min (trace item (A)).
+         let (bl_s, bs_s) = if dg.trace {
+             cone::max_step_blame(&blk, &s, &ds, 1e16)
+@@ -823,6 +854,8 @@ fn starting_point(
+ 
+     let mut sol = vec![0.0; total];
+     factor.solve(&rhs_primal, &mut sol, deadline).ok()?;
++    super::h4_vector("init_rhs_primal", &rhs_primal);
++    super::h4_vector("init_sol_primal", &sol);
+     let x0 = sol[0..n].to_vec();
+     // Row `G x - z = h` (W = I) gives `z = G x - h`, so the primal slack that
+     // zeroes `rz = G x + s - h` is `s = h - G x = -z`.
+@@ -833,6 +866,8 @@ fn starting_point(
+         *dst = -ci;
+     }
+     factor.solve(&rhs_dual, &mut sol, deadline).ok()?;
++    super::h4_vector("init_rhs_dual", &rhs_dual);
++    super::h4_vector("init_sol_dual", &sol);
+     let y0 = sol[n_e..n_e + p].to_vec();
+     // Row `c + A^T y + G^T z = 0` makes the `dz` component the dual slack `z`.
+     let mut z0 = sol[n_e + p..n_e + p + m].to_vec();
+diff --git a/otspot-core/src/conic/kkt.rs b/otspot-core/src/conic/kkt.rs
+index d70fd433..087888dc 100644
+--- a/otspot-core/src/conic/kkt.rs
++++ b/otspot-core/src/conic/kkt.rs
+@@ -457,7 +457,16 @@ pub(super) fn build_kkt_caches(
+     deadline: Option<Instant>,
+ ) -> KktCaches {
+     let base = build_skeleton(a, g, blk, n, p);
+-    let perm = amd_pinned_aux(&base, deadline);
++    let mut perm = amd_pinned_aux(&base, deadline);
++    if let Some(path) = std::env::var_os("Q153_FORCE_ORDER") {
++        let vec = std::fs::read(path).unwrap();
++        perm = vec.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap()) as usize).collect();
++        assert_eq!(perm.len(), base.total());
++    }
++    if std::env::var_os("Q153_STAGE_DIR").is_some() {
++        let order = perm.iter().map(|&i| i as f64).collect::<Vec<_>>();
++        super::h4_vector("kkt_order", &order);
++    }
+     let permuted = base.permute(&perm);
+     let n_top = base.n_e();
+     KktCaches {
+@@ -551,6 +560,19 @@ pub(super) fn factorize_with_retry(
+ ) -> Option<ConicFactor> {
+     let dg = super::q153diag::diag();
+     caches.call_no += 1;
++    if std::env::var_os("Q153_STAGE_DIR").is_some() {
++        if caches.call_no == 1 {
++            let mat = caches.base.materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
++            super::h4_csc("initial_kkt", &mat);
++        }
++        if let Ok(calls) = std::env::var("Q153_DUMP_KKT_CALL") {
++            if calls.split(',').any(|v| v.parse::<usize>().unwrap() == caches.call_no) {
++                let mat = caches.base.materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
++                super::h4_csc(&format!("call{}_kkt", caches.call_no), &mat);
++                super::h4_vector(&format!("call{}_rhs", caches.call_no), probe_rhs);
++            }
++        }
++    }
+     if dg.trace {
+         // Adjacent-call movement of the unregularized system input: if the
+         // ladder keeps rejecting "the same matrix", ||K_it - K_it-1||/||K||
+diff --git a/otspot-core/src/conic/mod.rs b/otspot-core/src/conic/mod.rs
+index c96eb4f5..64538bbf 100644
+--- a/otspot-core/src/conic/mod.rs
++++ b/otspot-core/src/conic/mod.rs
+@@ -301,6 +301,17 @@ pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
+     }
+     let eq = equil::Equilibrator::compute(problem);
+     let scaled = eq.scale_problem(problem);
++
++    for (name, vec) in [("scale_d", &eq.d), ("scale_e_g", &eq.e_g), ("scale_e_a", &eq.e_a),
++                        ("original_c", &problem.c), ("original_h", &problem.h), ("original_b", &problem.b),
++                        ("scaled_c", &scaled.c), ("scaled_h", &scaled.h), ("scaled_b", &scaled.b)] {
++        h4_vector(name, vec);
++    }
++    h4_vector("scale_sigma_c", &[eq.sigma_c]);
++    h4_csc("original_g", &problem.g);
++    h4_csc("original_a", &problem.a);
++    h4_csc("scaled_g", &scaled.g);
++    h4_csc("scaled_a", &scaled.a);
+     let res = ipm::solve(&scaled, opts, true);
+     #[cfg(test)]
+     test_maybe_cancel_after_ipm_solve(opts);
+@@ -364,3 +375,24 @@ fn invalid_result(problem: &ConicProblem, status: SolveStatus) -> ConicResult {
+         infeas_cert: None,
+     }
+ }
++
++fn h4_vector(name: &str, vec: &[f64]) {
++    use std::io::Write;
++    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
++    if let Some(dir) = DIR.get_or_init(|| std::env::var_os("Q153_STAGE_DIR").map(Into::into)) {
++        let file = std::fs::File::create(dir.join(name)).unwrap();
++        let mut output = std::io::BufWriter::new(file);
++        for &value in vec {
++            output.write_all(&value.to_le_bytes()).unwrap();
++        }
++    }
++}
++
++fn h4_csc(name: &str, a: &CscMatrix) {
++    if std::env::var_os("Q153_STAGE_DIR").is_some() {
++        let pos = |index: &[usize]| index.iter().map(|&i| i as f64).collect::<Vec<_>>();
++        h4_vector(&format!("{name}_col"), &pos(a.col_ptr()));
++        h4_vector(&format!("{name}_row"), &pos(a.row_ind()));
++        h4_vector(&format!("{name}_val"), a.values());
++    }
++}
+-- 
+2.43.0
+
