@@ -16,6 +16,8 @@
 //! * `OTSPOT_Q153_THETA=<f>` — override `step_frac`.
 //! * `OTSPOT_Q153_LADDER=f64only|equilonly|minresonly` — restrict the
 //!   [`super::kkt::factorize_with_retry`] escalation ladder to single rungs.
+//! * `OTSPOT_Q153_W2REG=<f>` — diagnostic static floor added to the SOC
+//!   diagonal of `W^2` (experiment A-3 (v); unset = exact production path).
 
 use std::sync::OnceLock;
 
@@ -50,6 +52,10 @@ pub struct Diag {
     pub mode: DirMode,
     pub theta: Option<f64>,
     pub ladder: LadderSel,
+    /// Diagnostic experiment (A-3 (v)): static floor added to the SOC
+    /// diagonal of `W^2` (and the border `Diag` entries), Clarabel-style.
+    /// 0 (default, env unset) preserves production numerics bit-for-bit.
+    pub w2_reg: f64,
 }
 
 impl Diag {
@@ -78,6 +84,11 @@ impl Diag {
             mode,
             theta,
             ladder,
+            w2_reg: std::env::var("OTSPOT_Q153_W2REG")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| *v > 0.0 && v.is_finite())
+                .unwrap_or(0.0),
         }
     }
 }

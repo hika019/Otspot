@@ -133,6 +133,13 @@ struct KktSkeleton {
     static_values: Vec<f64>,
     w2_slots: Vec<usize>,
     border_slots: Vec<usize>,
+    /// `w2_slots` mask: entry is an SOC *diagonal* (diagnostic
+    /// `OTSPOT_Q153_W2REG` floor target; orthant diagonals are excluded by
+    /// design — the A-3 hypothesis concerns the SOC blocks).
+    w2_soc_diag: Vec<bool>,
+    /// `border_slots` mask: entry is a border `Diag` (same floor target,
+    /// rank-1 representation of the same mathematical diagonal).
+    border_diag: Vec<bool>,
     dx_diag_slot: Vec<usize>,
     dy_diag_slot: Vec<usize>,
     n: usize,
@@ -175,6 +182,17 @@ impl KktSkeleton {
         for (k, &slot) in self.w2_slots.iter().enumerate() {
             values[slot] = -w2vals[k];
         }
+        // Diagnostic experiment A-3 (v) (`OTSPOT_Q153_W2REG`): floor the SOC
+        // diagonals of `W^2` (Clarabel-style static epsilon on the H block).
+        // Inert (zero) unless the env var is set; never a production path.
+        let reg = super::q153diag::diag().w2_reg;
+        if reg > 0.0 {
+            for (k, &slot) in self.w2_slots.iter().enumerate() {
+                if self.w2_soc_diag[k] {
+                    values[slot] -= reg;
+                }
+            }
+        }
         let border_vals = sc.border_values(blk);
         debug_assert_eq!(border_vals.len(), self.border_slots.len());
         // Same unregularized-by-design rationale as `W^2` above: these are
@@ -182,6 +200,13 @@ impl KktSkeleton {
         // underlying the dense block, just re-expressed sparsely.
         for (k, &slot) in self.border_slots.iter().enumerate() {
             values[slot] = border_vals[k];
+        }
+        if reg > 0.0 {
+            for (k, &slot) in self.border_slots.iter().enumerate() {
+                if self.border_diag[k] {
+                    values[slot] -= reg;
+                }
+            }
         }
         for &slot in &self.dx_diag_slot {
             values[slot] = delta_p;
@@ -259,6 +284,10 @@ impl KktSkeleton {
             static_values: new_static_values,
             w2_slots: remap(&self.w2_slots),
             border_slots: remap(&self.border_slots),
+            // Masks index the dynamic-entry ordinal, which `remap` keeps
+            // positionally stable, so they carry over unchanged.
+            w2_soc_diag: self.w2_soc_diag.clone(),
+            border_diag: self.border_diag.clone(),
             dx_diag_slot: remap(&self.dx_diag_slot),
             dy_diag_slot: remap(&self.dy_diag_slot),
             n: self.n,
@@ -318,10 +347,16 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
         }
     }
     let mut w2_count = 0usize;
-    cone::visit_w2_pattern(blk, |r, c, _is_diag| {
+    let mut w2_soc_diag =
+        vec![false; blk.l + blk.soc.iter().map(|&d| d * (d + 1) / 2).sum::<usize>()];
+    cone::visit_w2_pattern(blk, |r, c, is_diag| {
         col_entries[n_e + p + c].push((n_e + p + r, 0.0, Some(SlotTag::W2(w2_count))));
+        // Orthant diagonals occupy rows `< blk.l`; everything else on the
+        // diagonal is an SOC diagonal (W2REG floor target).
+        w2_soc_diag[w2_count] = is_diag && r >= blk.l;
         w2_count += 1;
     });
+    w2_soc_diag.truncate(w2_count);
 
     // Rank-1-border representation (Phase 3b): dynamic diagonal/coupling
     // entries via the shared visitor (kept in lockstep with
@@ -336,19 +371,23 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
     // of NT scaling) never change, so get no `SlotTag`, mirroring how
     // `A`/`G`'s own structural entries above get `None`.
     let mut border_count = 0usize;
+    let mut border_diag: Vec<bool> = Vec::new();
     cone::visit_border_pattern(blk, |r, kind| {
         let dz_row = n_e + p + r;
         match kind {
             cone::BorderEntryKind::Diag => {
                 col_entries[dz_row].push((dz_row, 0.0, Some(SlotTag::Border(border_count))));
+                border_diag.push(true);
             }
             cone::BorderEntryKind::CouplingU(idx) => {
                 let u_col = n + idx;
                 col_entries[dz_row].push((u_col, 0.0, Some(SlotTag::Border(border_count))));
+                border_diag.push(false);
             }
             cone::BorderEntryKind::CouplingV(idx) => {
                 let v_col = n_e + p + m + idx;
                 col_entries[v_col].push((dz_row, 0.0, Some(SlotTag::Border(border_count))));
+                border_diag.push(false);
             }
         }
         border_count += 1;
@@ -396,6 +435,8 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
         static_values,
         w2_slots,
         border_slots,
+        w2_soc_diag,
+        border_diag,
         dx_diag_slot,
         dy_diag_slot,
         n,
