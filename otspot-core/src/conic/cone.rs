@@ -156,21 +156,36 @@ pub(super) fn jdiv(blk: &Blocks, lambda: &[f64], v: &[f64]) -> Vec<f64> {
     let offs = blk.soc_offsets();
     for (bi, &off) in offs.iter().enumerate() {
         let d = blk.soc[bi];
-        let l0 = lambda[off];
+        let lam = &lambda[off..off + d];
+        let vb = &v[off..off + d];
+        // Scale-safe evaluation (#153 §4-4): `rho` scales as 2^(2*el) and
+        // the numerator as 2^(el + ev) under exact power-of-two prescaling
+        // `lambda -> 2^-el lambda_n`, `v -> 2^-ev v_n`, so the ratio — and
+        // likewise `u1 = (v1 - u0 l1)/l0` — carries exactly `2^(ev - el)`.
+        // Un-scaled, a block at `2^400` scale gives `rho = inf` and the
+        // quotient silently collapses to `0`/NaN although `u` is
+        // representable. Non-finite inputs keep the raw slices and
+        // propagate their non-finiteness unchanged (mirrors [`nt_scaling`]).
+        let (el, ln) = scale_to_unit(lam).unwrap_or((0, lam.to_vec()));
+        let (ev, vn) = scale_to_unit(vb).unwrap_or((0, vb.to_vec()));
+        let l0 = ln[0];
         // Arrow(lambda) = [[l0, l1^T],[l1, l0 I]].
         // rho = l0^2 - ||l1||^2 (Jordan determinant, compensated — see
         // [`jdet`]; lambda near the cone boundary makes rho cancelling).
-        let rho = jdet(&lambda[off..off + d]);
+        let rho = jdet(&ln);
         // u0 = (l0 v0 - l1^T v1) / rho — the numerator is the Lorentz inner
         // product of the two blocks, compensated for the same reason (it
         // enters every corrector's Newton rhs).
-        let l1v1 = lorentz_dot(&lambda[off..off + d], &v[off..off + d]);
-        u[off] = l1v1 / rho;
+        let l1v1 = lorentz_dot(&ln, &vn);
+        let u0 = l1v1 / rho;
+        let restore = ev - el;
+        u[off] = mul_pow2(u0, restore);
         // u1 = (v1 - (l1/l0)*(v0 - u0*?...)) closed form:
-        // From l0*u1 + u0*l1 = v1  =>  u1 = (v1 - u0*l1)/l0
-        let u0 = u[off];
+        // From l0*u1 + u0*l1 = v1  =>  u1 = (v1 - u0*l1)/l0 (in the scaled
+        // band; the exact `2^(ev - el)` factor is restored per component).
         for k in 1..d {
-            u[off + k] = (v[off + k] - u0 * lambda[off + k]) / l0;
+            let u1 = (vn[k] - u0 * ln[k]) / l0;
+            u[off + k] = mul_pow2(u1, restore);
         }
     }
     u
@@ -386,6 +401,22 @@ fn two_prod(a: f64, b: f64) -> (f64, f64) {
     (hi, a.mul_add(b, -hi))
 }
 
+/// Plain Euclidean inner product with the same [`lorentz_dot`] Dot2
+/// compensation (no sign flip): used where the cancelling sum is the
+/// Euclidean one (the NT `gamma` dot), not the Lorentz one. Same error
+/// bound and same out-of-contract (non-finite) propagation.
+fn euclid_dot(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    let (mut sum, mut err) = two_prod(x[0], y[0]);
+    for (&xk, &yk) in x[1..].iter().zip(&y[1..]) {
+        let (p, p_err) = two_prod(xk, yk);
+        let (s, s_err) = two_sum(sum, p);
+        sum = s;
+        err += s_err + p_err;
+    }
+    sum + err
+}
+
 /// Error-free sum (Knuth): `a + b = hi + lo` exactly.
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let hi = a + b;
@@ -407,15 +438,27 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 /// `n+2` per quadratic term) stays `O(d)`, independent of the KKT
 /// system's own sparsity (see `kkt`).
 ///
-/// Numerical contract (#153 §4-2/§4-4): inputs are the block components of
-/// cone-interior iterates; `nt_scaling` is then exact-range safe — no
-/// intermediate (`jdet`, its square root, the fourth-root ratio, the
-/// orthant `s/z`) overflows or underflows before the *true* output leaves
-/// the f64 range; beyond that it saturates to `inf`/`0`, and non-finite
-/// inputs propagate untouched. Convention note: `wbar`/`dot` use the
-/// plus-sign Arrow product (as in [`jprod`]/[`jdiv`], `x0 y0 + x1ᵀ y1`),
-/// while the determinant-side quantities use the Minkowski `jdet` — the
-/// two conventions coexist by design and must not be conflated.
+/// Numerical contract (#153 §4-2/§4-4; audit trail:
+/// `docs/investigations/issue153/l6/nt_range_audit.md`): inputs are the
+/// block components of cone-interior iterates. Exact-range safe — no
+/// intermediate over/underflows before the *true* output leaves the f64
+/// range; beyond that it saturates to `inf`/`0`, and non-finite inputs
+/// propagate untouched. Per intermediate: orthant `sqrt(s)/sqrt(z)` (split
+/// to skip the `s/z` ratio); SOC `jdet`/`gamma`-dot evaluated after an exact
+/// power-of-two unit-band rescaling with the exponent restored (ratio-free
+/// fourth root in [`nt_scaling`], `2^(ev-el)` factor in [`jdiv`], Dot2
+/// compensation in [`euclid_dot`]); `apply_soc` and `border_values` compose
+/// only *output-scale* products, ordered so every intermediate is bounded by
+/// the entry itself (`(eta * wbar) * sqrt(2)`). Residual, documented rather
+/// than floored: `apply_soc`'s unit-band bracket can overflow when the *rhs*
+/// `v` alone exceeds `~2^(1023-26)` against a small `eta`, and `jdet`/dot
+/// garbage below the Dot2 resolution of near-boundary inputs surfaces as
+/// non-finite values — the KKT health probe rejects those (`NumericalError`),
+/// never a silently relaxed/capped iterate. Convention note: `wbar`/`dot`
+/// use the plus-sign Arrow product (as in [`jprod`]/[`jdiv`],
+/// `x0 y0 + x1ᵀ y1`), while the determinant-side quantities use the
+/// Minkowski `jdet` — the two conventions coexist by design and must not be
+/// conflated.
 pub(super) struct Scaling {
     l_w: Vec<f64>,
     l_winv: Vec<f64>,
@@ -514,7 +557,21 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         // Normalised points (invariant to the rescalings above).
         let sbar: Vec<f64> = sn.iter().map(|v| v / ssr).collect();
         let zbar: Vec<f64> = zn.iter().map(|v| v / zzr).collect();
-        let dot: f64 = sbar.iter().zip(&zbar).map(|(a, b)| a * b).sum();
+        // Compensated dot *before* normalisation (#153 §4-4): forming
+        // `dot` from the rounded `sbar`/`zbar` measures the rounded points,
+        // whose rounding errors (~`2 d eps |sbar|^2` in the induced
+        // `jdet(sbar)`) exceed the `dot ~ 1` they should reproduce for
+        // boundary-layer pairs — plain or compensated summation both return
+        // garbage (measured `dot = -1.93` for a strictly interior mirror
+        // pair with `jdet ~ 2^-55`, sentinel
+        // `nt_scaling_near_boundary_dot_is_compensated`). The unit-band
+        // inputs `sn`/`zn` are the exact operands: `euclid_dot` there has
+        // Dot2 error `~gamma_d^2 eps * |sn||zn|` (absolute `~1e-32` in the
+        // band), so one correctly-rounded division by `ssr * zzr` (never
+        // subnormal: `ssr, zzr >= sqrt(2^-104)`) returns `dot >= 1 - 2^-51`
+        // for every representable interior pair — `gamma` can no longer
+        // reach NaN from interior inputs, no floor needed.
+        let dot = euclid_dot(&sn, &zn) / (ssr * zzr);
         let gamma = ((1.0 + dot) / 2.0).sqrt();
         // wbar = (sbar + J zbar) / (2 gamma), J flips tail sign.
         let mut wbar = vec![0.0; d];
@@ -702,7 +759,14 @@ impl Scaling {
                 out.push(-eta * eta);
             }
             for k in 0..d {
-                out.push(eta * SQRT_2 * sc.wbar[k]);
+                // `(eta * wbar) * sqrt(2)`, not `(eta * sqrt(2)) * wbar`:
+                // the leading product `eta * sqrt(2)` overflows for
+                // `eta > 2^1023.5` even when the true entry
+                // `eta * sqrt(2) * wbar[k]` (or `0` when `wbar[k] = 0`) is
+                // representable; the reordered form saturates only when the
+                // entry itself leaves the range (sentinel:
+                // `border_values_sqrt2_factor_applied_last`).
+                out.push((eta * sc.wbar[k]) * SQRT_2);
             }
             out.push(eta * SQRT_2);
         }

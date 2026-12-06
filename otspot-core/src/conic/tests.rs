@@ -6215,3 +6215,141 @@ fn nt_scaling_extreme_scale_pairs_are_exact_range_safe() {
         }
     }
 }
+
+/// Sentinel (#153 §4-4): the NT `gamma` dot of a strictly interior mirror
+/// pair `s = (1, c1, c2)`, `z = (1, -c1, -c2)` is *mathematically*
+/// `dot = (1 - c1^2 - c2^2) / jdet = 1` (hence `gamma = 1` and
+/// `wbar = s / sqrt(jdet(s))` exactly), yet the pair below sits so deep in
+/// the boundary layer (`jdet ~ 2^-55`) that the normalised products are of
+/// size `~2^55` and plain accumulation returns `dot = -3.5625` — a negative
+/// `1 + dot`, NaN `gamma`, and a NaN `W z` poisoning the whole iterate.
+/// Dot2 compensation keeps the error value-relative, restoring the exact
+/// oracle. (Breaker pair found by random search over the f64 grid; oracle
+/// derived by hand for mirror pairs, independent of the implementation.)
+#[test]
+fn nt_scaling_near_boundary_dot_is_compensated() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let s = vec![
+        1.0,
+        -f64::from_bits((0x3FE << 52) | 0x0FDFFFAD467AAD), // -0x1.fdfffad467aadp-1
+        f64::from_bits((0x3FB << 52) | 0x69B12B30EA748),   // 0x1.69b12b30ea748p-4
+    ];
+    let z = vec![1.0, -s[1], -s[2]];
+    assert!(cone::jdet(&s) > 0.0, "pair must be strictly interior");
+    let ssr = cone::jdet(&s).sqrt();
+
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let wz = sc.apply_w(&blk, &z);
+    let wiv_s = sc.apply_winv(&blk, &s);
+    for i in 0..3 {
+        assert!(wz[i].is_finite(), "W z non-finite at {i}: {}", wz[i]);
+        let tol = 1e-9 * wz[i].abs().max(wiv_s[i].abs());
+        assert!(
+            (wz[i] - wiv_s[i]).abs() <= tol,
+            "NT identity W z == Winv s broken at {i}"
+        );
+    }
+
+    // Exact oracle (mirror pair => eta = 1, gamma = 1, wbar = s / ssr):
+    // apply the closed-form `What(wbar) z` to the *oracle* wbar.
+    let w: Vec<f64> = s.iter().map(|v| v / ssr).collect();
+    let dotw = w[1] * z[1] + w[2] * z[2];
+    let corr = dotw / (1.0 + w[0]);
+    let mut lam_e = vec![0.0; 3];
+    lam_e[0] = w[0] * z[0] + dotw;
+    for k in 1..3 {
+        lam_e[k] = w[k] * z[0] + z[k] + w[k] * corr;
+    }
+    for k in 0..3 {
+        let tol = 1e-9 * lam_e[k].abs().max(1e-30);
+        assert!(
+            (wz[k] - lam_e[k]).abs() <= tol,
+            "w z != oracle What(s/sqrt(jdet s)) z at {k}: {} vs {}",
+            wz[k],
+            lam_e[k]
+        );
+    }
+}
+
+/// Sentinel (#153 §4-4): `jdiv` must stay exact-range safe. A block at
+/// `2^400` scale has `jdet = 2^800 * 0.75` (overflowed as `inf`), and the
+/// naive quotient collapses to `0` although every component of
+/// `u = lambda^{-1} o v` is representable. Expectations are hand-derived
+/// from the closed form `u0 = (l0 v0 - l1 v1)/rho`, `u1 = (v1 - u0 l1)/l0`
+/// evaluated with the exponent arithmetic kept explicit (never forming
+/// `2^800`), plus the exact axis case `lambda = (2^600, 0)` where `u =
+/// v * 2^-600` exactly.
+#[test]
+fn jdiv_extreme_scale_blocks_are_scale_safe() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let a = 2f64.powi(400);
+    let lam = vec![a, 0.5 * a, 0.0];
+    let v = vec![2f64.powi(-300), 2f64.powi(-300), 0.0];
+    let u = cone::jdiv(&blk, &lam, &v);
+    // u0 = (a*2^-300 - 0.5a*2^-300) / (0.75 * a^2) = 2^-701 / 0.75
+    let u0e = 2f64.powi(-701) / 0.75;
+    // u1 = (2^-300 - u0 * 0.5a) / a (all intermediates representable)
+    let u1e = (2f64.powi(-300) - u0e * (0.5 * a)) / a;
+    assert!(u0e.is_finite() && u1e.is_finite());
+    for (got, exp, tag) in [
+        (u[0], u0e, "u0"),
+        (u[1], u1e, "u1"),
+        (u[2], 0.0, "u2"),
+    ] {
+        assert!(got.is_finite(), "jdiv {tag} non-finite: {got}");
+        let tol = 1e-12 * exp.abs().max(2f64.powi(-800));
+        assert!(
+            (got - exp).abs() <= tol,
+            "jdiv {tag} = {got}, hand-derived oracle {exp}"
+        );
+    }
+
+    // Exact axis case: lambda = (2^600, 0, 0) => u = v * 2^-600 componentwise.
+    let lam2 = vec![2f64.powi(600), 0.0, 0.0];
+    let v2 = vec![1.0, 3.0, -1.0];
+    let u2 = cone::jdiv(&blk, &lam2, &v2);
+    let q = 2f64.powi(-600);
+    for k in 0..3 {
+        assert!(
+            (u2[k] - v2[k] * q).abs() <= 1e-15 * (v2[k] * q).abs(),
+            "axis jdiv: {} vs {}",
+            u2[k],
+            v2[k] * q
+        );
+    }
+
+    // Out of contract: non-finite lambda propagates, never a plausible value.
+    let u3 = cone::jdiv(&blk, &[f64::INFINITY, 0.0, 0.0], &[1.0, 0.0, 0.0]);
+    assert!(!u3[0].is_finite(), "inf lambda must not resolve finite");
+}
+
+/// Sentinel (#153 §4-4): the border coupling entry is `eta * sqrt(2) *
+/// wbar[k]`; with `eta = 2^1023 * sqrt(2)` (pair `s = (MAX, 0..)` against
+/// `z = (2^-1024, 0..)`, exponent difference 2047) the leading product
+/// `eta * sqrt(2)` overflows to `inf`, so the naive order returns `inf *
+/// wbar[k]` = NaN for every `wbar[k] = 0` although the true entry is
+/// exactly `0`. Applying `sqrt(2)` last bounds every intermediate by the
+/// entry itself.
+#[test]
+fn border_values_sqrt2_factor_applied_last() {
+    use super::cone::{self, Blocks};
+    let d = 256usize; // >= SOC_BORDER_MIN_DIM pre-always-border, border either way
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+    let mut s = vec![0.0; d];
+    let mut z = vec![0.0; d];
+    s[0] = f64::MAX; // frexp exponent 1024
+    z[0] = 2f64.powi(-1024); // subnormal, frexp exponent -1023 => eta = 2^1023*sqrt2
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let bv = sc.border_values(&blk);
+    assert_eq!(bv.len(), 2 * d + 1, "Diag d + CouplingU d + one CouplingV");
+    for k in 1..d {
+        assert_eq!(
+            bv[d + k],
+            0.0,
+            "coupling entry k={k} is eta*sqrt2*0, must be exactly 0 (got {})",
+            bv[d + k]
+        );
+    }
+}
