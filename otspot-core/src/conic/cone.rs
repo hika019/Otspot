@@ -197,14 +197,7 @@ pub(super) fn max_step(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> f64 {
         // f(a) = (w0+a dw0)^2 - ||w1+a dw1||^2 >= 0 and (w0 + a dw0) >= 0.
         let w0 = w[off];
         let dw0 = dw[off];
-        let mut aa = dw0 * dw0;
-        let mut bb = 2.0 * w0 * dw0;
-        let mut cc = w0 * w0;
-        for k in 1..d {
-            aa -= dw[off + k] * dw[off + k];
-            bb -= 2.0 * w[off + k] * dw[off + k];
-            cc -= w[off + k] * w[off + k];
-        }
+        let (aa, bb, cc) = quad_coeffs(&w[off..off + d], &dw[off..off + d]);
         // Smallest positive root of aa*a^2 + bb*a + cc = 0 bounds alpha.
         let root = smallest_positive_root(aa, bb, cc);
         if let Some(r) = root {
@@ -225,8 +218,13 @@ pub(super) fn max_step(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> f64 {
 
 /// Smallest positive root of `a x^2 + b x + c` with `c >= 0` (current point
 /// strictly feasible). Returns `None` when the quadratic never reaches zero for
-/// positive `x`.
+/// positive `x`. Under `OTSPOT_Q153_F1=1` the stable `q`-form path (dd
+/// discriminant, relative degeneracy threshold) replaces the naive formula
+/// and its absolute `1e-14` threshold (issue #153 candidate F1).
 fn smallest_positive_root(a: f64, b: f64, c: f64) -> Option<f64> {
+    if super::stable::active() {
+        return super::stable::root_stable(a, b, c);
+    }
     let eps = 1e-14;
     if a.abs() < eps {
         // Linear: b x + c = 0.
@@ -253,6 +251,32 @@ fn smallest_positive_root(a: f64, b: f64, c: f64) -> Option<f64> {
         }
     }
     best
+}
+
+/// Boundary quadratic coefficients `(aa, bb, cc)` of
+/// `f(alpha) = jdet(w + alpha·dw)` for [`max_step`]. Production path:
+/// the original sequential f64 accumulation, bit-for-bit. Under
+/// `OTSPOT_Q153_F1=1` the same sums are evaluated with error-free
+/// product forms (`jdet_stable` for `aa`/`cc`, `dot_signed_eft` for
+/// `bb`) — same math, certified rounding behaviour (issue #153 F1).
+fn quad_coeffs(w: &[f64], dw: &[f64]) -> (f64, f64, f64) {
+    if super::stable::active() {
+        (
+            super::stable::jdet_stable(dw),
+            2.0 * super::stable::dot_signed_eft(w, dw),
+            super::stable::jdet_stable(w),
+        )
+    } else {
+        let mut aa = dw[0] * dw[0];
+        let mut bb = 2.0 * w[0] * dw[0];
+        let mut cc = w[0] * w[0];
+        for k in 1..w.len() {
+            aa -= dw[k] * dw[k];
+            bb -= 2.0 * w[k] * dw[k];
+            cc -= w[k] * w[k];
+        }
+        (aa, bb, cc)
+    }
 }
 
 /// Diagnostics for [`max_step_blame`]: which cone block (and which boundary
@@ -341,14 +365,7 @@ pub(super) fn max_step_blame(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> (
         let d = blk.soc[bi];
         let w0 = w[off];
         let dw0 = dw[off];
-        let mut aa = dw0 * dw0;
-        let mut bb = 2.0 * w0 * dw0;
-        let mut cc = w0 * w0;
-        for k in 1..d {
-            aa -= dw[off + k] * dw[off + k];
-            bb -= 2.0 * w[off + k] * dw[off + k];
-            cc -= w[off + k] * w[off + k];
-        }
+        let (aa, bb, cc) = quad_coeffs(&w[off..off + d], &dw[off..off + d]);
         let root = smallest_positive_root(aa, bb, cc);
         if let Some(r) = root {
             note(
@@ -626,7 +643,16 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         let zb = &z[off..off + d];
         static ACCURATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let accurate = *ACCURATE.get_or_init(|| std::env::var_os("Q153_ACCURATE_JDET").is_some());
-        let det = if accurate { jdet_compensated } else { jdet };
+        // Issue #153 F1 (OTSPOT_Q153_F1=1) supersedes the A-3 acc flag when
+        // both are set: EFT + adaptive exact-integer is the strict
+        // generalisation of the compensated sum (a2b Part B).
+        let det: fn(&[f64]) -> f64 = if super::stable::active() {
+            super::stable::jdet_stable
+        } else if accurate {
+            jdet_compensated
+        } else {
+            jdet
+        };
         let ss = det(sb);
         let zz = det(zb);
         let ssr = ss.sqrt();
@@ -634,7 +660,11 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         // Normalised points.
         let sbar: Vec<f64> = sb.iter().map(|v| v / ssr).collect();
         let zbar: Vec<f64> = zb.iter().map(|v| v / zzr).collect();
-        let dot: f64 = sbar.iter().zip(&zbar).map(|(a, b)| a * b).sum();
+        let dot: f64 = if super::stable::active() {
+            super::stable::dot_eft(&sbar, &zbar)
+        } else {
+            sbar.iter().zip(&zbar).map(|(a, b)| a * b).sum()
+        };
         let gamma = ((1.0 + dot) / 2.0).sqrt();
         // wbar = (sbar + J zbar) / (2 gamma), J flips tail sign.
         let mut wbar = vec![0.0; d];
@@ -762,12 +792,16 @@ impl Scaling {
             let sc = &self.soc[bi];
             let w: Vec<f64> = sc.wbar.iter().map(|v| v * sc.eta).collect();
             static WDET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            // F1 (OTSPOT_Q153_F1): the recomputed det_w goes through the
+            // same certified kernel as jdet(s)/jdet(z) (a2b B5 lesson 3:
+            // the det_w re-evaluation is the third F1 application site).
             let det_w = match WDET
                 .get_or_init(|| std::env::var("Q153_WDET").ok())
                 .as_deref()
             {
                 Some("eta") | Some("fused") => sc.eta * sc.eta,
                 Some("compensated") => jdet_compensated(&w),
+                _ if super::stable::active() => super::stable::jdet_stable(&w),
                 _ => w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>(),
             };
             for c in 0..d {

@@ -18,6 +18,8 @@
 //!   [`super::kkt::factorize_with_retry`] escalation ladder to single rungs.
 //! * `OTSPOT_Q153_W2REG=<f>` — diagnostic static floor added to the SOC
 //!   diagonal of `W^2` (experiment A-3 (v); unset = exact production path).
+//! * `OTSPOT_Q153_F1=1` — stable jdet/dot/boundary-root kernels
+//!   (L5 candidate F1; see [`super::stable`]).
 
 use std::sync::OnceLock;
 

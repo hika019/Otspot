@@ -14,6 +14,7 @@ pub(super) mod q153l4;
 mod qcqp;
 mod qcqp_classify;
 mod qcqp_fbbt;
+pub(super) mod stable;
 #[cfg(test)]
 mod tests;
 

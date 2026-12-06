@@ -838,6 +838,9 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     if let Some(path) = &dg.dump_path {
         q153diag::dump_iterate(path, &x, &y, &z, &s, &format!("{status:?}"));
     }
+    if super::stable::active() {
+        super::stable::log_counters();
+    }
     ConicResult {
         status,
         objective,
