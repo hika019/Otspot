@@ -1,0 +1,30 @@
+{
+  "charpoly_d3_equals_predicted": true,
+  "charpoly_d3_factored": "(L + t1**2 + t2**2 - w0**2)*(L**2 - 2*L*t1**2 - 2*L*t2**2 - 2*L*w0**2 + t1**4 + 2*t1**2*t2**2 - 2*t1**2*w0**2 + t2**4 - 2*t2**2*w0**2 + w0**4)",
+  "P_even_in_w": true,
+  "block_eigs": [
+    "t1**2 + t2**2 + w0**2 + 2*w0*sqrt(t1**2 + t2**2)",
+    "t1**2 + t2**2 + w0**2 - 2*w0*sqrt(t1**2 + t2**2)"
+  ],
+  "d4_eigs": [
+    "-(tb - w0b)*(tb + w0b)",
+    "tb**2 + 2*tb*w0b + w0b**2",
+    "tb**2 - 2*tb*w0b + w0b**2"
+  ],
+  "d2_eigs": [
+    "tc**2 + 2*tc*w0c + w0c**2",
+    "tc**2 - 2*tc*w0c + w0c**2"
+  ],
+  "A_symmetric": true,
+  "A2_eq_Pw_on_jdet1_note": "subs-only reduction fails to close even powers of w0s; see A2_eq_Pw_hyperbolic_param for the conclusive check",
+  "A2_residual_free": true,
+  "JAJ_is_Ainv_on_jdet1_note": "see JAJ_is_Ainv_hyperbolic_param",
+  "detA_on_jdet1": "1",
+  "detA_general": "(-a1**2 - a2**2 + w0s**2 + w0s)/(w0s + 1)",
+  "A2_eq_Pw_hyperbolic_param": true,
+  "JAJ_is_Ainv_hyperbolic_param": true,
+  "NT_numerator_identity": true,
+  "NT_jdet_wbar_eq_1": true,
+  "lambda_min_W2": "eta^2*(wbar0-|wbar1|)^2 (=eta^2/(wbar0+|wbar1|)^2 when jdet(wbar)=1)",
+  "kappa_W2": "((wbar0+t)/(wbar0-t))^2 = (wbar0+t)^4 when jdet(wbar)=1"
+}

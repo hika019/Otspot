@@ -1,0 +1,21 @@
+{
+ "ns_per_jdet_call": {
+  "a_naive@d3": 244.4,
+  "b_fma@d3": 650.1,
+  "c_neumaier@d3": 623.1,
+  "d_eft@d3": 2373.7,
+  "d_eft_adapt@d3": 2515.9,
+  "e_dd@d3": 2480.7,
+  "f_factored@d3": 1195.6,
+  "f_factored_noprescale@d3": 484.8,
+  "a_naive@d17": 583.7,
+  "b_fma@d17": 2983.4,
+  "c_neumaier@d17": 2172.0,
+  "d_eft@d17": 8411.2,
+  "d_eft_adapt@d17": 8894.2,
+  "e_dd@d17": 14119.9,
+  "f_factored@d17": 4151.4,
+  "f_factored_noprescale@d17": 1779.2
+ },
+ "n": 200000
+}

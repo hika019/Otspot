@@ -1,5 +1,9 @@
 # Issue #153 L5-D: F1/F2 2×2 因子実験 (checkpoint + 全求解 + 独立検証)
 
+> **訂正 (2026-12-07、ユーザ審査 §1 対応・独立再計算済み)**: 3 点訂正: (a)「E11≡E01 全セル同一」は**誤り** — 25/25 ペアすべてで数値が相違し、iters −1 (E11 速) が 8 セル、obj 相違 17 セル (「F2 が救援を吸収・否定的相互作用なし」はテスト済み cell 範囲の主張に留める)。border も nt_scaling と max_step で f64 jdet を通るため F1 の独立価値は残る (f1_scope.md)。 (b)「Optimal 67/67 独立検証合格」は d 集 (全て完全 KKT 検証、strict 不合格 2 件は verified=False と一致) であり、e 集計を含む全 Optimal 144 run では 124 完全 KKT + 20 primal-only (portfolio fam、dense dump の F 変数欠陥由来) の内訳 (verification_breakdown.md)。 (c) b50000「W² が PSD」は厳密 W²・厳密 jdet の主張として正しい。丸め後の格納 W² には負 Rayleigh が実在 (it13=60/it14=55 ブロック、Weyl 限界内の丸めノイズ)。progress branch の「400 中 30」はどの定義でも再現不能で**残存矛盾** (rayleigh_reconcile.md)。
+> 全文の差替文と再計算コードは `docs/investigations/issue153/l45/_corrections/` を参照。
+
+
 作業 branch: `diag/qcqp-153-bench` (worktree `/home/whisky/develop/Otspot-wt/m153`)。
 本ディレクトリの証跡コピー: `/home/whisky/develop/evidence/issue153/l45/d/`
 (生ログ tar.gz・全 run ディレクトリは evidence 側のみ)。

@@ -1,0 +1,104 @@
+{
+ "1_identity": {
+  "identity_simplified_zero": true,
+  "identity_alt_zero": true,
+  "identity_eigendecomp_maxdiff_40dp": 5.365708812452102e-41,
+  "identity_eigendecomp_positive": "lam_pm^2>0, jdet>0 by construction"
+ },
+ "2_schur": {
+  "solutions_equal": true,
+  "det_ratio_is_-1": true,
+  "inertia_dense_vs_border": [
+   [
+    "2",
+    "3",
+    "0",
+    "3",
+    "4",
+    "0"
+   ],
+   [
+    "2",
+    "3",
+    "0",
+    "3",
+    "4",
+    "0"
+   ],
+   [
+    "2",
+    "3",
+    "0",
+    "3",
+    "4",
+    "0"
+   ],
+   [
+    "2",
+    "3",
+    "0",
+    "3",
+    "4",
+    "0"
+   ],
+   [
+    "2",
+    "3",
+    "0",
+    "3",
+    "4",
+    "0"
+   ],
+   [
+    "2",
+    "3",
+    "0",
+    "3",
+    "4",
+    "0"
+   ]
+  ],
+  "ds_recovery_note": "ds=W(rc-Wdz) => Gdx+ds = Gdx+Wrc-W^2dz = -rz iff dz-row holds; verified numerically next.",
+  "What_squared_equals_P_maxdiff_40dp": 2.587631751649405e-172
+ },
+ "5_boundary": {
+  "eta_series": "2**(1/4)*3**(3/4)*eps**(5/4)/24 + 2**(1/4)*3**(3/4)*eps**(1/4)/3",
+  "eta_leading": "eps^(1/4) * const",
+  "jdet_w_exact": "(2*eps**(3/2)*sqrt(eps + 2) + 3*sqrt(eps)*sqrt(eps + 2) + sqrt(3)*eps**2 + 2*sqrt(3)*eps)/(3*sqrt(eps)*sqrt(eps + 2) + 2*sqrt(3)*eps + 3*sqrt(3))",
+  "wbar0_series_leading": "2**(1/4)*3**(3/4)/(6*eps**(1/4))",
+  "wbar_norm2_series": "sqrt(6)/(6*sqrt(eps))",
+  "border_factor_scale": "eta*sqrt(2)*wbar ~ (det s)^(-1/4)*(det z)^(-1/4)*O(1)",
+  "note": "border entries ~ eta*wbar_i; W^2 entries ~ eta^2*wbar_i*wbar_j; both blow up at the SAME rate as det(s)->0 (factor sqrt), but the border never re-evaluates det(w); dense recomputes det_w in f64",
+  "blowup_table": [
+   {
+    "eps": "1e-2",
+    "eta": 0.2861005552576305,
+    "border_entry_eta_sqrt2_wbar0": 0.649502523258166,
+    "w2_entry_eta2_2wbar0sq": 0.4218535277187245
+   },
+   {
+    "eps": "1e-6",
+    "eta": 0.028574407868787864,
+    "border_entry_eta_sqrt2_wbar0": 0.5780575203083615,
+    "w2_entry_eta2_2wbar0sq": 0.3341504967850518
+   },
+   {
+    "eps": "1e-10",
+    "eta": 0.0028574404297345177,
+    "border_entry_eta_sqrt2_wbar0": 0.5773573402718714,
+    "w2_entry_eta2_2wbar0sq": 0.3333414983658095
+   },
+   {
+    "eps": "1e-14",
+    "eta": 0.0002857440429698803,
+    "border_entry_eta_sqrt2_wbar0": 0.5773503399003054,
+    "w2_entry_eta2_2wbar0sq": 0.33333341498299807
+   }
+  ]
+ },
+ "6_randomized_mpmath_60dp": {
+  "worst_rel_identity_60dp": 8.656709388016616e-60,
+  "worst_rel_solution_60dp": 9.529725509835912e-58,
+  "worst_rel_ds_form_diff_60dp": 1.5533069117722156e-57
+ }
+}

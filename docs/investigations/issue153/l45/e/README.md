@@ -1,5 +1,9 @@
 # Issue #153 Phase E (WP-E): F2 (境界付き KKT 表現) 汎用性検証
 
+> **訂正 (2026-12-07、ユーザ審査 §1 対応・独立再計算済み)**: Optimal 検証の内訳を gate_mode で分離した (全体 144 = 完全 KKT 124 + primal-only 20、portfolio fam が primal-only)。verification_breakdown.md 参照。
+> 全文の差替文と再計算コードは `docs/investigations/issue153/l45/_corrections/` を参照。
+
+
 作業 branch: `diag/qcqp-153-bench` (worktree `/home/whisky/develop/Otspot-wt/m153`,
 HEAD `2d4fec3e`)。本ディレクトリの証跡コピー:
 `/home/whisky/develop/evidence/issue153/l45/e/` (生ログ・run ディレクトリは

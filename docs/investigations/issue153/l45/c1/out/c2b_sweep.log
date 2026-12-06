@@ -1,0 +1,67 @@
+it0: exact a_aff=0.799500 a=0.747059 cap=(0.799500,0.747059)
+   dense: a_aff=0.179775 a=0.063149 fwdA=2.89e+00 fwdC=4.13e+00 fwdA_cap=6.9e+00 pivmin=7.9e-01 nreg=0
+   border: a_aff=0.194081 a=0.083726 fwdA=2.63e+00 fwdC=3.59e+00 fwdA_cap=6.2e+00 pivmin=2.3e-01 nreg=0
+it1: exact a_aff=0.152912 a=0.400160 cap=(0.152912,0.400160)
+   dense: a_aff=0.008494 a=0.000062 fwdA=7.11e+00 fwdC=1.84e+02 fwdA_cap=2.5e+01 pivmin=6.7e-02 nreg=0
+   border: a_aff=0.018581 a=0.000113 fwdA=4.56e+00 fwdC=2.18e+02 fwdA_cap=2.2e+01 pivmin=4.4e-02 nreg=0
+it2: exact a_aff=0.912321 a=0.961799 cap=(0.912321,0.961799)
+   dense: a_aff=0.000927 a=0.000055 fwdA=1.45e+01 fwdC=4.80e+03 fwdA_cap=9.2e+01 pivmin=7.3e-02 nreg=0
+   border: a_aff=0.000959 a=0.000071 fwdA=1.29e+01 fwdC=2.02e+03 fwdA_cap=4.8e+01 pivmin=5.5e-03 nreg=0
+it3: exact a_aff=0.720155 a=0.772669 cap=(0.720155,0.772669)
+   dense: a_aff=0.000149 a=0.000000 fwdA=1.20e+01 fwdC=1.45e+05 fwdA_cap=4.1e+02 pivmin=4.0e-03 nreg=0
+   border: a_aff=0.000118 a=0.000000 fwdA=1.40e+01 fwdC=1.55e+05 fwdA_cap=2.2e+02 pivmin=3.5e-03 nreg=0
+it4: exact a_aff=0.306697 a=0.387999 cap=(0.306697,0.387999)
+   dense: a_aff=0.000124 a=0.000000 fwdA=2.10e+01 fwdC=3.81e+05 fwdA_cap=1.7e+02 pivmin=4.3e-03 nreg=0
+   border: a_aff=0.000064 a=0.000000 fwdA=2.42e+01 fwdC=3.73e+05 fwdA_cap=8.3e+01 pivmin=4.0e-03 nreg=0
+it5: exact a_aff=0.507131 a=0.694445 cap=(0.507131,0.694445)
+   dense: a_aff=0.000095 a=0.000000 fwdA=2.84e+01 fwdC=3.37e+05 fwdA_cap=1.1e+02 pivmin=4.4e-03 nreg=0
+   border: a_aff=0.000074 a=0.000000 fwdA=2.69e+01 fwdC=3.08e+05 fwdA_cap=4.0e+01 pivmin=3.8e-03 nreg=0
+it6: exact a_aff=0.285217 a=0.508472 cap=(0.285217,0.508472)
+   dense: a_aff=0.000120 a=0.000000 fwdA=9.67e+01 fwdC=7.21e+06 fwdA_cap=4.4e+02 pivmin=2.5e-03 nreg=0
+   border: a_aff=0.000043 a=0.000000 fwdA=1.03e+02 fwdC=4.84e+06 fwdA_cap=2.0e+02 pivmin=2.5e-03 nreg=0
+it7: exact a_aff=0.581454 a=0.726738 cap=(0.581454,0.726738)
+   dense: a_aff=0.000029 a=0.000000 fwdA=8.71e+01 fwdC=5.59e+06 fwdA_cap=2.3e+02 pivmin=2.2e-03 nreg=0
+   border: a_aff=0.000023 a=0.000000 fwdA=8.70e+01 fwdC=5.53e+06 fwdA_cap=9.3e+01 pivmin=2.2e-03 nreg=0
+it8: exact a_aff=0.419021 a=0.595241 cap=(0.419021,0.595241)
+   dense: a_aff=0.000042 a=0.000000 fwdA=5.12e+02 fwdC=5.07e+07 fwdA_cap=6.7e+02 pivmin=8.6e-04 nreg=0
+   border: a_aff=0.000016 a=0.000000 fwdA=6.09e+02 fwdC=1.19e+08 fwdA_cap=3.6e+02 pivmin=8.6e-04 nreg=0
+it9: exact a_aff=0.515676 a=0.735118 cap=(0.515676,0.735118)
+   dense: a_aff=0.000008 a=0.000000 fwdA=8.97e+02 fwdC=4.89e+07 fwdA_cap=4.7e+02 pivmin=5.3e-04 nreg=0
+   border: a_aff=0.000007 a=0.000000 fwdA=1.32e+03 fwdC=4.51e+08 fwdA_cap=2.2e+02 pivmin=5.3e-04 nreg=0
+it10: exact a_aff=0.382364 a=0.645722 cap=(0.382364,0.645722)
+   dense: a_aff=0.000008 a=0.000000 fwdA=7.76e+03 fwdC=2.97e+09 fwdA_cap=2.1e+03 pivmin=2.0e-04 nreg=0
+   border: a_aff=0.000004 a=0.000000 fwdA=1.02e+04 fwdC=7.07e+09 fwdA_cap=1.1e+03 pivmin=2.0e-04 nreg=0
+it11: exact a_aff=0.563262 a=0.794529 cap=(0.563262,0.794529)
+   dense: a_aff=0.000002 a=0.000000 fwdA=1.15e+04 fwdC=7.06e+10 fwdA_cap=1.3e+03 pivmin=1.1e-04 nreg=0
+   border: a_aff=0.000001 a=0.000000 fwdA=2.20e+04 fwdC=8.87e+10 fwdA_cap=6.7e+02 pivmin=1.1e-04 nreg=0
+it12: exact a_aff=0.525463 a=0.801042 cap=(0.525463,0.801042)
+   dense: a_aff=0.000001 a=0.000000 fwdA=1.69e+05 fwdC=6.92e+12 fwdA_cap=7.2e+03 pivmin=3.2e-05 nreg=0
+   border: a_aff=0.000001 a=0.000000 fwdA=2.32e+05 fwdC=6.92e+12 fwdA_cap=3.5e+03 pivmin=3.2e-05 nreg=0
+it13: exact a_aff=0.666791 a=0.831370 cap=(0.666792,0.831370)
+   dense: a_aff=0.000000 a=0.000000 fwdA=5.59e+05 fwdC=8.18e+13 fwdA_cap=5.3e+03 pivmin=9.6e-06 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=1.29e+06 fwdC=1.56e+14 fwdA_cap=2.8e+03 pivmin=9.6e-06 nreg=0
+it14: exact a_aff=0.566226 a=0.878609 cap=(0.566195,0.878602)
+   dense: a_aff=0.000000 a=0.000000 fwdA=1.20e+07 fwdC=1.63e+17 fwdA_cap=4.0e+04 pivmin=1.9e-06 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=1.72e+07 fwdC=1.36e+17 fwdA_cap=1.8e+04 pivmin=1.9e-06 nreg=0
+it15: exact a_aff=0.750726 a=0.857194 cap=(0.750714,0.857146)
+   dense: a_aff=0.000000 a=0.000000 fwdA=1.47e+08 fwdC=1.19e+19 fwdA_cap=4.9e+04 pivmin=3.9e-07 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=3.65e+08 fwdC=4.23e+19 fwdA_cap=2.5e+04 pivmin=3.9e-07 nreg=0
+it16: exact a_aff=0.618045 a=0.966136 cap=(0.619172,0.522750)
+   dense: a_aff=0.000000 a=0.000000 fwdA=4.50e+09 fwdC=6.04e+22 fwdA_cap=6.2e+05 pivmin=6.1e-08 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=6.68e+09 fwdC=5.23e+22 fwdA_cap=2.8e+05 pivmin=6.1e-08 nreg=0
+it17: exact a_aff=0.917777 a=0.981863 cap=(0.499995,0.567464)
+   dense: a_aff=0.000000 a=0.000000 fwdA=2.32e+10 fwdC=1.27e+24 fwdA_cap=9.9e+05 pivmin=3.1e-08 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=3.48e+10 fwdC=1.16e+24 fwdA_cap=4.5e+05 pivmin=3.1e-08 nreg=0
+it18: exact a_aff=0.974532 a=0.983934 cap=(0.973143,0.983459)
+   dense: a_aff=0.000000 a=0.000000 fwdA=1.09e+11 fwdC=2.09e+25 fwdA_cap=1.6e+06 pivmin=1.6e-08 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=1.66e+11 fwdC=2.04e+25 fwdA_cap=7.5e+05 pivmin=1.6e-08 nreg=0
+it19: exact a_aff=0.955053 a=0.934574 cap=(0.834419,0.764371)
+   dense: a_aff=0.000000 a=0.000000 fwdA=3.58e+13 fwdC=1.76e+31 fwdA_cap=5.7e+06 pivmin=2.6e-10 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=5.71e+13 fwdC=1.99e+31 fwdA_cap=2.7e+06 pivmin=2.6e-10 nreg=0
+it20: exact a_aff=0.924638 a=0.910449 cap=(0.012950,0.001465)
+   dense: a_aff=0.000000 a=0.000000 fwdA=4.32e+14 fwdC=7.85e+33 fwdA_cap=3.2e+07 pivmin=6.2e-11 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=7.43e+14 fwdC=1.03e+34 fwdA_cap=1.5e+07 pivmin=6.2e-11 nreg=0
+it21: exact a_aff=0.646711 a=0.601997 cap=(0.167630,0.000001)
+   dense: a_aff=0.000000 a=0.000000 fwdA=7.28e+14 fwdC=3.72e+35 fwdA_cap=2.8e+08 pivmin=6.2e-11 nreg=0
+   border: a_aff=0.000000 a=0.000000 fwdA=2.08e+15 fwdC=6.14e+35 fwdA_cap=2.4e+08 pivmin=6.2e-11 nreg=0
+exit=0

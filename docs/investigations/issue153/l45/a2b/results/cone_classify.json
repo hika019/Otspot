@@ -1,0 +1,182 @@
+{
+ "n_cases": 4212,
+ "kernels": {
+  "a_naive": {
+   "stored_sign_confusion": {
+    "tp": 1775,
+    "tn": 1847,
+    "fp": 17,
+    "fn": 212,
+    "zeroed_pos": 178,
+    "nonfinite": 2
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "361/1549",
+    "|xi|[1,2)": "8/511",
+    "|xi|[10,100)": "6/512",
+    "|xi|[100,inf)": "16/837",
+    "|xi|[2,10)": "16/803"
+   },
+   "relerr_pos_stored_max": 120.20430619917128,
+   "relerr_pos_stored_p99": 5.4903994670335035,
+   "relerr_pos_stored_median": 0.029853703030328818,
+   "adaptive_fallback_hits": 0
+  },
+  "b_fma": {
+   "stored_sign_confusion": {
+    "tp": 1780,
+    "tn": 1870,
+    "fp": 5,
+    "fn": 182,
+    "zeroed_pos": 192,
+    "nonfinite": 2
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "333/1549",
+    "|xi|[1,2)": "8/511",
+    "|xi|[10,100)": "6/512",
+    "|xi|[100,inf)": "16/837",
+    "|xi|[2,10)": "16/803"
+   },
+   "relerr_pos_stored_max": 71.0280916722298,
+   "relerr_pos_stored_p99": 3.34821899880668,
+   "relerr_pos_stored_median": 0.02399476628517437,
+   "adaptive_fallback_hits": 0
+  },
+  "c_neumaier": {
+   "stored_sign_confusion": {
+    "tp": 1894,
+    "tn": 1972,
+    "fp": 43,
+    "fn": 86,
+    "zeroed_pos": 34,
+    "nonfinite": 2
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "117/1549",
+    "|xi|[1,2)": "8/511",
+    "|xi|[10,100)": "6/512",
+    "|xi|[100,inf)": "16/837",
+    "|xi|[2,10)": "16/803"
+   },
+   "relerr_pos_stored_max": 56.61347269770178,
+   "relerr_pos_stored_p99": 3.1241197653405535,
+   "relerr_pos_stored_median": 0.02575974244604138,
+   "adaptive_fallback_hits": 0
+  },
+  "d_eft": {
+   "stored_sign_confusion": {
+    "tp": 1954,
+    "tn": 2021,
+    "fp": 0,
+    "fn": 27,
+    "zeroed_pos": 27,
+    "nonfinite": 2
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "8/1549",
+    "|xi|[1,2)": "8/511",
+    "|xi|[10,100)": "6/512",
+    "|xi|[100,inf)": "16/837",
+    "|xi|[2,10)": "16/803"
+   },
+   "relerr_pos_stored_max": 1.6902102860476588e-15,
+   "relerr_pos_stored_p99": 2.769821660541734e-16,
+   "relerr_pos_stored_median": 0.0,
+   "adaptive_fallback_hits": 0
+  },
+  "d_eft_adapt": {
+   "stored_sign_confusion": {
+    "tp": 1981,
+    "tn": 2048,
+    "fp": 0,
+    "fn": 0,
+    "zeroed_pos": 0,
+    "nonfinite": 0
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "0/1549",
+    "|xi|[1,2)": "0/511",
+    "|xi|[10,100)": "0/512",
+    "|xi|[100,inf)": "0/837",
+    "|xi|[2,10)": "0/803"
+   },
+   "relerr_pos_stored_max": 1.6902102860476588e-15,
+   "relerr_pos_stored_p99": 2.769821660541734e-16,
+   "relerr_pos_stored_median": 0.0,
+   "adaptive_fallback_hits": 54
+  },
+  "e_dd": {
+   "stored_sign_confusion": {
+    "tp": 1954,
+    "tn": 2021,
+    "fp": 0,
+    "fn": 27,
+    "zeroed_pos": 27,
+    "nonfinite": 2
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "8/1549",
+    "|xi|[1,2)": "8/511",
+    "|xi|[10,100)": "6/512",
+    "|xi|[100,inf)": "16/837",
+    "|xi|[2,10)": "16/803"
+   },
+   "relerr_pos_stored_max": 4.648078286631062e-15,
+   "relerr_pos_stored_p99": 3.4554266318190794e-16,
+   "relerr_pos_stored_median": 0.0,
+   "adaptive_fallback_hits": 0
+  },
+  "f_factored": {
+   "stored_sign_confusion": {
+    "tp": 1600,
+    "tn": 1706,
+    "fp": 0,
+    "fn": 342,
+    "zeroed_pos": 381,
+    "nonfinite": 2
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "679/1549",
+    "|xi|[1,2)": "8/511",
+    "|xi|[10,100)": "6/512",
+    "|xi|[100,inf)": "14/837",
+    "|xi|[2,10)": "16/803"
+   },
+   "relerr_pos_stored_max": 14.820211146215486,
+   "relerr_pos_stored_p99": 1.1585012435135988,
+   "relerr_pos_stored_median": 0.007760420141092752,
+   "adaptive_fallback_hits": 0
+  },
+  "g_exactint": {
+   "stored_sign_confusion": {
+    "tp": 1981,
+    "tn": 2048,
+    "fp": 0,
+    "fn": 0,
+    "zeroed_pos": 0,
+    "nonfinite": 0
+   },
+   "xi_band_misclass": {
+    "|xi|[0,1)": "0/1549",
+    "|xi|[1,2)": "0/511",
+    "|xi|[10,100)": "0/512",
+    "|xi|[100,inf)": "0/837",
+    "|xi|[2,10)": "0/803"
+   },
+   "relerr_pos_stored_max": Infinity,
+   "relerr_pos_stored_p99": 1.5692754338466702e+57,
+   "relerr_pos_stored_median": 3.2451855365842673e+32,
+   "adaptive_fallback_hits": 0
+  }
+ },
+ "pre_rounding_lower_bound": {
+  "n": 20000,
+  "disagree_rate_exact_on_stored_vs_pre_rounding_by_xi": {
+   "[0,1)": "1417/10313=0.137",
+   "[1,2)": "0/3459=0.000",
+   "[10,100)": "0/1007=0.000",
+   "[2,10)": "0/5221=0.000"
+  }
+ }
+}

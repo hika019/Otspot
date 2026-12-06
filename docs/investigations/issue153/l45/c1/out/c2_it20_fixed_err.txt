@@ -1,0 +1,4 @@
+/home/whisky/develop/evidence/issue153/l45/c1/scripts/c2_checkpoint_replay.py:369: RuntimeWarning: overflow encountered in matmul
+  dj = A[j, j] - L[j, :j] @ (d[:j] * L[j, :j])
+/home/whisky/develop/evidence/issue153/l45/c1/scripts/c2_checkpoint_replay.py:365: RuntimeWarning: overflow encountered in matmul
+  q = (A[j, i] - L[j, :i] @ (d[:i] * L[i, :i])) / d[i]

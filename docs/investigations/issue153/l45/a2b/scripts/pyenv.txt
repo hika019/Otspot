@@ -1,0 +1,1 @@
+PY314=/home/whisky/.hermes/installs/e7787ec6545e5a9a/environments/ae917e2eebec4146b63699c82eea364c/venv/bin/python3
