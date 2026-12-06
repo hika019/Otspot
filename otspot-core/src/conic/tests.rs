@@ -6021,3 +6021,51 @@ fn solve_qp_problem_as_qcqp_with_expired_deadline_skips_conic_build_cost() {
          ({unguarded:?} unguarded)"
     );
 }
+
+/// Sentinel (#153 §4-1): the SOC first-exit step of `max_step` must depend
+/// only on the ray `(w, dw)` — invariant under rescaling both arguments by
+/// any representable power of two and under the block dimension. For
+/// `w=(2^k,0)`, `dw=(0,2*2^k)` the membership quadratic is
+/// `f(t) = 2^{2k}(1-4t^2)`, so the first exit is exactly `0.5` for every `k`
+/// and every `d >= 2`. The unnormalized coefficients `~2^{2k}` overflow at
+/// `k=300` (NaN discriminant -> silently unconstrained) and fall through the
+/// absolute-eps linear branch at `k=-300` (root lost -> unconstrained).
+#[test]
+fn max_step_soc_root_is_scale_and_dimension_invariant() {
+    for k in [-300, 0, 300] {
+        for d in [2usize, 400] {
+            let blk = cone::Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+            let mut w = vec![0.0; d];
+            let mut dw = vec![0.0; d];
+            w[0] = 2f64.powi(k);
+            dw[1] = 2.0 * 2f64.powi(k);
+            assert_eq!(
+                cone::max_step(&blk, &w, &dw, 1e16),
+                0.5,
+                "k={k} d={d}: first exit of (2^{k},0)+t(0,2*2^{k}) is 0.5"
+            );
+        }
+    }
+}
+
+/// Sentinel (#153 §4-1): boundary semantics of `max_step` — on/outside the
+/// cone the answer is exact (0 or the escape root), the exactly
+/// quadratic-degenerate case keeps its linear root without any eps floor,
+/// and non-finite directions fail closed instead of returning `cap`.
+#[test]
+fn max_step_on_or_outside_soc_boundary_is_exact() {
+    let blk = cone::Blocks::new(&ConeSpec { l: 0, soc: vec![2] });
+    // On the boundary, decreasing: f(t) = -4t - 4t^2 -> first exit 0.
+    assert_eq!(cone::max_step(&blk, &[1.0, 1.0], &[0.0, 2.0], 1e16), 0.0);
+    // On the boundary, escaping back in: f(t) = 4t - 4t^2 -> first exit 1.
+    assert_eq!(cone::max_step(&blk, &[1.0, 1.0], &[0.0, -2.0], 1e16), 1.0);
+    // Outside the cone with a zero direction: c = -3 -> already exited.
+    assert_eq!(cone::max_step(&blk, &[1.0, 2.0], &[0.0, 0.0], 1e16), 0.0);
+    // Exactly quadratic-degenerate (a = 0): f(t) = 3 - 4t -> 0.75.
+    assert_eq!(cone::max_step(&blk, &[2.0, 1.0], &[-2.0, -2.0], 1e16), 0.75);
+    // A non-finite direction must fail closed, never silently unconstrained.
+    assert_eq!(
+        cone::max_step(&blk, &[1.0, 0.0], &[0.0, f64::NAN], 1e16),
+        0.0
+    );
+}

@@ -192,21 +192,11 @@ pub(super) fn max_step(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> f64 {
     }
     let offs = blk.soc_offsets();
     for (bi, &off) in offs.iter().enumerate() {
-        let d = blk.soc[bi];
         // f(a) = (w0+a dw0)^2 - ||w1+a dw1||^2 >= 0 and (w0 + a dw0) >= 0.
+        let d = blk.soc[bi];
         let w0 = w[off];
         let dw0 = dw[off];
-        let mut aa = dw0 * dw0;
-        let mut bb = 2.0 * w0 * dw0;
-        let mut cc = w0 * w0;
-        for k in 1..d {
-            aa -= dw[off + k] * dw[off + k];
-            bb -= 2.0 * w[off + k] * dw[off + k];
-            cc -= w[off + k] * w[off + k];
-        }
-        // Smallest positive root of aa*a^2 + bb*a + cc = 0 bounds alpha.
-        let root = smallest_positive_root(aa, bb, cc);
-        if let Some(r) = root {
+        if let Some(r) = soc_exit_step(&w[off..off + d], &dw[off..off + d]) {
             if r < alpha {
                 alpha = r;
             }
@@ -222,36 +212,176 @@ pub(super) fn max_step(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> f64 {
     alpha.max(0.0)
 }
 
-/// Smallest positive root of `a x^2 + b x + c` with `c >= 0` (current point
-/// strictly feasible). Returns `None` when the quadratic never reaches zero for
-/// positive `x`.
-fn smallest_positive_root(a: f64, b: f64, c: f64) -> Option<f64> {
-    let eps = 1e-14;
-    if a.abs() < eps {
-        // Linear: b x + c = 0.
-        if b.abs() < eps {
+/// First-exit step of one SOC block: the smallest `t >= 0` with
+/// `jdet(w + t dw) < 0` (0 when the point is on/outside and decreasing),
+/// or `None` when the ray never leaves the cone.
+///
+/// The coefficients `aa = jdet(dw)`, `bb = 2 w•dw`, `cc = jdet(w)` scale as
+/// the *square* of the block magnitudes, so forming them directly overflows
+/// (-> NaN roots, silently unconstrained) or underflows past any absolute
+/// degeneracy test for representable inputs (`w`, `dw` of magnitude `2^300`
+/// give coefficients of `2^600`). Rescaling `w`/`dw` by exact powers of two
+/// (`2^e w`, `2^e dw` never round) leaves the *ray* untouched, so the root is
+/// recovered exactly by `t' * 2^(ew - edw)`: the answer is invariant under
+/// scaling `w` and `dw` by any representable factors, for every dimension.
+/// Lorentz inner products are compensated ([`lorentz_dot`]) so a point
+/// strictly interior down to its last ulps keeps `cc > 0` instead of
+/// rounding onto the boundary. A non-finite component (corrupted direction)
+/// yields `Some(0)`: fail closed, never an unconstrained `cap`.
+fn soc_exit_step(w: &[f64], dw: &[f64]) -> Option<f64> {
+    let (ew, wn) = match scale_to_unit(w) {
+        Some(v) => v,
+        None => return Some(0.0),
+    };
+    let (edw, dwn) = match scale_to_unit(dw) {
+        Some(v) => v,
+        None => return Some(0.0),
+    };
+    let aa = lorentz_dot(&dwn, &dwn);
+    let bb = 2.0 * lorentz_dot(&wn, &dwn);
+    let cc = lorentz_dot(&wn, &wn);
+    first_exit_step(aa, bb, cc).map(|t| mul_pow2(t, ew - edw))
+}
+
+/// Exponent `e` of the power-of-two unit scale of a positive finite `x`:
+/// `x = m * 2^e` with `m in [0.5, 1)` (the frexp exponent, via the biased
+/// exponent field; subnormals are normalized first by two exact `2^540`
+/// steps, which neither overflows nor loses bits).
+fn unit_scale_exponent(x: f64) -> i32 {
+    const EXP_BIAS: i32 = 1023;
+    const STEP: i32 = 540;
+    let biased = ((x.to_bits() >> 52) & 0x7ff) as i32;
+    if biased > 0 {
+        biased - EXP_BIAS + 1
+    } else {
+        let y = x * 2f64.powi(STEP) * 2f64.powi(STEP);
+        (((y.to_bits() >> 52) & 0x7ff) as i32 - EXP_BIAS + 1) - 2 * STEP
+    }
+}
+
+/// `v * 2^shift` with the exact-rounding semantics of `ldexp`: a single
+/// exact multiplication whenever the true product is representable (every
+/// `|shift| <= 1074` power of two is), and a saturating staged product
+/// (through `inf`/`0`) beyond it — only used where the saturated answer is
+/// the contractually correct one.
+fn mul_pow2(v: f64, shift: i32) -> f64 {
+    const STEP: i32 = 540;
+    let mut out = v;
+    let mut s = shift;
+    while s.abs() > STEP {
+        let d = s.clamp(-STEP, STEP);
+        out *= 2f64.powi(d);
+        s -= d;
+    }
+    if s != 0 {
+        out *= 2f64.powi(s);
+    }
+    out
+}
+
+/// `x` rescaled so its max-abs component is in `[0.5, 1)` by an exact power
+/// of two; returns that exponent (`x == x' * 2^e` exactly — scaling by a
+/// power of two never rounds; components underflowing to 0 contribute less
+/// than one ulp of the squares) and the scaled copy. `None` on non-finite
+/// input (see [`soc_exit_step`]); the all-zero vector keeps exponent 0.
+fn scale_to_unit(x: &[f64]) -> Option<(i32, Vec<f64>)> {
+    let mut max = 0.0_f64;
+    for &v in x {
+        if !v.is_finite() {
+            return None;
+        }
+        max = max.max(v.abs());
+    }
+    let e = if max == 0.0 {
+        0
+    } else {
+        unit_scale_exponent(max)
+    };
+    let scaled = if e == 0 {
+        x.to_vec()
+    } else {
+        x.iter().map(|&v| mul_pow2(v, -e)).collect()
+    };
+    Some((e, scaled))
+}
+
+/// Largest `x` such that `a t^2 + b t + c >= 0` on all of `[0, x]` (the
+/// first sign change of the cone-membership quadratic along the step), or
+/// `None` when that holds for every `t >= 0`. Inputs come from
+/// [`soc_exit_step`] normalized, so the case splits are exact and need no
+/// eps floor. `c <= 0` (on/outside the cone, e.g. an iterate one rounding
+/// off the boundary after `0.99 * max_step` steps): the answer is the exact
+/// one for that `c` — `0` if outside, or on the boundary with `f` decreasing
+/// (`b < 0`, or `b = 0` with `a < 0`); else the escape root `-b/a` (`a < 0`)
+/// or `None`. For `c > 0`, `a == 0` is the only linear case — a near-zero
+/// `a` must not be replaced by its linear limit, which overshoots the true
+/// root and steps out of the cone. The two quadratic roots come from the
+/// cancellation-free pair `q = -(b + sign(b) sqrt(disc)) / 2`, `x = q / a`,
+/// `x = c / q` (the naive `(-b ± sqrt(disc)) / 2a` loses every digit of the
+/// small root when `b^2 >> |4 a c|`).
+fn first_exit_step(a: f64, b: f64, c: f64) -> Option<f64> {
+    if c < 0.0 || (c == 0.0 && (b < 0.0 || (b == 0.0 && a < 0.0))) {
+        return Some(0.0);
+    }
+    if c == 0.0 {
+        return (a < 0.0).then(|| -b / a);
+    }
+    if a == 0.0 {
+        if b == 0.0 {
             return None;
         }
         let x = -c / b;
-        return if x > 0.0 { Some(x) } else { None };
+        return (x > 0.0).then_some(x);
     }
     let disc = b * b - 4.0 * a * c;
     if disc < 0.0 {
         return None;
     }
-    let sq = disc.sqrt();
-    let r1 = (-b - sq) / (2.0 * a);
-    let r2 = (-b + sq) / (2.0 * a);
+    let q = -0.5 * (b + disc.sqrt().copysign(b));
     let mut best: Option<f64> = None;
-    for r in [r1, r2] {
+    let mut consider = |r: f64| {
         if r > 0.0 {
-            best = Some(match best {
-                Some(b0) => b0.min(r),
-                None => r,
-            });
+            best = Some(best.map_or(r, |b0| b0.min(r)));
         }
+    };
+    consider(q / a);
+    if q != 0.0 {
+        consider(c / q);
     }
     best
+}
+
+/// Lorentz inner product `x0 y0 - sum_k x_k y_k` with compensated
+/// (Ogita--Rump--Oishi `Dot2`) accumulation: every product is split exactly
+/// by an FMA and every partial sum by `TwoSum`, so the result behaves as if
+/// computed in twice the working precision and rounded once. Its error is
+/// bounded by `eps |x'y| + gamma_n^2 |x|'|y|` (`x'y` the exact value,
+/// `gamma_n ~ n eps`): relative to the value itself as long as the
+/// cancellation `|x|'|y| / |x'y|` stays below `~1/(n^2 eps)`, instead of the
+/// `eps |x|'|y|` of plain accumulation.
+fn lorentz_dot(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    let (mut sum, mut err) = two_prod(x[0], y[0]);
+    for (&xk, &yk) in x[1..].iter().zip(&y[1..]) {
+        let (p, p_err) = two_prod(-xk, yk);
+        let (s, s_err) = two_sum(sum, p);
+        sum = s;
+        err += s_err + p_err;
+    }
+    sum + err
+}
+
+/// Error-free product: `a * b = hi + lo` exactly.
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let hi = a * b;
+    (hi, a.mul_add(b, -hi))
+}
+
+/// Error-free sum (Knuth): `a + b = hi + lo` exactly.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let hi = a + b;
+    let bb = hi - a;
+    (hi, (a - (hi - bb)) + (b - bb))
 }
 
 /// Nesterov--Todd scaling `w`/`winv` with `w z = winv s = lambda`: an
