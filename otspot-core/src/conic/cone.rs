@@ -406,6 +406,16 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 /// `w1 w1^T` untouched), so a single huge SOC block (QCQP->SOCP bridge:
 /// `n+2` per quadratic term) stays `O(d)`, independent of the KKT
 /// system's own sparsity (see `kkt`).
+///
+/// Numerical contract (#153 §4-2/§4-4): inputs are the block components of
+/// cone-interior iterates; `nt_scaling` is then exact-range safe — no
+/// intermediate (`jdet`, its square root, the fourth-root ratio, the
+/// orthant `s/z`) overflows or underflows before the *true* output leaves
+/// the f64 range; beyond that it saturates to `inf`/`0`, and non-finite
+/// inputs propagate untouched. Convention note: `wbar`/`dot` use the
+/// plus-sign Arrow product (as in [`jprod`]/[`jdiv`], `x0 y0 + x1ᵀ y1`),
+/// while the determinant-side quantities use the Minkowski `jdet` — the
+/// two conventions coexist by design and must not be conflated.
 pub(super) struct Scaling {
     l_w: Vec<f64>,
     l_winv: Vec<f64>,
@@ -470,9 +480,13 @@ fn apply_soc(soc: &SocScale, v0: f64, v1: &[f64], inverse: bool, out1: &mut [f64
 pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
     let mut l_w = vec![0.0; blk.l];
     let mut l_winv = vec![0.0; blk.l];
-    // Orthant: diagonal.
+    // Orthant: diagonal. `sqrt(s/z)` evaluated as `sqrt(s)/sqrt(z)`: the
+    // ratio `s/z` overflows/underflows long before the true scaling does
+    // (s = 2^600, z = 2^-600 gives ratio 2^1200 = inf while w = 2^600 is
+    // perfectly representable); the split form saturates only when w itself
+    // leaves the f64 range.
     for i in 0..blk.l {
-        let wi = (s[i] / z[i]).sqrt();
+        let wi = s[i].sqrt() / z[i].sqrt();
         l_w[i] = wi;
         l_winv[i] = 1.0 / wi;
     }
@@ -482,13 +496,24 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         let d = blk.soc[bi];
         let sb = &s[off..off + d];
         let zb = &z[off..off + d];
-        let ss = jdet(sb);
-        let zz = jdet(zb);
+        // Scale-safe evaluation (#153 §4-2). `sbar = s / sqrt(jdet(s))` is
+        // invariant under the exact power-of-two rescaling `s -> s * 2^-e`
+        // (the factors cancel identically), and
+        // `eta = (jdet(s)/jdet(z))^{1/4} = (ssn/zsn)^{1/4} * 2^((se-ze)/2)`.
+        // Computing the un-scaled forms instead hits `jdet(s) = inf` at
+        // 2^600-scale blocks and `(ss/zz)` overflow at ratio 2^1600 while
+        // the true `eta` is representable — silently poisoning every NT
+        // iterate whose pair spans a wide scaling range. Non-finite inputs
+        // bypass the rescaling and propagate their non-finiteness unchanged.
+        let (se, sn) = scale_to_unit(sb).unwrap_or((0, sb.to_vec()));
+        let (ze, zn) = scale_to_unit(zb).unwrap_or((0, zb.to_vec()));
+        let ss = jdet(&sn);
+        let zz = jdet(&zn);
         let ssr = ss.sqrt();
         let zzr = zz.sqrt();
-        // Normalised points.
-        let sbar: Vec<f64> = sb.iter().map(|v| v / ssr).collect();
-        let zbar: Vec<f64> = zb.iter().map(|v| v / zzr).collect();
+        // Normalised points (invariant to the rescalings above).
+        let sbar: Vec<f64> = sn.iter().map(|v| v / ssr).collect();
+        let zbar: Vec<f64> = zn.iter().map(|v| v / zzr).collect();
         let dot: f64 = sbar.iter().zip(&zbar).map(|(a, b)| a * b).sum();
         let gamma = ((1.0 + dot) / 2.0).sqrt();
         // wbar = (sbar + J zbar) / (2 gamma), J flips tail sign.
@@ -497,7 +522,16 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         for k in 1..d {
             wbar[k] = (sbar[k] - zbar[k]) / (2.0 * gamma);
         }
-        let eta = (ss / zz).powf(0.25);
+        // Fourth root per factor (two exact-range sqrt steps, no ratio
+        // intermediate), then the 2^((se-ze)/2) restoration: exact split
+        // into an integer power of two times 1 or sqrt(2).
+        let k = se - ze;
+        let half = (k - (k & 1)) / 2;
+        let odd = (k & 1) != 0;
+        let mut eta = mul_pow2(ssr.sqrt() / zzr.sqrt(), half);
+        if odd {
+            eta *= std::f64::consts::SQRT_2;
+        }
         soc.push(SocScale { eta, wbar });
     }
     Scaling { l_w, l_winv, soc }

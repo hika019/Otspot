@@ -6148,3 +6148,70 @@ fn jdet_propagates_non_finite_inputs() {
     assert!(!cone::jdet(&[big, big, 0.0]).is_finite());
     assert!(!cone::jdet(&[big, big, big]).is_finite());
 }
+
+/// Sentinel (#153 §4-2): `nt_scaling` must stay exact-range safe — every
+/// expected output (`w_i = sqrt(s_i/z_i)`, `eta = (jdet s / jdet z)^{1/4}`,
+/// the normalised `wbar`) is representable in f64 for the pair constructions
+/// below, yet the naive forms overflow their *intermediates* (`s/z` at
+/// 2^1200, `jdet` at 2^1200, `(ss/zz)` at 2^1600) and return inf / wrong
+/// `wbar`. Expectations are exact dyadic values (independent derivation:
+/// for axis points `s = (a, 0)`, `z = (c, 0)` all normalisations collapse to
+/// `sbar = zbar = (1, 0)`, `gamma = 1`, `wbar = (1, 0)`, `eta = (a^2/c^2)^{1/4}`).
+#[test]
+fn nt_scaling_extreme_scale_pairs_are_exact_range_safe() {
+    use super::cone::{self, Blocks};
+
+    let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![2] });
+    let p = |k: i32| 2f64.powi(k);
+
+    // Orthant pair 2^300 / 2^-300 (true w = 2^300; naive ratio 2^600 under
+    // the sqrt is inf) and SOC pair 2^400 / 2^-400 (true eta = 2^400;
+    // intermediate ratio 2^1600 is inf).
+    let s = vec![p(300), p(400), 0.0];
+    let z = vec![p(-300), p(-400), 0.0];
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let wz = sc.apply_w(&blk, &z);
+    let winv_s = sc.apply_winv(&blk, &s);
+    for i in 0..blk.dim() {
+        assert!(wz[i].is_finite(), "W z non-finite at {i}");
+        let tol = 1e-12 * wz[i].abs().max(winv_s[i].abs()).max(1.0);
+        assert!(
+            (wz[i] - winv_s[i]).abs() <= tol,
+            "W z != Winv s at {i}: {} vs {}",
+            wz[i],
+            winv_s[i]
+        );
+    }
+
+    // Per-block exact expectations (l=1 dummy orthant + one SOC): for axis
+    // pairs `W z = Winv s = lambda = (sqrt(a c), 0)` exactly.
+    let axis_cases: [(i32, i32); 4] = [
+        (400, -400), // jdet ratio 2^1600 overflows, eta 2^400 is representable
+        (600, 0),    // jdet(s) = 2^1200 overflows, sbar naively collapses to 0
+        (0, -600),   // jdet(z) = 2^-1200 underflows, eta naive = inf
+        (401, 0),    // half-odd exponent restoration (2^200 * sqrt 2)
+    ];
+    for (ls, lz) in axis_cases {
+        let sv = vec![1.0, p(ls), 0.0];
+        let zv = vec![1.0, p(lz), 0.0];
+        let sc = cone::nt_scaling(&blk, &sv, &zv);
+        let wl = sc.apply_w(&blk, &zv);
+        let wi = sc.apply_winv(&blk, &sv);
+        // lambda = W z = Winv s has leading component sqrt(a * c) = 2^((ls+lz)/2).
+        let m = ls + lz;
+        let lam = if m % 2 == 0 {
+            p(m / 2)
+        } else {
+            p((m - 1) / 2) * std::f64::consts::SQRT_2
+        };
+        for (v, tag) in [(&wl, "W z"), (&wi, "Winv s")] {
+            let rel = 1e-14 * lam;
+            assert!(
+                (v[1] - lam).abs() <= rel,
+                "case {ls}/{lz}: {tag} leading {} != exact lambda {lam}",
+                v[1]
+            );
+            assert_eq!(v[2], 0.0, "case {ls}/{lz}: {tag} tail");
+        }
+    }
+}

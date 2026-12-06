@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3593 testcases, 45 ignored
+# totals: 3594 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -196,6 +196,7 @@ otspot-core	conic::tests::nonconvex_miqcp_rejects_out_of_range_integer_index	act
 otspot-core	conic::tests::nonconvex_qcqp_rejects_non_finite_q0	active
 otspot-core	conic::tests::nonconvex_qcqp_rejects_non_finite_quad_constant	active
 otspot-core	conic::tests::nt_scaling_block_diagonal_invariants	active
+otspot-core	conic::tests::nt_scaling_extreme_scale_pairs_are_exact_range_safe	active
 otspot-core	conic::tests::nt_scaling_huge_single_soc_block_stays_linear_time	active
 otspot-core	conic::tests::nt_scaling_invariants_edge_configs	active
 otspot-core	conic::tests::nt_scaling_soc_matches_independent_dense_oracle	active
