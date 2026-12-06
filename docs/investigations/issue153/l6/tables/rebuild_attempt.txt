@@ -1,0 +1,19 @@
+2026-12-07 05:1x JST 診断期バイナリ復元試録 (provenance 監査の一部)
+
+手順:
+  git clone --shared /home/whisky/develop/Otspot /home/whisky/.hermes/cache/scratch/diag-rebuild/repo
+  cd repo && git checkout 2d4fec3e   # e README が「fresh build 一致」と申告した HEAD
+  cargo build --release --example solve_cbf   # toolchain 1.95.0 (rust-toolchain.toml 固定)
+結果:
+  Finished in 1m 09s
+  sha256(target/release/examples/solve_cbf)
+    = 9a94ad731ec0511a8bb7d568ecb3528f5ee6a07b4d8b7071072c73cb6cf77e85
+  = d/README 主張 = e/README 主張。d/binary.sha256 (efd42266…) とは不一致。
+注意 (正直申告):
+  - 復元元ツリー 2d4fec3e と D 期最終 src コミット bdbe127e の間には
+    solver 側ソース変更なし (git diff --stat 空)。docs/証跡差分のみ。
+  - 元実行と異なる clone パスからのビルドで一致 → この環境のビルドは
+    現にパス非依存 (deterministic)。
+  - efd42266 に対応するビルドは git 系譜から特定できなかった
+    (どのコミットでも再ビルド試行していない — 対象コミット不明のため
+    試行不能。孤児として申告)。

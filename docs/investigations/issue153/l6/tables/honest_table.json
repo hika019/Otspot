@@ -1,0 +1,340 @@
+{
+ "gate": "acceptance: production-form pres/dres/gap <= 2*eps; cone margin >= -2*eps*scale; oracle rel <= 1e-5",
+ "full_kkt_definition": "full_kkt only (primal_only / oracle_missing / fail excluded)",
+ "totals": {
+  "optimal": 144,
+  "full_kkt": 124,
+  "diag_eps_pass": 144,
+  "diag_strict_pass": 142,
+  "primal_only": 20,
+  "oracle_missing": 0,
+  "fail": 0,
+  "downgraded_vs_diag": 20,
+  "upgraded_vs_diag": 0
+ },
+ "rows": [
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 5,
+    "full_kkt": 5,
+    "diag_eps_pass": 5,
+    "diag_strict_pass": 5,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 21,
+    "full_kkt": 21,
+    "diag_eps_pass": 21,
+    "diag_strict_pass": 20,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "E01",
+   "1e-10",
+   {
+    "optimal": 4,
+    "full_kkt": 4,
+    "diag_eps_pass": 4,
+    "diag_strict_pass": 4,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "E10",
+   "1e-06",
+   {
+    "optimal": 8,
+    "full_kkt": 8,
+    "diag_eps_pass": 8,
+    "diag_strict_pass": 8,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "E11",
+   "1e-06",
+   {
+    "optimal": 21,
+    "full_kkt": 21,
+    "diag_eps_pass": 21,
+    "diag_strict_pass": 20,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "E11",
+   "1e-10",
+   {
+    "optimal": 4,
+    "full_kkt": 4,
+    "diag_eps_pass": 4,
+    "diag_strict_pass": 4,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "D (qcqp_ball 2x2 + extra)",
+   "qcqp_ball",
+   "default",
+   "1e-06",
+   {
+    "optimal": 4,
+    "full_kkt": 4,
+    "diag_eps_pass": 4,
+    "diag_strict_pass": 4,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E e5 (q153 suite)",
+   "qcqp_ball",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 8,
+    "full_kkt": 8,
+    "diag_eps_pass": 8,
+    "diag_strict_pass": 8,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E e5 (q153 suite)",
+   "qcqp_ball",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 11,
+    "full_kkt": 11,
+    "diag_eps_pass": 11,
+    "diag_strict_pass": 11,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E fam",
+   "qcqp_portfolio",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 5,
+    "primal_only": 5,
+    "diag_eps_pass": 5,
+    "diag_strict_pass": 5,
+    "downgraded_vs_diag": 5,
+    "full_kkt": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E fam",
+   "qcqp_portfolio",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 5,
+    "primal_only": 5,
+    "diag_eps_pass": 5,
+    "diag_strict_pass": 5,
+    "downgraded_vs_diag": 5,
+    "full_kkt": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E fam",
+   "socp_ball",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 6,
+    "full_kkt": 6,
+    "diag_eps_pass": 6,
+    "diag_strict_pass": 6,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E fam",
+   "socp_ball",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 6,
+    "full_kkt": 6,
+    "diag_eps_pass": 6,
+    "diag_strict_pass": 6,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E fam",
+   "socp_portfolio",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 5,
+    "primal_only": 5,
+    "diag_eps_pass": 5,
+    "diag_strict_pass": 5,
+    "downgraded_vs_diag": 5,
+    "full_kkt": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E fam",
+   "socp_portfolio",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 5,
+    "primal_only": 5,
+    "diag_eps_pass": 5,
+    "diag_strict_pass": 5,
+    "downgraded_vs_diag": 5,
+    "full_kkt": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E holdout",
+   "qcqp_ball",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 6,
+    "full_kkt": 6,
+    "diag_eps_pass": 6,
+    "diag_strict_pass": 6,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E holdout",
+   "qcqp_ball",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 8,
+    "full_kkt": 8,
+    "diag_eps_pass": 8,
+    "diag_strict_pass": 8,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E perm",
+   "qcqp_ball",
+   "E00",
+   "1e-06",
+   {
+    "optimal": 4,
+    "full_kkt": 4,
+    "diag_eps_pass": 4,
+    "diag_strict_pass": 4,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ],
+  [
+   "E perm",
+   "qcqp_ball",
+   "E01",
+   "1e-06",
+   {
+    "optimal": 8,
+    "full_kkt": 8,
+    "diag_eps_pass": 8,
+    "diag_strict_pass": 8,
+    "primal_only": 0,
+    "oracle_missing": 0,
+    "fail": 0,
+    "downgraded_vs_diag": 0,
+    "upgraded_vs_diag": 0
+   }
+  ]
+ ]
+}

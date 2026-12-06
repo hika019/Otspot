@@ -550,6 +550,7 @@ def oracle_obj(cbf_path):
     spec = importlib.util.spec_from_file_location(
         "cbflib_l6", here / "cbflib.py")
     cbflib = importlib.util.module_from_spec(spec)
+    sys.modules["cbflib_l6"] = cbflib
     spec.loader.exec_module(cbflib)
     doc = cbflib.parse_cbf_text(Path(cbf_path).read_text())
     _x, prob = cbflib.cbf2cvxpy(doc)
