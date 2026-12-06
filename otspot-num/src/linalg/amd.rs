@@ -27,6 +27,22 @@ use faer::sparse::SymbolicSparseColMatRef;
 /// deadline が指定された場合、faer AMD-2 呼び出し前に1回チェックし、
 /// 超過時は identity 置換 (0..n) を返す。
 /// faer amd::order() がエラーを返した場合も identity fallback を返す。
+///
+/// # 契約（#153 §4-5: ordering の期限・取消・予算）
+/// - **期限**: deadline は faer 呼び出し**直前**に 1 回だけ検査する。
+///   faer AMD-2 は協調的チェックポイントを持たない非中断計算だが、
+///   計算量自体が Θ(n+nnz)（シンボリック因数分解を下回る低コスト）なので、
+///   粒度上限 = Θ(n+nnz) が solve 全体への追加遅延の保証となる。
+/// - **失効時の返り値**: identity 置換。これは常に有効な置換であり、
+///   数値的健全性は失われない（劣化するのはフィルイン品質のみ。健全性は
+///   呼び出し側の健康性 probe が担保する）。
+/// - **作業予算**: CPU・メモリに個別予算は持たせない。メモリは faer が
+///   要求する scratch 確保 1 回（Θ(n+nnz)、`MemBuffer`）で、これは
+///   シンボリック因数分解と同オーダー・同クラスの確保であり、順序付けが
+///   solve の支配的メモリ需要にならないことで solve 全体のメモリ契約に
+///   含める。取消（cancel）は呼び出し側の deadline/cancel_flag が
+///   solve ループ粒度で担当し、本関数は deadline のみ尊重する。
+/// - sentinel: `test_amd_expired_deadline_identity_fallback`。
 pub fn amd_with_deadline(
     n: usize,
     col_ptr: &[usize],
@@ -158,6 +174,20 @@ mod tests {
         let row_ind: Vec<usize> = vec![];
         let perm = amd_with_deadline(1, &col_ptr, &row_ind, None);
         assert_eq!(perm, vec![0]);
+    }
+
+    /// Sentinel (#153 §4-5): 失効 deadline では faer を走らせず、必ず
+    /// identity 置換を返す（ordering 品質のみ劣化させ、数値は呼び出し側の
+    /// 健康性 probe に委ねる契約）。星グラフは AMD が必ず組み替える形状
+    /// なので、deadline 検査を取り除くと revert 検出で fail する。
+    #[test]
+    fn test_amd_expired_deadline_identity_fallback() {
+        let n = 5;
+        let col_ptr = vec![0, 0, 1, 2, 3, 4];
+        let row_ind = vec![0, 0, 0, 0];
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let perm = amd_with_deadline(n, &col_ptr, &row_ind, Some(expired));
+        assert_eq!(perm, (0..n).collect::<Vec<usize>>());
     }
 
     #[test]

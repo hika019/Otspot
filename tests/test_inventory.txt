@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3597 testcases, 45 ignored
+# totals: 3599 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -160,6 +160,7 @@ otspot-core	conic::tests::conic_solve_matches_dense_schur_oracle_full_solve	acti
 otspot-core	conic::tests::convex_qcqp_ball_constraint	active
 otspot-core	conic::tests::convex_qp_box_matches_closed_form	active
 otspot-core	conic::tests::empty_cone_equality_only_socp	active
+otspot-core	conic::tests::expired_deadline_orders_identity_and_stays_healthy	active
 otspot-core	conic::tests::fixed_variable_bound_bridges_to_equality_row	active
 otspot-core	conic::tests::infeasible_certificate_is_farkas	active
 otspot-core	conic::tests::infeasible_lp_detected	active
@@ -2808,6 +2809,7 @@ otspot-model::qcqp_dsl_validation	soc_path_rejects_unproven_convexity	active
 otspot-model::qcqp_dsl_validation	unachievable_tolerance_reaches_conic_ipm_and_is_clean_error_not_optimal	active
 otspot-model::qcqp_dsl_validation	unproven_convexity_routes_to_global_fallback	active
 otspot-num	linalg::amd::tests::test_amd_empty	active
+otspot-num	linalg::amd::tests::test_amd_expired_deadline_identity_fallback	active
 otspot-num	linalg::amd::tests::test_amd_n1	active
 otspot-num	linalg::amd::tests::test_amd_returns_valid_permutation	active
 otspot-num	linalg::amd::tests::test_amd_star_graph	active

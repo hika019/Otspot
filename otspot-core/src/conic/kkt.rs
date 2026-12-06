@@ -439,6 +439,24 @@ pub(super) struct KktCaches {
     hint: EscalationHint,
 }
 
+/// Builds the iteration-invariant KKT caches: skeleton, AMD ordering,
+/// permuted skeleton. Contract (#153 §4-5, with
+/// `otspot_num::linalg::amd::amd_with_deadline`):
+///
+/// * AMD runs **once per solve attempt** here (the sparsity pattern is
+///   iteration-invariant; `KktSkeleton::materialize` only rewrites
+///   values). No ordering work happens on the IPM hot path.
+/// * `deadline` is the solve's wall-clock/cancel budget
+///   (`ConicOptions::deadline`/`cancel_flag`, checked per IPM iteration):
+///   an expired deadline downgrades the ordering to the identity pinned
+///   layout (quality-only loss; numerics stay health-probed,
+///   `kkt_deadline_failure_is_timeout` covers the *solve* path returning
+///   `Timeout`). Sentinel for the downgrade itself:
+///   `test_amd_expired_deadline_identity_fallback` (otspot-num) and
+///   `expired_deadline_orders_identity_and_stays_healthy` (this crate).
+/// * No separate memory/work budget: ordering memory is one faer scratch
+///   allocation Θ(n+nnz), strictly below the symbolic factorization the
+///   same solve performs anyway.
 pub(super) fn build_kkt_caches(
     a: &CscMatrix,
     g: &CscMatrix,

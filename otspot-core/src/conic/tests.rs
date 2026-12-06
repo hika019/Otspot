@@ -6353,3 +6353,88 @@ fn border_values_sqrt2_factor_applied_last() {
         );
     }
 }
+
+/// Contract test (#153 §4-5): an *expired* deadline at `build_kkt_caches`
+/// time may only downgrade the ordering (AMD -> identity pinned layout),
+/// never the numerics: the factorization still passes the health probe and
+/// the affine direction matches the independent dense-Schur oracle. Pairs
+/// with `test_amd_expired_deadline_identity_fallback` (otspot-num, asserts
+/// the identity return itself) and `kkt_deadline_failure_is_timeout`
+/// (deadline expiry in the solve loop surfaces as `Timeout`).
+#[test]
+fn expired_deadline_orders_identity_and_stays_healthy() {
+    use super::cone::{self, Blocks};
+    use super::kkt;
+    use std::time::{Duration, Instant};
+
+    let n = 6usize;
+    let l = 2usize;
+    let soc_dims = [2usize, 2];
+    let m = l + soc_dims.iter().sum::<usize>();
+    let p = 1usize;
+    let idx: Vec<usize> = (0..n).collect();
+    let g = CscMatrix::from_triplets(&idx, &idx, &vec![-1.0; n], m, n).unwrap();
+    let mut a_row = vec![0.0; n];
+    a_row[0] = 1.0;
+    a_row[n - 1] = 1.0;
+    let a = csc(&[a_row], p, n);
+
+    let mut rng = Lcg(7);
+    let x: Vec<f64> = (0..n).map(|_| rng.next_f(-0.5, 0.5)).collect();
+    let y: Vec<f64> = (0..p).map(|_| rng.next_f(-0.5, 0.5)).collect();
+    let mut s = vec![0.0; m];
+    let mut z = vec![0.0; m];
+    for si in s.iter_mut().take(l) {
+        *si = rng.next_f(0.3, 2.0);
+    }
+    for zi in z.iter_mut().take(l) {
+        *zi = rng.next_f(0.3, 2.0);
+    }
+    let mut off = l;
+    for &d in &soc_dims {
+        let sb = random_interior_soc_point(&mut rng, d);
+        let zb = random_interior_soc_point(&mut rng, d);
+        s[off..off + d].copy_from_slice(&sb);
+        z[off..off + d].copy_from_slice(&zb);
+        off += d;
+    }
+
+    let blk = Blocks::new(&ConeSpec {
+        l,
+        soc: soc_dims.to_vec(),
+    });
+    let expired = Some(Instant::now() - Duration::from_secs(1));
+    let mut caches = kkt::build_kkt_caches(&a, &g, &blk, n, p, expired);
+
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let lambda = sc.apply_winv(&blk, &s);
+    let aty = kkt::spmtv(&a, &y);
+    let gtz = kkt::spmtv(&g, &z);
+    let rx: Vec<f64> = (0..n).map(|i| aty[i] + gtz[i]).collect();
+    let ry = kkt::spmv(&a, &x);
+    let gx = kkt::spmv(&g, &x);
+    let rz: Vec<f64> = (0..m).map(|i| gx[i] + s[i]).collect();
+    let rc: Vec<f64> = lambda.iter().map(|v| -v).collect();
+
+    let probe = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc);
+    let cfg = otspot_num::linalg::kkt_solver::KktConfig::default();
+    let factor = kkt::factorize_with_retry(&mut caches, &sc, &blk, &probe, None, &cfg)
+        .expect("identity ordering from an expired deadline must stay factorizable/healthy");
+    let (dx, dy, dz, ds) =
+        kkt::solve_dir(&factor, &g, &sc, &blk, n, p, m, &rx, &ry, &rz, &rc, None)
+            .expect("identity-ordered KKT solve failed");
+    let (dx_o, dy_o, dz_o, ds_o) =
+        oracle_solve_dir_dense_schur(&a, &g, &sc, &blk, &rx, &ry, &rz, &rc);
+    assert_dir_close(
+        "expired_deadline",
+        "affine",
+        &dx,
+        &dx_o,
+        &dy,
+        &dy_o,
+        &dz,
+        &dz_o,
+        &ds,
+        &ds_o,
+    );
+}
