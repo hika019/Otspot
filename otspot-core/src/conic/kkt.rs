@@ -483,6 +483,32 @@ pub(super) fn build_kkt_caches(
 /// input and pinned, in original order, to the *end* of the permutation
 /// (`aux_u` block then `aux_v` block).
 ///
+/// # Elimination-order sanity conditions (#153 §4-6)
+/// The rank-1-border KKT representation is quasidefinite *only* under an
+/// elimination order satisfying, for every cone:
+///
+/// 1. **aux behind `dz`**: both aux columns of a cone come after *that
+///    cone's* `dz` rows (here: after all `dz`, globally). Eliminating an
+///    aux column first Schur-completes its `d` couplings into the cone's
+///    `dz` block — re-materializing the dense `W^2` the border exists to
+///    avoid, and re-importing the dense-rounding defect it fixes (measured
+///    by R2 on `qcqp_ball_s2_b1000` @1e-10: aux-before-`dz` →
+///    NumericalError, aux-after → Optimal).
+/// 2. **`aux_u` before `aux_v`**: sign condition on the `aux_v` pivot. The
+///    `aux_v` corner is `-1`; after its cone's `aux_u` and `dz` block are
+///    eliminated its pivot is `-1 + 2·eta²·m` with the accumulated inverse
+///    pivot `m = 1/(eta²(1+2·wbar₀²))`, i.e. pivot
+///    `-1 + 2/(1+2·wbar₀²) ≤ -1/3 < 0` since `wbar₀ = ‖wbar‖ ≥ 1` — the
+///    negative sign the `aux_v` half requires. If `aux_v` were eliminated
+///    *before* `aux_u`, `m = 1/eta²` and the pivot is `-1+2 = +1`: wrong
+///    sign, factorization dies with `SingularOrIndefinite` (measured by R2
+///    on 40 cones at `d=64` against raw AMD orders).
+///
+/// The pinned tail order (`[AMD core] [all aux_u] [all aux_v]`) satisfies
+/// 1 and 2 *by construction* for every cone and every NT iterate, and both
+/// are asserted structurally by
+/// `aux_elimination_precedence_is_pinned_in_permutation` (this module).
+///
 /// A correctness requirement, not an optimization: faer's AMD declares any
 /// node of degree `> 10*sqrt(total)` a "dense node" and defers all such
 /// nodes past every sparse node. `aux_u`'s column is dense in its cone's
@@ -1019,6 +1045,56 @@ mod tests {
             factor.solve(&[1.0, 0.0], &mut sol, Some(past)),
             Err(KktError::DeadlineExceeded)
         ));
+    }
+
+    /// Sentinel (#153 §4-6): the permutation produced by [`amd_pinned_aux`]
+    /// must keep the border elimination-order sanity conditions *structurally*
+    /// for every cone — every aux column strictly behind every `dz` column,
+    /// and the whole `aux_u` block strictly before the `aux_v` block (pivot
+    /// sign `≤ -1/3 < 0` for `aux_v` follows from this order + `wbar_0 >= 1`,
+    /// see [`amd_pinned_aux`]). Swapping the pinned tail blocks, or letting
+    /// aux nodes into the AMD input, fails this test even where the
+    /// factorization still happens to succeed.
+    #[test]
+    fn aux_elimination_precedence_is_pinned_in_permutation() {
+        // 3 border cones (d = 256 each, at the current border threshold; the
+        // assertions below are threshold-independent layout claims) plus a
+        // 3-column core with one equality row.
+        let dims = vec![256usize, 256, 256];
+        let blk = Blocks::new(&ConeSpec { l: 0, soc: dims });
+        let m = blk.dim(); // 768
+        let n = 3usize;
+        let p = 1usize;
+        let g = CscMatrix::from_triplets(&[0, 1, 2], &[0, 1, 2], &[-1.0, -1.0, -1.0], m, n)
+            .unwrap();
+        let a = CscMatrix::from_triplets(&[0, 0, 0], &[0, 1, 2], &[1.0, 1.0, 1.0], p, n).unwrap();
+
+        let caches = build_kkt_caches(&a, &g, &blk, n, p, None);
+        let perm = &caches.perm;
+        let n_border = blk.n_border();
+        assert_eq!(n_border, 3, "all three cones must take the border path");
+        let n_e = n + n_border;
+        let core_end = n_e + p + m; // aux_v block starts here
+        let total = core_end + n_border;
+        assert_eq!(perm.len(), total);
+
+        // Tail layout: exactly [aux_u block][aux_v block].
+        assert_eq!(&perm[total - 2 * n_border..total - n_border], &[n, n + 1, n + 2]);
+        assert_eq!(&perm[total - n_border..], &[core_end, core_end + 1, core_end + 2]);
+
+        // Every core node (dx, dy, dz) precedes every aux column.
+        let pos = |i: usize| perm.iter().position(|&p| p == i).unwrap();
+        let aux_first = total - 2 * n_border;
+        for c in (0..n).chain(n_e..core_end) {
+            assert!(
+                pos(c) < aux_first,
+                "core column {c} must precede the aux tail"
+            );
+        }
+        // Precedence chain per cone: dz rows < own aux_u < own aux_v.
+        let last_dz = core_end - 1;
+        assert!(pos(last_dz) < pos(n), "cone aux_u must follow the last dz");
+        assert!(pos(n) < pos(core_end), "aux_u must precede its aux_v");
     }
 
     /// Sentinel for the terminal factorization contract: every factor returned

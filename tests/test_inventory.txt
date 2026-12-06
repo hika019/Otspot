@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3599 testcases, 45 ignored
+# totals: 3600 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -51,6 +51,7 @@ otspot-core	conic::ipm::tests::no_cancel_still_reports_infeasible_certificate	ac
 otspot-core	conic::ipm::tests::no_cancel_still_reports_unbounded_certificate	active
 otspot-core	conic::ipm::tests::shift_into_cone_is_per_block_not_global	active
 otspot-core	conic::ipm::tests::shift_into_cone_pushes_each_outside_soc_by_its_own_distance	active
+otspot-core	conic::kkt::tests::aux_elimination_precedence_is_pinned_in_permutation	active
 otspot-core	conic::kkt::tests::conic_factor_forwards_deadline_to_minres	active
 otspot-core	conic::kkt::tests::equilibrate_guards_zero_and_subnormal_diagonals	active
 otspot-core	conic::kkt::tests::factorize_with_retry_rejects_terminal_unhealthy_factor	active
