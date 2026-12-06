@@ -1,0 +1,90 @@
+{
+ "e5_qcqp_ball_s2_b1000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b1000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b1000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b1000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b10000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b10000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b10000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b10000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b100000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b100000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b30000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b30000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b30000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s2_b30000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b1000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b1000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b1000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b1000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b10000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b10000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b10000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b10000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b100000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b100000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b30000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b30000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s3_b30000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite/qcqp_ball_s3_b30000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b50000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite_mid/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b50000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite_mid/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b70000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite_mid/qcqp_ball_s2_b70000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b70000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite_mid/qcqp_ball_s2_b70000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b85000_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite_mid/qcqp_ball_s2_b85000.cbf",
+  "eps": 1e-06
+ },
+ "e5_qcqp_ball_s2_b85000_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/q153/suite_mid/qcqp_ball_s2_b85000.cbf",
+  "eps": 1e-06
+ }
+}

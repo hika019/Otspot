@@ -1,0 +1,66 @@
+{
+ "e4_b50000_raw_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_raw_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_row_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_row_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_col_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_col_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_both_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b50000_both_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b50000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_raw_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_raw_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_row_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_row_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_col_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_col_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_both_E00": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ },
+ "e4_b100000_both_E01": {
+  "cbf": "/home/whisky/develop/evidence/issue153/l45/a1/inputs/qcqp_ball_s2_b100000.cbf",
+  "eps": 1e-06
+ }
+}

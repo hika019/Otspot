@@ -1,0 +1,7 @@
+[gen_conic_bench] socp_ball_s1_b1000: n=30 m=156 nnz=930 oracle=0.000000 (optimal)
+[gen_conic_bench] socp_ball_s2_b1000: n=30 m=156 nnz=930 oracle=0.000000 (optimal)
+[gen_conic_bench] socp_ball_s1_b10000: n=166 m=884 nnz=9894 oracle=74.326333 (optimal)
+[gen_conic_bench] socp_ball_s2_b10000: n=166 m=884 nnz=9894 oracle=75.034329 (optimal)
+[gen_conic_bench] socp_ball_s1_b100000: n=1666 m=1430 nnz=98505 oracle=408.587674 (optimal)
+[gen_conic_bench] socp_ball_s2_b100000: n=1666 m=1430 nnz=98505 oracle=424.274564 (optimal)
+[gen_conic_bench] wrote 6 problems to /home/whisky/develop/evidence/issue153/l45/e/fam_inputs_socp_ball

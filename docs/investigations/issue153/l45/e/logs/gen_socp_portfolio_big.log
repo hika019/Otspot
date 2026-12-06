@@ -1,0 +1,2 @@
+[gen_conic_bench] socp_portfolio_s1_b100000: n=2001 m=4047 nnz=96001 oracle=0.023583 (optimal)
+[gen_conic_bench] wrote 1 problems to /home/whisky/develop/evidence/issue153/l45/e/fam_inputs_socp_portfolio_big

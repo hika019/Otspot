@@ -1,0 +1,4 @@
+done e2_s5b100000_r1_E00 rc=0 qcqp_ball_s5_b100000,Optimal,-5.2428585267e1,16,5.925
+done e2_s3b100000_r1_E00 rc=0 qcqp_ball_s3_b100000,NumericalError,-5.0665392645e1,19,132.984
+done e2_s5b100000_r2_E00 rc=0 qcqp_ball_s5_b100000,Optimal,-5.2428585267e1,16,5.596
+done e2_s3b100000_r2_E00 rc=0 qcqp_ball_s3_b100000,NumericalError,-5.0665392645e1,19,133.402

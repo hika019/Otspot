@@ -1,0 +1,2 @@
+[gen_conic_bench] qcqp_portfolio_s1_b100000: n=1667 m=3390 nnz=96629 oracle=0.000669 (optimal)
+[gen_conic_bench] wrote 1 problems to /home/whisky/develop/evidence/issue153/l45/e/fam_inputs_qcqp_portfolio_big
