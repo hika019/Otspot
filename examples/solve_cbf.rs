@@ -112,11 +112,42 @@ fn parse_eps_flag(args: Vec<String>) -> (f64, Vec<String>) {
     (eps, rest)
 }
 
+/// Pulls a `--dump <dir>` flag out of the CLI args (mirrors
+/// [`parse_eps_flag`]). For every SOCP solved, `<dir>/<stem>/` receives
+/// `dump.txt.unscaled` and `dump-map.json` in the full CBF-file
+/// coordinates (`s`/`z` including `F` and `L=` slots), as consumed by the
+/// independent verifier (#153 review (C)). Exits with status 2 if the
+/// value is missing or empty.
+fn parse_dump_flag(args: Vec<String>) -> (Option<String>, Vec<String>) {
+    let mut dir = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--dump" {
+            let value = iter.next().unwrap_or_else(|| {
+                eprintln!("--dump requires a directory");
+                std::process::exit(2);
+            });
+            if value.is_empty() {
+                eprintln!("--dump directory must not be empty");
+                std::process::exit(2);
+            }
+            dir = Some(value);
+        } else {
+            rest.push(arg);
+        }
+    }
+    (dir, rest)
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let (eps, args) = parse_eps_flag(raw_args);
+    let (dump_dir, args) = parse_dump_flag(args);
     if args.is_empty() {
-        eprintln!("usage: solve_cbf [--eps <value>] <file-or-dir.cbf> [file-or-dir.cbf ...]");
+        eprintln!(
+            "usage: solve_cbf [--eps <value>] [--dump <dir>] <file-or-dir.cbf> [file-or-dir.cbf ...]"
+        );
         std::process::exit(2);
     }
     let files = collect_cbf_files(&args);
@@ -165,6 +196,33 @@ fn main() {
                     csv_field(&res.status.to_string()),
                     res.iterations
                 );
+                if let Some(base) = &dump_dir {
+                    if let Some(map) = cbf.dump_map() {
+                        let dir = Path::new(base).join(&name);
+                        let status = format!("{:?}", res.status);
+                        let req = otspot_io::cbf::dump::DumpRequest {
+                            c: &problem.c,
+                            x: &res.x,
+                            y: &res.y,
+                            z: &res.z,
+                            s: &res.s,
+                            objective: res.objective,
+                            status: &status,
+                            iterations: res.iterations as u64,
+                            map,
+                        };
+                        match otspot_io::cbf::dump::write_dump(&dir, &req) {
+                            Ok(r) => eprintln!(
+                                "[solve_cbf] {name} dump {} rp={:.3e} rd={:.3e} comp={:.3e}",
+                                dir.display(),
+                                r.primal,
+                                r.dual,
+                                r.comp
+                            ),
+                            Err(e) => eprintln!("[solve_cbf] {name} dump failed: {e}"),
+                        }
+                    }
+                }
             }
             Ok(cbf @ CbfProblem::Misocp { .. }) => {
                 let CbfProblem::Misocp { ref problem, .. } = cbf else {

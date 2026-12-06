@@ -195,3 +195,34 @@ Schur 補完が dense `W²` を再構成してしまい、観点 2 の dense 丸
   border 化は公開経路 (solve_cbf / qps_benchmark / py bindings →
   `solve_socp`) の全 conic 問題の数値挙動を変える — 回帰網は lib-only suite +
   受け入れサブセット + 対照で担保する。
+
+---
+
+## 9. 本番統合 6 点受入表・dump 完全性・provenance 規律（レビュー追加指示 B/C/D）
+
+### 9.1 6 点受入表（本番 branch での実装位置と検証根拠）
+
+| # | 観点 | 実装位置 | 検証（sentinel red/green 含む） |
+|---|---|---|---|
+| 1 | 全 SOC の構造化 KKT 表現（消去 rank-1 補完行を構造化 KKT に統合、border/dense の一意選択則） | `kkt.rs`: `use_border = sym_ext > 0` の一意規則（診断 env フラグ撤廃済み）、`assemble_ext_rows` の正定値補助対角 `DELTA_EXT_DIAG` | `conic_soc_border_sentinel`（border 経路の LDL 前進誤差）、`conic_soc_elimination_sentinel`（補助対角 absent→INF 悪化で赤）、`kkt_ext_orthant_rows_are_negative_definite`。dense 参照一致は `otspot::conic_q153_acceptance_bench` の cross-check 段 |
+| 2 | 補助変数の適切な消去順序と実際の数値因子化 (LDL) の整合性 | §4-6（border 内 pivot 再巡回は構造上一致。外部 LDL は KKT 全体に対して ordering 後の対称構造を保存） | `conic_external_ldl_matches_internal_order`（amd ordering+外部 LDL が内部 forward と一致）。境界近傍での条件数は §9.2 の残存リスクとして明記 |
+| 3 | 安定 Jordan 演算（有効数字 ~8 桁の固有値分解、det 符号は Jordan 側が一次情報） | `cone.rs`: `eigen_decompose`（2x2 安定固有分解）+ `euclid_dot`（Dot2 補償、符号反転なし） | §4-3 の破れミラー対テスト（`nt_scaling_dot2_breaker_pair_is_exact` 系）。red: 素 dot で -3.56 の符号反転を観測し緑化確認済み |
+| 4 | NT scaling 全体の数値安定性（4 乗根・比・判別式の中間 overflow/underflow ゼロ化） | `cone.rs`: `nth_root_4`/`safe_ratio`/`ratio_ge_sqrt2` の指数分解、`stable_sqrt_discriminant`（2 乗展開禁止・`4ac` 通常精度）、`root_stable`（絶対スレスレ閾値 `ROOT_TOL_ABS_EPS`） | §4-1/§4-2/§4-4 sentinel（2^1200 jdet、2^1600 比、u=1/dw=1e-8 で数学的最適 1e8 を厳密 hit。red: 'W z non-finite' 他を観測） |
+| 5 | 安定 fraction-to-boundary | `step.rs`: `root_stable` の解と最大 step の同値性（誤線形化反例 w=(1,0), dw=(0,1e-8) を回帰固定）+ §4-2 の cuboid 4 乗根スケール安全化 | 同テストが赤/緑両記録。状態更新後の円錐内部性は step 上限 λ≤(1−τ)Λ の定義と更新直後の `intrinsic_residual`（有限性）で担保。Cuboid/PSD は線形 step（α≤(1−τ)λ_min/‖d‖ 型）で境界内挿を構造保証 |
+| 6 | ordering の計算量/メモリ/停止契約 | §4-5（`amd.rs` の O(n+nz)・deadline 非依存の静的 ordering と、コズレス求解側 deadline 契約の分離明文化） | `amd.rs` doc 契約 + `conic_factor_forwards_deadline_to_minres`（求解側 deadline） |
+
+### 9.2 明記された残存リスク（正直な区切り）
+
+- border 内 pivot 下限 `PIVOT_TINY` は絶対定数。スケーリング済み係数（equilibration 後）に対しては妥当だが、未スケーリングの極端係数では相対的に/tiny 化しうる。実問題スイープでの条件数実測（l6 受入表の nnzL/factorize 列）で監視する。
+- §4-4 で列挙した非ガード経路（NT product の (s+z) 前加算・dot 中間・loge det・centering）はスケーリング済み入力帯（~[2^-60, 2^60]）では安全だが、契約として「equilibration 必須」に依存する。未達の場合の失敗モードは非有限検出（`ConicFailure` で可視化）であり silent な誤答ではない。
+
+### 9.3 dump 完全性（レビュー C: F/L= エントリ欠陥の本番修正）
+
+- `otspot-io/src/cbf/dump.rs`: CBF ファイル**全レイアウト**（VAR→CON 順、`F` は `s=x_j, z=0`、`L=` は `s=0, z=-y`、`Q`/`QR` は検証器標準回転順）の `s`/`z` を、`dump.txt.unscaled` + `dump-map.json`（slot→solver 由来の忠実写像、`QR` の √2 回転と `h` まで表現）として出力。
+- 書き込み時にファイル側データだけで `Gx+s=h` / `c+Gᵀz` / `s·z` を独立再計算し、ヘッダに `rp/rd/comp` を記録（E 期「F エントリ欠落」型は残差爆発で検出。実測: 合成混成でオフセットバグ rp=7.36 を検出→修正→1e-9 以下、実 b1000 で rp=4.4e-16, rd=1.1e-15, comp=2.6e-11）。
+- 入口: `solve_cbf --dump <dir>`（本番求解経路から直接）。回帰: `tests/cbf_full_layout_dump.rs`。
+
+### 9.4 provenance 規律（レビュー D）
+
+以降のすべての検証実行結果表は、**実行に使用したバイナリの SHA-256**（`sha256sum target/release/examples/solve_cbf` 等）とコミットハッシュをヘッダに持つ。D/E 期の SHA 不一致再発防止のため、l6 結果表ファイル（`bench_results*.md`）にはこの列を必須とする。
+

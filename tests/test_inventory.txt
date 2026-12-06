@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3618 testcases, 45 ignored
+# totals: 3619 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -3005,6 +3005,7 @@ otspot::cbf_feasibility	classical_20_0_root_relaxation_is_feasible	active
 otspot::cbf_feasibility	classical_20_0_solution_satisfies_original_constraints	active
 otspot::cbf_feasibility	classical_30_0_solution_satisfies_original_constraints	active
 otspot::cbf_feasibility	sssd_strong_15_4_root_relaxation_recovers_optimum_via_equilibration	active
+otspot::cbf_full_layout_dump	full_layout_dump_covers_free_and_eq_slots_with_independent_residuals	active
 otspot::cert_phase1_sentinel	dual_sign_convention_observation_qadlittl	active
 otspot::cert_phase1_sentinel	mutation_only_bound_feas_fails	active
 otspot::cert_phase1_sentinel	mutation_only_complementarity_fails	active
