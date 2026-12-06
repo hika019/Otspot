@@ -10,7 +10,9 @@
 
 1. **因果チェーン「jdet f64 誤評価 → NT 非有限化 → W² 非有限 → KKT 全 rung 失効」は
    実在するが、発生窓は死ぬ反復 1 回に限定される**(b100000 it=22、s3_b100000 it=18、
-   b1000@1e-10 it=22)。α 劣化 (stall) はその **3〜7 反復前**から始まっており、
+   b1000@1e-10 it=22)。α 劣化 (stall; 基準 α<1e-2 初回) はその **1〜8 反復前**から始まっており
+   (b100000: it14=8 前、s3: 4 前、b1000: 2 前、b50000=1 前。クラス F で短い。初版の
+   「3〜7」は自表 §2 と不整合だったため R6 として訂正)、
    stall の発生原因と NumericalError の直接原因は**別の事象**として分離された (§2, §3)。
 2. stall 窓 (α 崩壊開始〜死の 1 反復前) では **f64 jdet は全ブロック正、NT 連鎖は有限、
    KKT 実体行列は有限** (b100000 it=15〜21、b50000 全反復、s3 it=15〜17 で実測確認)。
@@ -77,7 +79,7 @@ kmat 非有限, α, 死イベント` の窓を抜粋:
 判読: 「jdet f64 誤評価→非有限化」窓 = **各問題とも死反復 1 回のみ**。死反復の前 1 反復では
 jdet は正 (b100000: 1.78e-14 > 0) だが dist が ~1e-15 (頭部 ~7 の ulp 内) に入り、次の
 ステップ更新で ulp 帯に沈む。**α 劣化は jdet が ~1e-12 (相対増幅 amp=ε·h²/jdet ~10⁻³) に
-入った時点から開始**し、これは符号反転より 3〜7 反復早い。よって:
+入った時点から開始**し、これは符号反転より問題依存 (実測 1〜8 反復) 早い。よって:
 
 - **stall の発生原因**: 至至少 jdet の QR→SOC ブロックが壁に沿って μ と同時に下がり、
   境界距離が ulp 帯へ収束する過程 (fraction-to-boundary 根 ≈ jdet/|f'(0)| と
@@ -100,26 +102,28 @@ jdet は正 (b100000: 1.78e-14 > 0) だが dist が ~1e-15 (頭部 ~7 の ulp �
 §6 の識別実験が残る)。
 
 ## 4. A-3 介入成否表 (b50000、eps=1e-6。cold はコールドスタート、resume は it=13
-チェックポイント再生 — resume-base の死反復・目的値は cold と一致し再生忠実性を確認)
+チェックポイント再生 — resume-base の死反復・目的値は cold と一致し再生忠実性を確認。
+※下表の it は solver 報告基準 (stdout.csv の iterations。初版は内部 0 起点 it を混用して
+  1 ずつ小さく表示していた。R7 として報告基準に統一、生値の成否判定は不変)
 
 | 介入 | 内容 (仮説) | 結果 | 判定 |
 |---|---|---|---|
-| acc | nt_scaling jdet を補償和に (i) | ✗ it=14 corr-solve-err (cold と同) | (i) 棄却 |
-| wdet | W² の det_w を補償和に (i) | ✗ it=14 同型 | (i) 棄却 |
+| acc | nt_scaling jdet を補償和に (i) | ✗ it=15 corr-solve-err (cold と同) | (i) 棄却 |
+| wdet | W² の det_w を補償和に (i) | ✗ it=15 同型 | (i) 棄却 |
 | acc+wdet | 両方 | ✗ it=15 corr-solve-err | (i) 棄却 |
-| w2reg 1e-6 | W² SOC 対角に静的床 (ii)/(iv)/(v) | **✓ Optimal it=14/15, 1.8s** (obj −24.7883115、真値−24.788319 に対し相対 2.4e-7 歪み) | 因数化修復が致死を解除 |
-| w2reg 1e-8 | 同上小 | ✗ it=14 corr-solve-err | 床の閾値感度 (W² 最小特異値 ~5e-10 帯との整合は §5) |
-| θ=0.5 (cold) | ステップ余裕 (vi) | ✗ **it=34** corr-solve-err (生存 2.3 倍に伸びるが死ぬ) | (vi) 単独原因でない |
+| w2reg 1e-6 | W² SOC 対角に静的床 (ii)/(iv)/(v) | **✓ Optimal it=15, 1.8s** (obj −24.7883115、真値−24.788319 に対し相対 2.4e-7 歪み) | 因数化修復が致死を解除 |
+| w2reg 1e-8 | 同上小 | ✗ it=15 corr-solve-err | 床の閾値感度 (W² 最小特異値 ~5e-10 帯との整合は §5) |
+| θ=0.5 (cold) | ステップ余裕 (vi) | ✗ **it=35** corr-solve-err (生存 2.3 倍に伸びるが死ぬ) | (vi) 単独原因でない |
 | f64only | 静的 ladder のみ | ✗ 2.2s で factorize-none it=13 | 静的 rung が死点 (iv) 支持 |
-| border | W² を rank-1 border 表現に | **✓ Optimal it=14, 0.9s** | 表現 (=枢軸列) 依存 — (iv) 強支持 |
-| resume-base | it=13 から無介入 | ✗ it=14 corr-solve-err (cold 再現 ✓ 忠実性) | 対照 |
+| border | W² を rank-1 border 表現に | **✓ Optimal it=15, 0.9s** | 表現 (=枢軸列) 依存 — (iv) 強支持 |
+| resume-base | it=13 から無介入 | ✗ it=15 corr-solve-err (cold 再現 ✓ 忠実性) | 対照 |
 | resume-acc | it=13 から厳密 jdet | ✗ it=15 corr-solve-err | 同一状態でも (i) 棄却 |
 | resume-w2reg | it=13 から床 | **✓ Optimal 0.6s** | 死状態→介入一発で Optimal |
 | resume-theta | it=13 から θ=0.5 | ✗ it=15 corr-solve-err | ステップ余裕では救えない |
 | 対照 acc b85000 | 成功問題に厳密 jdet | ✓ Optimal 16 | 介入が成功経路を壊さない |
 | 対照 w2reg b85000 | 成功問題に床 | ✓ Optimal 16 (obj 相対差 2e-9) | 同上 |
 | 対照 acc b100000 | 失敗 (クラス N) に厳密 jdet | **✓ Optimal 16, 9.4s** | クラス N 直接機序を確定 |
-| 対照 acc b1000 | 小再現に厳密 jdet | ✗ it=50 factorize-none | 反転を 1 箇所直しても別の ulp ブロックで死ぬ (q153-progress README の it=51 と整合) |
+| 対照 acc b1000 | 小再現に厳密 jdet | ✗ it=51 factorize-none | 反転を 1 箇所直しても別の ulp ブロックで死ぬ (q153-progress README の it=51 と整合) |
 
 仮説表の結論: **(i) 有限だが不正確 W² による方向劣化 — 棄却** (b50000 の dumped
 全ブロックで f64 det_w と 60 桁 det_w が 13 桁一致、acc 介入で死不変)。

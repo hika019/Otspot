@@ -19,11 +19,14 @@ sha256=`9a94ad731ec0511a8bb7d568ecb3528f5ee6a07b4d8b7071072c73cb6cf77e85`
 | 計装 | `bdbe127e` | `OTSPOT_Q153_PERF`: factorize 呼数/総時間/rung 内訳/nnzL avg-max を solve 毎 1 行 |
 | H-B probe | `699bd3bf` | `OTSPOT_Q153_ORTHREG`: orthant W² 対角の診断専用静的床 (採用候補ではない) |
 
-条件 E00=全 off、E10=F1、E01=F2、E11=両方。trace は計測契約に従い
-**全 E 条件で trace ON 固定** (+ observer effect 制御用対照: trace OFF の
-`d1_b50k_it13_*` 4 run と b100000/s3 の traceON 対照 `d2_ctl_*`)。
-A1 の s3 死反復 19 vs 16 相違は trace 感応であり、本実験内の絶対 it 数は
-trace 条件付きの数値として読むこと。
+条件 E00=全 off、E10=F1、E01=F2、E11=両方。trace 割当の初版記述は
+実運用 (run_d.sh) と逆だったので R4 として訂正する: 実際は **D-2 冷 run 全件
+trace OFF、D-1 checkpoint run と `d2_ctl_*` が trace ON**。observer effect
+対照は同一条件の `d2_ctl_*`(ON) vs `d2_*`(OFF) 比較であり、死反復・obj は
+完全一致 (b100000 ✗23 / s3 ✗19、obj 一致) — **本バイナリでは trace 感応ゼロ**。
+A1 の s3 死反復 19 vs 16 相違は trace 感応ではなく計装 patch-stack 差 vs
+計装量差の未分離要因として、`eef02f35` (q153m 期) と `7cb5eddc` (a1 期) の
+両バイナリで trace 同一条件 2 run の識別実験を保留 (レビュー R4)。
 
 ## 結果サマリ (L5 受入判定)
 
@@ -32,7 +35,7 @@ trace 条件付きの数値として読むこと。
 | 既知失敗 3 問 (b50000/b100000/s3b100000) @eps=1e-6 が収束 | **E01/E11 で達成** (E10 単独は b50000/s3 失敗) |
 | 独立検証合格 | **達成** (Optimal 全 67 run、eps-整合ゲート 67/67、strict 1e-8 系は 65/67 — 例外 2 件は下記) |
 | b1000@eps=1e-10 収束 | **E01/E11 で達成** (Optimal 21-22 it; it=50 転落は再発せず) |
-| 成功対照 b85000/b70000 非破壊 | **達成** (4 条件すべて Optimal、iters 不変、obj は E00 と 1e-12 オーダー内) |
+| 成功対照 b85000/b70000 非破壊 | **達成** (4 条件すべて Optimal、iters 不変。obj 差 E00 比実測: b85000 E01/E11 −1.64e-6、b70000 E01 +1.0e-9 / E11 −5.33e-6 (絶対値)。合格基準=全 Optimal + iters 不変 + oracle_rel ≤ 1e-5。初版の「1e-12 オーダー内」は誤記、R1 訂正) |
 | 個別/組合せ効果分離 | 下記 §効果分離 |
 | **総合** | **F2 単独で L5 受入条件を満たす。F1 は補助 (b100000 を救うが単独では足りない)。** |
 
@@ -65,7 +68,9 @@ it=9 の alpha_aff/mu_aff/sigma/alpha/pres/dres/gap/orthw2/ladder/delta が
 
 ## D-2: 初期状態から全求解 (各 2 回、決定論 24/24 ペア一致)
 
-RSS=`/usr/bin/time -v` Maximum resident (**cgroup peak ではない**)。
+RSS=rssrun.py 計測 (getrusage 子高水位。/usr/bin/time -v Maximum resident と
+同一指標。本環境に /usr/bin/time 未導入であることは a1 で申告済み、R10 として
+記述統一。cgroup peak ではない)。
 solver 内部秒 / wall 秒。
 
 | 問題 | E00 | E10 | E01 | E11 |
@@ -105,7 +110,13 @@ pobj/dobj/gap、CVXPY+Clarabel オラクル obj 差を同一式で検査。
 rotated→標準 SOC 変換 head=(u+v)/√2, tail=((u−v)/√2, w) を両側で適用。
 
 - Optimal 宣言 67 run / 全 114 run。
-- **eps-整合ゲート** (1e-6 run は 20·eps、b1k@1e-10 run は 1e-8): **67/67 合格**。
+- **eps-整合ゲート**は層別閾値 (eps=1e-6 run での値。eps=1e-10 run は 1e-8 基準):
+  inf-norm ≤ 100·max(1e-8, 20·eps)=2e-3 / rel-l2 ≤ 20·eps=2e-5 / 円錐 margin ≥
+  −2e-3 / sz ≤ 10·eps·(1+|pobj|) / oracle_rel ≤ 1e-5。実測最大は rd_inf 1.1e-5、
+  oracle_rel 2.7e-7 でいずれもゲートより遙かに厳しい側で通過。**67/67 合格**。
+  (注・R3) verified_eps は非 Optimal run にも発動する参考値で、非 Optimal 47 run の
+  うち 45 run が通過する (終点がルーズな inf/margin ゲートを満たすだけ)。**合格判定
+  に使うのは Optimal 宣言 run に適用した上記鎖 (oracle_rel + sz + obj 一致) のみ**。
 - strict 1e-8 系: 65/67。不合格 2 件は `d1_b100k_it21_E01/E11` のみ、
   rd_inf 1.03e-5/1.10e-5 (ゲート 1e-5 を僅少超過、oracle_rel 1.5e-7、
   残りは全通過)。同一セルの E00 終点も rd_inf 9.4e-7 と境界的にしか
@@ -116,8 +127,10 @@ rotated→標準 SOC 変換 head=(u+v)/√2, tail=((u−v)/√2, w) を両側で
   c1 の収束確認 (60=80=120 桁一致) を引用し、本実験の新規参照は
   CVXPY/Clarabel (f64) + mpmath 再計算 30 桁で実施、新たな 80 桁参照は
   必要なかった (全判定がオラクル差 1e-5 ゲートで決着したため)。
-- W2REG/ORTHREG 床 run は solutions が床で摂動するため strict オブジェク
-  ティゲートは eps-整合側のみに合格 (採用候補にしない前提と整合)。
+- W2REG/ORTHREG 床 run は strict ゲート自体も通過する (obj シフト 6e-7 <
+  strict obj ゲート 2.6e-5。初版記述は「eps-整合側にのみ合格」で実データと
+  食い違い、R9 訂正)。不採用の理由はゲートではなく**obj が床分シフトする
+  こと自体** (静的床 = 症状隠し危険領域、AGENTS 規約)。
 
 ## 効果分離
 
@@ -137,7 +150,12 @@ rotated→標準 SOC 変換 head=(u+v)/√2, tail=((u−v)/√2, w) を両側で
   全域ベースの推定で、後方誤差境界 err>|j| は厳しく、EFT+Neumaier で
   発火しなかった。非有限入力 184 回は死反復以降の素通し (カウンタ記録)、
   線形根分岐 1 回。フォールバックの iter 時間コストはゼロ発火のため 0。
-  境界根の相対 eps 化自体は b100000 救援に効いている (E10 の救援メカニズム)。
+  **E10 の b100000 救援の成分帰属は未検証 (R2)**: E10 は jdet-EFT / det_w-EFT /
+  根公式 (q+相対 eps) の 3 変更同時導入で ablation が無い。むしろ a1 の acc
+  (jdet 厳密化のみ) が b100000 を救うことが jdet 成分の十分性側証拠であり、
+  フォールバック 0 発火と「根公式限定帰属」は両立しにくい。識別実験 2 cell
+  (b100k it15 resume × (a) 根公式のみ / (b) jdet-EFT のみ) を保留 — 「根公式だけ」
+  の本番採用は誤りの可能性がある。
 
 ## 追加依頼 (1): LADDER_equilonly が b85000 を NumericalError it14 にする機序
 
@@ -198,7 +216,10 @@ E11 が E00 を上回ったため実施資格はあるが、時間予算を D-1/
 ## 生成物一覧
 
 - `run_d.sh` / `run_stages.sh` / `run_extra.sh` — 全実行コマンドの一次ソース
-- `runs/results.csv` — 全 114 run の状態/iters/obj/時間/RSS/PERF/F1 カウンタ
+- `runs/results.csv` — 全 114 run の状態/iters/obj/時間/RSS/PERF (ただし f1_* 列は
+  aggregate.py の正規表現トークン数 bug で全行空 — R5。F1 カウンタは各 run の
+  stderr.log 原本が正: 3 421 456 / 0 / 184 / 1 はレビュー側で独立再集計一致済。
+  aggregate.py 修正と再生成+突合 assert を保留)
 - `runs/phase8.jsonl` — 全 run の独立検証記録 (strict + eps 二段)
 - `scripts/verify_all.py` (独立検証、CVXPY+Clarabel オラクル) /
   `scripts/aggregate.py` (results.csv 生成)
@@ -206,3 +227,21 @@ E11 が E00 を上回ったため実施資格はあるが、時間予算を D-1/
 - `binary.sha256`、`inputs/` (新生成 b70000 の決定論生成ログ含む)
 - evidence 側追加: 生ログ `rawlogs.tar.gz`、`patches/0001..0004`
   (本セッション 4 コミットの format-patch)
+
+## レビュー対応記録 (2026-12-06、独立レビュー 条件付き承認)
+
+レビュー全文: /home/whisky/.hermes/cache/scratch/rev153l45/review-report.md
+(条件付き承認 — 主主張 5 点は独立再計算で悉く支持。以下が処遇)
+
+| 指摘 | 内容 | 処遇 |
+|---|---|---|
+| R1 中 | 非破壊 obj 差「1e-12」が実測 1e-6 と乖離 | 本 README 訂正済 (実測値+基準明記) |
+| R2 中 | E10 救援の単一成分帰属に ablation なし | 本文帰属を「未検証」に訂正。識別 2 cell 保留 (要 m153) |
+| R3 中 | eps-整合ゲート記述が層別閾値と非 Optimal 発動を非申告 | 本 README 訂正済。verify_all.py docstring 追記は本番分離時 |
+| R4 中 | trace 割当記述が run_d.sh と逆 / s3 19v16 未分離 | 本文訂正済。識別 2 run 保留 (eef02f35 vs 7cb5eddc) |
+| R5 低 | results.csv f1 列空 (regex bug) | 本文に注記。aggregate.py 修正保留 |
+| R6 低 | stall「3〜7 反復前」が自表と不整合 | a1 README 訂正済 (実測 1〜8、基準 α<1e-2 初回) |
+| R7 低 | 介入表 it が内部/報告混在 | a1 README を報告基準に統一 (成否不変) |
+| R8 低 | F1「off ビット一致回帰テスト」未確認 | F1 の本番分離時にテスト追加 or 文言削除 (diag 側は口頭保証と申告) |
+| R9 低 | 床 run の strict ゲート記述 | 本 README 訂正済 |
+| R10 低 | RSS 出所表記 (/usr/bin/time → rssrun.py) | 本 README 訂正済 |
