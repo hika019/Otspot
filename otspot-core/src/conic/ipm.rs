@@ -471,6 +471,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             lambda.iter().map(|v| -v).collect()
         };
         let probe_rhs = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc_aff);
+        let t_factor = Instant::now();
         let factor = match kkt::factorize_with_retry(
             &mut kkt_caches,
             &sc,
@@ -479,7 +480,10 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             opts.deadline,
             &kkt_cfg,
         ) {
-            Some(f) => f,
+            Some(f) => {
+                q153diag::note_factor(t_factor.elapsed().as_nanos() as u64, f.nnz_l());
+                f
+            }
             None => {
                 status = if opts.stop_requested() {
                     SolveStatus::Timeout
@@ -841,6 +845,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     if super::stable::active() {
         super::stable::log_counters();
     }
+    q153diag::log_perf(&format!("{status:?}"));
     ConicResult {
         status,
         objective,

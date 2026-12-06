@@ -113,6 +113,141 @@ pub fn diag() -> &'static Diag {
     D.get_or_init(Diag::from_env)
 }
 
+// ---- measurement contract counters (issue #153 L5, D-2 table) ----
+//
+// `OTSPOT_Q153_PERF=1` turns on per-solve aggregation of the KKT
+// factorization work: calls, wall time in the factorization ladder, per-rung
+// outcome counts by ladder class, and `nnz(L)` of successful direct
+// factors. All are relaxed-ordering atomics (a handful of increments per
+// factorization call — far below the factorization cost itself), aggregated
+// into one stderr line at solve exit so the measurement is uniform across
+// E00–E11. Unset = every hook early-returns and the print never happens.
+
+/// `OTSPOT_Q153_PERF=1` (read once, process-wide).
+pub fn perf_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OTSPOT_Q153_PERF").is_ok_and(|v| v == "1"))
+}
+
+/// Aggregated factorization-ladder telemetry for one solve.
+#[derive(Default)]
+pub struct Perf {
+    pub calls: u64,
+    pub ns: u64,
+    pub rung_ladder: u64,
+    pub rung_ladder_fail: u64,
+    pub rung_equil: u64,
+    pub rung_dd: u64,
+    pub rung_minres: u64,
+    pub nnzl_max: u64,
+    pub nnzl_sum: u64,
+    pub nnzl_factors: u64,
+}
+
+macro_rules! perf_counter {
+    ($name:ident) => {
+        static $name: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    };
+}
+perf_counter!(P_CALLS);
+perf_counter!(P_NS);
+perf_counter!(P_RUNG_LADDER);
+perf_counter!(P_RUNG_LADDER_FAIL);
+perf_counter!(P_RUNG_EQUIL);
+perf_counter!(P_RUNG_DD);
+perf_counter!(P_RUNG_MINRES);
+perf_counter!(P_NNZL_MAX);
+perf_counter!(P_NNZL_SUM);
+perf_counter!(P_NNZL_FACTORS);
+
+use std::sync::atomic::Ordering::Relaxed;
+
+/// One rung outcome of the escalation ladder (called for every rung, trace
+/// or not, when the perf flag is on). `path` is the rung label from
+/// `kkt::factorize_with_retry`.
+pub fn note_rung(path: &str, ok: bool) {
+    if !perf_on() {
+        return;
+    }
+    match path {
+        "f64ladder" => {
+            P_RUNG_LADDER.fetch_add(1, Relaxed);
+            if !ok {
+                P_RUNG_LADDER_FAIL.fetch_add(1, Relaxed);
+            }
+        }
+        "equil" | "equil-fast" | "equil-only" => {
+            P_RUNG_EQUIL.fetch_add(1, Relaxed);
+        }
+        "dd-ldl" => {
+            P_RUNG_DD.fetch_add(1, Relaxed);
+        }
+        "minres" => {
+            P_RUNG_MINRES.fetch_add(1, Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// One successful factorization-ladder call: `ns` wall nanoseconds spent in
+/// `factorize_with_retry`, `nnz_l` the factor's lower-triangle nnz (`None`
+/// for the DD / MINRES backends).
+pub fn note_factor(ns: u64, nnz_l: Option<usize>) {
+    if !perf_on() {
+        return;
+    }
+    P_CALLS.fetch_add(1, Relaxed);
+    P_NS.fetch_add(ns, Relaxed);
+    if let Some(k) = nnz_l {
+        P_NNZL_FACTORS.fetch_add(1, Relaxed);
+        P_NNZL_SUM.fetch_add(k as u64, Relaxed);
+        P_NNZL_MAX.fetch_max(k as u64, Relaxed);
+    }
+}
+
+/// Snapshot of the counters (also resets them, so nested solves within one
+/// process attribute correctly).
+pub fn perf_take() -> Perf {
+    let take = |c: &'static std::sync::atomic::AtomicU64| c.swap(0, Relaxed);
+    Perf {
+        calls: take(&P_CALLS),
+        ns: take(&P_NS),
+        rung_ladder: take(&P_RUNG_LADDER),
+        rung_ladder_fail: take(&P_RUNG_LADDER_FAIL),
+        rung_equil: take(&P_RUNG_EQUIL),
+        rung_dd: take(&P_RUNG_DD),
+        rung_minres: take(&P_RUNG_MINRES),
+        nnzl_max: take(&P_NNZL_MAX),
+        nnzl_sum: take(&P_NNZL_SUM),
+        nnzl_factors: take(&P_NNZL_FACTORS),
+    }
+}
+
+/// Emitted once per solve (after `[q153f1]` when F1 is also on).
+#[allow(clippy::print_stderr)] // env-gated diagnostic trace
+pub fn log_perf(tag: &str) {
+    if !perf_on() {
+        return;
+    }
+    let p = perf_take();
+    let avg_nnzl = if p.nnzl_factors > 0 {
+        p.nnzl_sum as f64 / p.nnzl_factors as f64
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[q153p] {tag} factor_calls={} factor_ms={:.2} rungs_ladder={} ladder_fail={} equil={} dd={} minres={} nnzL_avg={avg_nnzl:.0} nnzL_max={}",
+        p.calls,
+        p.ns as f64 / 1e6,
+        p.rung_ladder,
+        p.rung_ladder_fail,
+        p.rung_equil,
+        p.rung_dd,
+        p.rung_minres,
+        p.nnzl_max,
+    );
+}
+
 /// FNV-1a over the bit patterns of the CSC values and row indices — a
 /// bit-exact identity test for materialized KKT matrices (ladder rung /
 /// adjacent-iteration input comparison).

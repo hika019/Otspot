@@ -681,6 +681,7 @@ pub(super) fn factorize_with_retry(
                         outcome: &str,
                         rel: f64,
                         amp: f64| {
+        super::q153diag::note_rung(path, outcome == "ok");
         if dg.trace {
             eprintln!(
                 "[q153m-rung] path={} delta={:.3e} hash={:016x} outcome={} rel_resid={:.3e} rel_tol={:.1e} amplif={:.3e} amp_max={:.3e}",
@@ -1066,9 +1067,9 @@ pub(super) struct ConicFactor {
 
 impl ConicFactor {
     /// `nnz(L)` of the direct LDL factor (`None` for the DD / MINRES
-    /// backends). Test-only: used by the `O(d)`-fill fence for the
-    /// border representation (`conic_border_l_fill_stays_linear`).
-    #[cfg(test)]
+    /// backends). Used by the `O(d)`-fill fence for the border
+    /// representation (`conic_border_l_fill_stays_linear`) and by the
+    /// `OTSPOT_Q153_PERF` measurement contract.
     pub(super) fn nnz_l(&self) -> Option<usize> {
         match &self.factor {
             KktFactor::Direct(f) => Some(f.nnz_l()),
