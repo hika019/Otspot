@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3615 testcases, 45 ignored
+# totals: 3618 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -54,6 +54,7 @@ otspot-core	conic::ipm::tests::shift_into_cone_pushes_each_outside_soc_by_its_ow
 otspot-core	conic::kkt::tests::aux_behind_last_dz_enforces_precedence_and_is_stable	active
 otspot-core	conic::kkt::tests::aux_elimination_precedence_holds_for_every_candidate	active
 otspot-core	conic::kkt::tests::aux_order_precedence_lockstep_and_schur_reproduce_w2	active
+otspot-core	conic::kkt::tests::border_factor_solve_matches_dense_ldl_at_boundary_scaling	active
 otspot-core	conic::kkt::tests::candidates_factorize_without_escalation	active
 otspot-core	conic::kkt::tests::choose_ordering_picks_the_smaller_nnz_l	active
 otspot-core	conic::kkt::tests::choose_ordering_with_expired_deadline_returns_pinned	active
@@ -173,6 +174,7 @@ otspot-core	conic::tests::convex_qp_box_matches_closed_form	active
 otspot-core	conic::tests::empty_cone_equality_only_socp	active
 otspot-core	conic::tests::expired_deadline_orders_identity_and_stays_healthy	active
 otspot-core	conic::tests::fixed_variable_bound_bridges_to_equality_row	active
+otspot-core	conic::tests::fraction_to_boundary_update_keeps_cone_interior	active
 otspot-core	conic::tests::infeasible_certificate_is_farkas	active
 otspot-core	conic::tests::infeasible_lp_detected	active
 otspot-core	conic::tests::jdet_compensated_matches_exact_integer_oracle_in_ulp_band	active
@@ -183,6 +185,7 @@ otspot-core	conic::tests::max_step_from_boundary_or_outside_is_exact	active
 otspot-core	conic::tests::max_step_matches_bisection_oracle_randomized	active
 otspot-core	conic::tests::max_step_near_boundary_direction_does_not_overshoot_true_root	active
 otspot-core	conic::tests::max_step_on_or_outside_soc_boundary_is_exact	active
+otspot-core	conic::tests::max_step_small_curvature_returns_quadratic_root_not_cap	active
 otspot-core	conic::tests::max_step_soc_root_is_scale_and_dimension_invariant	active
 otspot-core	conic::tests::miqcp_convexity_unproven_is_refused	active
 otspot-core	conic::tests::miqcp_integer_ball_matches_enumeration	active

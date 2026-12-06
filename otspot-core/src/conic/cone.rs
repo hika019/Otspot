@@ -307,7 +307,17 @@ fn first_exit_step(a: f64, b: f64, c: f64) -> Option<f64> {
         let x = -c / b;
         return (x > 0.0).then_some(x);
     }
-    let disc = b * b - 4.0 * a * c;
+    // Discriminant by EFT (2×Prod + accurate 2×Sum, Dekker): even after the
+    // unit-band normalization a naive `b*b - 4*a*c` rounds when `b^2 ~
+    // 4ac`, and a sign flip or one-ulp error at tangency shifts the exit
+    // root by O(sqrt(ulp)) (~1.5e-8 relative) — far more than the remaining
+    // steps' budget. `4.0 * a` is an exact power-of-two scaling, both
+    // products and the difference are then error-free, and `disc` is the
+    // exact `b^2 - 4ac` rounded once.
+    let (bb_h, bb_l) = two_prod(b, b);
+    let (ac_h, ac_l) = two_prod(4.0 * a, c);
+    let (d_h, d_err) = two_sum(bb_h, -ac_h);
+    let disc = d_h + (d_err + bb_l - ac_l);
     if disc < 0.0 {
         return None;
     }

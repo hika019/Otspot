@@ -2048,4 +2048,94 @@ mod tests {
             }
         }
     }
+    ////! (#153 review, (A)): the border representation + pinned/fixup
+    ////! elimination order must be consistent with the *actual numerical*
+    ////! factorization at extreme NT scaling, not just symbolically. The
+    ////! unpermuted system assembled from the same scaling is solved by a
+    ////! dense partial-pivoting reference; the factorized border system must
+    ////! agree. A broken precedence (e.g. `aux_v` before `aux_u`) does not
+    ////! merely degrade here — the LDLt path returns
+    ////! `SingularOrIndefinite` (`aux_order_precedence_*` pins that), so a
+    ////! successful healthy factor agreeing with dense to 1e-6 is the joint
+    ////! structural+numerical contract.
+
+    /// Dense Gauss solve with partial pivoting of `m * x = b` (`m` full).
+    fn dense_solve(mut m: Vec<Vec<f64>>, b: &[f64]) -> Vec<f64> {
+        let n = b.len();
+        let mut b = b.to_vec();
+        for col in 0..n {
+            let piv = (col..n)
+                .max_by(|i, j| m[*i][col].abs().total_cmp(&m[*j][col]))
+                .unwrap();
+            assert_ne!(m[piv][col], 0.0, "dense reference singular");
+            if piv != col {
+                m.swap(piv, col);
+                b.swap(piv, col);
+            }
+            for i in col + 1..n {
+                let f = m[i][col] / m[col][col];
+                if f != 0.0 {
+                    for j in col..n {
+                        m[i][j] -= f * m[col][j];
+                    }
+                    b[i] -= f * b[col];
+                }
+            }
+        }
+        let mut x = vec![0.0; n];
+        for i in (0..n).rev() {
+            let mut s = b[i];
+            for j in i + 1..n {
+                s -= m[i][j] * x[j];
+            }
+            x[i] = s / m[i][i];
+        }
+        x
+    }
+
+    #[test]
+    fn border_factor_solve_matches_dense_ldl_at_boundary_scaling() {
+        let mut rng = Rng(0x153A_4F01);
+        for boundary_a in [8.0, 12.0, 18.0] {
+            let (a, g, n, blk) = structured_problem(&mut rng, vec![24, 16], false);
+            let s = interior(&mut rng, &blk, boundary_a);
+            let z = interior(&mut rng, &blk, boundary_a);
+            let sc = cone::nt_scaling(&blk, &s, &z);
+            let mut rr = Rng(boundary_a as u64 * 1000 + 7);
+            for candidate in [Candidate::Border, Candidate::Pinned] {
+                let base = build_skeleton(&a, &g, &blk, n, 0);
+                let perm = candidate_perm(&base, &blk, candidate, None);
+                let permuted = base.permute(&perm);
+                let total = base.total();
+                let mut caches = caches_from_ordering(base, KktOrdering { permuted, perm });
+                let rhs: Vec<f64> = (0..total).map(|_| rr.next() * 2.0 - 1.0).collect();
+                let f =
+                    factorize_with_retry(&mut caches, &sc, &blk, &rhs, None, &KktConfig::default())
+                        .unwrap_or_else(|| {
+                            panic!("{candidate:?} a={boundary_a}: no healthy factor")
+                        });
+                assert!(
+                    matches!(caches.hint, EscalationHint::Ladder(d) if d == REG_DELTA_INIT),
+                    "{candidate:?} a={boundary_a}: escalated off the base rung"
+                );
+                let mut sol = vec![0.0; total];
+                f.solve(&rhs, &mut sol, None).expect("factor solve");
+                let kmat = caches
+                    .base
+                    .materialize(&sc, &blk, REG_DELTA_INIT, REG_DELTA_INIT);
+                let want = dense_solve(dense_of_upper(&kmat), &rhs);
+                let scale = want.iter().fold(0.0f64, |a0, v| a0.max(v.abs()));
+                let err = sol
+                    .iter()
+                    .zip(&want)
+                    .fold(0.0f64, |e, (x, w)| e.max((x - w).abs()));
+                assert!(
+                    err <= 1e-6 * scale.max(1.0),
+                    "{candidate:?} a={boundary_a}: LDLt solve off dense reference \
+                     (max abs diff {err:e}, |x|inf {scale:e})"
+                );
+                drop(f);
+            }
+        }
+    }
 }

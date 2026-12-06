@@ -6633,3 +6633,108 @@ fn max_step_matches_bisection_oracle_randomized() {
     }
     assert!(tiny_aa >= 50, "only {tiny_aa} cases with |aa| < 1e-14");
 }
+
+/// Sentinel (#153 review, (A) counterexample): relative-threshold root
+/// finders mis-linearize a small-curvature exit. For `w = (1, 0)`,
+/// `dw = (0, 1e-8)`, `cap = 1e16` the membership quadratic is
+/// `f(t) = 1 - (1e-8 t)^2`, so the mathematical maximum step is exactly
+/// `1e8`. The diagnostic F1 `q`-formula compares `|aa| = 1e-16` against the
+/// relative threshold `8u(|aa|+|bb|+|cc|) = 8.9e-16`, treats `aa` as zero,
+/// and with `bb = 0` reports "unbounded" — returning the full cap `1e16`,
+/// a step `1e8` times past the cone (`f(1e16) = -1e16`). Production must
+/// return the quadratic root at every coefficient scale (unit-band
+/// normalization, EFT discriminant, cancellation-free root pair); this
+/// pins the counterexample and its exact-power-of-two scalings.
+#[test]
+fn max_step_small_curvature_returns_quadratic_root_not_cap() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![2] });
+    // (kw, kd): w = (2^kw, 0), dw = (0, 1e-8 * 2^kd) -> true root
+    // 1e8 * 2^(kw - kd), always representable and below the cap used.
+    for (kw, kd) in [
+        (0, 0),
+        (300, 0),
+        (0, 300),
+        (-300, 0),
+        (0, -300),
+        (-400, 200),
+    ] {
+        let w = [2f64.powi(kw), 0.0];
+        let dw = [0.0, 1e-8 * 2f64.powi(kd)];
+        let cap = if (kw, kd) == (0, 0) { 1e16 } else { f64::MAX };
+        let want = 1e8 * 2f64.powi(kw - kd);
+        let got = cone::max_step(&blk, &w, &dw, cap);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "k=({kw},{kd}): max_step {got:e}, true root {want:e} \
+             (relative-eps linearization would answer the cap {cap:e})"
+        );
+        // The returned step itself must stay inside the cone.
+        let upd = [w[0] + got * dw[0], w[1] + got * dw[1]];
+        assert!(
+            upd[0] > 0.0 && cone::jdet(&upd) >= 0.0,
+            "k=({kw},{kd}): exit lands out"
+        );
+    }
+}
+
+/// Contract sentinel (#153 review, (A)): every IPM state update
+/// `w += 0.99 * max_step(w, dw) * dw` used by the solver loop keeps the SOC
+/// strictly interior (`head > 0`, `jdet > 0`) for all inputs whose interior
+/// margin is representable — near-boundary points (`jdet ~ e^-2a` against
+/// the coordinate magnitude, `a <= 12` keeps the margin above the update's
+/// own rounding), random and nearly-null step directions, and iterate
+/// scales down to `2^±300`. A root finder that mis-linearizes (see
+/// [`max_step_small_curvature_returns_quadratic_root_not_cap`]) or
+/// overestimates the exit root by more than the 1% fraction-to-boundary
+/// margin fails this test; so does any regression that loses the
+/// compensated-dot or unit-band normalization in `max_step`.
+#[test]
+fn fraction_to_boundary_update_keeps_cone_interior() {
+    use super::cone::{self, Blocks};
+    let mut rng = Lcg(0x153F_2C1E);
+    for case in 0..600usize {
+        let d = 2 + case % 6;
+        let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+        let scale = 2f64.powi((rng.next_f(0.0, 1.0) * 601.0) as i32 - 300);
+        let a = 1.0 + rng.next_f(0.0, 11.0);
+        let mut e: Vec<f64> = (1..d).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        let nrm = e.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+        e.iter_mut().for_each(|x| *x /= nrm);
+        let w = soc_point_near_boundary(scale, a, &e);
+        assert!(
+            w[0] > 0.0 && cone::jdet(&w) > 0.0,
+            "case {case}: constructed point not interior (a={a}, d={d})"
+        );
+        let mut dw: Vec<f64> = (0..d).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        if case % 2 == 0 {
+            // Near-null direction: `dw0 = -|dw1| (1 + nu)`, `nu ~ 10^-k`,
+            // `|aa|` far below any relative eps threshold.
+            let tail = dw[1..]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-300);
+            let nu = rng.next_f(-1.0, 1.0) * 10f64.powi(-1 - (case % 12) as i32);
+            dw[0] = -tail * (1.0 + nu);
+        }
+        dw.iter_mut()
+            .for_each(|v| *v *= 2f64.powi((rng.next_f(0.0, 1.0) * 40.0) as i32 - 20));
+        // The production default fraction (ConicOptions::validate enforces
+        // step_frac in (0,1); the loop uses exactly this value by default)
+        // and the loop's cap, so `alpha <= 1` always and the exit step is
+        // never truncated: a cone-interior root `r` satisfies
+        // `r * |dw| <= |w| + r |dw| < 2 * |w|_max`, far below the cap.
+        let step = super::ConicOptions::default().step_frac * cone::max_step(&blk, &w, &dw, 1e16);
+        assert!(step > 0.0, "case {case}: zero step from an interior point");
+        let upd: Vec<f64> = w.iter().zip(&dw).map(|(wi, di)| wi + step * di).collect();
+        assert!(
+            upd.iter().all(|v| v.is_finite()) && upd[0] > 0.0 && cone::jdet(&upd) > 0.0,
+            "case {case} (d={d}, a={a}, scale={scale:e}): 0.99-fraction step {step:e} \
+             leaves the cone (head {}, jdet {:e})",
+            upd[0],
+            cone::jdet(&upd)
+        );
+    }
+}
