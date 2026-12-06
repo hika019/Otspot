@@ -1,0 +1,31 @@
+{
+ "generated_by": "scripts/gen_conic_bench.py (issue 132)",
+ "crosscheck": {
+  "oracle": "cvxpy + CLARABEL (\u72ec\u7acb\u30bd\u30eb\u30d0; otspot \u306e conic IPM \u3068\u306f\u5225\u7cfb\u7d71)",
+  "tol_rel": 0.0001,
+  "tol_abs": 1e-07,
+  "note": "otspot \u5074 eps \u3068 oracle \u5074 tol \u306f\u72ec\u7acb\u3002\u4e0d\u4e00\u81f4\u5224\u5b9a\u306f run_conic_sweep.py \u306e --obj-tol-rel/--obj-tol-abs \u3068 manifest \u306e\u672c\u5024\u306e\u5927\u304d\u3044\u5074\u3092\u4f7f\u7528\u3002"
+ },
+ "problems": [
+  {
+   "problem": "qcqp_ball_s2_b70000",
+   "family": "qcqp_ball",
+   "scale": 70000,
+   "seed": 2,
+   "file": "qcqp_ball_s2_b70000.cbf",
+   "n_vars": 1166,
+   "n_con_rows": 15120,
+   "nnz": 70000,
+   "n_cones": 560,
+   "objective": null,
+   "oracle_status": "reference_deferred",
+   "oracle_solve_s": 0.0,
+   "interior_check": {
+    "conic_slack": 3.999999999999999,
+    "domain_min": 0.0,
+    "eq_max_abs": 0.0
+   }
+  }
+ ],
+ "failed_generation": []
+}

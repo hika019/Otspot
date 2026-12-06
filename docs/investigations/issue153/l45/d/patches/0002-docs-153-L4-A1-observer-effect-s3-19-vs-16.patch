@@ -1,0 +1,64 @@
+From 157017d5b02fd30a676924d96c9299603d0a2b01 Mon Sep 17 00:00:00 2001
+From: hika019 <hkvm584@gmail.com>
+Date: Sun, 6 Dec 2026 04:55:08 +0900
+Subject: [PATCH 2/5] =?UTF-8?q?docs(#153):=20L4-A1=20=E8=87=AA=E5=B7=B1?=
+ =?UTF-8?q?=E7=82=B9=E6=A4=9C=E3=81=AE=E4=BF=AE=E6=AD=A3=20=E2=80=94=20obs?=
+ =?UTF-8?q?erver=20effect=20=E3=81=AE=E6=9C=AA=E8=A7=A3=E6=B1=BA=E7=9B=B8?=
+ =?UTF-8?q?=E9=81=95=20(s3=20=E6=AD=BB=E5=8F=8D=E5=BE=A9=2019=20vs=2016)?=
+ =?UTF-8?q?=20=E3=81=A8=E3=83=84=E3=82=A4=E3=83=B3=E7=AA=81=E5=90=88?=
+ =?UTF-8?q?=E3=81=AE=E5=AE=9F=E9=9A=9B=E3=81=AE=E4=B8=80=E8=87=B4=E7=AF=84?=
+ =?UTF-8?q?=E5=9B=B2=E3=82=92=E6=AD=A3=E7=9B=B4=E3=81=AB=E7=94=B3=E5=91=8A?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ docs/investigations/issue153/l45/a1/README.md | 31 +++++++++++++++----
+ 1 file changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/docs/investigations/issue153/l45/a1/README.md b/docs/investigations/issue153/l45/a1/README.md
+index 68a5bd4f..04774dfc 100644
+--- a/docs/investigations/issue153/l45/a1/README.md
++++ b/docs/investigations/issue153/l45/a1/README.md
+@@ -191,13 +191,32 @@ OUTROOT=$PWD/out bash .../run_a3.sh
+ チェックポイント) は `rawlogs.tar.gz`。evidence コピー:
+ `/home/whisky/develop/evidence/issue153/l45/a1/`。
+ 
+-## 8. investigation-review 自己点検 (数値レビュー観点)
++## 8. investigation-review 自己点検 (mathematical-review / experiment-design、実施後に記述)
+ 
+ 層分離: 層 1 (入力側退化) は 40 桁 twin が OPTIMAL (q153m) で棄却済み、層 2 は
+ 等価変換同値類 (q153m scaling_table と本追補 border/w2reg 交差) が層 3 と分離、
+ 層 3 の所在は本追補で jdet cancellation → NT 連鎖 (クラス N) と枢軸動態 (クラス F)
+-に分解。**未達 (明示)**: stall 開始の一次因 (H-A) は L4 要求の「機序の証拠」に未達
+-— 識別実験と完了条件を §6 に残す。主張と証拠の対応は §2 表 (観測事実) / §4 表
+-(実験に支持された推論) / §6 (残存仮説) で分離済み。普遍化禁止の遵守:
+-「b50000 で反転なし」は b5000 のみ、「acc が b100000 を救う」は b100000 のみとし、
+-全問題への一般化は §6 H-C の識別対象として残した。
++に分解。数式↔コード対応表は q153r theory_report (cone.rs nt_scaling:331–365,
++apply_soc:317–329, w2_values:458–495, kkt はしご:530–670) に付き、A-1 診断ツインは
++同一演算順序で cone.rs 内に実装。ツイン↔独立 geo トレーサ突合 (b100000 r1):
++dist 最小ブロックの選出が 23 反復中 22 反復で完全一致 (1 反復は同値タイ疑い)、
++dist 値の絶対差 ≤4.1e-4 (両者の計測時点が反復内でずれるため厳密一致はしない —
++選出とオーダーの一致までを証拠として使う)。機序の式は実測付き: α≈jdet/|f′(0)|
++(fraction-to-boundary 根) は trace の jdet/amp/α 列で反復毎に成立確認、NT 致死式
++(jdet(s)≤0 ⇒ sqrt 定義域違反) は死反復で実測。b50000 枢軸連鎖のみ式導出が未達 →
++「機序特定」とは主張せず ( iv )「支持」どまり (§4)、識別実験を §6 に残す = L4 未達点の明示。
++実験妥当性: 対照 (b85000・乱数代表ブロック・r1/r2 決定性 n=2)、介入の交絡制御
++(resume 系は同一 it=13 checkpoint 由来で単一変数のみ変更、resume-base で忠実性確認)、
++等価変換 (border) と非等価介入 (w2reg) の区別、独立オラクル (Fraction 厳密 jdet と
++theory_report 式から独立実装の 60 桁 NT 連鎖 — 本番演算順序の写しでないことを明記)。
++**Observer effect 申告 (未解決の相違を含む)**: 本追補の r1≡r2 は決定的 (完全一致)。
++q153m の先行実行との対比では b50000 ✗it14、b100000 ✗it23、b85000 ✓it16 が一致するが
++(数え方は solver 報告基準。§2 表の it 添字は 0 起点で b100000 の死=it22 相当)、
++**s3_b100000 のみ死反復が 19 (本追補) vs 16 (q153m) と食い違う** (死クラス・目的値は
++同型)。計装パッチ-stack 差分か計装自体の挙動変化か未分離 — 連鎖構造の結論
++ (クラス N 死であること) は不変だが、iter 数の一致を以て「計装は無影響」とは
++主張しない。統計的範囲: 試した問題 (s2 の b1000/b50000/b85000/b100000、
++s3_b100000、seed 1 系列・eps 2 水準) のみ。
++普遍化禁止の遵守: 「b50000 で反転なし」は b50000 のみ、「acc が救う」は該当問題のみと
++し、全問題一般化は §6 H-C の識別対象として残した。主張区分 (観測事実=§2 表 /
++実験に支持された推論=§4 判定 / 残存仮説=§6) は分離済み。
+-- 
+2.43.0
+

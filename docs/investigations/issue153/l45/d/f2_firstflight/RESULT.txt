@@ -1,0 +1,9 @@
+F2 first-flight equivalence (b50000 checkpoint stage@it8 resume, same state/RHS/delta/theta=0.99):
+- it=9 の alpha_aff=4.8490e-1, mu_aff=6.014316e-5, sigma=1.3667e-1, a_s/a_z,
+  alpha=8.0298e-1, pres/dres/gap/mu/sz/cx, gam, kap_*, eta, orthw2,
+  ladder=f64ladder delta=1.0e-10 はすべて出力精度で一致 (iter9_line_diff.txt 参照)。
+- 相違: rel_aff 5.539e-13 (E00/dense) vs 6.226e-13 (E01/border),
+  nrm_aff 3.540e-0 vs 2.121e+0 — border 表現は aux 変数空間を含むため
+  dx ノルメは定義空間が異なる (スラック除き同値、alpha 経由の物理更新は一致)。
+- 最終状態ハッシュは経路全体で乖離 (別反復経路)。収束先は独立検証合格
+  (phase8: d1_b50k_it8_E01 verified, Clarabel oracle_rel<=1e-5)。

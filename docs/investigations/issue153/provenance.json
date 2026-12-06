@@ -1,0 +1,72 @@
+{
+  "main": "f52a1964d1bde88a94fe71bd88ba07d8d7c044cc",
+  "diag": "f04fb07b6515f9d69233ef173f2c6b9dd85d26f4",
+  "diagnostic_commits": [
+    "f04fb07b6515f9d69233ef173f2c6b9dd85d26f4 diag(#153): geo トレーサ追加 (最小 dist SOC ブロックの jdet/amp を反復毎)・blame 全精度出力・unscaled 空間ダンプ",
+    "eef02f35596802aca92a3593f0441e973cab2952 diag(#153): env-gated conic IPM 計装 (fraction-to-boundary 張本人・Newton 残差独立再計算・ladder rung 数値・W² 条件数・iterate ダンプ)"
+  ],
+  "python": "3.12.3 (main, Nov 25 2026, 18:13:16) [GCC 13.3.0]",
+  "system": {
+    "system": "Linux",
+    "release": "6.8.0-149-generic",
+    "version": "#149-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:21:10 UTC 2026",
+    "machine": "x86_64",
+    "processor": "x86_64"
+  },
+  "generator": {
+    "gen_conic_bench.py": "b802eea794ce5d9d93926a24544f5ad94c8f6a53b0b56d576396d20a0d1bf752",
+    "cbflib.py": "73b51d44ad474f2a9d22cf8fb0b1f10dab1941cc150dc3eed3b451fd32a37379"
+  },
+  "fixtures": [
+    {
+      "name": "qcqp_ball_s2_b1000.cbf",
+      "sha256": "034d700a263fc2196e09131cc8d8f1b35a6f5ce03226da113fce6fcfefc7f3af",
+      "shape": [
+        216,
+        30
+      ],
+      "nnz": 1000,
+      "regenerated_exact_match": true
+    },
+    {
+      "name": "qcqp_ball_s2_b50000.cbf",
+      "sha256": "47a02640dec7667aed92a2597cd5efa787475de891bf0714cbce9e17bb6d7b00",
+      "shape": [
+        10800,
+        833
+      ],
+      "nnz": 50000,
+      "regenerated_exact_match": true
+    },
+    {
+      "name": "qcqp_ball_s2_b85000.cbf",
+      "sha256": "8a4b3ad0f771214cb66f2b8d0e2a17ba74f9bd8eade892a39a3510bb775db9f1",
+      "shape": [
+        18360,
+        1416
+      ],
+      "nnz": 85000,
+      "regenerated_exact_match": true
+    },
+    {
+      "name": "qcqp_ball_s2_b100000.cbf",
+      "sha256": "b356d2eed73d118d436f318d1cbbc26ee91586ef72ff4da514d52b5cc71bbd33",
+      "shape": [
+        21600,
+        1666
+      ],
+      "nnz": 100000,
+      "regenerated_exact_match": true
+    },
+    {
+      "name": "qcqp_ball_s3_b100000.cbf",
+      "sha256": "e364cefbeace12ff42db93b849d16fc160235a5c4bafff6b37dfc6312f7c30fe",
+      "shape": [
+        21600,
+        1666
+      ],
+      "nnz": 100000,
+      "regenerated_exact_match": true
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+ Maximum resident set size (kbytes): 61856
+ Elapsed (wall clock) time (h:mm:ss or m:ss): 2:0.56
+[q153m-kdiff] call=1 hash=498d3db85c0d53fc hash_eq_prev=false rel_dF=NaN
+[q153m-kmat] call=1 nonfinite=0 maxabs=1.000e0 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=498d3db85c0d53fc outcome=ok rel_resid=5.783e-16 rel_tol=1.0e-3 amplif=1.000e0 amp_max=4.504e15
+[q153m-start] n=833 p=0 m=11633 l=833 nsoc=400 nu=1233 deg=1233 mode=Pc theta=0.99 ladder=All dd=false start_ds=true
+[q153m-kdiff] call=2 hash=01aeff5f58a4c11c hash_eq_prev=false rel_dF=6.409e3
+[q153m-kmat] call=2 nonfinite=0 maxabs=7.340e4 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=01aeff5f58a4c11c outcome=ok rel_resid=1.677e-13 rel_tol=1.0e-3 amplif=3.478e-2 amp_max=4.504e15
+[q153m] it=8 pres=5.374e-6 dres=2.577e-5 gap=2.146e-2 mu=7.022640e-4 sz=8.658916e-1 cx=-3.935529e1 alpha_aff=5.7497e-1 mu_aff=2.985464e-4 sigma=7.6831e-2 a_s_aff=5.7497e-1 a_z_aff=6.2751e-1 a_s=9.1899e-1 a_z=9.1222e-1 alpha=9.0310e-1 theta=0.99 rel_aff=1.677e-13 rel_cor=1.686e-13 nrm_aff=1.107e0 nrm_cor=1.191e0 gam=[1.000e0,1.309e0] kap_max=7.951e9 kap_arg=208 kap_runner=59 eta=[9.680e-1,3.631e1] orthw2=[3.656e-4,3.064e2] ladder=f64ladder delta=1.0e-10 nu=1233
+[q153m-blame] it=8 side=s winner=kind1:idx66 alpha=9.18994420812709212e-1 w=3.49220992991171819e0 dw=-8.34076883737822072e-6 abc=(-5.48204361891776581e-4,-1.49558674850231842e-3,1.83742228022881759e-3) disc=6.26591135693002494e-6 runner=9.414170e-1@343 n_near=1 || side=z winner=kind1:idx297 alpha=9.12217841692995135e-1 w=2.00342690790582578e0 dw=3.79620489617354812e-2 abc=(-4.21325581850932299e-4,7.38901496975159246e-5,2.83198542740756222e-4) disc=4.82734917420662162e-7 runner=9.503545e-1@293 n_near=1
+[q153m-geo] it=8 dist_s_min=8.156e-5 n_tight=0 blocks= 121:8.156e-5/4.904e-4/8.723e-5/5.585e-4/4.1e-12 59:8.199e-5/5.785e-4/7.574e-5/3.960e-4/4.8e-12 208:8.489e-5/6.816e-4/5.463e-5/2.515e-4/5.3e-12 287:9.078e-5/6.403e-4/1.153e-4/4.824e-5/4.3e-12 66:2.631e-4/1.837e-3/8.709e-5/3.273e-4/1.5e-12
+[q153m-kdiff] call=3 hash=540e37115e2dfd34 hash_eq_prev=false rel_dF=6.630e0
+[q153m-kmat] call=3 nonfinite=0 maxabs=1.921e6 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=540e37115e2dfd34 outcome=ok rel_resid=5.539e-13 rel_tol=1.0e-3 amplif=1.112e-2 amp_max=4.504e15
+[q153m] it=9 pres=5.208e-7 dres=2.497e-6 gap=3.552e-3 mu=1.167592e-4 sz=1.439641e-1 cx=-3.952728e1 alpha_aff=4.8490e-1 mu_aff=6.014316e-5 sigma=1.3667e-1 a_s_aff=4.8490e-1 a_z_aff=5.5808e-1 a_s=9.6946e-1 a_z=8.1109e-1 alpha=8.0298e-1 theta=0.99 rel_aff=5.539e-13 rel_cor=3.880e-13 nrm_aff=3.540e-1 nrm_cor=3.774e-1 gam=[1.000e0,1.092e0] kap_max=1.294e12 kap_arg=297 kap_runner=121 eta=[9.645e-1,8.995e1] orthw2=[6.652e-5,1.917e3] ladder=f64ladder delta=1.0e-10 nu=1233
+[q153m-blame] it=9 side=s winner=kind1:idx297 alpha=9.69457899908643062e-1 w=2.99335399146108649e0 dw=-8.08256671813722960e-7 abc=(-5.76589570544511204e-5,-1.82786667961251850e-5,7.19110891259964829e-5) disc=1.69193832584623205e-8 runner=1.033960e0@293 n_near=1 || side=z winner=kind1:idx66 alpha=8.11094153642595184e-1 w=1.94631626738296459e0 dw=2.02822746776563333e-2 abc=(-9.53885040272917751e-5,2.48206040807975327e-5,4.26217437091702678e-5) disc=1.68785598727452447e-8 runner=9.760925e-1@147 n_near=1
+[q153m-geo] it=9 dist_s_min=5.678e-6 n_tight=0 blocks= 66:5.678e-6/3.966e-5/1.095e-5/4.262e-5/6.8e-11 121:8.038e-6/4.833e-5/8.793e-6/5.584e-5/4.2e-11 343:1.140e-5/7.162e-5/8.981e-6/3.615e-5/3.1e-11 297:1.201e-5/7.191e-5/1.547e-6/6.303e-6/2.8e-11
+[q153m-kdiff] call=4 hash=743698f47205e422 hash_eq_prev=false rel_dF=2.808e0
+[q153m-kmat] call=4 nonfinite=0 maxabs=1.098e7 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=743698f47205e422 outcome=ok rel_resid=1.629e-12 rel_tol=1.0e-3 amplif=4.479e-3 amp_max=4.504e15
+[q153m] it=10 pres=1.026e-7 dres=4.920e-7 gap=1.089e-3 mu=3.581668e-5 sz=4.416196e-2 cx=-3.955271e1 alpha_aff=6.7566e-1 mu_aff=1.161683e-5 sigma=3.4120e-2 a_s_aff=6.7566e-1 a_z_aff=7.5773e-1 a_s=9.4081e-1 a_z=9.4031e-1 alpha=9.3091e-1 theta=0.99 rel_aff=1.629e-12 rel_cor=2.378e-12 nrm_aff=1.539e-1 nrm_cor=1.759e-1 gam=[1.000e0,1.398e0] kap_max=8.121e12 kap_arg=66 kap_runner=17 eta=[9.748e-1,1.634e2] orthw2=[2.138e-5,6.379e3] ladder=f64ladder delta=1.0e-10 nu=1233
+[q153m-blame] it=10 side=s winner=kind1:idx293 alpha=9.40814453985922894e-1 w=3.44233705842691595e0 dw=-1.59240133079663337e-7 abc=(-1.75907027757079683e-5,-2.32564700547492837e-5,3.74501142351713057e-5) disc=3.17595871311628354e-9 runner=9.504904e-1@132 n_near=1 || side=z winner=kind1:idx293 alpha=9.40311497431038146e-1 w=2.10183115756461980e0 dw=6.43234703637007074e-5 abc=(-8.58502015414609457e-6,-7.62482522885163643e-6,1.47604629878450577e-5) disc=5.65013448711241604e-10 runner=9.480391e-1@297 n_near=2
+[q153m-geo] it=10 dist_s_min=3.350e-6 n_tight=0 blocks= 297:3.350e-6/2.006e-5/3.186e-6/1.304e-5/9.9e-11 121:3.742e-6/2.250e-5/3.926e-6/2.492e-5/8.9e-11 17:4.758e-6/3.420e-5/3.614e-6/1.966e-5/8.4e-11 54:4.995e-6/3.321e-5/4.445e-6/2.645e-5/7.4e-11 293:5.440e-6/3.745e-5/3.511e-6/1.476e-5/7.0e-11
+[q153m-kdiff] call=5 hash=4e71b6741e4dd512 hash_eq_prev=false rel_dF=9.022e0
+[q153m-kmat] call=5 nonfinite=0 maxabs=6.496e7 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=4e71b6741e4dd512 outcome=ok rel_resid=5.451e-12 rel_tol=1.0e-3 amplif=1.197e-3 amp_max=4.504e15
+[q153m] it=11 pres=7.089e-9 dres=3.399e-8 gap=1.098e-4 mu=3.612244e-6 sz=4.453897e-3 cx=-3.956334e1 alpha_aff=4.5859e-1 mu_aff=1.955723e-6 sigma=1.5871e-1 a_s_aff=4.6533e-1 a_z_aff=4.5859e-1 a_s=1.0408e0 a_z=1.0804e0 alpha=1.0000e0 theta=0.99 rel_aff=5.451e-12 rel_cor=1.319e-12 nrm_aff=4.388e-2 nrm_cor=4.862e-2 gam=[1.000e0,1.039e0] kap_max=6.755e15 kap_arg=293 kap_runner=121 eta=[9.759e-1,5.170e2] orthw2=[2.217e-6,6.407e4] ladder=f64ladder delta=1.0e-10 nu=1233
+[q153m-blame] it=11 side=s winner=kind1:idx66 alpha=1.04084529745280707e0 w=3.49220160014503911e0 dw=-1.10021582955255326e-8 abc=(-1.23173561419273199e-6,-5.51423451703348007e-6,7.07387684711902054e-6) disc=6.52593664808830245e-11 runner=1.081726e0@109 n_near=1 || side=z winner=kind1:idx109 alpha=1.08038520712752151e0 w=3.38117352161423312e0 dw=-1.30976457383170149e-3 abc=(-7.76821364225966594e-7,-3.24514410358716331e-6,4.41273659120694495e-6) disc=2.42425924880514138e-11 runner=1.104258e0@385 n_near=1
+[q153m-geo] it=11 dist_s_min=8.084e-8 n_tight=0 blocks= 293:8.084e-8/5.565e-7/5.299e-8/2.228e-7/4.7e-9 121:1.973e-7/1.186e-6/2.061e-7/1.308e-6/1.7e-9 54:2.395e-7/1.592e-6/2.364e-7/1.411e-6/1.5e-9 132:2.547e-7/1.618e-6/1.108e-7/2.691e-7/1.4e-9 66:1.013e-6/7.074e-6/2.325e-7/9.166e-7/3.8e-10
+[q153m-kdiff] call=6 hash=1aa3bd0d395120a7 hash_eq_prev=false rel_dF=4.440e0
+[q153m-kmat] call=6 nonfinite=0 maxabs=1.008e8 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=1aa3bd0d395120a7 outcome=ok rel_resid=3.155e-12 rel_tol=1.0e-3 amplif=3.857e-4 amp_max=4.504e15
+[q153m] it=12 pres=2.858e-17 dres=5.838e-14 gap=1.743e-5 mu=5.732814e-7 sz=7.068560e-4 cx=-3.956438e1 alpha_aff=7.3549e-1 mu_aff=1.516370e-7 sigma=1.8506e-2 a_s_aff=7.3549e-1 a_z_aff=8.2076e-1 a_s=9.3615e-1 a_z=9.2620e-1 alpha=9.1694e-1 theta=0.99 rel_aff=3.155e-12 rel_cor=6.523e-12 nrm_aff=1.126e-2 nrm_cor=1.314e-2 gam=[1.000e0,1.058e0] kap_max=1.360e16 kap_arg=308 kap_runner=109 eta=[9.718e-1,1.317e3] orthw2=[3.709e-7,4.143e5] ladder=f64ladder delta=1.0e-10 nu=1233
+[q153m-blame] it=12 side=s winner=kind1:idx293 alpha=9.36150073373835934e-1 w=3.44233689918678287e0 dw=-0.00000000000000000e0 abc=(-2.26172717238398140e-7,-4.09420859763667344e-7,5.81491926249233515e-7) disc=6.93695876457537985e-13 runner=9.502590e-1@179 n_near=1 || side=z winner=kind1:idx66 alpha=9.26197148984751695e-1 w=1.97337140024273494e0 dw=4.23245821111747596e-4 abc=(-1.74274155483212916e-7,-1.76731583835821877e-7,3.13187832570727132e-7) disc=2.49556232840643574e-13 runner=9.359323e-1@293 n_near=1
+[q153m-geo] it=12 dist_s_min=4.695e-8 n_tight=0 blocks= 66:4.695e-8/3.279e-7/7.935e-8/3.132e-7/8.3e-9 308:6.541e-8/5.035e-7/5.855e-8/3.962e-7/6.5e-9 109:6.944e-8/5.308e-7/5.781e-8/3.908e-7/6.1e-9 121:7.922e-8/4.763e-7/8.412e-8/5.340e-7/4.2e-9 293:8.446e-8/5.815e-7/5.189e-8/2.179e-7/4.5e-9
+[q153m-kdiff] call=7 hash=483fd241f1b14f5a hash_eq_prev=false rel_dF=1.042e1
+[q153m-kmat] call=7 nonfinite=0 maxabs=2.742e9 minabs_nz=1.000e-10
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=483fd241f1b14f5a outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-9 hash=9030b1de26027fee outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-8 hash=5f676eb0049dbb9f outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-7 hash=1e720b3036dc0e85 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-6 hash=dfe96f19675d3861 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-5 hash=eab04971d5e505d5 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-4 hash=e21ff36cf49400f6 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-3 hash=3db49ac2915a8fbf outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-2 hash=ed8225eaae15f5a3 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-1 hash=d119302b95070194 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=equil delta=1.000e-10 hash=0a2ea202c452b55d outcome=ok rel_resid=1.451e-4 rel_tol=1.0e-3 amplif=3.297e4 amp_max=4.504e15
+[q153m] it=13 pres=2.775e-17 dres=5.385e-14 gap=1.743e-6 mu=5.734745e-8 sz=7.070941e-5 cx=-3.956456e1 alpha_aff=5.3581e-3 mu_aff=5.704472e-8 sigma=9.8425e-1 a_s_aff=5.3581e-3 a_z_aff=4.9989e-1 a_s=1.4945e-4 a_z=1.9900e-2 alpha=1.4795e-4 theta=0.99 rel_aff=2.473e-6 rel_cor=2.009e-5 nrm_aff=3.382e-3 nrm_cor=2.472e-2 gam=[1.000e0,1.089e0] kap_max=8.881e18 kap_arg=293 kap_runner=179 eta=[9.716e-1,4.166e3] orthw2=[3.711e-8,4.142e6] ladder=equil delta=1.0e-10 nu=1233
+[q153m-blame] it=13 side=s winner=kind1:idx60 alpha=1.49447465900561438e-4 w=3.84619680307104650e0 dw=-0.00000000000000000e0 abc=(-3.75115121651988875e-6,-4.66110509753121002e-4,6.96591182930417219e-8) disc=2.17260052509859629e-7 runner=4.691157e-3@54 n_near=1 || side=z winner=kind1:idx179 alpha=1.99002088427284902e-2 w=2.08086693784488208e0 dw=-3.80561645094209622e-4 abc=(-2.38442768447464147e-5,2.88280600647939750e-8,8.86908585072052058e-9) disc=8.46738810584712876e-13 runner=3.432379e-2@60 n_near=1
+[q153m-geo] it=13 dist_s_min=2.312e-9 n_tight=0 blocks= 293:2.312e-9/1.592e-8/1.407e-9/5.908e-9/1.7e-7 179:3.891e-9/2.949e-8/2.131e-9/8.869e-9/1.1e-7 109:4.132e-9/3.158e-8/3.468e-9/2.344e-8/1.0e-7 308:4.711e-9/3.627e-8/4.226e-9/2.859e-8/9.1e-8 60:9.056e-9/6.966e-8/4.585e-9/1.752e-8/4.7e-8
+[q153m-kdiff] call=8 hash=6b17baab89024b32 hash_eq_prev=false rel_dF=3.186e-4
+[q153m-kmat] call=8 nonfinite=0 maxabs=2.739e9 minabs_nz=1.000e-10
+[q153m-rung] path=equil-fast delta=1.000e-10 hash=6b17baab89024b32 outcome=unhealthy-or-err rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-10 hash=6b17baab89024b32 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-9 hash=6f1680ae20fb3946 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-8 hash=4429098d3276995b outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-7 hash=fceed38fdb2a8ce1 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-6 hash=f4463c4e8e928c9d outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-5 hash=59c96ca93dd20491 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-4 hash=c0670b6aa9d3d82e outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-3 hash=a4710284cd13363b outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-2 hash=39fae4097203095f outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=f64ladder delta=1.000e-1 hash=2c837ecc25c37b54 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=equil delta=1.000e-10 hash=6b17baab89024b32 outcome=unhealthy-or-err rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=dd-ldl delta=1.000e-10 hash=6b17baab89024b32 outcome=factor-err-SingularOrIndefinite rel_resid=NaN rel_tol=1.0e-3 amplif=NaN amp_max=4.504e15
+[q153m-rung] path=minres delta=1.000e-10 hash=6b17baab89024b32 outcome=ok rel_resid=4.803e-5 rel_tol=1.0e-3 amplif=2.015e-5 amp_max=4.504e15
+[q153p] NumericalError factor_calls=7 factor_ms=60536.87 rungs_ladder=26 ladder_fail=20 equil=3 dd=1 minres=1 nnzL_avg=1867995 nnzL_max=1867995

@@ -1,0 +1,4 @@
+1c1
+< [q153m] it=9 pres=5.208e-7 dres=2.497e-6 gap=3.552e-3 mu=1.167592e-4 sz=1.439641e-1 cx=-3.952728e1 alpha_aff=4.8490e-1 mu_aff=6.014316e-5 sigma=1.3667e-1 a_s_aff=4.8490e-1 a_z_aff=5.5808e-1 a_s=9.6946e-1 a_z=8.1109e-1 alpha=8.0298e-1 theta=0.99 rel_aff=5.539e-13 rel_cor=3.880e-13 nrm_aff=3.540e-1 nrm_cor=3.774e-1 gam=[1.000e0,1.092e0] kap_max=1.294e12 kap_arg=297 kap_runner=121 eta=[9.645e-1,8.995e1] orthw2=[6.652e-5,1.917e3] ladder=f64ladder delta=1.0e-10 nu=1233
+---
+> [q153m] it=9 pres=5.208e-7 dres=2.497e-6 gap=3.552e-3 mu=1.167592e-4 sz=1.439641e-1 cx=-3.952728e1 alpha_aff=4.8490e-1 mu_aff=6.014316e-5 sigma=1.3667e-1 a_s_aff=4.8490e-1 a_z_aff=5.5808e-1 a_s=9.6946e-1 a_z=8.1109e-1 alpha=8.0298e-1 theta=0.99 rel_aff=6.226e-13 rel_cor=4.298e-13 nrm_aff=2.121e0 nrm_cor=2.134e0 gam=[1.000e0,1.092e0] kap_max=1.294e12 kap_arg=297 kap_runner=121 eta=[9.645e-1,8.995e1] orthw2=[6.652e-5,1.917e3] ladder=f64ladder delta=1.0e-10 nu=1233

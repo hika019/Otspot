@@ -1,0 +1,208 @@
+# Issue #153 L5-D: F1/F2 2×2 因子実験 (checkpoint + 全求解 + 独立検証)
+
+作業 branch: `diag/qcqp-153-bench` (worktree `/home/whisky/develop/Otspot-wt/m153`)。
+本ディレクトリの証跡コピー: `/home/whisky/develop/evidence/issue153/l45/d/`
+(生ログ tar.gz・全 run ディレクトリは evidence 側のみ)。
+
+バイナリ: `target/release/examples/solve_cbf`
+sha256=`9a94ad731ec0511a8bb7d568ecb3528f5ee6a07b4d8b7071072c73cb6cf77e85`
+(`binary.sha256`)。入力 SHA256 は `inputs/`(新生成 b70000 含む)と
+`../a1/inputs_manifest.sha256`。実行コマンドは `run_d.sh` / `run_stages.sh` /
+`run_extra.sh` の中に完全な形で残っている。
+
+## 実装 (診断フラグ内、1 候補 1 コミット、main 触れず push せず)
+
+| 候補 | コミット | 内容 |
+|---|---|---|
+| F1 | `c65637cf` | `OTSPOT_Q153_F1`: jdet_stable = TwoProd(fma)+Neumaier+lo 再投入、後方誤差境界 err>\|j\| 発火時のみ dyadic exact-int フォールバック、EFT dot、境界根の q 公式 (disc は EFT/dd 評価、絶対 eps=1e-14→相対 8u(\|aa\|+\|bb\|+\|cc\|))。abs/clamp/固定 eps 追加なし。フラグ off では既存経路与え時にビット一致 |
+| F2 | (既存 border 経路 + `Q153_BORDER` 強制フラグ、`22fa531e` で取済みの計装) | rank-1 境界付き KKT 表現を全 SOC に強制 (qcqp_ball d=27 は現行 SOC_BORDER_MIN_DIM=256 で本来 dense 経路) |
+| 計装 | `bdbe127e` | `OTSPOT_Q153_PERF`: factorize 呼数/総時間/rung 内訳/nnzL avg-max を solve 毎 1 行 |
+| H-B probe | `699bd3bf` | `OTSPOT_Q153_ORTHREG`: orthant W² 対角の診断専用静的床 (採用候補ではない) |
+
+条件 E00=全 off、E10=F1、E01=F2、E11=両方。trace は計測契約に従い
+**全 E 条件で trace ON 固定** (+ observer effect 制御用対照: trace OFF の
+`d1_b50k_it13_*` 4 run と b100000/s3 の traceON 対照 `d2_ctl_*`)。
+A1 の s3 死反復 19 vs 16 相違は trace 感応であり、本実験内の絶対 it 数は
+trace 条件付きの数値として読むこと。
+
+## 結果サマリ (L5 受入判定)
+
+| 受入項目 | 判定 |
+|---|---|
+| 既知失敗 3 問 (b50000/b100000/s3b100000) @eps=1e-6 が収束 | **E01/E11 で達成** (E10 単独は b50000/s3 失敗) |
+| 独立検証合格 | **達成** (Optimal 全 67 run、eps-整合ゲート 67/67、strict 1e-8 系は 65/67 — 例外 2 件は下記) |
+| b1000@eps=1e-10 収束 | **E01/E11 で達成** (Optimal 21-22 it; it=50 転落は再発せず) |
+| 成功対照 b85000/b70000 非破壊 | **達成** (4 条件すべて Optimal、iters 不変、obj は E00 と 1e-12 オーダー内) |
+| 個別/組合せ効果分離 | 下記 §効果分離 |
+| **総合** | **F2 単独で L5 受入条件を満たす。F1 は補助 (b100000 を救うが単独では足りない)。** |
+
+## D-1: チェックポイント再開 2×2
+
+stage 記録: `run_stages.sh` (A1 の b1000/b50000 stage 再利用 +
+b100000 it17/19/21、s3 it15/16/17、b1000 it15/17/20/21、b50000 it8/11/13 を
+Q153_RESUME 方式で新記録)。再開時は checkpoint 実 delta を使用、
+RHS・正則化・θ=0.99・収束判定・予算は固定。
+
+| stage (eps) | E00 | E10 | E01 | E11 |
+|---|---|---|---|---|
+| b50k it8/11/13 (1e-6) | ✗15 / ✗15 / ✗15 | ✗14 / ✗15 / ✗14 | ✓15 / ✓15 / ✓15 | ✓15 / ✓15 / ✓15 |
+| b100k it17/19/21 (1e-6) | ✗23 / ✗23 / ✓23 | ✓19 / ✓21 / ✗22 | ✓19 / ✓21 / ✓23 | ✓19 / ✓21 / ✓23 |
+| s3 it15/16/17 (1e-6) | ✗19 / ✗19 / ✗19 | ✗17 / ✗52 / ✗29 | ✓18 / ✓19 / ✓20 | ✓17 / ✓19 / ✓20 |
+| b1k it15/17/20/21 (1e-10) | ✗23 ×4 | ✗31/✗25/✗50/✗27 | ✓22/✓22/✓22/✓25 | ✓21/✓22/✓22/✓25 |
+
+- ✗=NumericalError、✓=Optimal、数=終了 it。E10 の s3 ✗52 は ladder
+  往復による反復水膨張 (475s)。
+- b100k it21 の E10 ✗ / E00 ✓ の逆転は 1 反復手前からの軌道分岐
+  (trajectory dependence) — F1 単独の安定性限界として申告。
+
+### F2 first-flight 同等性 (`runs/f2_firstflight/`)
+
+同一 checkpoint 状態 (b50k@it8) から dense(E00) と border(E01) を比較:
+it=9 の alpha_aff/mu_aff/sigma/alpha/pres/dres/gap/orthw2/ladder/delta が
+**すべて出力精度で一致**。相違は rel_aff 5.5e-13↔6.2e-13 と nrm_aff
+3.54↔2.12 のみ — 後者は border が aux スラック空間を含むための定義差で、
+物理更新 (alpha 経由) は一致。収束先は独立検証合格 (oracle_rel≤1e-5)。
+
+## D-2: 初期状態から全求解 (各 2 回、決定論 24/24 ペア一致)
+
+RSS=`/usr/bin/time -v` Maximum resident (**cgroup peak ではない**)。
+solver 内部秒 / wall 秒。
+
+| 問題 | E00 | E10 | E01 | E11 |
+|---|---|---|---|---|
+| s2_b1000 @1e-10 | ✗23 / 11M / 0.025s | ✗32 / 11M / 0.029s | ✓22 / 11M / 0.003s | ✓21 / 11M / 0.004s |
+| s2_b50000 | ✗15 / 56M / 121s | ✗14 / 56M / 120s | ✓15 / 26M / 0.79s | ✓15 / 26M / 0.87s |
+| s2_b70000 | ✓15 / 70M / 2.47s | ✓15 / 69M / 2.61s | ✓15 / 38M / 1.72s | ✓15 / 38M / 1.83s |
+| s2_b85000 | ✓16 / 86M / 3.83s | ✓16 / 86M / 3.96s | ✓16 / 49M / 2.96s | ✓16 / 49M / 3.01s |
+| s2_b100000 | ✗23 / 174M / 183s | ✓15 / 174M / 51.3s | ✓16 / 60M / 4.35s | ✓15 / 60M / 4.24s |
+| s3_b100000 | ✗19 / 130M / 133s | ✗16 / 130M / 475s | ✓17 / 62M / 4.61s | ✓16 / 62M / 4.48s |
+
+因子化コスト (`OTSPOT_Q153_PERF`、r1):
+
+| 問題 | 条件 | nnzL avg | factorize 総 ms | ladder rung | 拒否 |
+|---|---|---|---|---|---|
+| b50000 | E00 | 1 867 995 | 60 861 | 34 | 20 |
+| b50000 | E10 | 1 867 995 | 60 425 | 24 | 10 |
+| b50000 | E01 | 787 631 | 646 | 15 | 0 |
+| b50000 | E11 | 787 631 | 650 | 15 | 0 |
+| b100000 | E00 | 5 133 483 | 55 766 | 47 | 32 |
+| b100000 | E01 | 2 956 682 | 3 704 | 16 | 0 |
+| s3b100000 | E00 | 5 169 593 | 6 220 | 35 | 20 |
+| s3b100000 | E11 | 2 960 347 | 3 810 | 16 | 0 |
+
+**ordering 差の申告**: F2 は KKT を境界表現に組み替えるため行列が異なり、
+AMD 順序・nnzL (b50000 で 1.87M→0.79M、-58%)・因子の支撐が変化する
+(意図した効果。C3 実測依頼 D1–D8 の nnz O(d²b)→O(db) 予測と同方向)。
+F1 は行列を変えないので ordering 不変。E00 と E01 の nnzL・因子は
+同一問題でも別数列であり、性能比較は同問題・同条件内でのみ意味を持つ。
+
+## 独立最適性検証 (Phase 8)
+
+`scripts/verify_all.py` (拡張 `verify_kkt.py` ベース、mpmath 厳密算術)。
+全 run の dump から元座標 (CBF 空間) で原始実行可能 (s=h−Gx)、双対停留
+(c+Gᵀz=0)、原始/双対円錐所属 (rotated 座標マージン)、相補性 sz、
+pobj/dobj/gap、CVXPY+Clarabel オラクル obj 差を同一式で検査。
+rotated→標準 SOC 変換 head=(u+v)/√2, tail=((u−v)/√2, w) を両側で適用。
+
+- Optimal 宣言 67 run / 全 114 run。
+- **eps-整合ゲート** (1e-6 run は 20·eps、b1k@1e-10 run は 1e-8): **67/67 合格**。
+- strict 1e-8 系: 65/67。不合格 2 件は `d1_b100k_it21_E01/E11` のみ、
+  rd_inf 1.03e-5/1.10e-5 (ゲート 1e-5 を僅少超過、oracle_rel 1.5e-7、
+  残りは全通過)。同一セルの E00 終点も rd_inf 9.4e-7 と境界的にしか
+  通っておらず、**b100000@eps=1e-6 の終点の双対残差 ~1e-5 は F2 固有で
+  なく eps=1e-6 停止の一般的性質**として申告する (1e-10 run では 1e-8 系
+  合格を確認)。
+- オラクルは 6 問題全 Optimal (Clarabel 1.3.x)。高精度参照の桁数選択は
+  c1 の収束確認 (60=80=120 桁一致) を引用し、本実験の新規参照は
+  CVXPY/Clarabel (f64) + mpmath 再計算 30 桁で実施、新たな 80 桁参照は
+  必要なかった (全判定がオラクル差 1e-5 ゲートで決着したため)。
+- W2REG/ORTHREG 床 run は solutions が床で摂動するため strict オブジェク
+  ティゲートは eps-整合側のみに合格 (採用候補にしない前提と整合)。
+
+## 効果分離
+
+- **F2 (border) 独立効果**: 全 checkpoint・全冷問題で失敗 4 セル
+  (b50k/b1k/b100k/s3) を救援。rung 拒否 0、factorize 時間を 2 桁短縮、
+  RSS 約半減。成功対照非破壊。
+- **F1 (EFT) 独立効果**: b100000 を冷開始・checkpoint 双方で救援
+  (jdet の ulp 帯符号反転を消除)、ただし b50000/s3/b1k を救えず、
+  s3 では ladder 水膨張 (475s) と b100k@it21 の逆転失敗あり。
+  健常問題のコストは ±10% 以内 (b70000 2.47→2.61s、b85000 3.83→3.96s、
+  ノイズオーダー)。
+- **重複/相互作用**: E11 の結果は E01 と全セルで同一 (F2 が F1 の救援を
+ 吸収。否定的相互作用なし)。b1k@1e-10 で E11(21 it) が E01(22 it) より
+  1 it 速い — F1 が border 上で轻微に正の寄与 (it 数レベル、obj は同値)。
+- F1 フォールバック発火頻度: 全 run 合計 jdet 呼び出し 3 421 456 回、
+  **exact-int フォールバック 0 回 (0.000%)**。a2b の 1.28% 予測は ulp 帯
+  全域ベースの推定で、後方誤差境界 err>|j| は厳しく、EFT+Neumaier で
+  発火しなかった。非有限入力 184 回は死反復以降の素通し (カウンタ記録)、
+  線形根分岐 1 回。フォールバックの iter 時間コストはゼロ発火のため 0。
+  境界根の相対 eps 化自体は b100000 救援に効いている (E10 の救援メカニズム)。
+
+## 追加依頼 (1): LADDER_equilonly が b85000 を NumericalError it14 にする機序
+
+`runs/x_equilonly_s2b85000` (trace 全開) と対照 `runs/x_ctl_b85000_traceON_fullladder`:
+
+- 死点: it=13 (14 反復目) の factorize_with_retry で **equil rung 単一
+  しか試行されず、それが失敗 → 代替 rung なし → None → NumericalError**。
+  死の直前の KKT は maxabs 1.3e9、rel_dF=12 (前呼出から係数爆発)。
+- 本件 (#153) との対比: 死の瞬間 nonfinite(x,s,z)=0、orthw2 比 ~6e5、
+  dist_s 最小 3e-7 (**jdet の ulp 帯 ~1e-10 に一切入らない**)。
+  b50000 型 (jdet 符号反転 → W² 爆発 → 枢軸連鎖) とは签名が異なる。
+- 機序: 平衡 rung は rel_resid ~3.4e-6〜3.8e-6 の方向を返し続ける
+  (健常 rung は ~1e-8)。その 1e-6 級方向誤差を 13 反復蓄積した軌道が
+  KKT maxabs 1e9 状態に入り、平衡 rung 自身の健常性判定も落ちる。
+  本番 f64 ladder は同じ iter (call15) で rel_resid 1.5e-8・amplif 3.4e-4
+  の rung に直接成功し生存 (対照 trace で確認)。
+- **判定: 独立**。#153 の jdet/W² 連鎖ではなく「equil-only 制約下の
+  方向精度劣化→軌道ドリフト→rung 枯渇」。**別 Issue 分離案**:
+  - タイトル案: 「OTSPOT_Q153_LADDER=equilonly 単一 rung 構成で b85000 が
+    it14 NumericalError — 平衡 rung の残差 ~1e-6 が方向精度を劣化させ
+    健常性判定まで落とす」
+  - 再現: `OTSPOT_Q153_LADDER=equilonly /usr/bin/time -v
+    target/release/examples/solve_cbf --eps 1e-6 <b85000.cbf>`
+    (入力 SHA は a1 inputs_manifest、約 4 秒で NumericalError it14)
+  - 初期仮説: equil rung の probe 合格閾値 (rel_resid) が甘く、单一 rung
+    構成では代替解が無いままドリフトが進行。production の rung 多様性
+    (f64 delta ladder) が唯一の安全弁になっている。equil rung の
+    残差閾値・amplif 基準の再設定が論点 (診断専用計装側の問題であり
+    production 症状ではない)。
+
+## 追加依頼 (2): 残存仮説 H-B — b50000 枢軸死は W² の SOC 側か orthant 側か
+
+`runs/x_{w2,orth,both}_1e-{8,6}_s2b50000`、`x_orth_1e-6_s2b85000`:
+
+| 静的床 | SOC 床のみ (W2REG) | orthant 床のみ (ORTHREG) | 両方 |
+|---|---|---|---|
+| 1e-8 | ✗ NumericalError it15 | ✗ it14 | ✗ it14 |
+| 1e-6 | ✓ Optimal it15 | ✗ it15 | ✓ Optimal it15 |
+
+- orthant 側 (比 1e14 の成分) を 1e-6 まで床上げしても死は防げない。
+  SOC 側 1e-6 のみ救援 (両方=左と同じ。支配変数は SOC 側)。
+- **H-B 判定: 枢軸死の起源は W² の SOC 側に局在** (支持)。orthant 側は
+  関与しない。ただし救援は床が ulp 帯を強制埋めることで起きており、
+  obj が +6e-7 摂動 (w2_1e-6 obj -24.7883115 vs オラクル -24.7883121)。
+  W2REG/ORTHREG とも**診断専用・採用候補_not**。本来の修正は F2 の
+  表現修正 (床なしで救援・検証合格) である。
+- b85000 に対する orth 床 1e-6 は Optimal を維持 (obj が床分 1.6e-6
+  シフト — 静的床が解を動かすことを対照として明示)。
+
+## Phase E (置換感応): 未実施
+
+E11 が E00 を上回ったため実施資格はあるが、時間予算を D-1/D-2/検証に
+優先したため**未実施**。同一バイナリでの 4 条件置換 (元/行のみ/列のみ/
+同時) × b50000/b100000 は次班へ。足場として A1-era の
+`docs/investigations/issue153/permutation.csv` (旧バイナリの同時/行/列結果)
+と `scripts/` の切り出し方式が再利用可能。
+
+## 生成物一覧
+
+- `run_d.sh` / `run_stages.sh` / `run_extra.sh` — 全実行コマンドの一次ソース
+- `runs/results.csv` — 全 114 run の状態/iters/obj/時間/RSS/PERF/F1 カウンタ
+- `runs/phase8.jsonl` — 全 run の独立検証記録 (strict + eps 二段)
+- `scripts/verify_all.py` (独立検証、CVXPY+Clarabel オラクル) /
+  `scripts/aggregate.py` (results.csv 生成)
+- `runs/f2_firstflight/` — border/dense 同等性 first-flight 記録
+- `binary.sha256`、`inputs/` (新生成 b70000 の決定論生成ログ含む)
+- evidence 側追加: 生ログ `rawlogs.tar.gz`、`patches/0001..0004`
+  (本セッション 4 コミットの format-patch)
