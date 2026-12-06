@@ -341,6 +341,118 @@ fn try_vec_with<T: Clone>(len: usize, value: T, context: &str) -> Result<Vec<T>,
     crate::size_limits::try_vec_filled(len, value, context).map_err(CbfError::ParseError)
 }
 
+/// Dump slot for a pushed SOC/QR block row. CON and VAR sections share the
+/// Soc-indexed `s`/`z` convention; `build` documents the layout contract.
+fn soc_dump_slot(
+    kind: ConeKind,
+    soc_i: usize,
+    g_row: Vec<(usize, f64)>,
+    h: f64,
+) -> crate::cbf::dump::DumpSlot {
+    use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
+    DumpSlot {
+        kind: if kind == ConeKind::Soc {
+            SlotKind::Q
+        } else {
+            SlotKind::Qr
+        },
+        s: SlotValue::Soc(soc_i),
+        z: SlotValue::Soc(soc_i),
+        g_row,
+        h,
+        check_primal: true,
+    }
+}
+
+/// Dump slot for a CON-section non-SOC row; counters advance per push order
+/// of `ConicBuilder`. A CON `F` row has no cone and no expressible slot
+/// source; the verifier rejects it anyway, so the slot only preserves layout
+/// length.
+fn con_orth_slot(
+    kind: ConeKind,
+    orth_i: usize,
+    eq_i: usize,
+    g_row: Vec<(usize, f64)>,
+    h: f64,
+) -> crate::cbf::dump::DumpSlot {
+    use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
+    match kind {
+        ConeKind::Lpos | ConeKind::Lneg => DumpSlot {
+            kind: if kind == ConeKind::Lpos {
+                SlotKind::Lpos
+            } else {
+                SlotKind::Lneg
+            },
+            s: SlotValue::Orth(orth_i),
+            z: SlotValue::Orth(orth_i),
+            g_row,
+            h,
+            check_primal: true,
+        },
+        ConeKind::Lzero => DumpSlot {
+            kind: SlotKind::Lzero,
+            s: SlotValue::Zero,
+            z: SlotValue::NegY(eq_i),
+            g_row,
+            h,
+            check_primal: true,
+        },
+        ConeKind::Free => DumpSlot {
+            kind: SlotKind::Free,
+            s: SlotValue::Zero,
+            z: SlotValue::Zero,
+            g_row,
+            h,
+            check_primal: false,
+        },
+        ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
+    }
+}
+
+/// Dump slot for a VAR-section non-SOC row: `s` reads the variable itself
+/// (`X(v)`), unlike the CON rows.
+fn var_orth_slot(
+    kind: ConeKind,
+    v: usize,
+    orth_i: usize,
+    eq_i: usize,
+    g_row: Vec<(usize, f64)>,
+    h: f64,
+) -> crate::cbf::dump::DumpSlot {
+    use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
+    match kind {
+        ConeKind::Lpos | ConeKind::Lneg => DumpSlot {
+            kind: if kind == ConeKind::Lpos {
+                SlotKind::Lpos
+            } else {
+                SlotKind::Lneg
+            },
+            s: SlotValue::X(v),
+            z: SlotValue::Orth(orth_i),
+            g_row,
+            h,
+            check_primal: true,
+        },
+        ConeKind::Lzero => DumpSlot {
+            kind: SlotKind::Lzero,
+            s: SlotValue::Zero,
+            z: SlotValue::NegY(eq_i),
+            g_row,
+            h,
+            check_primal: true,
+        },
+        ConeKind::Free => DumpSlot {
+            kind: SlotKind::Free,
+            s: SlotValue::X(v),
+            z: SlotValue::Zero,
+            g_row,
+            h,
+            check_primal: false,
+        },
+        ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
+    }
+}
+
 pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
     let n = raw.n;
     let m = raw.m;
@@ -385,18 +497,7 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
                     .collect();
                 let stored = builder.push_block(kind, rows);
                 for (g_row, h) in stored {
-                    con_slots.push(crate::cbf::dump::DumpSlot {
-                        kind: if kind == ConeKind::Soc {
-                            crate::cbf::dump::SlotKind::Q
-                        } else {
-                            crate::cbf::dump::SlotKind::Qr
-                        },
-                        s: crate::cbf::dump::SlotValue::Soc(soc_i),
-                        z: crate::cbf::dump::SlotValue::Soc(soc_i),
-                        g_row,
-                        h,
-                        check_primal: true,
-                    });
+                    con_slots.push(soc_dump_slot(kind, soc_i, g_row, h));
                     soc_i += 1;
                 }
             }
@@ -409,58 +510,12 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
                             rhs: b_by_row[r],
                         },
                     );
-                    use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
-                    con_slots.push(match kind {
-                        ConeKind::Lpos => {
-                            let slot = DumpSlot {
-                                kind: SlotKind::Lpos,
-                                s: SlotValue::Orth(orth_i),
-                                z: SlotValue::Orth(orth_i),
-                                g_row,
-                                h,
-                                check_primal: true,
-                            };
-                            orth_i += 1;
-                            slot
-                        }
-                        ConeKind::Lneg => {
-                            let slot = DumpSlot {
-                                kind: SlotKind::Lneg,
-                                s: SlotValue::Orth(orth_i),
-                                z: SlotValue::Orth(orth_i),
-                                g_row,
-                                h,
-                                check_primal: true,
-                            };
-                            orth_i += 1;
-                            slot
-                        }
-                        ConeKind::Lzero => {
-                            let slot = DumpSlot {
-                                kind: SlotKind::Lzero,
-                                s: SlotValue::Zero,
-                                z: SlotValue::NegY(eq_i),
-                                g_row,
-                                h,
-                                check_primal: true,
-                            };
-                            eq_i += 1;
-                            slot
-                        }
-                        // A CON-section `F` row carries no cone and its
-                        // affine value is not expressible as a slot source;
-                        // the verifier rejects `F` CON rows anyway, so the
-                        // slot is only kept to preserve layout length.
-                        ConeKind::Free => DumpSlot {
-                            kind: SlotKind::Free,
-                            s: SlotValue::Zero,
-                            z: SlotValue::Zero,
-                            g_row,
-                            h,
-                            check_primal: false,
-                        },
-                        ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
-                    });
+                    con_slots.push(con_orth_slot(kind, orth_i, eq_i, g_row, h));
+                    match kind {
+                        ConeKind::Lpos | ConeKind::Lneg => orth_i += 1,
+                        ConeKind::Lzero => eq_i += 1,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -477,18 +532,7 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
                     .collect();
                 let stored = builder.push_block(kind, rows);
                 for (g_row, h) in stored {
-                    var_slots.push(crate::cbf::dump::DumpSlot {
-                        kind: if kind == ConeKind::Soc {
-                            crate::cbf::dump::SlotKind::Q
-                        } else {
-                            crate::cbf::dump::SlotKind::Qr
-                        },
-                        s: crate::cbf::dump::SlotValue::Soc(soc_i),
-                        z: crate::cbf::dump::SlotValue::Soc(soc_i),
-                        g_row,
-                        h,
-                        check_primal: true,
-                    });
+                    var_slots.push(soc_dump_slot(kind, soc_i, g_row, h));
                     soc_i += 1;
                 }
             }
@@ -501,54 +545,12 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
                             rhs: 0.0,
                         },
                     );
-                    use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
-                    var_slots.push(match kind {
-                        ConeKind::Lpos => {
-                            let slot = DumpSlot {
-                                kind: SlotKind::Lpos,
-                                s: SlotValue::X(v),
-                                z: SlotValue::Orth(orth_i),
-                                g_row,
-                                h,
-                                check_primal: true,
-                            };
-                            orth_i += 1;
-                            slot
-                        }
-                        ConeKind::Lneg => {
-                            let slot = DumpSlot {
-                                kind: SlotKind::Lneg,
-                                s: SlotValue::X(v),
-                                z: SlotValue::Orth(orth_i),
-                                g_row,
-                                h,
-                                check_primal: true,
-                            };
-                            orth_i += 1;
-                            slot
-                        }
-                        ConeKind::Lzero => {
-                            let slot = DumpSlot {
-                                kind: SlotKind::Lzero,
-                                s: SlotValue::Zero,
-                                z: SlotValue::NegY(eq_i),
-                                g_row,
-                                h,
-                                check_primal: true,
-                            };
-                            eq_i += 1;
-                            slot
-                        }
-                        ConeKind::Free => DumpSlot {
-                            kind: SlotKind::Free,
-                            s: SlotValue::X(v),
-                            z: SlotValue::Zero,
-                            g_row,
-                            h,
-                            check_primal: false,
-                        },
-                        ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
-                    });
+                    var_slots.push(var_orth_slot(kind, v, orth_i, eq_i, g_row, h));
+                    match kind {
+                        ConeKind::Lpos | ConeKind::Lneg => orth_i += 1,
+                        ConeKind::Lzero => eq_i += 1,
+                        _ => {}
+                    }
                 }
             }
         }

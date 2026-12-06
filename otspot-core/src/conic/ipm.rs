@@ -444,21 +444,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             }
         };
 
-        // combined step length. Contract (#153 review): the update below
-        // keeps every cone coordinate strictly interior. `alpha` is
-        // `step_frac ∈ (0,1)` (enforced by `ConicOptions::validate`) times a
-        // *non-overestimating* exit step: `cone::max_step` computes the
-        // first-exit root through unit-band normalization, compensated dots
-        // and the cancellation-free quadratic pair (`docs/investigations/
-        // issue153/l6/nt_range_audit.md`), so its error is ~ulp-level and
-        // the ≥1% margin absorbs the rounding of the update itself —
-        // sentinel `fraction_to_boundary_update_keeps_cone_interior`. For
-        // iterates interior only down to their last ulps (true
-        // `jdet` below the Dot2 resolution of the coordinates) no
-        // representable strictly-interior update exists at all; landing on
-        // the boundary there makes the *next* `max_step` return 0, and the
-        // `alpha <= 0` guard below fails closed as `NumericalError` — never
-        // never a silently-out-of-cone iterate.
+        // combined step length; interior-preserving contract and the alpha<=0 fail-closed path: see docs/investigations/issue153/l6/nt_range_audit.md (sentinel: fraction_to_boundary_update_keeps_cone_interior).
         let a_s = cone::max_step(&blk, &s, &ds, 1e16);
         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
         let alpha = (opts.step_frac * a_s.min(a_z)).min(1.0);
