@@ -4,6 +4,10 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+- 円錐 IPM が錐境界近傍の小次元 SOC で `NumericalError` になる問題を修正 (#153)
+- 内点の SOC で NT スケーリングが非有限化する問題を修正
+- 錐境界にほぼ沿うステップで、ステップ長が錐外へ出る長さになる問題を修正
+
 ## [0.7.7] - 2026-11-28
 
 - BREAKING: 非凸 QCQP の受理条件を、全変数有限 bound から bound 要求集合のみへ緩和

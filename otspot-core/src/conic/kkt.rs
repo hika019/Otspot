@@ -11,10 +11,11 @@
 //! `qp::ipm_core::kkt::build_augmented_system`. Quasidefinite system with
 //! `Q = 0` (QCQP quadratics bridge into SOC blocks upstream) and `Sigma`
 //! generalised to the block-diagonal NT operator `W^2`, left fully
-//! unregularized (see `KktSkeleton::materialize` for why). SOCs at or above
-//! `cone::SOC_BORDER_MIN_DIM` replace `W^2` with an `O(d)` rank-1
-//! border (`cone::visit_border_pattern`); see [`build_rhs`] for the RHS
-//! derivation.
+//! unregularized (see `KktSkeleton::materialize` for why). Orthant rows carry
+//! the diagonal `w_i^2`; every second-order cone replaces its dense `W^2`
+//! with an `O(d)` rank-1 border (`cone::visit_border_pattern`) -- the dense
+//! block is not representable in `f64` near the cone boundary, see
+//! `cone::Scaling::border_values`. See [`build_rhs`] for the RHS derivation.
 
 use super::cone::{self, Blocks, Scaling};
 use otspot_num::linalg::amd::amd_with_deadline;
@@ -113,10 +114,11 @@ const LDL_HEALTH_REL_TOL: f64 = 1e-3;
 enum SlotTag {
     DxDiag(usize),
     DyDiag(usize),
-    W2(usize),
-    /// Dynamic entry of the rank-1-border representation (Phase 3b):
-    /// indexes into `Scaling::border_values`'s output, which visits the
-    /// same entries in the same order as `cone::visit_border_pattern`.
+    /// Orthant diagonal entry `-w_i^2`, indexed by orthant row.
+    OrthantW2(usize),
+    /// Dynamic entry of the rank-1-border representation: indexes into
+    /// `Scaling::border_values`'s output, which visits the same entries in
+    /// the same order as `cone::visit_border_pattern`.
     Border(usize),
 }
 
@@ -131,14 +133,14 @@ struct KktSkeleton {
     col_ptr: Vec<usize>,
     row_ind: Vec<usize>,
     static_values: Vec<f64>,
-    w2_slots: Vec<usize>,
+    orthant_w2_slots: Vec<usize>,
     border_slots: Vec<usize>,
     dx_diag_slot: Vec<usize>,
     dy_diag_slot: Vec<usize>,
     n: usize,
     p: usize,
     m: usize,
-    /// Number of border-enabled second-order cones (`cone::Blocks::n_border`);
+    /// Number of second-order cones (`cone::Blocks::n_border`);
     /// contributes one `aux_u` column (next to `dx`) and one `aux_v` column
     /// (next to `dz`) each. Column layout: `[0,n)=dx`, `[n,n_e)=aux_u`
     /// (`n_e = n + n_border`), `[n_e,n_e+p)=dy`, `[n_e+p,n_e+p+m)=dz`,
@@ -158,8 +160,8 @@ impl KktSkeleton {
 
     fn materialize(&self, sc: &Scaling, blk: &Blocks, delta_p: f64, delta_d: f64) -> CscMatrix {
         let mut values = self.static_values.clone();
-        let w2vals = sc.w2_values_col_major(blk);
-        debug_assert_eq!(w2vals.len(), self.w2_slots.len());
+        let w2vals = sc.orthant_w2_values();
+        debug_assert_eq!(w2vals.len(), self.orthant_w2_slots.len());
         // `W^2` is left fully unregularized: unlike the QP `Sigma` block
         // (genuinely zero for an inactive inequality, hence its `-delta_d`
         // floor), `W^2` is always strictly positive by construction (`s`, `z`
@@ -172,14 +174,12 @@ impl KktSkeleton {
         // plateau in `socp_degenerate_fixed_var_infeasible_gets_certificate`).
         // When the true value underflows that clamp, the MINRES escalation in
         // `factorize_with_retry` (raw-matrix factor) picks up the slack.
-        for (k, &slot) in self.w2_slots.iter().enumerate() {
+        for (k, &slot) in self.orthant_w2_slots.iter().enumerate() {
             values[slot] = -w2vals[k];
         }
         let border_vals = sc.border_values(blk);
         debug_assert_eq!(border_vals.len(), self.border_slots.len());
-        // Same unregularized-by-design rationale as `W^2` above: these are
-        // the identical `-eta^2` diagonal / `eta*sqrt(2)*wbar` couplings
-        // underlying the dense block, just re-expressed sparsely.
+        // Same unregularized-by-design rationale as the orthant `W^2` above.
         for (k, &slot) in self.border_slots.iter().enumerate() {
             values[slot] = border_vals[k];
         }
@@ -257,7 +257,7 @@ impl KktSkeleton {
             col_ptr: new_col_ptr,
             row_ind: new_row_ind,
             static_values: new_static_values,
-            w2_slots: remap(&self.w2_slots),
+            orthant_w2_slots: remap(&self.orthant_w2_slots),
             border_slots: remap(&self.border_slots),
             dx_diag_slot: remap(&self.dx_diag_slot),
             dy_diag_slot: remap(&self.dy_diag_slot),
@@ -272,10 +272,9 @@ impl KktSkeleton {
 /// Builds the static (unpermuted) KKT skeleton from the problem's `A`
 /// (`p x n`), `G` (`m x n`), and cone block dimensions. Column layout:
 /// `[0,n)` = `dx`, `[n,n_e)` = `aux_u` (`n_e = n + n_border`), `[n_e,n_e+p)`
-/// = `dy`, `[n_e+p,n_e+p+m)` = `dz`, `[n_e+p+m,total)` = `aux_v` (Phase 3b;
-/// one `aux_u`/`aux_v` pair per second-order cone at or above
-/// `cone::SOC_BORDER_MIN_DIM`, discarded from the solve after use -- see
-/// `solve_dir`; placement rationale in the module doc comment).
+/// = `dy`, `[n_e+p,n_e+p+m)` = `dz`, `[n_e+p+m,total)` = `aux_v` (one
+/// `aux_u`/`aux_v` pair per second-order cone, discarded from the solve after
+/// use -- see `solve_dir`; placement rationale in the module doc comment).
 fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize) -> KktSkeleton {
     let m = blk.dim();
     let n_border = blk.n_border();
@@ -296,11 +295,9 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
     // (no coupling to `dx` or to other `aux_u`s -- only to `dz` rows, added
     // below from the `dz`-column side since `aux_u`'s column index is
     // always smaller).
-    for bi in 0..blk.soc.len() {
-        if let Some(idx) = blk.border_idx(bi) {
-            let col = n + idx;
-            col_entries[col].push((col, 1.0, None));
-        }
+    for idx in 0..blk.soc.len() {
+        let col = n + idx;
+        col_entries[col].push((col, 1.0, None));
     }
     for j in 0..n {
         for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
@@ -317,13 +314,11 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
             col_entries[n_e + p + row_i].push((j, g.values()[k], None));
         }
     }
-    let mut w2_count = 0usize;
-    cone::visit_w2_pattern(blk, |r, c, _is_diag| {
-        col_entries[n_e + p + c].push((n_e + p + r, 0.0, Some(SlotTag::W2(w2_count))));
-        w2_count += 1;
-    });
+    for i in 0..blk.l {
+        col_entries[n_e + p + i].push((n_e + p + i, 0.0, Some(SlotTag::OrthantW2(i))));
+    }
 
-    // Rank-1-border representation (Phase 3b): dynamic diagonal/coupling
+    // Rank-1-border representation: dynamic diagonal/coupling
     // entries via the shared visitor (kept in lockstep with
     // `Scaling::border_values` by construction, both driven by the same
     // per-SOC iteration order). `aux_u` sits *before* `dz` (column `n+idx`
@@ -354,11 +349,9 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
         border_count += 1;
     });
     // `aux_v` corners: static `-1`.
-    for bi in 0..blk.soc.len() {
-        if let Some(idx) = blk.border_idx(bi) {
-            let col = n_e + p + m + idx;
-            col_entries[col].push((col, -1.0, None));
-        }
+    for idx in 0..blk.soc.len() {
+        let col = n_e + p + m + idx;
+        col_entries[col].push((col, -1.0, None));
     }
 
     for entries in col_entries.iter_mut() {
@@ -371,7 +364,7 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
     let mut static_values = Vec::with_capacity(nnz);
     let mut dx_diag_slot = vec![0usize; n];
     let mut dy_diag_slot = vec![0usize; p];
-    let mut w2_slots = vec![0usize; w2_count];
+    let mut orthant_w2_slots = vec![0usize; blk.l];
     let mut border_slots = vec![0usize; border_count];
     col_ptr.push(0);
     for entries in col_entries.into_iter() {
@@ -382,7 +375,7 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
             match tag {
                 Some(SlotTag::DxDiag(j)) => dx_diag_slot[j] = slot,
                 Some(SlotTag::DyDiag(k)) => dy_diag_slot[k] = slot,
-                Some(SlotTag::W2(idx)) => w2_slots[idx] = slot,
+                Some(SlotTag::OrthantW2(idx)) => orthant_w2_slots[idx] = slot,
                 Some(SlotTag::Border(idx)) => border_slots[idx] = slot,
                 None => {}
             }
@@ -394,7 +387,7 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
         col_ptr,
         row_ind,
         static_values,
-        w2_slots,
+        orthant_w2_slots,
         border_slots,
         dx_diag_slot,
         dy_diag_slot,
@@ -439,24 +432,30 @@ pub(super) struct KktCaches {
     hint: EscalationHint,
 }
 
-/// Builds the iteration-invariant KKT caches: skeleton, AMD ordering,
+/// Builds the iteration-invariant KKT caches: skeleton, elimination order
+/// (both candidates raced by exact `nnz(L)`, see [`choose_ordering`]),
 /// permuted skeleton. Contract (#153 §4-5, with
 /// `otspot_num::linalg::amd::amd_with_deadline`):
 ///
-/// * AMD runs **once per solve attempt** here (the sparsity pattern is
+/// * Ordering runs **once per solve attempt** here (the sparsity pattern is
 ///   iteration-invariant; `KktSkeleton::materialize` only rewrites
 ///   values). No ordering work happens on the IPM hot path.
 /// * `deadline` is the solve's wall-clock/cancel budget
-///   (`ConicOptions::deadline`/`cancel_flag`, checked per IPM iteration):
-///   an expired deadline downgrades the ordering to the identity pinned
-///   layout (quality-only loss; numerics stay health-probed,
-///   `kkt_deadline_failure_is_timeout` covers the *solve* path returning
-///   `Timeout`). Sentinel for the downgrade itself:
-///   `test_amd_expired_deadline_identity_fallback` (otspot-num) and
-///   `expired_deadline_orders_identity_and_stays_healthy` (this crate).
-/// * No separate memory/work budget: ordering memory is one faer scratch
-///   allocation Θ(n+nnz), strictly below the symbolic factorization the
-///   same solve performs anyway.
+///   (`ConicOptions::deadline`/`cancel_flag`, checked per IPM iteration).
+///   It reaches every ordering step: each AMD call checks it before its
+///   non-interruptible Θ(n+nnz) core, and the `nnz(L)` race checks it per
+///   work slice; an expired deadline downgrades to the pinned candidate
+///   built so far (`choose_ordering_with_expired_deadline_returns_pinned`)
+///   — quality-only loss, numerics stay health-probed. Deadline expiry
+///   inside the solve loop surfaces as `Timeout`
+///   (`kkt_deadline_failure_is_timeout`). The identity fallback itself is
+///   sentinel'd by `test_amd_expired_deadline_identity_fallback`
+///   (otspot-num) and its numerics by
+///   `expired_deadline_orders_identity_and_stays_healthy`.
+/// * No separate memory/work budget: ordering memory is the two candidate
+///   skeletons plus one faer scratch allocation each (Θ(n+nnz)), strictly
+///   below the symbolic factorization the same solve performs anyway; the
+///   race cost is bounded by ~2x the winner (lockstep abandonment).
 pub(super) fn build_kkt_caches(
     a: &CscMatrix,
     g: &CscMatrix,
@@ -466,63 +465,248 @@ pub(super) fn build_kkt_caches(
     deadline: Option<Instant>,
 ) -> KktCaches {
     let base = build_skeleton(a, g, blk, n, p);
-    let perm = amd_pinned_aux(&base, deadline);
+    let ordering = choose_ordering(&base, blk, deadline);
+    caches_from_ordering(base, ordering)
+}
+
+/// [`build_kkt_caches`] with one candidate order forced (calibration and
+/// tests; production always goes through [`choose_ordering`]).
+#[cfg(test)]
+pub(super) fn build_kkt_caches_forced(
+    a: &CscMatrix,
+    g: &CscMatrix,
+    blk: &Blocks,
+    n: usize,
+    p: usize,
+    candidate: Candidate,
+) -> KktCaches {
+    let base = build_skeleton(a, g, blk, n, p);
+    let perm = candidate_perm(&base, blk, candidate, None);
     let permuted = base.permute(&perm);
+    caches_from_ordering(base, KktOrdering { perm, permuted })
+}
+
+fn caches_from_ordering(base: KktSkeleton, ordering: KktOrdering) -> KktCaches {
     let n_top = base.n_e();
     KktCaches {
         base,
-        perm,
-        permuted,
+        perm: ordering.perm,
+        permuted: ordering.permuted,
         symbolic: None,
         n_top,
         hint: EscalationHint::Ladder(REG_DELTA_INIT),
     }
 }
 
-/// AMD ordering with every auxiliary (border) column excluded from AMD's
-/// input and pinned, in original order, to the *end* of the permutation
-/// (`aux_u` block then `aux_v` block).
+/// An elimination order and the skeleton permuted by it.
+struct KktOrdering {
+    perm: Vec<usize>,
+    permuted: KktSkeleton,
+}
+
+/// Elimination-order candidates (see [`choose_ordering`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Candidate {
+    /// AMD on the full border graph (auxiliaries included), then every cone's
+    /// auxiliaries moved behind that cone's last `dz` row if AMD put them
+    /// earlier ([`amd_border_fixup`]).
+    Border,
+    /// AMD on the core nodes only, all auxiliaries last ([`amd_pinned`]).
+    Pinned,
+}
+
+fn candidate_perm(
+    base: &KktSkeleton,
+    blk: &Blocks,
+    candidate: Candidate,
+    deadline: Option<Instant>,
+) -> Vec<usize> {
+    match candidate {
+        Candidate::Border => amd_border_fixup(base, blk, deadline),
+        Candidate::Pinned => amd_pinned(base, deadline),
+    }
+}
+
+/// Picks the elimination order: builds the [`Candidate::Border`] and
+/// [`Candidate::Pinned`] orders and keeps the one with the smaller `nnz(L)`
+/// (pinned on a tie), the counts running in lockstep ([`prefer_border`]).
 ///
-/// # Elimination-order sanity conditions (#153 §4-6)
-/// The rank-1-border KKT representation is quasidefinite *only* under an
-/// elimination order satisfying, for every cone:
+/// No closed-form rule in `(d, k)` predicted the better candidate: the
+/// fill depends on how the cones couple through `G`, and the former
+/// `d^2 <= 4k` rule disagreed with measurement by up to 6.5x. Candidate
+/// evaluation is exact and costs no numeric work.
 ///
-/// 1. **aux behind `dz`**: both aux columns of a cone come after *that
-///    cone's* `dz` rows (here: after all `dz`, globally). Eliminating an
-///    aux column first Schur-completes its `d` couplings into the cone's
-///    `dz` block — re-materializing the dense `W^2` the border exists to
-///    avoid, and re-importing the dense-rounding defect it fixes (measured
-///    by R2 on `qcqp_ball_s2_b1000` @1e-10: aux-before-`dz` →
-///    NumericalError, aux-after → Optimal).
-/// 2. **`aux_u` before `aux_v`**: sign condition on the `aux_v` pivot. The
-///    `aux_v` corner is `-1`; after its cone's `aux_u` and `dz` block are
-///    eliminated its pivot is `-1 + 2·eta²·m` with the accumulated inverse
-///    pivot `m = 1/(eta²(1+2·wbar₀²))`, i.e. pivot
-///    `-1 + 2/(1+2·wbar₀²) ≤ -1/3 < 0` since `wbar₀ = ‖wbar‖ ≥ 1` — the
-///    negative sign the `aux_v` half requires. If `aux_v` were eliminated
-///    *before* `aux_u`, `m = 1/eta²` and the pivot is `-1+2 = +1`: wrong
-///    sign, factorization dies with `SingularOrIndefinite` (measured by R2
-///    on 40 cones at `d=64` against raw AMD orders).
+/// Measured (release, `ordering_calibration_grid`'s 88 band/rand shapes): the
+/// border candidate has strictly fewer entries than pinned on 58, the same on
+/// 5 and more on 25 (at most 8.3% more); on CBLIB
+/// `chainsing-1000-1`, `nql30`, `nql60`, `qssp30` it matches the 0.1M-0.6M
+/// entries of the best order where pinned has 1.5M-22M. The alternative of
+/// joining each cone's `dz` rows into a clique in the AMD input (so AMD plans
+/// the later auxiliary elimination) reaches the same `nnz(L)` on those
+/// problems, but its AMD input is `sum d(d-1)/2` edges: on 1000 cones of 256
+/// it took 4.1s and +1.2 GB against 0.8s and +50 MB, its `nnz(L)` was 95M
+/// against 10.5M (30M against 3.9M at 2000 x 100, 3.3e9 against 3.4e8 at
+/// 500 x 200 with global coupling), and it was more than 1.5x worse than the
+/// border candidate on 55 of the 88 shapes, so it was removed.
 ///
-/// The pinned tail order (`[AMD core] [all aux_u] [all aux_v]`) satisfies
-/// 1 and 2 *by construction* for every cone and every NT iterate, and both
-/// are asserted structurally by
-/// `aux_elimination_precedence_is_pinned_in_permutation` (this module).
+/// With no cone the candidates coincide and one is built. Once `deadline` has
+/// passed (AMD then returns the identity) nothing further is evaluated and
+/// the pinned order computed so far is returned.
+fn choose_ordering(base: &KktSkeleton, blk: &Blocks, deadline: Option<Instant>) -> KktOrdering {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    let pinned_perm = candidate_perm(base, blk, Candidate::Pinned, deadline);
+    let pinned = KktOrdering {
+        permuted: base.permute(&pinned_perm),
+        perm: pinned_perm,
+    };
+    if base.n_border == 0 || expired() {
+        return pinned;
+    }
+    let border_perm = candidate_perm(base, blk, Candidate::Border, deadline);
+    if expired() {
+        return pinned;
+    }
+    let border = KktOrdering {
+        permuted: base.permute(&border_perm),
+        perm: border_perm,
+    };
+    if prefer_border(&border.permuted, &pinned.permuted, deadline) == Some(true) {
+        border
+    } else {
+        pinned
+    }
+}
+
+/// Matrix entries plus elimination-tree steps a [`FillCounter`] processes
+/// between two deadline checks and two lockstep comparisons.
+const FILL_COUNT_SLICE_WORK: usize = 1 << 16;
+
+/// Incremental exact `nnz(L)` (diagonal included) of a skeleton's pattern in
+/// its stored order.
 ///
-/// A correctness requirement, not an optimization: faer's AMD declares any
-/// node of degree `> 10*sqrt(total)` a "dense node" and defers all such
-/// nodes past every sparse node. `aux_u`'s column is dense in its cone's
-/// `d` rows, so past that threshold AMD reshuffles the `dx`/`dz`
-/// elimination order it couples -- measured (`n=m=d`, `p=1`): the healthy
-/// `dx`-before-`dz` order flips from 202/202 to 0/202 at `d=202`, degrading
-/// Newton directions to `O(1)` garbage failing the health probe. Pinning
-/// the aux columns last processes `[dx, dy, dz]` first and applies the
-/// rank-1 corrections as final Schur updates -- textbook bordered-system
-/// elimination, `O(d)` fill per aux column (`conic_border_l_fill_stays_
-/// linear` measures `4.0*d` at `d=100,000`). Sentinel (verified by revert):
-/// `conic_kkt_direction_matches_dense_schur_oracle` case
-/// `single_large_soc_border` (d=300, past the cutoff) fails without pinning.
-fn amd_pinned_aux(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
+/// Liu's elimination tree (path-compressed ancestors) plus row-subtree walks:
+/// row `j` of `L` has an entry in every column reached walking up the tree
+/// from each `i < j` of `A`'s column `j` until a node already marked for
+/// `j`, so the walk lengths sum to `nnz(L)`. [`Self::total`] only grows and is
+/// a lower bound until [`Self::done`].
+struct FillCounter<'a> {
+    sk: &'a KktSkeleton,
+    parent: Vec<usize>,
+    mark: Vec<usize>,
+    next_col: usize,
+    total: usize,
+}
+
+impl<'a> FillCounter<'a> {
+    const NONE: usize = usize::MAX;
+
+    fn new(sk: &'a KktSkeleton) -> Self {
+        let n = sk.total();
+        let mut parent = vec![Self::NONE; n];
+        let mut ancestor = vec![Self::NONE; n];
+        for j in 0..n {
+            for &i in &sk.row_ind[sk.col_ptr[j]..sk.col_ptr[j + 1]] {
+                let mut r = i;
+                while r < j {
+                    let next = ancestor[r];
+                    ancestor[r] = j;
+                    if next == Self::NONE {
+                        parent[r] = j;
+                        break;
+                    }
+                    r = next;
+                }
+            }
+        }
+        FillCounter {
+            sk,
+            parent,
+            mark: vec![Self::NONE; n],
+            next_col: 0,
+            total: n,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.next_col == self.sk.total()
+    }
+
+    /// Processes whole columns until at least `work` units are spent.
+    fn advance(&mut self, work: usize) {
+        let n = self.sk.total();
+        let mut spent = 0usize;
+        while self.next_col < n && spent < work {
+            let j = self.next_col;
+            self.mark[j] = j;
+            for &i in &self.sk.row_ind[self.sk.col_ptr[j]..self.sk.col_ptr[j + 1]] {
+                spent += 1;
+                let mut r = i;
+                while r < j && self.mark[r] != j {
+                    self.mark[r] = j;
+                    self.total += 1;
+                    spent += 1;
+                    r = self.parent[r];
+                }
+            }
+            self.next_col += 1;
+        }
+    }
+}
+
+/// `Some(true)` iff `border` has strictly fewer `nnz(L)` than `pinned`;
+/// `None` once `deadline` passes.
+///
+/// Both counts advance in lockstep and the first to finish bounds the other:
+/// a finished count `v` ends the race as soon as the other's lower bound
+/// exceeds `v` (border wins) or, with `v` from the pinned side, reaches it
+/// (pinned wins, ties included). The dominated candidate is therefore counted
+/// no further than the winner's total plus one slice, so the cost is at most
+/// about twice the winner's.
+fn prefer_border(
+    border: &KktSkeleton,
+    pinned: &KktSkeleton,
+    deadline: Option<Instant>,
+) -> Option<bool> {
+    race(
+        &mut FillCounter::new(border),
+        &mut FillCounter::new(pinned),
+        deadline,
+    )
+}
+
+fn race(cb: &mut FillCounter, cp: &mut FillCounter, deadline: Option<Instant>) -> Option<bool> {
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        cb.advance(FILL_COUNT_SLICE_WORK);
+        cp.advance(FILL_COUNT_SLICE_WORK);
+        match (cb.done(), cp.done()) {
+            (true, true) => return Some(cb.total < cp.total),
+            (true, false) if cp.total > cb.total => return Some(true),
+            (false, true) if cb.total >= cp.total => return Some(false),
+            _ => {}
+        }
+    }
+}
+
+/// Positions of the auxiliaries in `perm` relative to their cone's `dz` rows
+/// are a correctness requirement, not a fill heuristic: an auxiliary
+/// eliminated before its cone's `dz` rows makes the Schur complement
+/// reassemble the dense `W^2`, whose `f64` rounding near the cone boundary is
+/// the defect the border representation removes (`cone::Scaling::border_values`;
+/// measured: `qcqp_ball_s2_b1000` at `eps = 1e-10` ends in `NumericalError`
+/// with `aux` first, `Optimal` with `aux` after `dz`). Both candidates
+/// therefore keep every cone's `aux_u`/`aux_v` behind all of that cone's `dz`
+/// rows.
+///
+/// [`Candidate::Pinned`]: AMD sees only the core nodes `[dx, dy, dz]`
+/// (faer defers any node of degree `> 10*sqrt(total)` past every sparse node,
+/// which silently reorders `dx` versus `dz` once a cone's auxiliaries enter
+/// the graph at `d ~ 200`: measured at `n = m = d`, `p = 1`, the healthy
+/// `dx`-before-`dz` order flips from 202/202 to 0/202 at `d = 202`), and all
+/// `aux_u`, then all `aux_v`, are appended (`O(d)` fill each).
+fn amd_pinned(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
     let total = base.total();
     if base.n_border == 0 {
         return amd_with_deadline(total, &base.col_ptr, &base.row_ind, deadline);
@@ -539,8 +723,8 @@ fn amd_pinned_aux(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
     }
     let n_core = full_of_core.len();
 
-    // Sub-pattern over core nodes only (upper triangle is preserved:
-    // core index order is monotone in the full index order).
+    // Sub-pattern over core nodes only (upper triangle is preserved: core
+    // index order is monotone in the full index order).
     let mut sub_col_ptr = Vec::with_capacity(n_core + 1);
     let mut sub_row_ind = Vec::new();
     sub_col_ptr.push(0);
@@ -555,12 +739,76 @@ fn amd_pinned_aux(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
     }
 
     let sub_perm = amd_with_deadline(n_core, &sub_col_ptr, &sub_row_ind, deadline);
-    let mut perm = Vec::with_capacity(total);
-    perm.extend(sub_perm.iter().map(|&k| full_of_core[k]));
-    perm.extend(base.n..n_e); // aux_u block
-    perm.extend(core_end..total); // aux_v block
+    let mut perm: Vec<usize> = sub_perm.iter().map(|&k| full_of_core[k]).collect();
+    perm.extend(base.n..n_e);
+    perm.extend(core_end..total);
     debug_assert_eq!(perm.len(), total);
     perm
+}
+
+/// [`Candidate::Border`]: AMD on the true border graph, whose
+/// auxiliaries carry the fill that eliminating them creates (a node
+/// of degree `> 10*sqrt(total)` is deferred to the end by faer, which is the
+/// pinned placement for large cones). Every auxiliary AMD placed before its
+/// cone's last `dz` row is moved to directly behind that row (`aux_u` then
+/// `aux_v`); the rest keep their positions. Memory is `O(nnz)`.
+fn amd_border_fixup(base: &KktSkeleton, blk: &Blocks, deadline: Option<Instant>) -> Vec<usize> {
+    let perm = amd_with_deadline(base.total(), &base.col_ptr, &base.row_ind, deadline);
+    aux_behind_last_dz(base, blk, &perm)
+}
+
+/// `perm` with the auxiliaries of every cone put in a sign-safe place:
+/// `aux_u` and `aux_v` behind all of the cone's `dz` rows (see
+/// [`amd_pinned`]) and `aux_v` behind `aux_u`. A misplaced one is moved to
+/// directly behind the node it has to follow (`aux_u` behind the cone's last
+/// `dz`, `aux_v` behind `aux_u`); all other nodes keep their relative order.
+///
+/// `aux_v`'s own order against `aux_u` matters numerically: its pivot is `-1 +
+/// 2 eta^2 m` with `m` the head row's inverse pivot over what is eliminated
+/// before it. With `aux_u` already eliminated `m = 1/(eta^2 (1 + 2 wbar_0^2))`
+/// and the pivot is negative (`wbar_0 >= 1`), as the negative group requires;
+/// with `aux_v` first (and no `dx` neighbour of the head row eliminated yet)
+/// `m = 1/eta^2`, the pivot is `+1`, and the factorization breaks down
+/// (measured: `SingularOrIndefinite` on every regularization rung for AMD's
+/// own order on 40 cones of dimension 64).
+fn aux_behind_last_dz(base: &KktSkeleton, blk: &Blocks, perm: &[usize]) -> Vec<usize> {
+    let total = base.total();
+    if base.n_border == 0 {
+        return perm.to_vec();
+    }
+    let n_e = base.n_e();
+    let dz0 = n_e + base.p;
+    let core_end = dz0 + base.m;
+    let mut pos = vec![0usize; total];
+    for (k, &i) in perm.iter().enumerate() {
+        pos[i] = k;
+    }
+    // Sort key (anchor position, rank): a moved node sits behind its anchor
+    // node, `aux_u` (rank 1) before `aux_v` (rank 2); others are (pos, 0).
+    let mut key: Vec<(usize, u8)> = pos.iter().map(|&p| (p, 0u8)).collect();
+    for (ci, (&off, &d)) in blk.soc_offsets().iter().zip(&blk.soc).enumerate() {
+        let last_dz = (0..d)
+            .map(|k| pos[dz0 + off + k])
+            .max()
+            .expect("SOC dimension is at least 1");
+        let (au, av) = (base.n + ci, core_end + ci);
+        let ku = if pos[au] > last_dz {
+            (pos[au], 0)
+        } else {
+            (last_dz, 1)
+        };
+        let kv = if (pos[av], 0) > ku {
+            (pos[av], 0)
+        } else {
+            (ku.0, ku.1 + 1)
+        };
+        key[au] = ku;
+        key[av] = kv;
+    }
+    let mut out = perm.to_vec();
+    out.sort_by_key(|&i| key[i]);
+    debug_assert_eq!(out.len(), total);
+    out
 }
 
 /// Factorizes the augmented KKT matrix for the current NT scaling `sc`,
@@ -1047,54 +1295,75 @@ mod tests {
         ));
     }
 
-    /// Sentinel (#153 §4-6): the permutation produced by [`amd_pinned_aux`]
-    /// must keep the border elimination-order sanity conditions *structurally*
-    /// for every cone — every aux column strictly behind every `dz` column,
-    /// and the whole `aux_u` block strictly before the `aux_v` block (pivot
-    /// sign `≤ -1/3 < 0` for `aux_v` follows from this order + `wbar_0 >= 1`,
-    /// see [`amd_pinned_aux`]). Swapping the pinned tail blocks, or letting
-    /// aux nodes into the AMD input, fails this test even where the
-    /// factorization still happens to succeed.
+    /// Sentinel (#153 §4-6): BOTH elimination-order candidates must satisfy
+    /// the border sanity conditions structurally for every cone —
+    /// (1) `aux_u`/`aux_v` behind all `dz` rows of their cone,
+    /// (2) `aux_u` before `aux_v` (pivot sign `≤ -1/3 < 0` for `aux_v`
+    /// follows from this + `wbar_0 >= 1`, see [`aux_behind_last_dz`]).
+    /// The Pinned candidate must additionally keep the exact tail layout
+    /// `[AMD core][all aux_u][all aux_v]`; the Border candidate keeps
+    /// per-cone precedence through `aux_behind_last_dz` (its own fixup
+    /// property test lives here too, and the dense-Schur oracle cases cover
+    /// numeric soundness).
     #[test]
-    fn aux_elimination_precedence_is_pinned_in_permutation() {
-        // 3 border cones (d = 256 each, at the current border threshold; the
-        // assertions below are threshold-independent layout claims) plus a
-        // 3-column core with one equality row.
+    fn aux_elimination_precedence_holds_for_every_candidate() {
+        // 3 cones (d = 256 each — dense-node territory where faer's own
+        // ordering misplaces auxiliaries) plus a 3-column core, one row.
         let dims = vec![256usize, 256, 256];
         let blk = Blocks::new(&ConeSpec { l: 0, soc: dims });
         let m = blk.dim(); // 768
         let n = 3usize;
         let p = 1usize;
-        let g = CscMatrix::from_triplets(&[0, 1, 2], &[0, 1, 2], &[-1.0, -1.0, -1.0], m, n)
-            .unwrap();
+        let g =
+            CscMatrix::from_triplets(&[0, 1, 2], &[0, 1, 2], &[-1.0, -1.0, -1.0], m, n).unwrap();
         let a = CscMatrix::from_triplets(&[0, 0, 0], &[0, 1, 2], &[1.0, 1.0, 1.0], p, n).unwrap();
+        let base = build_skeleton(&a, &g, &blk, n, p);
 
-        let caches = build_kkt_caches(&a, &g, &blk, n, p, None);
-        let perm = &caches.perm;
         let n_border = blk.n_border();
-        assert_eq!(n_border, 3, "all three cones must take the border path");
+        assert_eq!(n_border, 3);
         let n_e = n + n_border;
-        let core_end = n_e + p + m; // aux_v block starts here
-        let total = core_end + n_border;
-        assert_eq!(perm.len(), total);
+        let dz0 = n_e + p;
+        let core_end = dz0 + m; // aux_v block starts here
+        let total = base.total();
+        assert_eq!(total, core_end + n_border);
 
-        // Tail layout: exactly [aux_u block][aux_v block].
-        assert_eq!(&perm[total - 2 * n_border..total - n_border], &[n, n + 1, n + 2]);
-        assert_eq!(&perm[total - n_border..], &[core_end, core_end + 1, core_end + 2]);
-
-        // Every core node (dx, dy, dz) precedes every aux column.
-        let pos = |i: usize| perm.iter().position(|&p| p == i).unwrap();
-        let aux_first = total - 2 * n_border;
-        for c in (0..n).chain(n_e..core_end) {
-            assert!(
-                pos(c) < aux_first,
-                "core column {c} must precede the aux tail"
-            );
+        for candidate in [Candidate::Pinned, Candidate::Border] {
+            let perm = candidate_perm(&base, &blk, candidate, None);
+            assert_eq!(perm.len(), total);
+            let mut pos = vec![0usize; total];
+            for (k, &i) in perm.iter().enumerate() {
+                pos[i] = k;
+            }
+            for ci in 0..n_border {
+                // cone `ci` occupies rows `off..off+d` in `dz`.
+                let off = 256 * ci;
+                let last_dz = (0..256).map(|k| pos[dz0 + off + k]).max().unwrap();
+                let (au, av) = (n + ci, core_end + ci);
+                assert!(
+                    pos[au] > last_dz,
+                    "{candidate:?} cone {ci}: aux_u must follow the cone's last dz row"
+                );
+                assert!(
+                    pos[av] > pos[au],
+                    "{candidate:?} cone {ci}: aux_v must follow aux_u (pivot sign)"
+                );
+            }
+            if candidate == Candidate::Pinned {
+                // Exact tail: [aux_u block in order][aux_v block in order].
+                assert_eq!(
+                    &perm[total - 2 * n_border..total - n_border],
+                    &[n, n + 1, n + 2]
+                );
+                assert_eq!(
+                    &perm[total - n_border..],
+                    &[core_end, core_end + 1, core_end + 2]
+                );
+                let aux_first = total - 2 * n_border;
+                for c in (0..n).chain(n_e..core_end) {
+                    assert!(pos[c] < aux_first, "core column {c} leaked into tail");
+                }
+            }
         }
-        // Precedence chain per cone: dz rows < own aux_u < own aux_v.
-        let last_dz = core_end - 1;
-        assert!(pos(last_dz) < pos(n), "cone aux_u must follow the last dz");
-        assert!(pos(n) < pos(core_end), "aux_u must precede its aux_v");
     }
 
     /// Sentinel for the terminal factorization contract: every factor returned
@@ -1184,5 +1453,599 @@ mod tests {
         );
         assert_eq!(scaled.values()[1], 0.0);
         assert_eq!(scaled.values()[2], 5e-324);
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+    }
+
+    fn rand_csc(rng: &mut Rng, nr: usize, nc: usize, dens: f64) -> CscMatrix {
+        let (mut r, mut c, mut v) = (vec![], vec![], vec![]);
+        for i in 0..nr {
+            for j in 0..nc {
+                if rng.next() < dens {
+                    r.push(i);
+                    c.push(j);
+                    v.push(rng.next() * 2.0 - 1.0 + 0.1);
+                }
+            }
+        }
+        CscMatrix::from_triplets(&r, &c, &v, nr, nc).unwrap()
+    }
+
+    fn interior(rng: &mut Rng, blk: &Blocks, boundary_a: f64) -> Vec<f64> {
+        let mut v = vec![0.0; blk.dim()];
+        for i in 0..blk.l {
+            v[i] = 0.5 + rng.next();
+        }
+        for (bi, &off) in blk.soc_offsets().iter().enumerate() {
+            let d = blk.soc[bi];
+            let mut e: Vec<f64> = (1..d).map(|_| rng.next() * 2.0 - 1.0).collect();
+            let nrm = e.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+            e.iter_mut().for_each(|x| *x /= nrm);
+            let a = boundary_a * rng.next();
+            v[off] = a.cosh();
+            for k in 1..d {
+                v[off + k] = a.sinh() * e[k - 1];
+            }
+        }
+        v
+    }
+
+    fn dense_of_upper(m: &CscMatrix) -> Vec<Vec<f64>> {
+        let n = m.nrows();
+        let mut d = vec![vec![0.0; n]; n];
+        for c in 0..n {
+            for k in m.col_ptr()[c]..m.col_ptr()[c + 1] {
+                let r = m.row_ind()[k];
+                d[r][c] += m.values()[k];
+                if r != c {
+                    d[c][r] += m.values()[k];
+                }
+            }
+        }
+        d
+    }
+
+    /// Every cone's `aux_u`/`aux_v` come after all of its `dz` rows (also on the
+    /// identity-fallback path of an expired deadline), the permuted skeleton
+    /// materializes to `P K P^T`, and the Schur complement over the auxiliary
+    /// rows equals `-W^2` computed as two `apply_w` applications -- across cone
+    /// mixes (dimension 1 to 400), `l`-only, `p = 0`, `n = 0`.
+    #[test]
+    fn aux_order_precedence_lockstep_and_schur_reproduce_w2() {
+        let configs: Vec<(usize, Vec<usize>, usize, usize)> = vec![
+            (0, vec![1], 0, 0),
+            (0, vec![1], 1, 0),
+            (0, vec![2], 1, 1),
+            (0, vec![1, 2, 3], 2, 0),
+            (3, vec![2, 3, 1, 257, 256, 300, 1], 5, 2),
+            (0, vec![257], 3, 1),
+            (0, vec![257, 258], 0, 0),
+            (5, vec![], 3, 1),
+            (0, vec![3; 60], 10, 0),
+            (2, vec![256, 1, 2, 400, 3, 3], 40, 3),
+            (0, vec![5, 4], 0, 0),
+        ];
+        let mut rng = Rng(12345);
+        for (ci, (l, soc, n, p)) in configs.into_iter().enumerate() {
+            let m = l + soc.iter().sum::<usize>();
+            let blk = Blocks::new(&ConeSpec {
+                l,
+                soc: soc.clone(),
+            });
+            let a = rand_csc(&mut rng, p, n, 0.5);
+            let g = rand_csc(&mut rng, m, n, 0.2);
+            let base = build_skeleton(&a, &g, &blk, n, p);
+            let total = base.total();
+            let past = Some(Instant::now() - std::time::Duration::from_secs(1));
+            for perm in [
+                candidate_perm(&base, &blk, Candidate::Border, None),
+                candidate_perm(&base, &blk, Candidate::Pinned, None),
+                choose_ordering(&base, &blk, None).perm,
+                candidate_perm(&base, &blk, Candidate::Border, past),
+                choose_ordering(&base, &blk, past).perm,
+            ] {
+                assert_eq!(perm.len(), total, "cfg{ci}");
+                let mut seen = vec![false; total];
+                let mut pos = vec![0usize; total];
+                for (k, &i) in perm.iter().enumerate() {
+                    assert!(!seen[i], "cfg{ci} dup {i}");
+                    seen[i] = true;
+                    pos[i] = k;
+                }
+                let n_e = base.n_e();
+                let dz0 = n_e + p;
+                let core_end = dz0 + m;
+                for (bi, &off) in blk.soc_offsets().iter().enumerate() {
+                    let d = blk.soc[bi];
+                    let last = (0..d).map(|k| pos[dz0 + off + k]).max().unwrap();
+                    assert!(pos[n + bi] > last, "cfg{ci} cone{bi} aux_u precedence");
+                    assert!(
+                        pos[core_end + bi] > last,
+                        "cfg{ci} cone{bi} aux_v precedence"
+                    );
+                    assert!(
+                        pos[core_end + bi] > pos[n + bi],
+                        "cfg{ci} cone{bi} aux_v before aux_u"
+                    );
+                }
+            }
+            if total > 1200 {
+                continue;
+            }
+            // lockstep: permuted.materialize == P base.materialize P^T
+            let perm = candidate_perm(&base, &blk, Candidate::Border, None);
+            let permuted = base.permute(&perm);
+            let s = interior(&mut rng, &blk, 6.0);
+            let z = interior(&mut rng, &blk, 6.0);
+            let sc = cone::nt_scaling(&blk, &s, &z);
+            let kb = dense_of_upper(&base.materialize(&sc, &blk, 1e-3, 2e-3));
+            let kp = dense_of_upper(&permuted.materialize(&sc, &blk, 1e-3, 2e-3));
+            for i in 0..total {
+                for j in 0..total {
+                    assert_eq!(kp[i][j], kb[perm[i]][perm[j]], "cfg{ci} lockstep ({i},{j})");
+                }
+            }
+            // Schur complement over aux rows reproduces -W^2 (W from apply_w).
+            let n_e = base.n_e();
+            let dz0 = n_e + p;
+            let core_end = dz0 + m;
+            for (bi, &off) in blk.soc_offsets().iter().enumerate() {
+                let d = blk.soc[bi];
+                let au = n + bi;
+                let av = core_end + bi;
+                // corners/couplings
+                let c_uu = kb[au][au];
+                let c_vv = kb[av][av];
+                assert_eq!(kb[au][av], 0.0);
+                let mut wsq = vec![vec![0.0; d]; d];
+                for c in 0..d {
+                    let mut e = vec![0.0; m];
+                    e[off + c] = 1.0;
+                    let w1 = sc.apply_w(&blk, &e);
+                    let w2 = sc.apply_w(&blk, &w1);
+                    for r in 0..d {
+                        wsq[r][c] = w2[off + r];
+                    }
+                }
+                for r in 0..d {
+                    for c in 0..d {
+                        let schur = kb[dz0 + off + r][dz0 + off + c]
+                            - kb[dz0 + off + r][au] * kb[au][dz0 + off + c] / c_uu
+                            - kb[dz0 + off + r][av] * kb[av][dz0 + off + c] / c_vv;
+                        let want = -wsq[r][c];
+                        let scale = wsq[r][r].abs().max(wsq[c][c].abs()).max(1.0);
+                        assert!(
+                            (schur - want).abs() <= 1e-9 * scale,
+                            "cfg{ci} cone{bi} d={d} ({r},{c}) schur={schur} want={want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `g` with 3 entries per row: inside a window of the cone's width
+    /// (`banded`: local coupling) or anywhere in `0..n` (global coupling).
+    fn structured_g(rng: &mut Rng, soc: &[usize], n: usize, banded: bool) -> CscMatrix {
+        let m: usize = soc.iter().sum();
+        let (mut r, mut c, mut v) = (vec![], vec![], vec![]);
+        let mut row = 0;
+        for &d in soc {
+            let start = if banded {
+                (rng.next() * n as f64) as usize
+            } else {
+                0
+            };
+            let width = if banded { d.min(n) } else { n };
+            for _ in 0..d {
+                for _ in 0..3 {
+                    r.push(row);
+                    c.push((start + (rng.next() * width as f64) as usize) % n);
+                    v.push(rng.next() * 2.0 - 1.0 + 0.1);
+                }
+                row += 1;
+            }
+        }
+        CscMatrix::from_triplets(&r, &c, &v, m, n).unwrap()
+    }
+
+    /// `(a, g, n, blk)` with `p = 0` and `n = m / 2`.
+    fn structured_problem(
+        rng: &mut Rng,
+        soc: Vec<usize>,
+        banded: bool,
+    ) -> (CscMatrix, CscMatrix, usize, Blocks) {
+        let m: usize = soc.iter().sum();
+        let n = (m / 2).max(2);
+        let blk = Blocks::new(&ConeSpec { l: 0, soc });
+        let a = CscMatrix::from_triplets(&[], &[], &[], 0, n).unwrap();
+        let g = structured_g(rng, &blk.soc, n, banded);
+        (a, g, n, blk)
+    }
+
+    fn structured_skeleton(rng: &mut Rng, soc: Vec<usize>, banded: bool) -> (KktSkeleton, Blocks) {
+        let (a, g, n, blk) = structured_problem(rng, soc, banded);
+        (build_skeleton(&a, &g, &blk, n, 0), blk)
+    }
+
+    /// Exact `nnz(L)` of `sk` in its stored order.
+    fn nnz_l(sk: &KktSkeleton) -> usize {
+        let mut c = FillCounter::new(sk);
+        c.advance(usize::MAX);
+        assert!(c.done());
+        c.total
+    }
+
+    /// `aux_behind_last_dz` on adversarial orders (auxiliaries first, last,
+    /// shuffled): a permutation, every auxiliary behind its cone's last `dz`,
+    /// non-moved nodes keep their relative order, and an order that already
+    /// satisfies the precedence is returned unchanged.
+    #[test]
+    fn aux_behind_last_dz_enforces_precedence_and_is_stable() {
+        let mut rng = Rng(21);
+        for (l, soc, n, p) in [
+            (0usize, vec![3usize, 4], 6usize, 1usize),
+            (2, vec![5, 1, 2], 8, 0),
+            (0, vec![2, 2, 2, 6], 10, 2),
+        ] {
+            let m = l + soc.iter().sum::<usize>();
+            let blk = Blocks::new(&ConeSpec { l, soc });
+            let a = rand_csc(&mut rng, p, n, 0.5);
+            let g = rand_csc(&mut rng, m, n, 0.4);
+            let base = build_skeleton(&a, &g, &blk, n, p);
+            let total = base.total();
+            let (n_e, dz0) = (base.n_e(), base.n_e() + p);
+            let core_end = dz0 + m;
+            let is_aux = |i: usize| (n..n_e).contains(&i) || i >= core_end;
+            for trial in 0..40 {
+                let mut perm: Vec<usize> = (0..total).collect();
+                for i in (1..total).rev() {
+                    perm.swap(i, (rng.next() * (i + 1) as f64) as usize);
+                }
+                if trial % 3 == 0 {
+                    perm.sort_by_key(|&i| !is_aux(i)); // auxiliaries first
+                }
+                let out = aux_behind_last_dz(&base, &blk, &perm);
+                let mut pos = vec![usize::MAX; total];
+                for (k, &i) in out.iter().enumerate() {
+                    assert_eq!(pos[i], usize::MAX, "dup {i}");
+                    pos[i] = k;
+                }
+                for (bi, &off) in blk.soc_offsets().iter().enumerate() {
+                    let last = (0..blk.soc[bi]).map(|k| pos[dz0 + off + k]).max().unwrap();
+                    assert!(
+                        pos[n + bi] > last && pos[core_end + bi] > pos[n + bi],
+                        "trial {trial}: aux_u after last dz, aux_v after aux_u"
+                    );
+                }
+                let core: Vec<usize> = perm.iter().copied().filter(|&i| !is_aux(i)).collect();
+                let core_out: Vec<usize> = out.iter().copied().filter(|&i| !is_aux(i)).collect();
+                assert_eq!(core, core_out, "core order must be kept");
+                assert_eq!(aux_behind_last_dz(&base, &blk, &out), out, "idempotent");
+            }
+        }
+    }
+
+    /// `prefer_border`: a tie goes to pinned, a strictly smaller border count
+    /// wins, a strictly larger one loses, in both finishing orders of the
+    /// lockstep race; an expired deadline yields `None`.
+    #[test]
+    fn prefer_border_tie_goes_to_pinned() {
+        let mut rng = Rng(3);
+        let (base, blk) = structured_skeleton(&mut rng, vec![8; 40], true);
+        let border = base.permute(&candidate_perm(&base, &blk, Candidate::Border, None));
+        let pinned = base.permute(&candidate_perm(&base, &blk, Candidate::Pinned, None));
+        let (nb, np) = (nnz_l(&border), nnz_l(&pinned));
+        assert!(
+            nb < np,
+            "setup needs a strict winner: border {nb} pinned {np}"
+        );
+        assert_eq!(prefer_border(&border, &border, None), Some(false), "tie");
+        assert_eq!(prefer_border(&pinned, &pinned, None), Some(false), "tie");
+        assert_eq!(prefer_border(&border, &pinned, None), Some(true));
+        assert_eq!(prefer_border(&pinned, &border, None), Some(false));
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        assert_eq!(prefer_border(&border, &pinned, Some(past)), None);
+    }
+
+    /// Chain coupling (CBLIB `chainsing`/`nql` style): row `r` of cone `c`
+    /// touches `dx` column `c + r`, so neighbouring cones share variables.
+    fn chain_skeleton(k: usize, d: usize) -> (KktSkeleton, Blocks) {
+        let n = k + d;
+        let blk = Blocks::new(&ConeSpec {
+            l: 0,
+            soc: vec![d; k],
+        });
+        let a = CscMatrix::from_triplets(&[], &[], &[], 0, n).unwrap();
+        let (mut r, mut c, mut v) = (vec![], vec![], vec![]);
+        for ci in 0..k {
+            for ri in 0..d {
+                r.push(ci * d + ri);
+                c.push(ci + ri);
+                v.push(1.0);
+            }
+        }
+        let g = CscMatrix::from_triplets(&r, &c, &v, k * d, n).unwrap();
+        (build_skeleton(&a, &g, &blk, n, 0), blk)
+    }
+
+    /// Lockstep cost: once one count finishes, the other is abandoned as soon
+    /// as its lower bound passes it, so the dominated candidate is counted
+    /// only a small fraction of its full `nnz(L)`.
+    #[test]
+    fn race_abandons_the_dominated_count_early() {
+        let (base, blk) = chain_skeleton(400, 6);
+        let border = base.permute(&candidate_perm(&base, &blk, Candidate::Border, None));
+        let pinned = base.permute(&candidate_perm(&base, &blk, Candidate::Pinned, None));
+        let (nb, np) = (nnz_l(&border), nnz_l(&pinned));
+        assert!(np > 8 * nb, "setup: border {nb} pinned {np}");
+        let (mut cb, mut cp) = (FillCounter::new(&border), FillCounter::new(&pinned));
+        assert_eq!(race(&mut cb, &mut cp, None), Some(true));
+        assert!(cb.done() && !cp.done());
+        assert!(
+            cp.total <= 2 * nb + FILL_COUNT_SLICE_WORK,
+            "pinned counted to {} against winner {nb}",
+            cp.total
+        );
+        // reversed roles: the cheap side is the second argument
+        let (mut cp2, mut cb2) = (FillCounter::new(&pinned), FillCounter::new(&border));
+        assert_eq!(race(&mut cp2, &mut cb2, None), Some(false));
+        assert!(cb2.done() && !cp2.done());
+    }
+
+    /// `choose_ordering` returns exactly the candidate with the smaller
+    /// independently counted `nnz(L)` (pinned on a tie) and its own permuted
+    /// skeleton, on local and global coupling and mixed dimensions
+    /// (`3 x 1500` plus `200 x 10`); both outcomes occur in the set.
+    #[test]
+    fn choose_ordering_picks_the_smaller_nnz_l() {
+        let mut rng = Rng(5);
+        let mixed: Vec<usize> = [vec![3; 1500], vec![200; 10]].concat();
+        let cases: [(&str, Vec<usize>, bool); 7] = [
+            ("band 3x2000", vec![3; 2000], true),
+            ("rand 16x64", vec![16; 64], false),
+            ("band mixed", mixed.clone(), true),
+            ("rand mixed", mixed, false),
+            ("rand 256x4", vec![256; 4], false),
+            ("rand 3x1", vec![3], false),
+            ("band 32x256", vec![32; 256], true),
+        ];
+        let (mut border_wins, mut pinned_wins) = (0, 0);
+        for (name, soc, banded) in cases {
+            let (base, blk) = structured_skeleton(&mut rng, soc, banded);
+            let border_perm = candidate_perm(&base, &blk, Candidate::Border, None);
+            let pinned_perm = candidate_perm(&base, &blk, Candidate::Pinned, None);
+            let nb = nnz_l(&base.permute(&border_perm));
+            let np = nnz_l(&base.permute(&pinned_perm));
+            let got = choose_ordering(&base, &blk, None);
+            let want = if nb < np { &border_perm } else { &pinned_perm };
+            assert_eq!(&got.perm, want, "{name}: border {nb} pinned {np}");
+            assert_eq!(nnz_l(&got.permuted), nb.min(np), "{name}");
+            assert_eq!(got.permuted.col_ptr, base.permute(want).col_ptr, "{name}");
+            if nb < np {
+                border_wins += 1;
+            } else {
+                pinned_wins += 1;
+            }
+        }
+        assert!(
+            border_wins > 0 && pinned_wins > 0,
+            "{border_wins}/{pinned_wins}"
+        );
+    }
+
+    /// An expired deadline short-circuits to the pinned order without
+    /// evaluating the border candidate.
+    #[test]
+    fn choose_ordering_with_expired_deadline_returns_pinned() {
+        let mut rng = Rng(9);
+        let (base, blk) = structured_skeleton(&mut rng, vec![3; 50], true);
+        let past = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let got = choose_ordering(&base, &blk, past);
+        assert_eq!(
+            got.perm,
+            candidate_perm(&base, &blk, Candidate::Pinned, past)
+        );
+        assert_eq!(got.perm.len(), base.total());
+    }
+
+    /// `FillCounter` against naive symbolic elimination (higher-neighbour
+    /// sets, fill by pairwise connection) on random skeletons under random
+    /// orders, and sliced `advance` against one full pass (`total` monotone).
+    #[test]
+    fn fill_counter_matches_naive_symbolic_elimination() {
+        use std::collections::BTreeSet;
+        let mut rng = Rng(31);
+        for (l, soc, n, p) in [
+            (0usize, vec![3usize, 4], 6usize, 1usize),
+            (2, vec![5], 8, 0),
+            (0, vec![2, 2, 2, 6], 10, 2),
+            (3, vec![], 5, 1),
+        ] {
+            let m = l + soc.iter().sum::<usize>();
+            let blk = Blocks::new(&ConeSpec { l, soc });
+            let a = rand_csc(&mut rng, p, n, 0.5);
+            let g = rand_csc(&mut rng, m, n, 0.4);
+            let base = build_skeleton(&a, &g, &blk, n, p);
+            let total = base.total();
+            for _ in 0..20 {
+                let mut perm: Vec<usize> = (0..total).collect();
+                for i in (1..total).rev() {
+                    perm.swap(i, (rng.next() * (i + 1) as f64) as usize);
+                }
+                let mut pos = vec![0usize; total];
+                for (k, &i) in perm.iter().enumerate() {
+                    pos[i] = k;
+                }
+                let mut adj = vec![BTreeSet::new(); total];
+                for c in 0..total {
+                    for &r in &base.row_ind[base.col_ptr[c]..base.col_ptr[c + 1]] {
+                        if r != c {
+                            adj[pos[r]].insert(pos[c]);
+                            adj[pos[c]].insert(pos[r]);
+                        }
+                    }
+                }
+                let mut want = 0usize;
+                for v in 0..total {
+                    let higher: Vec<usize> = adj[v].range(v + 1..).copied().collect();
+                    want += 1 + higher.len();
+                    for &x in &higher {
+                        for &y in &higher {
+                            if x != y {
+                                adj[x].insert(y);
+                            }
+                        }
+                    }
+                }
+                let permuted = base.permute(&perm);
+                assert_eq!(nnz_l(&permuted), want);
+                let mut sliced = FillCounter::new(&permuted);
+                let mut last = sliced.total;
+                while !sliced.done() {
+                    sliced.advance(1);
+                    assert!(sliced.total >= last);
+                    last = sliced.total;
+                }
+                assert_eq!(sliced.total, want);
+            }
+        }
+    }
+
+    /// Calibration grid for [`choose_ordering`] (full run, manual:
+    /// `cargo nextest run --release -p otspot-core --lib --run-ignored all
+    /// --no-capture -E 'test(ordering_calibration_grid)'`).
+    ///
+    /// For `k` cones of dimension `d` prints, for the border and pinned
+    /// candidates and the adopted order, the ordering time, the scalar
+    /// `nnz(L)` and the first-factorization time. `band`: each row couples to
+    /// 3 random `dx` inside a window of `d` columns (the local structure of
+    /// CBLIB `nql`/`qssp`/`chainsing`); `rand`: columns uniform over all
+    /// `n = m/2` (global coupling). Asserts, per shape, that the adopted
+    /// order's `nnz(L)` is exactly `min(border, pinned)` as counted by
+    /// [`FillCounter`].
+    #[test]
+    #[ignore = "calibration: run with --ignored --no-capture to re-measure the ordering candidates"]
+    #[allow(clippy::print_stderr)]
+    fn ordering_calibration_grid() {
+        const MAX_ROWS_BAND: usize = 16_384;
+        const MAX_ROWS_RAND: usize = 4_096;
+        eprintln!(
+            "{:>5} {:>5} {:>5} | {:>8} {:>10} {:>8} | {:>8} {:>10} {:>8} | {:>8} {:>10} {:>8} | pick",
+            "str", "k", "d", "brd ord", "brd nnzL", "brd fact", "pin ord", "pin nnzL",
+            "pin fact", "aut ord", "aut nnzL", "aut fact"
+        );
+        for banded in [true, false] {
+            let max_rows = if banded { MAX_ROWS_BAND } else { MAX_ROWS_RAND };
+            for &d in &[3usize, 8, 16, 32, 64, 128, 192, 256, 384, 512, 1024] {
+                for &k in &[1usize, 4, 16, 64, 256, 1024] {
+                    if k * d > max_rows {
+                        continue;
+                    }
+                    let mut rng = Rng(7 + (d * 1000 + k) as u64);
+                    let (a, g, n, blk) = structured_problem(&mut rng, vec![d; k], banded);
+                    let base = build_skeleton(&a, &g, &blk, n, 0);
+                    let sc = {
+                        let s = interior(&mut rng, &blk, 6.0);
+                        let z = interior(&mut rng, &blk, 6.0);
+                        cone::nt_scaling(&blk, &s, &z)
+                    };
+                    let mut row = format!(
+                        "{:>5} {k:>5} {d:>5} |",
+                        if banded { "band" } else { "rand" }
+                    );
+                    let mut nnz = [0usize; 3];
+                    let mut orders = Vec::new();
+                    for (slot, which) in [Some(Candidate::Border), Some(Candidate::Pinned), None]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let t0 = Instant::now();
+                        let ordering = match which {
+                            Some(c) => {
+                                let perm = candidate_perm(&base, &blk, c, None);
+                                KktOrdering {
+                                    permuted: base.permute(&perm),
+                                    perm,
+                                }
+                            }
+                            None => choose_ordering(&base, &blk, None),
+                        };
+                        let t_ord = t0.elapsed().as_secs_f64();
+                        nnz[slot] = nnz_l(&ordering.permuted);
+                        let orders_perm = ordering.perm.clone();
+                        let mut caches =
+                            caches_from_ordering(build_skeleton(&a, &g, &blk, n, 0), ordering);
+                        let t1 = Instant::now();
+                        let rhs = vec![1.0; caches.base.total()];
+                        let f = factorize_with_retry(
+                            &mut caches,
+                            &sc,
+                            &blk,
+                            &rhs,
+                            None,
+                            &KktConfig::default(),
+                        );
+                        let t_fact = t1.elapsed().as_secs_f64();
+                        assert!(f.is_some(), "{row}");
+                        row += &format!(" {t_ord:>8.4} {:>10} {t_fact:>8.4} |", nnz[slot]);
+                        orders.push(orders_perm);
+                    }
+                    let [brd, pin, auto] = nnz;
+                    row += if orders[2] == orders[0] && brd < pin {
+                        " brd"
+                    } else {
+                        " pin"
+                    };
+                    eprintln!("{row}");
+                    assert_eq!(auto, brd.min(pin), "{row}");
+                }
+            }
+        }
+    }
+
+    /// Both candidates factorize on the first rung of the regularization
+    /// ladder, no escalation: the sign structure of the pivots, not only the
+    /// position of the auxiliaries behind the `dz` rows, depends on `aux_u`
+    /// being eliminated before `aux_v` (see [`aux_behind_last_dz`]). AMD's own
+    /// order on these shapes puts `aux_v` first and the factorization fails on
+    /// every rung (`SingularOrIndefinite`, then MINRES).
+    #[test]
+    fn candidates_factorize_without_escalation() {
+        let mut rng = Rng(17);
+        for (soc_k, d, banded) in [(20usize, 32usize, true), (10, 16, false), (40, 8, true)] {
+            let (a, g, n, blk) = structured_problem(&mut rng, vec![d; soc_k], banded);
+            let s = interior(&mut rng, &blk, 6.0);
+            let z = interior(&mut rng, &blk, 6.0);
+            let sc = cone::nt_scaling(&blk, &s, &z);
+            for candidate in [Candidate::Border, Candidate::Pinned] {
+                let mut caches = caches_from_ordering(build_skeleton(&a, &g, &blk, n, 0), {
+                    let base = build_skeleton(&a, &g, &blk, n, 0);
+                    let perm = candidate_perm(&base, &blk, candidate, None);
+                    KktOrdering {
+                        permuted: base.permute(&perm),
+                        perm,
+                    }
+                });
+                let rhs = vec![1.0; caches.base.total()];
+                let f =
+                    factorize_with_retry(&mut caches, &sc, &blk, &rhs, None, &KktConfig::default())
+                        .unwrap_or_else(|| panic!("{candidate:?} k={soc_k} d={d}: no factor"));
+                assert!(
+                    matches!(caches.hint, EscalationHint::Ladder(d0) if d0 == REG_DELTA_INIT),
+                    "{candidate:?} k={soc_k} d={d}: escalated"
+                );
+                drop(f);
+            }
+        }
     }
 }

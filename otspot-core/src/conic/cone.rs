@@ -3,37 +3,17 @@
 
 use super::ConeSpec;
 
-/// Minimum second-order-cone dimension for the `O(d)` rank-1-border KKT
-/// representation in place of the `O(d^2)` dense block
-/// ([`visit_w2_pattern`]); both are exact, so this is a
-/// performance/memory choice. Measured
-/// (`soc_border_threshold_crossover`): a single cone is faster on the
-/// border path at every `d` (`0.4ms` vs `14.7ms` at `d~256`); many tiny
-/// cones favor dense slightly. `256` sits at the top of the defensible
-/// `[16, 256]` range: CBLIB suites (dims ~3-100) favor dense, while the
-/// QCQP->SOCP bridge's single `d = n+2` block exceeds it by orders of
-/// magnitude.
-pub(super) const SOC_BORDER_MIN_DIM: usize = 256;
-
 /// Ranges of each block in a length-`m` conic vector, plus the auxiliary
-/// (border) variable layout for second-order cones at or above
-/// [`SOC_BORDER_MIN_DIM`].
-///
-/// Each border-enabled SOC contributes one `aux_u`/`aux_v` pair (see
-/// [`visit_border_pattern`]), split across KKT halves by quasidefinite
-/// diagonal sign: `aux_u` (corner `+1`) joins `dx` in the
-/// positive-definite half, `aux_v` (corner `-1`) joins `dz` in the
-/// negative-definite half -- `kkt::build_skeleton`'s column layout is
-/// `[dx, aux_u | dy, dz, aux_v]`.
+/// (border) variable layout: every second-order cone contributes one
+/// `aux_u`/`aux_v` pair (see [`visit_border_pattern`]), indexed by the cone's
+/// position, split across KKT halves by quasidefinite diagonal sign: `aux_u`
+/// (corner `+1`) joins `dx` in the positive-definite half, `aux_v` (corner
+/// `-1`) joins `dz` in the negative-definite half --
+/// `kkt::build_skeleton`'s column layout is `[dx, aux_u | dy, dz, aux_v]`.
 pub(super) struct Blocks {
     pub l: usize,
     pub soc: Vec<usize>,
     offs: Vec<usize>,
-    /// Per-SOC auxiliary index (0-based, shared by `aux_u`/`aux_v`; each
-    /// lives in its own numbered region, see [`n_border`](Blocks::n_border)),
-    /// `None` below [`SOC_BORDER_MIN_DIM`] (dense path, no aux variables).
-    border_idx: Vec<Option<usize>>,
-    n_border: usize,
 }
 
 impl Blocks {
@@ -44,22 +24,10 @@ impl Blocks {
             offs.push(o);
             o += d;
         }
-        let mut border_idx = Vec::with_capacity(cone.soc.len());
-        let mut n_border = 0usize;
-        for &d in &cone.soc {
-            if d >= SOC_BORDER_MIN_DIM {
-                border_idx.push(Some(n_border));
-                n_border += 1;
-            } else {
-                border_idx.push(None);
-            }
-        }
         Blocks {
             l: cone.l,
             soc: cone.soc.clone(),
             offs,
-            border_idx,
-            n_border,
         }
     }
 
@@ -72,18 +40,10 @@ impl Blocks {
         self.l + self.soc.iter().sum::<usize>()
     }
 
-    /// Number of second-order cones at or above [`SOC_BORDER_MIN_DIM`]
-    /// (one `aux_u` + one `aux_v` each).
+    /// Number of border auxiliary pairs (one `aux_u` + one `aux_v` per
+    /// second-order cone).
     pub(super) fn n_border(&self) -> usize {
-        self.n_border
-    }
-
-    /// `Some(idx)` (0-based) if SOC block `bi` uses the border
-    /// representation, `None` for the dense `O(d^2)` block. `idx` indexes
-    /// independently into the `aux_u`/`aux_v` regions (numbered
-    /// separately since they live in different KKT halves, see [`Blocks`]).
-    pub(super) fn border_idx(&self, bi: usize) -> Option<usize> {
-        self.border_idx[bi]
+        self.soc.len()
     }
 }
 
@@ -206,8 +166,8 @@ pub(super) fn max_step(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> f64 {
     }
     let offs = blk.soc_offsets();
     for (bi, &off) in offs.iter().enumerate() {
-        // f(a) = (w0+a dw0)^2 - ||w1+a dw1||^2 >= 0 and (w0 + a dw0) >= 0.
         let d = blk.soc[bi];
+        // f(a) = (w0+a dw0)^2 - ||w1+a dw1||^2 >= 0 and (w0 + a dw0) >= 0.
         let w0 = w[off];
         let dw0 = dw[off];
         if let Some(r) = soc_exit_step(&w[off..off + d], &dw[off..off + d]) {
@@ -365,65 +325,6 @@ fn first_exit_step(a: f64, b: f64, c: f64) -> Option<f64> {
     best
 }
 
-/// Lorentz inner product `x0 y0 - sum_k x_k y_k` with compensated
-/// (Ogita--Rump--Oishi `Dot2`) accumulation: every product is split exactly
-/// by an FMA and every partial sum by `TwoSum`, so the result behaves as if
-/// computed in twice the working precision and rounded once. Its error is
-/// bounded by `eps |x'y| + gamma_n^2 |x|'|y|` (`x'y` the exact value,
-/// `gamma_n ~ n eps`): relative to the value itself as long as the
-/// cancellation `|x|'|y| / |x'y|` stays below `~1/(n^2 eps)`, instead of the
-/// `eps |x|'|y|` of plain accumulation.
-///
-/// Contract: `x` and `y` non-empty of equal length (checked by a
-/// `debug_assert`; `release` truncates to the shorter slice) with every
-/// component product representable in `f64`. Out of contract — non-finite
-/// components, or products overflowing `f64` — the value is non-finite too:
-/// each product is IEEE-exact, so inf/NaN propagates through the
-/// compensation and the kernel can never silently reassemble a plausible
-/// finite number (callers must pre-scale, cf. the unit-band normalization in
-/// [`soc_exit_step`], or reject such inputs). This is the shared
-/// out-of-contract behaviour asserted for every [`jdet`]-based quantity.
-fn lorentz_dot(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
-    let (mut sum, mut err) = two_prod(x[0], y[0]);
-    for (&xk, &yk) in x[1..].iter().zip(&y[1..]) {
-        let (p, p_err) = two_prod(-xk, yk);
-        let (s, s_err) = two_sum(sum, p);
-        sum = s;
-        err += s_err + p_err;
-    }
-    sum + err
-}
-
-/// Error-free product: `a * b = hi + lo` exactly.
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let hi = a * b;
-    (hi, a.mul_add(b, -hi))
-}
-
-/// Plain Euclidean inner product with the same [`lorentz_dot`] Dot2
-/// compensation (no sign flip): used where the cancelling sum is the
-/// Euclidean one (the NT `gamma` dot), not the Lorentz one. Same error
-/// bound and same out-of-contract (non-finite) propagation.
-fn euclid_dot(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
-    let (mut sum, mut err) = two_prod(x[0], y[0]);
-    for (&xk, &yk) in x[1..].iter().zip(&y[1..]) {
-        let (p, p_err) = two_prod(xk, yk);
-        let (s, s_err) = two_sum(sum, p);
-        sum = s;
-        err += s_err + p_err;
-    }
-    sum + err
-}
-
-/// Error-free sum (Knuth): `a + b = hi + lo` exactly.
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let hi = a + b;
-    let bb = hi - a;
-    (hi, (a - (hi - bb)) + (b - bb))
-}
-
 /// Nesterov--Todd scaling `w`/`winv` with `w z = winv s = lambda`: an
 /// orthant diagonal (`O(l)`) plus, per SOC, a normalised NT point `wbar`
 /// and scale `eta` (`O(d_i)`), never a materialised `d_i x d_i` matrix.
@@ -437,28 +338,6 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 /// `w1 w1^T` untouched), so a single huge SOC block (QCQP->SOCP bridge:
 /// `n+2` per quadratic term) stays `O(d)`, independent of the KKT
 /// system's own sparsity (see `kkt`).
-///
-/// Numerical contract (#153 §4-2/§4-4; audit trail:
-/// `docs/investigations/issue153/l6/nt_range_audit.md`): inputs are the
-/// block components of cone-interior iterates. Exact-range safe — no
-/// intermediate over/underflows before the *true* output leaves the f64
-/// range; beyond that it saturates to `inf`/`0`, and non-finite inputs
-/// propagate untouched. Per intermediate: orthant `sqrt(s)/sqrt(z)` (split
-/// to skip the `s/z` ratio); SOC `jdet`/`gamma`-dot evaluated after an exact
-/// power-of-two unit-band rescaling with the exponent restored (ratio-free
-/// fourth root in [`nt_scaling`], `2^(ev-el)` factor in [`jdiv`], Dot2
-/// compensation in [`euclid_dot`]); `apply_soc` and `border_values` compose
-/// only *output-scale* products, ordered so every intermediate is bounded by
-/// the entry itself (`(eta * wbar) * sqrt(2)`). Residual, documented rather
-/// than floored: `apply_soc`'s unit-band bracket can overflow when the *rhs*
-/// `v` alone exceeds `~2^(1023-26)` against a small `eta`, and `jdet`/dot
-/// garbage below the Dot2 resolution of near-boundary inputs surfaces as
-/// non-finite values — the KKT health probe rejects those (`NumericalError`),
-/// never a silently relaxed/capped iterate. Convention note: `wbar`/`dot`
-/// use the plus-sign Arrow product (as in [`jprod`]/[`jdiv`],
-/// `x0 y0 + x1ᵀ y1`), while the determinant-side quantities use the
-/// Minkowski `jdet` — the two conventions coexist by design and must not be
-/// conflated.
 pub(super) struct Scaling {
     l_w: Vec<f64>,
     l_winv: Vec<f64>,
@@ -520,6 +399,28 @@ fn apply_soc(soc: &SocScale, v0: f64, v1: &[f64], inverse: bool, out1: &mut [f64
     (w0 * v0 + sign * dot) * scale
 }
 
+/// Nesterov--Todd scaling: numerical contract (#153 §4-2/§4-4)
+/// Numerical contract (#153 §4-2/§4-4; audit trail:
+/// `docs/investigations/issue153/l6/nt_range_audit.md`): inputs are the
+/// block components of cone-interior iterates. Exact-range safe — no
+/// intermediate over/underflows before the *true* output leaves the f64
+/// range; beyond that it saturates to `inf`/`0`, and non-finite inputs
+/// propagate untouched. Per intermediate: orthant `sqrt(s)/sqrt(z)` (split
+/// to skip the `s/z` ratio); SOC `jdet`/`gamma`-dot evaluated after an exact
+/// power-of-two unit-band rescaling with the exponent restored (ratio-free
+/// fourth root in [`nt_scaling`], `2^(ev-el)` factor in [`jdiv`], Dot2
+/// compensation in [`euclid_dot`]); `apply_soc` and `border_values` compose
+/// only *output-scale* products, ordered so every intermediate is bounded by
+/// the entry itself (`(eta * wbar) * sqrt(2)`). Residual, documented rather
+/// than floored: `apply_soc`'s unit-band bracket can overflow when the *rhs*
+/// `v` alone exceeds `~2^(1023-26)` against a small `eta`, and `jdet`/dot
+/// garbage below the Dot2 resolution of near-boundary inputs surfaces as
+/// non-finite values — the KKT health probe rejects those (`NumericalError`),
+/// never a silently relaxed/capped iterate. Convention note: `wbar`/`dot`
+/// use the plus-sign Arrow product (as in [`jprod`]/[`jdiv`],
+/// `x0 y0 + x1ᵀ y1`), while the determinant-side quantities use the
+/// Minkowski `jdet` — the two conventions coexist by design and must not be
+/// conflated.
 pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
     let mut l_w = vec![0.0; blk.l];
     let mut l_winv = vec![0.0; blk.l];
@@ -607,38 +508,69 @@ pub(super) fn jdet(v: &[f64]) -> f64 {
     lorentz_dot(v, v)
 }
 
-/// Visits the upper-triangular (`row <= col`) sparsity pattern of the
-/// block-diagonal `W^2` operator, in column-major order (matching CSC
-/// layout): the orthant contributes one diagonal entry per row; each
-/// SOC block contributes its dense `d x d` upper triangle, column by
-/// column. `f(row, col, is_diagonal)` is called once per entry. Depends
-/// only on block *dimensions*, not NT-scaling values -- builds the KKT
-/// sparsity skeleton once, up front, independent of the per-iteration
-/// values from [`Scaling::w2_values_col_major`] (kept in lockstep by
-/// `conic_kkt_equivalence`). SOCs at or above [`SOC_BORDER_MIN_DIM`] are
-/// skipped (see [`visit_border_pattern`]).
-pub(super) fn visit_w2_pattern(blk: &Blocks, mut f: impl FnMut(usize, usize, bool)) {
-    for i in 0..blk.l {
-        f(i, i, true);
+/// Lorentz inner product `x0 y0 - sum_k x_k y_k` with compensated
+/// (Ogita--Rump--Oishi `Dot2`) accumulation: every product is split exactly
+/// by an FMA and every partial sum by `TwoSum`, so the result behaves as if
+/// computed in twice the working precision and rounded once. Its error is
+/// bounded by `eps |x'y| + gamma_n^2 |x|'|y|` (`x'y` the exact value,
+/// `gamma_n ~ n eps`): relative to the value itself as long as the
+/// cancellation `|x|'|y| / |x'y|` stays below `~1/(n^2 eps)`, instead of the
+/// `eps |x|'|y|` of plain accumulation.
+///
+/// Contract: `x` and `y` non-empty of equal length (checked by a
+/// `debug_assert`; `release` truncates to the shorter slice) with every
+/// component product representable in `f64`. Out of contract — non-finite
+/// components, or products overflowing `f64` — the value is non-finite too:
+/// each product is IEEE-exact, so inf/NaN propagates through the
+/// compensation and the kernel can never silently reassemble a plausible
+/// finite number (callers must pre-scale, cf. the unit-band normalization in
+/// [`soc_exit_step`], or reject such inputs). This is the shared
+/// out-of-contract behaviour asserted for every [`jdet`]-based quantity.
+fn lorentz_dot(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    let (mut sum, mut err) = two_prod(x[0], y[0]);
+    for (&xk, &yk) in x[1..].iter().zip(&y[1..]) {
+        let (p, p_err) = two_prod(-xk, yk);
+        let (s, s_err) = two_sum(sum, p);
+        sum = s;
+        err += s_err + p_err;
     }
-    for (bi, &off) in blk.soc_offsets().iter().enumerate() {
-        if blk.border_idx(bi).is_some() {
-            continue;
-        }
-        let d = blk.soc[bi];
-        for c in 0..d {
-            for r in 0..=c {
-                f(off + r, off + c, r == c);
-            }
-        }
+    sum + err
+}
+
+/// Error-free product: `a * b = hi + lo` exactly.
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let hi = a * b;
+    (hi, a.mul_add(b, -hi))
+}
+
+/// Plain Euclidean inner product with the same [`lorentz_dot`] Dot2
+/// compensation (no sign flip): used where the cancelling sum is the
+/// Euclidean one (the NT `gamma` dot), not the Lorentz one. Same error
+/// bound and same out-of-contract (non-finite) propagation.
+fn euclid_dot(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    let (mut sum, mut err) = two_prod(x[0], y[0]);
+    for (&xk, &yk) in x[1..].iter().zip(&y[1..]) {
+        let (p, p_err) = two_prod(xk, yk);
+        let (s, s_err) = two_sum(sum, p);
+        sum = s;
+        err += s_err + p_err;
     }
+    sum + err
+}
+
+/// Error-free sum (Knuth): `a + b = hi + lo` exactly.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let hi = a + b;
+    let bb = hi - a;
+    (hi, (a - (hi - bb)) + (b - bb))
 }
 
 /// Dynamic-entry kind visited by [`visit_border_pattern`] (matches
 /// [`Scaling::border_values`]'s order). The `usize` payload is the SOC's
-/// `Blocks::border_idx`, `0`-based within that entry's own region
-/// (`aux_u`/`aux_v` are numbered independently -- see [`Blocks`] for why
-/// they live in different KKT halves).
+/// block index, which doubles as its `aux_u`/`aux_v` index (`0`-based within
+/// each region -- see [`Blocks`] for why they live in different KKT halves).
 pub(super) enum BorderEntryKind {
     /// Diagonal `dz` entry: value `-eta^2`.
     Diag,
@@ -648,26 +580,20 @@ pub(super) enum BorderEntryKind {
     CouplingV(usize),
 }
 
-/// Visits the *dynamic* (per-iteration-varying) entries of the
-/// rank-1-border representation for SOCs at or above
-/// [`SOC_BORDER_MIN_DIM`]: per cone (dimension `d`, row offset `off`,
-/// border index `idx`), in order, `d` `Diag` entries at rows `off+k`,
-/// `d` `CouplingU(idx)` entries at rows `off+k`, and `1` `CouplingV(idx)`
-/// entry at row `off` (column implied by `kind`; placement is
-/// `kkt::build_skeleton`'s job). Skips the static `+1`/`-1` corners
+/// Visits the *dynamic* (per-iteration-varying) entries of the rank-1-border
+/// representation of every second-order cone's `W^2`: per cone (dimension
+/// `d`, row offset `off`, index `idx`), in order, `d` `Diag` entries at rows
+/// `off+k`, `d` `CouplingU(idx)` entries at rows `off+k`, and `1`
+/// `CouplingV(idx)` entry at row `off` (column implied by `kind`; placement
+/// is `kkt::build_skeleton`'s job). Skips the static `+1`/`-1` corners
 /// (materialized once by the caller).
 ///
-/// Depends only on block dimensions, not NT-scaling values -- mirrors
-/// [`visit_w2_pattern`]'s role for the dense path; must stay in lockstep
-/// with [`Scaling::border_values`] (checked by
-/// `conic_kkt_direction_matches_dense_schur_oracle` case
-/// `single_large_soc_border` and `soc_border_expansion_matches_dense_w2`).
+/// Depends only on block dimensions, not NT-scaling values; must stay in
+/// lockstep with [`Scaling::border_values`] (checked by
+/// `conic_kkt_direction_matches_dense_schur_oracle`).
 pub(super) fn visit_border_pattern(blk: &Blocks, mut f: impl FnMut(usize, BorderEntryKind)) {
-    for (bi, &off) in blk.soc_offsets().iter().enumerate() {
-        let Some(idx) = blk.border_idx(bi) else {
-            continue;
-        };
-        let d = blk.soc[bi];
+    for (idx, &off) in blk.soc_offsets().iter().enumerate() {
+        let d = blk.soc[idx];
         for k in 0..d {
             f(off + k, BorderEntryKind::Diag);
         }
@@ -679,64 +605,16 @@ pub(super) fn visit_border_pattern(blk: &Blocks, mut f: impl FnMut(usize, Border
 }
 
 impl Scaling {
-    /// Values of the block-diagonal `W^2` operator's upper triangle, in
-    /// the same column-major order as [`visit_w2_pattern`].
-    ///
-    /// Orthant entries are `w_i^2`. Each SOC block uses the
-    /// quadratic-representation closed form `W^2 = P(w) = 2 w w^T -
-    /// jdet(w) J` (`w = eta * wbar`, `J = diag(1,-1,...,-1)`; Faraut &
-    /// Koranyi 1994, Alizadeh & Goldfarb 2003 Sec. 2), cross-checked
-    /// against `apply_soc`'s arrow+rank-one form by
-    /// `nt_scaling_soc_w_squared_matches_quadratic_representation`. This
-    /// gives each `(row, col)` entry directly, `O(d^2)` total per block
-    /// (dense by design -- a single huge SOC is out of scope here, see
-    /// [`border_values`]). SOCs at or above [`SOC_BORDER_MIN_DIM`] are
-    /// skipped (matches [`visit_w2_pattern`]'s skip).
-    pub(super) fn w2_values_col_major(&self, blk: &Blocks) -> Vec<f64> {
-        // Capacity over *dense-path* cones only -- a border cone's `d(d+1)/2`
-        // would put the huge-SOC case right back at the O(d^2) allocation
-        // this representation exists to avoid.
-        let dense_cap: usize = blk
-            .soc
-            .iter()
-            .enumerate()
-            .filter(|&(bi, _)| blk.border_idx(bi).is_none())
-            .map(|(_, &d)| d * (d + 1) / 2)
-            .sum();
-        let mut out = Vec::with_capacity(blk.l + dense_cap);
-        for i in 0..blk.l {
-            out.push(self.l_w[i] * self.l_w[i]);
-        }
-        for (bi, _) in blk.soc_offsets().iter().enumerate() {
-            if blk.border_idx(bi).is_some() {
-                continue;
-            }
-            let d = blk.soc[bi];
-            let sc = &self.soc[bi];
-            let w: Vec<f64> = sc.wbar.iter().map(|v| v * sc.eta).collect();
-            let det_w = w[0] * w[0] - w[1..].iter().map(|v| v * v).sum::<f64>();
-            for c in 0..d {
-                for r in 0..=c {
-                    let j_rc = if r != c {
-                        0.0
-                    } else if r == 0 {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    out.push(2.0 * w[r] * w[c] - det_w * j_rc);
-                }
-            }
-        }
-        out
+    /// Orthant diagonal of `W^2` (`w_i^2`), one entry per orthant row.
+    pub(super) fn orthant_w2_values(&self) -> Vec<f64> {
+        self.l_w.iter().map(|w| w * w).collect()
     }
 
     /// Values of the rank-1-border representation's *dynamic* entries, in
-    /// [`visit_border_pattern`]'s order: exact expansion `W^2 = eta^2 (I +
-    /// u u^T - v v^T)`, `u = sqrt(2) wbar`, `v = sqrt(2) e0`, from `W^2 =
-    /// 2 w w^T - jdet(w) J` (`w = eta*wbar`, `jdet(w) = eta^2`) and `J =
-    /// 2 e0 e0^T - I` (matches [`w2_values_col_major`]'s `J`; verified vs
-    /// dense in `soc_border_expansion_matches_dense_w2`).
+    /// [`visit_border_pattern`]'s order: the expansion `W^2 = eta^2 (I + u
+    /// u^T - v v^T)`, `u = sqrt(2) wbar`, `v = sqrt(2) e0`, from `W^2 = 2 w
+    /// w^T - jdet(w) J` (`w = eta*wbar`, `jdet(w) = eta^2`) and `J = 2 e0
+    /// e0^T - I`.
     ///
     /// The `-W^2` KKT block stores `-eta^2 I` directly; the rank-1 terms
     /// re-inject via Schur elimination of `aux_u` (corner `+1`, column
@@ -745,14 +623,20 @@ impl Scaling {
     /// sign pair whose Schur complement reproduces `-W^2` (others off by
     /// `O(1)`), forced by `-W^2`'s negative-definiteness relative to
     /// `eta^2 I`.
+    ///
+    /// The two expressions are equal in exact arithmetic but not in `f64`:
+    /// `W^2` has eigenvalues `eta^2 (wbar0 +- |wbar1|)^2` and `eta^2`, so
+    /// near the boundary (`wbar0 >> 1`) its smallest eigenvalue
+    /// `~eta^2 / (4 wbar0^2)` falls below the rounding error `eps * 2 wbar0^2
+    /// eta^2` of the entries of the materialised dense matrix, which then
+    /// factors as an indefinite matrix. The border entries carry only
+    /// `O(eps * sqrt(kappa))` error, *provided each `aux` is eliminated after
+    /// its cone's `dz` rows* (eliminating it first reconstitutes the dense
+    /// Schur complement); `kkt::aux_behind_last_dz` enforces that order.
     pub(super) fn border_values(&self, blk: &Blocks) -> Vec<f64> {
         const SQRT_2: f64 = std::f64::consts::SQRT_2;
         let mut out = Vec::new();
-        for (bi, _) in blk.soc_offsets().iter().enumerate() {
-            if blk.border_idx(bi).is_none() {
-                continue;
-            }
-            let d = blk.soc[bi];
+        for (bi, &d) in blk.soc.iter().enumerate() {
             let sc = &self.soc[bi];
             let eta = sc.eta;
             for _ in 0..d {
