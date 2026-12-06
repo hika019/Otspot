@@ -193,6 +193,16 @@ impl KktSkeleton {
                 }
             }
         }
+        // Hypothesis H-B probe (`OTSPOT_Q153_ORTHREG`): the identical static
+        // floor on the ORTHANT diagonals of `W^2` instead of the SOC ones.
+        // `visit_w2_pattern` emits the orthant diagonals first (one per row),
+        // so slots `0..blk.l` are exactly the orthant entries.
+        let oreg = super::q153diag::diag().orth_reg;
+        if oreg > 0.0 {
+            for slot in self.w2_slots.iter().take(blk.l) {
+                values[*slot] -= oreg;
+            }
+        }
         let border_vals = sc.border_values(blk);
         debug_assert_eq!(border_vals.len(), self.border_slots.len());
         // Same unregularized-by-design rationale as `W^2` above: these are

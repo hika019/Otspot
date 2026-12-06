@@ -18,6 +18,8 @@
 //!   [`super::kkt::factorize_with_retry`] escalation ladder to single rungs.
 //! * `OTSPOT_Q153_W2REG=<f>` — diagnostic static floor added to the SOC
 //!   diagonal of `W^2` (experiment A-3 (v); unset = exact production path).
+//! * `OTSPOT_Q153_ORTHREG=<f>` — same floor on the *orthant* diagonals
+//!   (hypothesis H-B probe; unset = exact production path).
 //! * `OTSPOT_Q153_F1=1` — stable jdet/dot/boundary-root kernels
 //!   (L5 candidate F1; see [`super::stable`]).
 
@@ -58,6 +60,11 @@ pub struct Diag {
     /// diagonal of `W^2` (and the border `Diag` entries), Clarabel-style.
     /// 0 (default, env unset) preserves production numerics bit-for-bit.
     pub w2_reg: f64,
+    /// Hypothesis H-B probe: the same static floor applied to the *orthant*
+    /// diagonals of `W^2` instead (`OTSPOT_Q153_ORTHREG`). Diagnostic only —
+    /// separates whether b50000's pivot death originates on the SOC side or
+    /// the orthant side of the `W^2` block. 0 = inert.
+    pub orth_reg: f64,
 }
 
 impl Diag {
@@ -87,6 +94,11 @@ impl Diag {
             theta,
             ladder,
             w2_reg: std::env::var("OTSPOT_Q153_W2REG")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| *v > 0.0 && v.is_finite())
+                .unwrap_or(0.0),
+            orth_reg: std::env::var("OTSPOT_Q153_ORTHREG")
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| *v > 0.0 && v.is_finite())
