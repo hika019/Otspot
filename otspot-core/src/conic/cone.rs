@@ -157,16 +157,15 @@ pub(super) fn jdiv(blk: &Blocks, lambda: &[f64], v: &[f64]) -> Vec<f64> {
     for (bi, &off) in offs.iter().enumerate() {
         let d = blk.soc[bi];
         let l0 = lambda[off];
-        let l1 = &lambda[off + 1..off + d];
-        let v0 = v[off];
-        let v1 = &v[off + 1..off + d];
         // Arrow(lambda) = [[l0, l1^T],[l1, l0 I]].
-        // rho = l0^2 - ||l1||^2 (Jordan determinant).
-        let nl1: f64 = l1.iter().map(|a| a * a).sum();
-        let rho = l0 * l0 - nl1;
-        let l1v1: f64 = l1.iter().zip(v1).map(|(a, b)| a * b).sum();
-        // u0 = (l0 v0 - l1^T v1) / rho
-        u[off] = (l0 * v0 - l1v1) / rho;
+        // rho = l0^2 - ||l1||^2 (Jordan determinant, compensated — see
+        // [`jdet`]; lambda near the cone boundary makes rho cancelling).
+        let rho = jdet(&lambda[off..off + d]);
+        // u0 = (l0 v0 - l1^T v1) / rho — the numerator is the Lorentz inner
+        // product of the two blocks, compensated for the same reason (it
+        // enters every corrector's Newton rhs).
+        let l1v1 = lorentz_dot(&lambda[off..off + d], &v[off..off + d]);
+        u[off] = l1v1 / rho;
         // u1 = (v1 - (l1/l0)*(v0 - u0*?...)) closed form:
         // From l0*u1 + u0*l1 = v1  =>  u1 = (v1 - u0*l1)/l0
         let u0 = u[off];
@@ -359,6 +358,16 @@ fn first_exit_step(a: f64, b: f64, c: f64) -> Option<f64> {
 /// `gamma_n ~ n eps`): relative to the value itself as long as the
 /// cancellation `|x|'|y| / |x'y|` stays below `~1/(n^2 eps)`, instead of the
 /// `eps |x|'|y|` of plain accumulation.
+///
+/// Contract: `x` and `y` non-empty of equal length (checked by a
+/// `debug_assert`; `release` truncates to the shorter slice) with every
+/// component product representable in `f64`. Out of contract — non-finite
+/// components, or products overflowing `f64` — the value is non-finite too:
+/// each product is IEEE-exact, so inf/NaN propagates through the
+/// compensation and the kernel can never silently reassemble a plausible
+/// finite number (callers must pre-scale, cf. the unit-band normalization in
+/// [`soc_exit_step`], or reject such inputs). This is the shared
+/// out-of-contract behaviour asserted for every [`jdet`]-based quantity.
 fn lorentz_dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
     let (mut sum, mut err) = two_prod(x[0], y[0]);
@@ -494,10 +503,17 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
     Scaling { l_w, l_winv, soc }
 }
 
-/// Jordan determinant `w0^2 - ||w1||^2`.
-fn jdet(v: &[f64]) -> f64 {
-    let tail: f64 = v[1..].iter().map(|a| a * a).sum();
-    v[0] * v[0] - tail
+/// Jordan determinant `w0^2 - ||w1||^2`, evaluated with the compensated
+/// [`lorentz_dot`] (contract below).
+///
+/// Compensation is not cosmetic here: every downstream feasibility test
+/// (`is_in_interior`, the cone-residual diagnostics, [`nt_scaling`]) branches
+/// on the SIGN of this value, and near the boundary the cancellation
+/// `w0^2 - ||w1||^2` leaves a result of the same magnitude as the rounding
+/// error of naive accumulation — exactly the band where a false sign turns a
+/// healthy iterate into a spurious `NumericalError` (issue #153).
+pub(super) fn jdet(v: &[f64]) -> f64 {
+    lorentz_dot(v, v)
 }
 
 /// Visits the upper-triangular (`row <= col`) sparsity pattern of the

@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3591 testcases, 45 ignored
+# totals: 3593 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -162,6 +162,8 @@ otspot-core	conic::tests::empty_cone_equality_only_socp	active
 otspot-core	conic::tests::fixed_variable_bound_bridges_to_equality_row	active
 otspot-core	conic::tests::infeasible_certificate_is_farkas	active
 otspot-core	conic::tests::infeasible_lp_detected	active
+otspot-core	conic::tests::jdet_compensated_matches_exact_integer_oracle_in_ulp_band	active
+otspot-core	conic::tests::jdet_propagates_non_finite_inputs	active
 otspot-core	conic::tests::lp_as_socp_matches_simplex	active
 otspot-core	conic::tests::max_step_on_or_outside_soc_boundary_is_exact	active
 otspot-core	conic::tests::max_step_soc_root_is_scale_and_dimension_invariant	active

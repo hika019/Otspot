@@ -6069,3 +6069,82 @@ fn max_step_on_or_outside_soc_boundary_is_exact() {
         0.0
     );
 }
+
+/// Sentinel (#153 §4-3): `jdet` must honor the compensated-Dot2 contract in
+/// the ulp band — for blocks whose components share one binary exponent the
+/// exact value of `v0^2 - v1^2 - ... - vd^2` is an integer multiple of
+/// `2^{-104}`, and `jdet` must return it (correctly rounded) even when the
+/// cancellation leaves `|jdet| ~ 2^{-52}` of `v0^2`. Naive accumulation has
+/// absolute error `~2^{-52}` here — the same size as the true value, so it
+/// loses (and can flip) the sign; the construction below (tail squared sum
+/// truncated to just under a square) sits exactly in that band. The oracle
+/// is pure integer arithmetic, independent of the kernel under test.
+#[test]
+fn jdet_compensated_matches_exact_integer_oracle_in_ulp_band() {
+    fn isqrt(s: i128) -> i128 {
+        if s <= 0 {
+            return 0;
+        }
+        let mut x = (s as f64).sqrt() as i128 + 2;
+        while x * x > s {
+            x -= 1;
+        }
+        x
+    }
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 15) as i128 % (1i128 << 49) + (1i128 << 52)
+    };
+    let mut naive_wrong = 0usize;
+    for trial in 0..200 {
+        let (m1, m2) = (next(), next());
+        let s = m1 * m1 + m2 * m2;
+        let mut m0 = isqrt(s);
+        if m0 * m0 == s {
+            m0 -= 1;
+        }
+        // All mantissas in [2^52, 2^53): shared exponent 2^-52.
+        assert!((1i128 << 52..1i128 << 53).contains(&m0), "trial {trial}");
+        let v: Vec<f64> = [m0, m1, m2]
+            .iter()
+            .map(|&m| m as f64 * 2f64.powi(-52))
+            .collect();
+        let j_int = m0 * m0 - m1 * m1 - m2 * m2;
+        let exact = j_int as f64 * 2f64.powi(-104);
+        assert_eq!(
+            cone::jdet(&v),
+            exact,
+            "trial {trial}: jdet must equal the exact value {exact} (j_int={j_int})"
+        );
+        let naive = v[0] * v[0] - (v[1] * v[1] + v[2] * v[2]);
+        if naive != exact {
+            naive_wrong += 1;
+        }
+    }
+    assert!(
+        naive_wrong > 20,
+        "the ulp-band construction must actually discriminate: {naive_wrong}/200"
+    );
+}
+
+/// Sentinel (#153 §4-3): the documented out-of-contract behaviour of
+/// `jdet`/`lorentz_dot` — non-finite components and products that overflow
+/// f64 are outside the compensated-error guarantee; the kernel must then
+/// propagate non-finite (inf or NaN) and never recover a plausible finite
+/// value that downstream code would trust.
+#[test]
+fn jdet_propagates_non_finite_inputs() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!cone::jdet(&[1.0, bad, 1.0]).is_finite());
+        assert!(!cone::jdet(&[bad, 1.0, 1.0]).is_finite());
+    }
+    // Products beyond the representable range: exact value may be perfectly
+    // small (a cancelled square difference), but the kernel must refuse
+    // loudly (non-finite), not silently return the cancelled finite value.
+    let big = 1e200;
+    assert!(!cone::jdet(&[big, big, 0.0]).is_finite());
+    assert!(!cone::jdet(&[big, big, big]).is_finite());
+}
