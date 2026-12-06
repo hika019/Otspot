@@ -1,4 +1,4 @@
-# Issue #153 本番修正統合 — §3 統合分析 (R2 vs F1/F2 5 観点差分と採用判定)
+# issue 153 本番修正統合 — §3 統合分析 (R2 vs F1/F2 5 観点差分と採用判定)
 
 本分析の時点の本番基準: `origin/main` = `f52a1964`。作業 branch:
 `feat/conic-border-production-153` (この doc を含む)。

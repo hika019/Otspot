@@ -1,4 +1,4 @@
-# Issue #153 §4-4 — NT 演算全体の動的範囲監査 (overflow/underflow 経路列挙)
+# issue 153 §4-4 — NT 演算全体の動的範囲監査 (overflow/underflow 経路列挙)
 
 対象: `otspot-core/src/conic/cone.rs` の NT スケーリング連鎖
 (`nt_scaling` → `Scaling::apply_w/apply_winv` → `w2_values_col_major`/

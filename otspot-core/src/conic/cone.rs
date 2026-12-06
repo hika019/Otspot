@@ -513,7 +513,7 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
 /// on the SIGN of this value, and near the boundary the cancellation
 /// `w0^2 - ||w1||^2` leaves a result of the same magnitude as the rounding
 /// error of naive accumulation — exactly the band where a false sign turns a
-/// healthy iterate into a spurious `NumericalError` (issue #153).
+/// healthy iterate into a spurious `NumericalError` (issue 153).
 pub(super) fn jdet(v: &[f64]) -> f64 {
     lorentz_dot(v, v)
 }
