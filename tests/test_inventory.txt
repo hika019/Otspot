@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3605 testcases, 45 ignored
+# totals: 3622 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1085,10 +1085,16 @@ otspot-core	qp::diagnostics::tests::exclusive_buckets_sum_to_parent_when_complet
 otspot-core	qp::diagnostics::tests::materialize_durations_are_exclusive_assembly_and_counted_by_order	active
 otspot-core	qp::diagnostics::tests::negative_other_is_surfaced_not_clamped	active
 otspot-core	qp::global::bound::tests::bilinear_off_diagonal_handled	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_ignores_overstated_primal_objective_and_clamps_dual_sign	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_rejects_non_optimal_statuses	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_rejects_nonfinite_and_mismatched_duals	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_symmetrizes_asymmetric_q	active
 otspot-core	qp::global::bound::tests::concave_diag_qp_interval_min_at_corner	active
 otspot-core	qp::global::bound::tests::convex_diag_qp_interval_matches_box_min	active
 otspot-core	qp::global::bound::tests::feasibility_classifier_accepts_only_verified_statuses	active
 otspot-core	qp::global::bound::tests::infinite_bound_returns_unbounded_interval	active
+otspot-core	qp::global::bound::tests::interval_quadratic_bounds_overflow_fails_open	active
+otspot-core	qp::global::bound::tests::interval_quadratic_bounds_subnormal_underflow_never_overestimates	active
 otspot-core	qp::global::bound::tests::linear_objective_contributes	active
 otspot-core	qp::global::bound::tests::product_interval_general	active
 otspot-core	qp::global::bound::tests::square_interval_negative_box	active
@@ -1099,19 +1105,29 @@ otspot-core	qp::global::bound::tests::warm_unsafe_when_x_on_boundary	active
 otspot-core	qp::global::bound::tests::warm_unsafe_when_x_outside_box_post_branching	active
 otspot-core	qp::global::bound_alpha_bb::tests::add_scalar_to_diagonal_inserts_missing_diag	active
 otspot-core	qp::global::bound_alpha_bb::tests::add_scalar_to_diagonal_sums_existing_diag	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_certified_dual_lb_underestimates_under_coarse_tolerance_and_large_offset	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_lb_tightens_as_box_shrinks	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_overflow_box_returns_none_without_panic	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_preserves_drop_tol_off_diagonal_entries	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_rejects_insufficient_non_psd_alpha	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_returns_none_for_infinite_box	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_returns_none_for_zero_alpha	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_returns_warm_start_with_x_clamped_to_bounds	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_subnormal_underflow_never_overestimates	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_with_linear_eq_constraint	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_yields_finite_lb_for_concave_box	active
 otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_covers_off_diag_full_symmetric	active
+otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_detects_f64_absorbed_indefiniteness	active
+otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_guarantees_exact_diagonal_dominance_under_cancellation	active
 otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_positive_on_concave_diag	active
 otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_zero_on_psd	active
 otspot-core	qp::global::bound_alpha_bb::tests::relaxation_matches_original_at_corners	active
 otspot-core	qp::global::bound_alpha_bb::tests::relaxation_underestimates_strictly_in_interior	active
 otspot-core	qp::global::bound_mccormick::tests::collect_bilinear_pairs_full_symmetric_aggregates_off_diag	active
 otspot-core	qp::global::bound_mccormick::tests::collect_bilinear_pairs_upper_only_storage	active
+otspot-core	qp::global::bound_mccormick::tests::global_qp_smoking_gun_never_falsely_certifies_local_min	active
+otspot-core	qp::global::bound_mccormick::tests::mccormick_certified_dual_lb_catches_unpriced_reduced_cost_smoking_gun	active
+otspot-core	qp::global::bound_mccormick::tests::mccormick_drop_tol_box_edge_never_drops_envelope_coefficient	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_holds_on_n8_dense_bilinear	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_none_for_infinite_box	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_none_for_zero_q	active
@@ -1123,6 +1139,7 @@ otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_underestimates_obje
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_linear_eq_constraint	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_linear_ge_constraint	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_zero_coef_box_edges	active
+otspot-core	qp::global::bound_mccormick::tests::mccormick_subnormal_underflow_square_never_overestimates	active
 otspot-core	qp::global::bound_mccormick::tests::subpricing_objective_boundary_and_offset_are_accounted_once	active
 otspot-core	qp::global::bound_mccormick::tests::tiny_negative_bilinear_term_is_required_for_a_valid_lower_bound	active
 otspot-core	qp::global::bound_mccormick::tests::w_interval_diag_zero_crossing	active
