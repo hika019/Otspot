@@ -97,14 +97,14 @@ fn singleton_ineq(
             return Err(PresolveStatus::Infeasible);
         }
         if implied < ub - ZERO_TOL {
-            st.bounds[j].1 = implied;
+            st.bounds[j].1 = implied.max(lb);
         }
     } else {
         if implied > ub + ZERO_TOL {
             return Err(PresolveStatus::Infeasible);
         }
         if implied > lb + ZERO_TOL {
-            st.bounds[j].0 = implied;
+            st.bounds[j].0 = implied.min(ub);
         }
     }
 

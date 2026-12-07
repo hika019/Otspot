@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3604 testcases, 45 ignored
+# totals: 3605 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -776,6 +776,7 @@ otspot-core	presolve::activity::tests::public_api_milp_numerical_edge_cases_pres
 otspot-core	presolve::activity::tests::public_api_tiny_coeff_preserves_feasibility_and_optimum_across_lp_qp_milp_miqp	active
 otspot-core	presolve::activity::tests::public_api_tiny_coeff_sweep_constraint_types_and_permutations	active
 otspot-core	presolve::activity::tests::qp_phase2_does_not_pair_same_sign_tiny_coeff_le_rows_as_equality	active
+otspot-core	presolve::activity::tests::qp_presolve_singleton_ineq_near_crossing_bounds_never_panics	active
 otspot-core	presolve::activity::tests::zero_coefficient_is_skipped	active
 otspot-core	presolve::postsolve::bound_active_tol_tests::test_bound_active_tol_unit_scale	active
 otspot-core	presolve::postsolve::bound_active_tol_tests::test_sentinel_c4_independent_lb_ub_scaling_at_lb	active

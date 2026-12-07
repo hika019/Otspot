@@ -775,7 +775,12 @@ pub(crate) fn propagate_row_bounds(
                 new_lb = old_lb;
                 new_ub = old_ub;
             } else {
-                let mid = (new_lb + 0.5 * (new_ub - new_lb)).clamp(old_lb, old_ub);
+                let raw_mid = new_lb + 0.5 * (new_ub - new_lb);
+                let mid = if old_lb <= old_ub {
+                    raw_mid.clamp(old_lb, old_ub)
+                } else {
+                    raw_mid
+                };
                 new_lb = mid;
                 new_ub = mid;
             }
@@ -1392,6 +1397,47 @@ mod tests {
             (res.solution[0] - 1.0).abs() < 1e-3,
             "x must reach 1.0 (true optimum), got {:?}",
             res.solution
+        );
+    }
+
+    #[test]
+    fn qp_presolve_singleton_ineq_near_crossing_bounds_never_panics() {
+        use crate::options::SolverOptions;
+        use crate::qp::{solve_qp_with, QpProblem};
+        use otspot_num::sparse::CscMatrix;
+
+        // Singleton row -0.7101981681049911 * x0 <= 0.5 implies x0 >= -0.7040288506152317,
+        // while box ub is 1 ulp below (-0.7040288506152318). step9 must not leave an
+        // inverted (lb > ub) pair that panics step10's propagate_row_bounds clamp.
+        let a_00 = -0.7101981681049911_f64;
+        let ub_x0 = (0.5_f64 / a_00).next_down();
+        let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1.0, 1.0], 2, 2).unwrap();
+        let a = CscMatrix::from_triplets(
+            &[0, 1, 1],
+            &[0, 0, 1],
+            &[a_00, 0.16929726382996918, 0.9093346814622358],
+            2,
+            2,
+        )
+        .unwrap();
+        let qp = QpProblem::new(
+            q,
+            vec![0.5, 0.0],
+            a,
+            vec![0.5, 0.5],
+            vec![
+                (-1.6947923512776706, ub_x0),
+                (-1.9803295910783885, 1.9803295910783885),
+            ],
+            vec![ConstraintType::Le, ConstraintType::Le],
+        )
+        .unwrap();
+        let res = solve_qp_with(&qp, &SolverOptions::default());
+        assert!(
+            res.objective.is_finite() || res.status == crate::problem::SolveStatus::Infeasible,
+            "unexpected result status={:?} obj={}",
+            res.status,
+            res.objective
         );
     }
 }
