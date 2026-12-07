@@ -1,0 +1,20 @@
+group,family,cond,eps,optimal,full_kkt,primal_only,oracle_missing,fail,diag_eps_pass,diag_strict_pass,downgraded_vs_diag,upgraded_vs_diag
+D (qcqp_ball 2x2 + extra),qcqp_ball,E00,1e-06,5,5,0,0,0,5,5,0,0
+D (qcqp_ball 2x2 + extra),qcqp_ball,E01,1e-06,21,21,0,0,0,21,20,0,0
+D (qcqp_ball 2x2 + extra),qcqp_ball,E01,1e-10,4,4,0,0,0,4,4,0,0
+D (qcqp_ball 2x2 + extra),qcqp_ball,E10,1e-06,8,8,0,0,0,8,8,0,0
+D (qcqp_ball 2x2 + extra),qcqp_ball,E11,1e-06,21,21,0,0,0,21,20,0,0
+D (qcqp_ball 2x2 + extra),qcqp_ball,E11,1e-10,4,4,0,0,0,4,4,0,0
+D (qcqp_ball 2x2 + extra),qcqp_ball,default,1e-06,4,4,0,0,0,4,4,0,0
+E e5 (q153 suite),qcqp_ball,E00,1e-06,8,8,0,0,0,8,8,0,0
+E e5 (q153 suite),qcqp_ball,E01,1e-06,11,11,0,0,0,11,11,0,0
+E fam,qcqp_portfolio,E00,1e-06,5,0,5,0,0,5,5,5,0
+E fam,qcqp_portfolio,E01,1e-06,5,0,5,0,0,5,5,5,0
+E fam,socp_ball,E00,1e-06,6,6,0,0,0,6,6,0,0
+E fam,socp_ball,E01,1e-06,6,6,0,0,0,6,6,0,0
+E fam,socp_portfolio,E00,1e-06,5,0,5,0,0,5,5,5,0
+E fam,socp_portfolio,E01,1e-06,5,0,5,0,0,5,5,5,0
+E holdout,qcqp_ball,E00,1e-06,6,6,0,0,0,6,6,0,0
+E holdout,qcqp_ball,E01,1e-06,8,8,0,0,0,8,8,0,0
+E perm,qcqp_ball,E00,1e-06,4,4,0,0,0,4,4,0,0
+E perm,qcqp_ball,E01,1e-06,8,8,0,0,0,8,8,0,0
