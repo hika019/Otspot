@@ -467,15 +467,125 @@ fn conic_socp_route_peak_within_budget() {
 }
 
 // ---------------------------------------------------------------------------
-// Conic SOCP route: one huge second-order cone (Phase 3b rank-1 border)
+// Conic SOCP route: many mid-size cones coupled through G (ordering memory)
+// ---------------------------------------------------------------------------
+
+/// `MID_SOC_K` cones of dimension `MID_SOC_D`, each row of `G` coupling to
+/// three `x` columns inside the cone's own window of `MID_SOC_D` columns
+/// (windows of neighbouring cones overlap), `n = m / 2`. The shape where the
+/// elimination-order search, not the factor, dominates setup: joining every
+/// cone's `dz` rows into a clique in the AMD input is `sum d(d-1)/2 = 32.6M`
+/// edges here (`ordering` alone: 4.1s and +1.2 GB, against 0.8s and +50 MB
+/// for AMD on the border graph, and `nnz(L)` 95M against 10.5M).
+const MID_SOC_K: usize = 1_000;
+const MID_SOC_D: usize = 256;
+
+/// Measured peak (release, `cargo nextest run --release -p otspot-core --test
+/// memory_budget --no-capture -E 'test(conic_many_mid_soc)'`, this machine):
+/// 502 MB, 6.2s (one IPM iteration). The clique-proxy order search it
+/// replaces peaks at 1579 MB / 15.0s on this problem. Budget 1 GiB: 2.0x the
+/// measured value (not the usual 3x, which would sit above the regression it
+/// has to catch).
+const MID_SOC_PEAK_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+
+fn build_banded_mid_soc_socp() -> ConicProblem {
+    let (k, d) = (MID_SOC_K, MID_SOC_D);
+    let m = k * d;
+    let n = m / 2;
+    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    for cone in 0..k {
+        let start = cone * n / k;
+        for r in 0..d {
+            let row = cone * d + r;
+            for t in 0..3usize {
+                // Deterministic integer hash: no RNG dependency, reproducible.
+                let h = row
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(t.wrapping_mul(40_503))
+                    >> 7;
+                rows.push(row);
+                cols.push((start + h % d) % n);
+                vals.push(if (h + t) % 2 == 0 { -1.0 } else { 0.5 });
+            }
+        }
+    }
+    let g = CscMatrix::from_triplets(&rows, &cols, &vals, m, n).expect("banded mid-SOC G");
+    ConicProblem {
+        c: vec![0.0; n],
+        a: CscMatrix::from_triplets(&[], &[], &[], 0, n).expect("empty A"),
+        b: vec![],
+        g,
+        h: vec![1.0; m],
+        cone: ConeSpec {
+            l: 0,
+            soc: vec![d; k],
+        },
+    }
+}
+
+/// Matrix side for the pre-measurement GEMM warmup: strictly above faer's
+/// `NANO_GEMM_THRESHOLD` (`16^3`) so `faer::linalg::matmul::matmul` enters
+/// `private-gemm-x86` / `gemm` and initializes its one-time per-thread scratch
+/// slab (`thread_local! static MEM`, sized `2 * L3_scaled`: 4 MiB on QEMU,
+/// 180 MiB on 2-vCPU Xeon, 960 MiB on high-L3 CI runners) before `reset_peak()`.
+const GEMM_TLS_WARMUP_DIM: usize = 32;
+
+fn warmup_faer_gemm_tls() {
+    let a = faer::Mat::<f64>::zeros(GEMM_TLS_WARMUP_DIM, GEMM_TLS_WARMUP_DIM);
+    let b = faer::Mat::<f64>::zeros(GEMM_TLS_WARMUP_DIM, GEMM_TLS_WARMUP_DIM);
+    let mut c = faer::Mat::<f64>::zeros(GEMM_TLS_WARMUP_DIM, GEMM_TLS_WARMUP_DIM);
+    faer::linalg::matmul::matmul(
+        c.as_mut(),
+        faer::Accum::Replace,
+        a.as_ref(),
+        b.as_ref(),
+        1.0,
+        faer::Par::Seq,
+    );
+    std::hint::black_box(&c);
+}
+
+/// Setup-memory fence for the elimination-order search: one IPM iteration on
+/// the shape above, so the peak is dominated by order selection and the first
+/// factorization. Status and objective are irrelevant (the point is
+/// allocation), only the peak is asserted.
+#[test]
+fn conic_many_mid_soc_banded_ordering_peak_within_budget() {
+    let _serial = lock_measurement();
+    warmup_faer_gemm_tls();
+    let problem = build_banded_mid_soc_socp();
+    let opts = ConicOptions {
+        max_iter: 1,
+        ..ConicOptions::default()
+    };
+
+    reset_peak();
+    let r = solve_socp(&problem, &opts);
+    maybe_inject_dense_blowup(MID_SOC_PEAK_BUDGET_BYTES);
+    let peak = peak_bytes();
+    eprintln!(
+        "conic_mid_soc peak={peak} bytes ({:.2} MB), status={:?}",
+        peak as f64 / 1_048_576.0,
+        r.status
+    );
+    assert!(
+        peak <= MID_SOC_PEAK_BUDGET_BYTES,
+        "mid-size many-cone route peak {:.1} MB exceeds {:.1} MB budget ({MID_SOC_K} cones of {MID_SOC_D})",
+        peak as f64 / 1_048_576.0,
+        MID_SOC_PEAK_BUDGET_BYTES as f64 / 1_048_576.0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Conic SOCP route: one huge second-order cone (rank-1 border)
 // ---------------------------------------------------------------------------
 
 /// Single-SOC dimension for the border-representation fence. Matches the
 /// QPLIB DCQ shape (the QCQP->SOCP bridge emits one SOC of dimension `n+2`
-/// per quadratic term; QPLIB_8585 has `n = 99,999`). Any dimension at or
-/// above `conic::cone::SOC_BORDER_MIN_DIM` takes the same `O(d)` border
-/// path; this size makes the O(d^2) alternative unambiguous: a dense
-/// `d x d` `W^2` block would need `d^2 * 8` bytes = 80 GB.
+/// per quadratic term; QPLIB_8585 has `n = 99,999`). Every second-order cone
+/// takes the `O(d)` border path; this size makes the O(d^2) alternative
+/// unambiguous: a dense `d x d` `W^2` block would need `d^2 * 8` bytes =
+/// 80 GB.
 const HUGE_SOC_D: usize = 100_000;
 
 /// Measured peak (release, `cargo test --release --test memory_budget
@@ -485,12 +595,12 @@ const HUGE_SOC_D: usize = 100_000;
 /// construction: the KKT skeleton stores `O(d)` entries for the cone (a
 /// diagonal, one dense border column of length `d`, one single-entry
 /// column, two corners) instead of the dense representation's `d(d+1)/2`,
-/// and the aux columns are pinned after AMD so `L`'s fill stays `O(nnz)`
-/// (`kkt::amd_pinned_aux`). The dense alternative's *first* allocation
-/// alone (`d(d+1)/2 * 8` = 40 GB) exceeds this budget by ~170x, so any
-/// regression to it fails instantly (in practice it aborts the process on
-/// the allocation itself -- observed during development when
-/// `w2_values_col_major`'s capacity still counted border cones).
+/// and the aux columns of a cone this large end up last in the AMD order (pinned,
+/// or deferred by AMD as dense nodes) so `L`'s
+/// fill stays `O(nnz)` (`kkt::amd_pinned`, `kkt::amd_border_fixup`). The dense
+/// alternative's *first* allocation alone (`d(d+1)/2 * 8` = 40 GB) exceeds
+/// this budget by ~170x, so any regression to it fails instantly (in
+/// practice it aborts the process on the allocation itself).
 const HUGE_SOC_PEAK_BUDGET_BYTES: usize = 240 * 1024 * 1024;
 
 /// `min -x1` s.t. `x0 = 1`, `x in Q_d` via `G = -I`, `h = 0`. Hand-provable
@@ -517,17 +627,17 @@ fn build_single_huge_soc_socp(d: usize) -> (ConicProblem, f64) {
 }
 
 /// Peak allocation fence for a single `d = 100,000` second-order cone
-/// through the real `solve_socp` entry point -- the Phase 3b
-/// rank-1-border KKT representation (`cone::visit_border_pattern`) is the
-/// only reason this can run at all: the pre-3b dense `W^2` block for this
-/// cone alone would be an 80 GB allocation (see `HUGE_SOC_D`).
+/// through the real `solve_socp` entry point -- the rank-1-border KKT
+/// representation (`cone::visit_border_pattern`) is the only reason this can
+/// run at all: a dense `W^2` block for this cone alone would be an 80 GB
+/// allocation (see `HUGE_SOC_D`).
 ///
 /// **No-op failure guarantee**: flipping `INJECT_QUADRATIC_BLOWUP` to `true`
 /// makes this FAIL (verified manually, same mechanism as the other three
-/// routes); independently, lowering `cone::SOC_BORDER_MIN_DIM`'s routing
-/// (reverting `visit_w2_pattern`'s border skip) reintroduces the literal
-/// `d(d+1)/2`-entry skeleton, which at this `d` aborts on allocation long
-/// before the budget assert -- both failure modes are loud.
+/// routes); independently, reintroducing a dense per-cone `W^2` block
+/// brings back the literal `d(d+1)/2`-entry skeleton, which at this `d`
+/// aborts on allocation long before the budget assert -- both failure modes
+/// are loud.
 #[test]
 fn conic_single_huge_soc_peak_within_budget() {
     let _serial = lock_measurement();

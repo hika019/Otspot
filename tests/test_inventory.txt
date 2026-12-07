@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3622 testcases, 45 ignored
+# totals: 3654 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -51,11 +51,22 @@ otspot-core	conic::ipm::tests::no_cancel_still_reports_infeasible_certificate	ac
 otspot-core	conic::ipm::tests::no_cancel_still_reports_unbounded_certificate	active
 otspot-core	conic::ipm::tests::shift_into_cone_is_per_block_not_global	active
 otspot-core	conic::ipm::tests::shift_into_cone_pushes_each_outside_soc_by_its_own_distance	active
+otspot-core	conic::kkt::tests::aux_behind_last_dz_enforces_precedence_and_is_stable	active
+otspot-core	conic::kkt::tests::aux_elimination_precedence_holds_for_every_candidate	active
+otspot-core	conic::kkt::tests::aux_order_precedence_lockstep_and_schur_reproduce_w2	active
+otspot-core	conic::kkt::tests::border_factor_solve_matches_dense_ldl_at_boundary_scaling	active
+otspot-core	conic::kkt::tests::candidates_factorize_without_escalation	active
+otspot-core	conic::kkt::tests::choose_ordering_picks_the_smaller_nnz_l	active
+otspot-core	conic::kkt::tests::choose_ordering_with_expired_deadline_returns_pinned	active
 otspot-core	conic::kkt::tests::conic_factor_forwards_deadline_to_minres	active
 otspot-core	conic::kkt::tests::equilibrate_guards_zero_and_subnormal_diagonals	active
 otspot-core	conic::kkt::tests::factorize_with_retry_rejects_terminal_unhealthy_factor	active
+otspot-core	conic::kkt::tests::fill_counter_matches_naive_symbolic_elimination	active
+otspot-core	conic::kkt::tests::ordering_calibration_grid	ignored
+otspot-core	conic::kkt::tests::prefer_border_tie_goes_to_pinned	active
 otspot-core	conic::kkt::tests::probe_kkt_health_rejects_non_finite_matrix_and_residual	active
 otspot-core	conic::kkt::tests::probe_kkt_health_rejects_non_finite_rhs_before_norm_reduction	active
+otspot-core	conic::kkt::tests::race_abandons_the_dominated_count_early	active
 otspot-core	conic::misocp::tests::build_relaxation_matches_dense_reference	active
 otspot-core	conic::misocp::tests::classify_ray_node_cases	active
 otspot-core	conic::misocp::tests::conic_feasible_rejects_nan_equality_activity	active
@@ -142,6 +153,7 @@ otspot-core	conic::qcqp_fbbt::tests::rows_with_offdiag_entries_are_skipped_entir
 otspot-core	conic::qcqp_fbbt::tests::tangent_clamp_survives_accumulated_roundoff	active
 otspot-core	conic::qcqp_fbbt::tests::tangent_clamps_to_point_bound	active
 otspot-core	conic::tests::bench_conic_suite	ignored
+otspot-core	conic::tests::border_values_sqrt2_factor_applied_last	active
 otspot-core	conic::tests::cancel_race_before_misocp_final_infeasible_classification_prefers_timeout	active
 otspot-core	conic::tests::cancel_race_before_misocp_optimal_classification_prefers_timeout	active
 otspot-core	conic::tests::cancel_race_before_misocp_unbounded_return_prefers_timeout	active
@@ -150,8 +162,9 @@ otspot-core	conic::tests::cone_membership_check_covers_all_branches	active
 otspot-core	conic::tests::cone_membership_rejects_non_finite_slack	active
 otspot-core	conic::tests::conic_border_l_fill_stays_linear	active
 otspot-core	conic::tests::conic_default_max_iter_no_longer_caps_a_slow_but_convergent_solve	active
+otspot-core	conic::tests::conic_kkt_direction_accurate_for_soc_near_boundary	active
 otspot-core	conic::tests::conic_kkt_direction_matches_dense_schur_oracle	active
-otspot-core	conic::tests::conic_kkt_threshold_boundary_direction_equivalence	active
+otspot-core	conic::tests::conic_kkt_ordering_strategies_direction_equivalence	active
 otspot-core	conic::tests::conic_options_validate_rejects_bad_tol_and_step_frac	active
 otspot-core	conic::tests::conic_problem_validate_rejects_non_finite_c_b_h_and_matrix_values	active
 otspot-core	conic::tests::conic_problem_validate_rejects_wrong_a_ncols_even_when_p_is_zero	active
@@ -159,10 +172,21 @@ otspot-core	conic::tests::conic_solve_matches_dense_schur_oracle_full_solve	acti
 otspot-core	conic::tests::convex_qcqp_ball_constraint	active
 otspot-core	conic::tests::convex_qp_box_matches_closed_form	active
 otspot-core	conic::tests::empty_cone_equality_only_socp	active
+otspot-core	conic::tests::expired_deadline_orders_identity_and_stays_healthy	active
 otspot-core	conic::tests::fixed_variable_bound_bridges_to_equality_row	active
+otspot-core	conic::tests::fraction_to_boundary_update_keeps_cone_interior	active
 otspot-core	conic::tests::infeasible_certificate_is_farkas	active
 otspot-core	conic::tests::infeasible_lp_detected	active
+otspot-core	conic::tests::jdet_compensated_matches_exact_integer_oracle_in_ulp_band	active
+otspot-core	conic::tests::jdet_propagates_non_finite_inputs	active
+otspot-core	conic::tests::jdiv_extreme_scale_blocks_are_scale_safe	active
 otspot-core	conic::tests::lp_as_socp_matches_simplex	active
+otspot-core	conic::tests::max_step_from_boundary_or_outside_is_exact	active
+otspot-core	conic::tests::max_step_matches_bisection_oracle_randomized	active
+otspot-core	conic::tests::max_step_near_boundary_direction_does_not_overshoot_true_root	active
+otspot-core	conic::tests::max_step_on_or_outside_soc_boundary_is_exact	active
+otspot-core	conic::tests::max_step_small_curvature_returns_quadratic_root_not_cap	active
+otspot-core	conic::tests::max_step_soc_root_is_scale_and_dimension_invariant	active
 otspot-core	conic::tests::miqcp_convexity_unproven_is_refused	active
 otspot-core	conic::tests::miqcp_integer_ball_matches_enumeration	active
 otspot-core	conic::tests::miqcp_integer_ball_node_relaxation_reaches_optimal	active
@@ -192,8 +216,11 @@ otspot-core	conic::tests::nonconvex_miqcp_rejects_out_of_range_integer_index	act
 otspot-core	conic::tests::nonconvex_qcqp_rejects_non_finite_q0	active
 otspot-core	conic::tests::nonconvex_qcqp_rejects_non_finite_quad_constant	active
 otspot-core	conic::tests::nt_scaling_block_diagonal_invariants	active
+otspot-core	conic::tests::nt_scaling_extreme_scale_pairs_are_exact_range_safe	active
+otspot-core	conic::tests::nt_scaling_finite_for_interior_soc_with_cancelling_jdet	active
 otspot-core	conic::tests::nt_scaling_huge_single_soc_block_stays_linear_time	active
 otspot-core	conic::tests::nt_scaling_invariants_edge_configs	active
+otspot-core	conic::tests::nt_scaling_near_boundary_dot_is_compensated	active
 otspot-core	conic::tests::nt_scaling_soc_matches_independent_dense_oracle	active
 otspot-core	conic::tests::nt_scaling_soc_w_is_self_adjoint	active
 otspot-core	conic::tests::nt_scaling_soc_w_squared_matches_quadratic_representation	active
@@ -223,7 +250,6 @@ otspot-core	conic::tests::qp_problem_to_conic_sign_flips_convex_quadratic_ge_row
 otspot-core	conic::tests::qp_problem_to_conic_still_rejects_indefinite_quadratic_ge_row	active
 otspot-core	conic::tests::rank_deficient_quad_constraint_keeps_unbounded_direction	active
 otspot-core	conic::tests::soc_border_expansion_matches_dense_w2	active
-otspot-core	conic::tests::soc_border_threshold_crossover	ignored
 otspot-core	conic::tests::socp_degenerate_fixed_var_infeasible_gets_certificate	active
 otspot-core	conic::tests::socp_extreme_scale_never_falsely_conclusive	active
 otspot-core	conic::tests::socp_fixed_var_soc_infeasible_gets_certificate	active
@@ -2207,6 +2233,7 @@ otspot-core::lp_component_split	split_unbounded_component_propagates	active
 otspot-core::lp_component_split	wide_two_component_lp_splits_before_ipm_gate	active
 otspot-core::lp_split_guards	lp_split_invalid_options_rejected_before_closed_form	active
 otspot-core::lp_split_guards	lp_split_preserved_sub_tol_coefficient_matches_unsplit	active
+otspot-core::memory_budget	conic_many_mid_soc_banded_ordering_peak_within_budget	active
 otspot-core::memory_budget	conic_misocp_route_peak_within_budget	active
 otspot-core::memory_budget	conic_nonconvex_route_peak_within_budget	active
 otspot-core::memory_budget	conic_single_huge_soc_peak_within_budget	active
@@ -2833,6 +2860,7 @@ otspot-model::qcqp_dsl_validation	soc_path_rejects_unproven_convexity	active
 otspot-model::qcqp_dsl_validation	unachievable_tolerance_reaches_conic_ipm_and_is_clean_error_not_optimal	active
 otspot-model::qcqp_dsl_validation	unproven_convexity_routes_to_global_fallback	active
 otspot-num	linalg::amd::tests::test_amd_empty	active
+otspot-num	linalg::amd::tests::test_amd_expired_deadline_identity_fallback	active
 otspot-num	linalg::amd::tests::test_amd_n1	active
 otspot-num	linalg::amd::tests::test_amd_returns_valid_permutation	active
 otspot-num	linalg::amd::tests::test_amd_star_graph	active
@@ -3010,6 +3038,9 @@ otspot::cbf_feasibility	classical_20_0_root_relaxation_is_feasible	active
 otspot::cbf_feasibility	classical_20_0_solution_satisfies_original_constraints	active
 otspot::cbf_feasibility	classical_30_0_solution_satisfies_original_constraints	active
 otspot::cbf_feasibility	sssd_strong_15_4_root_relaxation_recovers_optimum_via_equilibration	active
+otspot::cbf_full_layout_dump	dump_dual_residual_holds_with_active_equality_multiplier	active
+otspot::cbf_full_layout_dump	dump_primal_residual_holds_for_var_lneg_slot	active
+otspot::cbf_full_layout_dump	full_layout_dump_covers_free_and_eq_slots_with_independent_residuals	active
 otspot::cert_phase1_sentinel	dual_sign_convention_observation_qadlittl	active
 otspot::cert_phase1_sentinel	mutation_only_bound_feas_fails	active
 otspot::cert_phase1_sentinel	mutation_only_complementarity_fails	active
@@ -3026,6 +3057,7 @@ otspot::cert_phase1_sentinel	prove_optimal_rejects_scaled_primal_hs21	active
 otspot::clarabel_cross_check	liswet_family_honest_no_false_optimal	active
 otspot::clarabel_cross_check	test_simple_2var_qp_matches_clarabel	active
 otspot::conic_qps_integration	qps_convex_qp_via_conic_bridge_matches_native_qp	active
+otspot::conic_soc_border_sentinel	qcqp_ball_s2_b1000_solves_to_1e10	active
 otspot::conic_startpoint_sentinel	large_rhs_socp_converges_from_data_driven_start	active
 otspot::conic_w_ds_recovery_sentinel	cblib_w_root_relaxation_reaches_optimal	active
 otspot::diag_afiro_y	diag_afiro_y_presolve_off_vs_on	active

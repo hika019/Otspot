@@ -258,10 +258,9 @@ fn qcqp_box_diag_n32_stays_optimal() {
 /// `G^T G`, and the SOC epigraph row carries the full `q0` vector, whose
 /// outer product alone fills every entry. Runtime NT scaling only mixes
 /// further, so density 1.0 here is a lower bound for every iteration. This
-/// is exactly the "single huge SOC" case Phase 3a (conic-oom)'s sparse
-/// augmented `W^2` block representation leaves dense (`d x d` per block,
-/// `d = nvar` here) rather than optimizing -- see `conic::kkt`'s module doc
-/// comment and Phase 3b.
+/// is exactly the "single huge SOC" case whose normal-equations Gram is dense
+/// (`d x d`, `d = nvar` here) however `W^2` is represented -- which is why
+/// `conic::kkt` solves the augmented system with the `O(d)` border instead.
 #[test]
 fn qcqp_bridge_kkt_gram_is_fully_dense() {
     for n in [3usize, 8, 16, 32] {
@@ -1715,8 +1714,7 @@ fn nt_scaling_block_diagonal_invariants() {
     // the block-diagonal `Scaling` representation: `W z = Winv s = lambda`,
     // `W` and `Winv` are mutual inverses, and `s = W^2 z` (equivalently
     // `z = Winv^2 s`). Exercises the orthant part and two differently-sized
-    // SOC blocks so both the diagonal and dense-block code paths are
-    // checked.
+    // SOC blocks so both the diagonal and the SOC code paths are checked.
     use super::cone::{self, Blocks};
 
     let cone_spec = ConeSpec {
@@ -2054,7 +2052,7 @@ fn nt_scaling_soc_w_squared_matches_quadratic_representation() {
     }
 }
 
-/// Independent-oracle check of the Phase 3b rank-1-border expansion
+/// Independent-oracle check of the rank-1-border expansion
 /// (derivation in `cone::Scaling::border_values`): `-W^2 = -eta^2 I -
 /// u u^T + v v^T` (`u = sqrt(2) wbar`, `v = sqrt(2) e0`). Builds the KKT
 /// `(dz,dz)` block's `(d+2)`-dim border-augmented form
@@ -2062,11 +2060,10 @@ fn nt_scaling_soc_w_squared_matches_quadratic_representation() {
 /// (`b_u = eta*sqrt(2)*wbar`, `b_v = eta*sqrt(2)*e0`) from scratch,
 /// Schur-eliminates the 2x2 corner (its own inverse, no solver needed),
 /// and compares to `-1` times an independently recomputed dense `W^2`
-/// closed form (not via `cone::w2_values_col_major`).
+/// closed form (not via `cone::Scaling::apply_w`).
 ///
-/// Deliberately bypasses the `SOC_BORDER_MIN_DIM` routing and all
-/// production border-assembly code: this is a pure algebra check at small
-/// `d`; `conic_kkt_direction_matches_dense_schur_oracle`'s
+/// Deliberately bypasses all production border-assembly code: this is a pure
+/// algebra check at small `d`; `conic_kkt_direction_matches_dense_schur_oracle`'s
 /// `single_large_soc_border` case exercises the production assembly.
 #[test]
 fn soc_border_expansion_matches_dense_w2() {
@@ -3331,9 +3328,8 @@ fn conic_kkt_direction_matches_dense_schur_oracle() {
         });
     }
 
-    // Randomized single large SOC (d=300 > cone::SOC_BORDER_MIN_DIM=256) to
-    // exercise the Phase 3b rank-1-border KKT representation end-to-end:
-    // `Blocks`' threshold routing, `visit_border_pattern`/`border_values`,
+    // Randomized single large SOC (d=300) to exercise the rank-1-border
+    // KKT representation end-to-end: `visit_border_pattern`/`border_values`,
     // `kkt::build_skeleton`'s auxiliary-variable assembly, AMD ordering, and
     // LDL factorization. `oracle_solve_dir_dense_schur` never materializes
     // `W^2` (only `apply_winv`/`apply_w`), so it is blind to which KKT
@@ -3653,70 +3649,6 @@ fn conic_solve_matches_dense_schur_oracle_full_solve() {
     }
 }
 
-/// Calibration for `cone::SOC_BORDER_MIN_DIM` (run manually:
-/// `cargo test --release -p otspot-core --lib soc_border_threshold_crossover
-/// -- --ignored --nocapture`). Times a full `solve_socp` on a single-SOC
-/// ball problem (`min -x1` s.t. `x0 = 1`, `x in Q_d`; optimum `-1`) across
-/// the threshold: dimensions strictly below `SOC_BORDER_MIN_DIM` take the
-/// dense `O(d^2)` path, the rest take the `O(d)` border path, so wall-clock
-/// continuity across the boundary (border at `d = MIN_DIM` no slower than
-/// dense at `d = MIN_DIM - 1`) confirms the threshold sits at or above the
-/// crossover. Also asserts every run reaches Optimal at the right objective,
-/// so a calibration run doubles as a correctness sweep.
-#[test]
-#[ignore = "calibration: run with --ignored --nocapture to re-measure SOC_BORDER_MIN_DIM"]
-#[allow(clippy::print_stderr)] // calibration output is the point of this test
-fn soc_border_threshold_crossover() {
-    use super::cone::SOC_BORDER_MIN_DIM;
-    let dims = [
-        SOC_BORDER_MIN_DIM / 4,
-        SOC_BORDER_MIN_DIM / 2,
-        SOC_BORDER_MIN_DIM - 1,
-        SOC_BORDER_MIN_DIM,
-        2 * SOC_BORDER_MIN_DIM,
-        4 * SOC_BORDER_MIN_DIM,
-        16 * SOC_BORDER_MIN_DIM,
-    ];
-    for &d in &dims {
-        let n = d;
-        let idx: Vec<usize> = (0..n).collect();
-        let g = CscMatrix::from_triplets(&idx, &idx, &vec![-1.0; n], n, n).unwrap();
-        let a = csc(
-            &[[1.0].iter().cloned().chain(vec![0.0; n - 1]).collect()],
-            1,
-            n,
-        );
-        let mut c = vec![0.0; n];
-        c[1] = -1.0;
-        let prob = ConicProblem {
-            c,
-            a,
-            b: vec![1.0],
-            g,
-            h: vec![0.0; n],
-            cone: ConeSpec { l: 0, soc: vec![d] },
-        };
-        let t0 = std::time::Instant::now();
-        let r = solve_socp(&prob, &ConicOptions::default());
-        let dt = t0.elapsed().as_secs_f64();
-        assert_eq!(r.status, SolveStatus::Optimal, "d={d}");
-        assert!(
-            (r.objective + 1.0).abs() < 1e-6,
-            "d={d} obj={}",
-            r.objective
-        );
-        let path = if d >= SOC_BORDER_MIN_DIM {
-            "border"
-        } else {
-            "dense"
-        };
-        eprintln!(
-            "d={d:6} path={path:6} iters={:3} time={dt:.4}s",
-            r.iterations
-        );
-    }
-}
-
 /// QPLIB_8585-shaped convex QCQP smoke through the *real* bridge
 /// (`solve_qcqp` -> `to_conic` -> border-path conic KKT): `n = 99,999`,
 /// diagonal objective `P0 = diag(4e-5)` (8585's objective scale), one
@@ -3730,8 +3662,8 @@ fn soc_border_threshold_crossover() {
 ///
 /// Measured (release, this machine): Optimal in 9 iterations, 0.70s,
 /// ~172 MB cgroup peak RSS -- default-tier viable only because of the
-/// border representation (the pre-3b dense `W^2` for one of these cones
-/// alone would be an 80 GB allocation).
+/// border representation (a dense `W^2` for one of these cones alone would
+/// be an 80 GB allocation).
 #[test]
 #[allow(clippy::print_stderr)] // reports the measured iters/time for the doc comment
 fn qcqp_bridge_huge_diag_smoke() {
@@ -3775,7 +3707,8 @@ fn qcqp_bridge_huge_diag_smoke() {
 /// `O(d)` fill fence for the border representation at the `L`-factor level:
 /// factorizes one Newton system for a single `d = 100,000` SOC and asserts
 /// `nnz(L)` stays linear in `d`. With the aux columns pinned to the tail of
-/// the AMD order (`kkt::amd_pinned_aux`), each dense border column
+/// the AMD order (`kkt::amd_pinned`, or the border candidate, whose AMD defers such
+/// high-degree auxiliaries to the end alike), each dense border column
 /// contributes `O(d)` entries to `L` and nothing else fills, so `nnz(L)` is
 /// a small multiple of `d` (measured: `nnz(L) = 400,008 = 4.00 * d` for
 /// this problem; a dense `W^2` block would force
@@ -3837,29 +3770,26 @@ fn conic_border_l_fill_stays_linear() {
     );
 }
 
-/// Direct dense/border equivalence at the exact `SOC_BORDER_MIN_DIM`
-/// boundary: the minimal dimension pair `(MIN_DIM - 1, MIN_DIM)` -- one
-/// cone on each side of the threshold -- gets its production Newton
-/// directions (affine, via the full `build_kkt_caches` ->
-/// `factorize_with_retry` -> `solve_dir` pipeline) compared against the
-/// same independent dense-Schur oracle on the same problem structure and
-/// seed. Both representations are exact, so the two dimensions must agree
-/// with the oracle equally well; a routing or assembly bug that is
-/// threshold-dependent (e.g. an off-by-one in `Blocks::new`'s `d >=
-/// SOC_BORDER_MIN_DIM`, or border-only slot corruption) shows up as the
-/// border side diverging while the dense side stays clean. Routing itself
-/// is asserted (`n_border()` 0 vs 1) so the test fails loudly if a
-/// threshold change stops it from actually straddling the boundary.
+/// Direct border-vs-dense-Schur-oracle equivalence for every ordering
+/// candidate: `k = 16` cones of dimension `d = 8` get their production Newton
+/// directions (affine, via the full `build_kkt_caches` / `build_kkt_caches_forced`
+/// -> `factorize_with_retry` -> `solve_dir` pipeline) under the border, pinned
+/// and auto orders, compared against the independent dense-Schur oracle on the
+/// same problem structure and seed. A slot-placement or assembly bug specific
+/// to one ordering branch shows up as O(1) divergence on that branch only (the
+/// aux-after-`dz` precedence itself is fenced by
+/// `kkt::tests::aux_order_precedence_*`).
 #[test]
-fn conic_kkt_threshold_boundary_direction_equivalence() {
-    use super::cone::{self, Blocks, SOC_BORDER_MIN_DIM};
-    use super::kkt;
+fn conic_kkt_ordering_strategies_direction_equivalence() {
+    use super::cone::{self, Blocks};
+    use super::kkt::{self, Candidate};
     use otspot_num::linalg::kkt_solver::KktConfig;
 
-    for (d, expect_border) in [(SOC_BORDER_MIN_DIM - 1, false), (SOC_BORDER_MIN_DIM, true)] {
+    for strategy in [Some(Candidate::Border), Some(Candidate::Pinned), None] {
+        let (d, k) = (8usize, 16usize);
         let mut rng = Lcg(4455);
         let l = 0usize;
-        let m = d;
+        let m = k * d;
         let n = m;
         let p = 1usize;
 
@@ -3872,17 +3802,15 @@ fn conic_kkt_threshold_boundary_direction_equivalence() {
 
         let x: Vec<f64> = (0..n).map(|_| rng.next_f(-0.5, 0.5)).collect();
         let y: Vec<f64> = (0..p).map(|_| rng.next_f(-0.5, 0.5)).collect();
-        let s = random_interior_soc_point(&mut rng, d);
-        let z = random_interior_soc_point(&mut rng, d);
+        let s: Vec<f64> = (0..k)
+            .flat_map(|_| random_interior_soc_point(&mut rng, d))
+            .collect();
+        let z: Vec<f64> = (0..k)
+            .flat_map(|_| random_interior_soc_point(&mut rng, d))
+            .collect();
 
-        let cone_spec = ConeSpec { l, soc: vec![d] };
+        let cone_spec = ConeSpec { l, soc: vec![d; k] };
         let blk = Blocks::new(&cone_spec);
-        assert_eq!(
-            blk.n_border() == 1,
-            expect_border,
-            "d={d}: expected border routing {expect_border}, got n_border={}",
-            blk.n_border()
-        );
 
         let aty = kkt::spmtv(&a, &y);
         let gtz = kkt::spmtv(&g, &z);
@@ -3895,7 +3823,10 @@ fn conic_kkt_threshold_boundary_direction_equivalence() {
         let lambda = sc.apply_winv(&blk, &s);
         let rc_aff: Vec<f64> = lambda.iter().map(|v| -v).collect();
 
-        let mut caches = kkt::build_kkt_caches(&a, &g, &blk, n, p, None);
+        let mut caches = match strategy {
+            Some(c) => kkt::build_kkt_caches_forced(&a, &g, &blk, n, p, c),
+            None => kkt::build_kkt_caches(&a, &g, &blk, n, p, None),
+        };
         let probe_rhs = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc_aff);
         let factor = kkt::factorize_with_retry(
             &mut caches,
@@ -3905,27 +3836,26 @@ fn conic_kkt_threshold_boundary_direction_equivalence() {
             None,
             &KktConfig::default(),
         )
-        .unwrap_or_else(|| panic!("d={d}: factorize failed"));
+        .unwrap_or_else(|| panic!("{strategy:?}: factorize failed"));
         let (dx, dy, dz, ds) = kkt::solve_dir(
             &factor, &g, &sc, &blk, n, p, m, &rx, &ry, &rz, &rc_aff, None,
         )
         .expect("border KKT solve failed");
         let (dx_o, dy_o, dz_o, ds_o) =
             oracle_solve_dir_dense_schur(&a, &g, &sc, &blk, &rx, &ry, &rz, &rc_aff);
-        // 1e-4, not `assert_dir_close`'s 1e-5: at `d ~ 256` the oracle's
+        // 1e-4, not `assert_dir_close`'s 1e-5: at `m ~ 144` the oracle's
         // partial-pivot Gaussian elimination and the production LDL each
-        // accumulate ~d times more rounding than on that helper's O(10)-dim
-        // cases (measured: up to ~1.6e-5 on the *dense* path, which Phase 3b
-        // does not touch), while the bug class this test guards --
-        // threshold-dependent routing/assembly errors -- shows up as O(1)
-        // divergence on exactly one side of the boundary.
+        // accumulate more rounding than on that helper's O(10)-dim cases,
+        // while the bug class this test guards -- ordering-branch-specific
+        // assembly errors -- shows up as O(1) divergence on that branch
+        // only.
         const TOL: f64 = 1e-4;
         let check = |label: &str, new_v: &[f64], old_v: &[f64]| {
             for (i, (&a_, &b_)) in new_v.iter().zip(old_v).enumerate() {
                 let rel = (a_ - b_).abs() / b_.abs().max(1.0);
                 assert!(
                     rel < TOL,
-                    "d={d} border={expect_border} {label}[{i}]: new={a_} old={b_} rel={rel:e}"
+                    "{strategy:?} {label}[{i}]: new={a_} old={b_} rel={rel:e}"
                 );
             }
         };
@@ -6020,4 +5950,791 @@ fn solve_qp_problem_as_qcqp_with_expired_deadline_skips_conic_build_cost() {
         "guarded solve ({guarded:?}) should skip qp_problem_to_conic's cost \
          ({unguarded:?} unguarded)"
     );
+}
+
+/// Sentinel (#153 §4-1): the SOC first-exit step of `max_step` must depend
+/// only on the ray `(w, dw)` — invariant under rescaling both arguments by
+/// any representable power of two and under the block dimension. For
+/// `w=(2^k,0)`, `dw=(0,2*2^k)` the membership quadratic is
+/// `f(t) = 2^{2k}(1-4t^2)`, so the first exit is exactly `0.5` for every `k`
+/// and every `d >= 2`. The unnormalized coefficients `~2^{2k}` overflow at
+/// `k=300` (NaN discriminant -> silently unconstrained) and fall through the
+/// absolute-eps linear branch at `k=-300` (root lost -> unconstrained).
+#[test]
+fn max_step_soc_root_is_scale_and_dimension_invariant() {
+    for k in [-300, 0, 300] {
+        for d in [2usize, 400] {
+            let blk = cone::Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+            let mut w = vec![0.0; d];
+            let mut dw = vec![0.0; d];
+            w[0] = 2f64.powi(k);
+            dw[1] = 2.0 * 2f64.powi(k);
+            assert_eq!(
+                cone::max_step(&blk, &w, &dw, 1e16),
+                0.5,
+                "k={k} d={d}: first exit of (2^{k},0)+t(0,2*2^{k}) is 0.5"
+            );
+        }
+    }
+}
+
+/// Sentinel (#153 §4-1): boundary semantics of `max_step` — on/outside the
+/// cone the answer is exact (0 or the escape root), the exactly
+/// quadratic-degenerate case keeps its linear root without any eps floor,
+/// and non-finite directions fail closed instead of returning `cap`.
+#[test]
+fn max_step_on_or_outside_soc_boundary_is_exact() {
+    let blk = cone::Blocks::new(&ConeSpec { l: 0, soc: vec![2] });
+    // On the boundary, decreasing: f(t) = -4t - 4t^2 -> first exit 0.
+    assert_eq!(cone::max_step(&blk, &[1.0, 1.0], &[0.0, 2.0], 1e16), 0.0);
+    // On the boundary, escaping back in: f(t) = 4t - 4t^2 -> first exit 1.
+    assert_eq!(cone::max_step(&blk, &[1.0, 1.0], &[0.0, -2.0], 1e16), 1.0);
+    // Outside the cone with a zero direction: c = -3 -> already exited.
+    assert_eq!(cone::max_step(&blk, &[1.0, 2.0], &[0.0, 0.0], 1e16), 0.0);
+    // Exactly quadratic-degenerate (a = 0): f(t) = 3 - 4t -> 0.75.
+    assert_eq!(cone::max_step(&blk, &[2.0, 1.0], &[-2.0, -2.0], 1e16), 0.75);
+    // A non-finite direction must fail closed, never silently unconstrained.
+    assert_eq!(
+        cone::max_step(&blk, &[1.0, 0.0], &[0.0, f64::NAN], 1e16),
+        0.0
+    );
+}
+
+/// Sentinel (#153 §4-3): `jdet` must honor the compensated-Dot2 contract in
+/// the ulp band — for blocks whose components share one binary exponent the
+/// exact value of `v0^2 - v1^2 - ... - vd^2` is an integer multiple of
+/// `2^{-104}`, and `jdet` must return it (correctly rounded) even when the
+/// cancellation leaves `|jdet| ~ 2^{-52}` of `v0^2`. Naive accumulation has
+/// absolute error `~2^{-52}` here — the same size as the true value, so it
+/// loses (and can flip) the sign; the construction below (tail squared sum
+/// truncated to just under a square) sits exactly in that band. The oracle
+/// is pure integer arithmetic, independent of the kernel under test.
+#[test]
+fn jdet_compensated_matches_exact_integer_oracle_in_ulp_band() {
+    fn isqrt(s: i128) -> i128 {
+        if s <= 0 {
+            return 0;
+        }
+        let mut x = (s as f64).sqrt() as i128 + 2;
+        while x * x > s {
+            x -= 1;
+        }
+        x
+    }
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 15) as i128 % (1i128 << 49) + (1i128 << 52)
+    };
+    let mut naive_wrong = 0usize;
+    for trial in 0..200 {
+        let (m1, m2) = (next(), next());
+        let s = m1 * m1 + m2 * m2;
+        let mut m0 = isqrt(s);
+        if m0 * m0 == s {
+            m0 -= 1;
+        }
+        // All mantissas in [2^52, 2^53): shared exponent 2^-52.
+        assert!((1i128 << 52..1i128 << 53).contains(&m0), "trial {trial}");
+        let v: Vec<f64> = [m0, m1, m2]
+            .iter()
+            .map(|&m| m as f64 * 2f64.powi(-52))
+            .collect();
+        let j_int = m0 * m0 - m1 * m1 - m2 * m2;
+        let exact = j_int as f64 * 2f64.powi(-104);
+        assert_eq!(
+            cone::jdet(&v),
+            exact,
+            "trial {trial}: jdet must equal the exact value {exact} (j_int={j_int})"
+        );
+        let naive = v[0] * v[0] - (v[1] * v[1] + v[2] * v[2]);
+        if naive != exact {
+            naive_wrong += 1;
+        }
+    }
+    assert!(
+        naive_wrong > 20,
+        "the ulp-band construction must actually discriminate: {naive_wrong}/200"
+    );
+}
+
+/// Sentinel (#153 §4-3): the documented out-of-contract behaviour of
+/// `jdet`/`lorentz_dot` — non-finite components and products that overflow
+/// f64 are outside the compensated-error guarantee; the kernel must then
+/// propagate non-finite (inf or NaN) and never recover a plausible finite
+/// value that downstream code would trust.
+#[test]
+fn jdet_propagates_non_finite_inputs() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!cone::jdet(&[1.0, bad, 1.0]).is_finite());
+        assert!(!cone::jdet(&[bad, 1.0, 1.0]).is_finite());
+    }
+    // Products beyond the representable range: exact value may be perfectly
+    // small (a cancelled square difference), but the kernel must refuse
+    // loudly (non-finite), not silently return the cancelled finite value.
+    let big = 1e200;
+    assert!(!cone::jdet(&[big, big, 0.0]).is_finite());
+    assert!(!cone::jdet(&[big, big, big]).is_finite());
+}
+
+/// Sentinel (#153 §4-2): `nt_scaling` must stay exact-range safe — every
+/// expected output (`w_i = sqrt(s_i/z_i)`, `eta = (jdet s / jdet z)^{1/4}`,
+/// the normalised `wbar`) is representable in f64 for the pair constructions
+/// below, yet the naive forms overflow their *intermediates* (`s/z` at
+/// 2^1200, `jdet` at 2^1200, `(ss/zz)` at 2^1600) and return inf / wrong
+/// `wbar`. Expectations are exact dyadic values (independent derivation:
+/// for axis points `s = (a, 0)`, `z = (c, 0)` all normalisations collapse to
+/// `sbar = zbar = (1, 0)`, `gamma = 1`, `wbar = (1, 0)`, `eta = (a^2/c^2)^{1/4}`).
+#[test]
+fn nt_scaling_extreme_scale_pairs_are_exact_range_safe() {
+    use super::cone::{self, Blocks};
+
+    let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![2] });
+    let p = |k: i32| 2f64.powi(k);
+
+    // Orthant pair 2^300 / 2^-300 (true w = 2^300; naive ratio 2^600 under
+    // the sqrt is inf) and SOC pair 2^400 / 2^-400 (true eta = 2^400;
+    // intermediate ratio 2^1600 is inf).
+    let s = vec![p(300), p(400), 0.0];
+    let z = vec![p(-300), p(-400), 0.0];
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let wz = sc.apply_w(&blk, &z);
+    let winv_s = sc.apply_winv(&blk, &s);
+    for i in 0..blk.dim() {
+        assert!(wz[i].is_finite(), "W z non-finite at {i}");
+        let tol = 1e-12 * wz[i].abs().max(winv_s[i].abs()).max(1.0);
+        assert!(
+            (wz[i] - winv_s[i]).abs() <= tol,
+            "W z != Winv s at {i}: {} vs {}",
+            wz[i],
+            winv_s[i]
+        );
+    }
+
+    // Per-block exact expectations (l=1 dummy orthant + one SOC): for axis
+    // pairs `W z = Winv s = lambda = (sqrt(a c), 0)` exactly.
+    let axis_cases: [(i32, i32); 4] = [
+        (400, -400), // jdet ratio 2^1600 overflows, eta 2^400 is representable
+        (600, 0),    // jdet(s) = 2^1200 overflows, sbar naively collapses to 0
+        (0, -600),   // jdet(z) = 2^-1200 underflows, eta naive = inf
+        (401, 0),    // half-odd exponent restoration (2^200 * sqrt 2)
+    ];
+    for (ls, lz) in axis_cases {
+        let sv = vec![1.0, p(ls), 0.0];
+        let zv = vec![1.0, p(lz), 0.0];
+        let sc = cone::nt_scaling(&blk, &sv, &zv);
+        let wl = sc.apply_w(&blk, &zv);
+        let wi = sc.apply_winv(&blk, &sv);
+        // lambda = W z = Winv s has leading component sqrt(a * c) = 2^((ls+lz)/2).
+        let m = ls + lz;
+        let lam = if m % 2 == 0 {
+            p(m / 2)
+        } else {
+            p((m - 1) / 2) * std::f64::consts::SQRT_2
+        };
+        for (v, tag) in [(&wl, "W z"), (&wi, "Winv s")] {
+            let rel = 1e-14 * lam;
+            assert!(
+                (v[1] - lam).abs() <= rel,
+                "case {ls}/{lz}: {tag} leading {} != exact lambda {lam}",
+                v[1]
+            );
+            assert_eq!(v[2], 0.0, "case {ls}/{lz}: {tag} tail");
+        }
+    }
+}
+
+/// Sentinel (#153 §4-4): the NT `gamma` dot of a strictly interior mirror
+/// pair `s = (1, c1, c2)`, `z = (1, -c1, -c2)` is *mathematically*
+/// `dot = (1 - c1^2 - c2^2) / jdet = 1` (hence `gamma = 1` and
+/// `wbar = s / sqrt(jdet(s))` exactly), yet the pair below sits so deep in
+/// the boundary layer (`jdet ~ 2^-55`) that the normalised products are of
+/// size `~2^55` and plain accumulation returns `dot = -3.5625` — a negative
+/// `1 + dot`, NaN `gamma`, and a NaN `W z` poisoning the whole iterate.
+/// Dot2 compensation keeps the error value-relative, restoring the exact
+/// oracle. (Breaker pair found by random search over the f64 grid; oracle
+/// derived by hand for mirror pairs, independent of the implementation.)
+#[test]
+fn nt_scaling_near_boundary_dot_is_compensated() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let s = vec![
+        1.0,
+        -f64::from_bits((0x3FE << 52) | 0x0FDFFFAD467AAD), // -0x1.fdfffad467aadp-1
+        f64::from_bits((0x3FB << 52) | 0x69B12B30EA748),   // 0x1.69b12b30ea748p-4
+    ];
+    let z = vec![1.0, -s[1], -s[2]];
+    assert!(cone::jdet(&s) > 0.0, "pair must be strictly interior");
+    let ssr = cone::jdet(&s).sqrt();
+
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let wz = sc.apply_w(&blk, &z);
+    let wiv_s = sc.apply_winv(&blk, &s);
+    for i in 0..3 {
+        assert!(wz[i].is_finite(), "W z non-finite at {i}: {}", wz[i]);
+        let tol = 1e-9 * wz[i].abs().max(wiv_s[i].abs());
+        assert!(
+            (wz[i] - wiv_s[i]).abs() <= tol,
+            "NT identity W z == Winv s broken at {i}"
+        );
+    }
+
+    // Exact oracle (mirror pair => eta = 1, gamma = 1, wbar = s / ssr):
+    // apply the closed-form `What(wbar) z` to the *oracle* wbar.
+    let w: Vec<f64> = s.iter().map(|v| v / ssr).collect();
+    let dotw = w[1] * z[1] + w[2] * z[2];
+    let corr = dotw / (1.0 + w[0]);
+    let mut lam_e = [0.0; 3];
+    lam_e[0] = w[0] * z[0] + dotw;
+    for k in 1..3 {
+        lam_e[k] = w[k] * z[0] + z[k] + w[k] * corr;
+    }
+    for k in 0..3 {
+        let tol = 1e-9 * lam_e[k].abs().max(1e-30);
+        assert!(
+            (wz[k] - lam_e[k]).abs() <= tol,
+            "w z != oracle What(s/sqrt(jdet s)) z at {k}: {} vs {}",
+            wz[k],
+            lam_e[k]
+        );
+    }
+}
+
+/// Sentinel (#153 §4-4): `jdiv` must stay exact-range safe. A block at
+/// `2^400` scale has `jdet = 2^800 * 0.75` (overflowed as `inf`), and the
+/// naive quotient collapses to `0` although every component of
+/// `u = lambda^{-1} o v` is representable. Expectations are hand-derived
+/// from the closed form `u0 = (l0 v0 - l1 v1)/rho`, `u1 = (v1 - u0 l1)/l0`
+/// evaluated with the exponent arithmetic kept explicit (never forming
+/// `2^800`), plus the exact axis case `lambda = (2^600, 0)` where `u =
+/// v * 2^-600` exactly.
+#[test]
+fn jdiv_extreme_scale_blocks_are_scale_safe() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let a = 2f64.powi(400);
+    let lam = vec![a, 0.5 * a, 0.0];
+    let v = vec![2f64.powi(-300), 2f64.powi(-300), 0.0];
+    let u = cone::jdiv(&blk, &lam, &v);
+    // u0 = (a*2^-300 - 0.5a*2^-300) / (0.75 * a^2) = 2^-701 / 0.75
+    let u0e = 2f64.powi(-701) / 0.75;
+    // u1 = (2^-300 - u0 * 0.5a) / a (all intermediates representable)
+    let u1e = (2f64.powi(-300) - u0e * (0.5 * a)) / a;
+    assert!(u0e.is_finite() && u1e.is_finite());
+    for (got, exp, tag) in [(u[0], u0e, "u0"), (u[1], u1e, "u1"), (u[2], 0.0, "u2")] {
+        assert!(got.is_finite(), "jdiv {tag} non-finite: {got}");
+        let tol = 1e-12 * exp.abs().max(2f64.powi(-800));
+        assert!(
+            (got - exp).abs() <= tol,
+            "jdiv {tag} = {got}, hand-derived oracle {exp}"
+        );
+    }
+
+    // Exact axis case: lambda = (2^600, 0, 0) => u = v * 2^-600 componentwise.
+    let lam2 = vec![2f64.powi(600), 0.0, 0.0];
+    let v2 = vec![1.0, 3.0, -1.0];
+    let u2 = cone::jdiv(&blk, &lam2, &v2);
+    let q = 2f64.powi(-600);
+    for k in 0..3 {
+        assert!(
+            (u2[k] - v2[k] * q).abs() <= 1e-15 * (v2[k] * q).abs(),
+            "axis jdiv: {} vs {}",
+            u2[k],
+            v2[k] * q
+        );
+    }
+
+    // Out of contract: non-finite lambda propagates, never a plausible value.
+    let u3 = cone::jdiv(&blk, &[f64::INFINITY, 0.0, 0.0], &[1.0, 0.0, 0.0]);
+    assert!(!u3[0].is_finite(), "inf lambda must not resolve finite");
+}
+
+/// Sentinel (#153 §4-4): the border coupling entry is `eta * sqrt(2) *
+/// wbar[k]`; with `eta = 2^1023 * sqrt(2)` (pair `s = (MAX, 0..)` against
+/// `z = (2^-1024, 0..)`, exponent difference 2047) the leading product
+/// `eta * sqrt(2)` overflows to `inf`, so the naive order returns `inf *
+/// wbar[k]` = NaN for every `wbar[k] = 0` although the true entry is
+/// exactly `0`. Applying `sqrt(2)` last bounds every intermediate by the
+/// entry itself.
+#[test]
+fn border_values_sqrt2_factor_applied_last() {
+    use super::cone::{self, Blocks};
+    let d = 256usize; // dense-node dimension; border is always-on either way
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+    let mut s = vec![0.0; d];
+    let mut z = vec![0.0; d];
+    s[0] = f64::MAX; // frexp exponent 1024
+    z[0] = 2f64.powi(-1024); // subnormal, frexp exponent -1023 => eta = 2^1023*sqrt2
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let bv = sc.border_values(&blk);
+    assert_eq!(bv.len(), 2 * d + 1, "Diag d + CouplingU d + one CouplingV");
+    for k in 1..d {
+        assert_eq!(
+            bv[d + k],
+            0.0,
+            "coupling entry k={k} is eta*sqrt2*0, must be exactly 0 (got {})",
+            bv[d + k]
+        );
+    }
+}
+
+/// Contract test (#153 §4-5): an *expired* deadline at `build_kkt_caches`
+/// time may only downgrade the ordering (AMD -> identity pinned layout),
+/// never the numerics: the factorization still passes the health probe and
+/// the affine direction matches the independent dense-Schur oracle. Pairs
+/// with `test_amd_expired_deadline_identity_fallback` (otspot-num, asserts
+/// the identity return itself) and `kkt_deadline_failure_is_timeout`
+/// (deadline expiry in the solve loop surfaces as `Timeout`).
+#[test]
+fn expired_deadline_orders_identity_and_stays_healthy() {
+    use super::cone::{self, Blocks};
+    use super::kkt;
+    use std::time::{Duration, Instant};
+
+    let n = 6usize;
+    let l = 2usize;
+    let soc_dims = [2usize, 2];
+    let m = l + soc_dims.iter().sum::<usize>();
+    let p = 1usize;
+    let idx: Vec<usize> = (0..n).collect();
+    let g = CscMatrix::from_triplets(&idx, &idx, &vec![-1.0; n], m, n).unwrap();
+    let mut a_row = vec![0.0; n];
+    a_row[0] = 1.0;
+    a_row[n - 1] = 1.0;
+    let a = csc(&[a_row], p, n);
+
+    let mut rng = Lcg(7);
+    let x: Vec<f64> = (0..n).map(|_| rng.next_f(-0.5, 0.5)).collect();
+    let y: Vec<f64> = (0..p).map(|_| rng.next_f(-0.5, 0.5)).collect();
+    let mut s = vec![0.0; m];
+    let mut z = vec![0.0; m];
+    for si in s.iter_mut().take(l) {
+        *si = rng.next_f(0.3, 2.0);
+    }
+    for zi in z.iter_mut().take(l) {
+        *zi = rng.next_f(0.3, 2.0);
+    }
+    let mut off = l;
+    for &d in &soc_dims {
+        let sb = random_interior_soc_point(&mut rng, d);
+        let zb = random_interior_soc_point(&mut rng, d);
+        s[off..off + d].copy_from_slice(&sb);
+        z[off..off + d].copy_from_slice(&zb);
+        off += d;
+    }
+
+    let blk = Blocks::new(&ConeSpec {
+        l,
+        soc: soc_dims.to_vec(),
+    });
+    let expired = Some(Instant::now() - Duration::from_secs(1));
+    let mut caches = kkt::build_kkt_caches(&a, &g, &blk, n, p, expired);
+
+    let sc = cone::nt_scaling(&blk, &s, &z);
+    let lambda = sc.apply_winv(&blk, &s);
+    let aty = kkt::spmtv(&a, &y);
+    let gtz = kkt::spmtv(&g, &z);
+    let rx: Vec<f64> = (0..n).map(|i| aty[i] + gtz[i]).collect();
+    let ry = kkt::spmv(&a, &x);
+    let gx = kkt::spmv(&g, &x);
+    let rz: Vec<f64> = (0..m).map(|i| gx[i] + s[i]).collect();
+    let rc: Vec<f64> = lambda.iter().map(|v| -v).collect();
+
+    let probe = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc);
+    let cfg = otspot_num::linalg::kkt_solver::KktConfig::default();
+    let factor = kkt::factorize_with_retry(&mut caches, &sc, &blk, &probe, None, &cfg)
+        .expect("identity ordering from an expired deadline must stay factorizable/healthy");
+    let (dx, dy, dz, ds) =
+        kkt::solve_dir(&factor, &g, &sc, &blk, n, p, m, &rx, &ry, &rz, &rc, None)
+            .expect("identity-ordered KKT solve failed");
+    let (dx_o, dy_o, dz_o, ds_o) =
+        oracle_solve_dir_dense_schur(&a, &g, &sc, &blk, &rx, &ry, &rz, &rc);
+    assert_dir_close(
+        "expired_deadline",
+        "affine",
+        &dx,
+        &dx_o,
+        &dy,
+        &dy_o,
+        &dz,
+        &dz_o,
+        &ds,
+        &ds_o,
+    );
+}
+
+/// Interior SOC point `scale * (cosh a, sinh a * e)` (`jdet = scale^2` up to
+/// rounding) for a unit direction `e`.
+fn soc_point_near_boundary(scale: f64, a: f64, e: &[f64]) -> Vec<f64> {
+    let mut v = vec![scale * a.cosh()];
+    v.extend(e.iter().map(|ei| scale * a.sinh() * ei));
+    v
+}
+
+/// Issue 153 sentinel: Newton direction accuracy for a small SOC whose NT
+/// point `wbar` is far into the boundary regime (`wbar0 = cosh(10..14)`).
+///
+/// The dense `W^2 = eta^2 (2 wbar wbar^T - J)` block of a small cone has
+/// smallest eigenvalue `~eta^2 / (4 wbar0^2)`, below the `eps * 2 wbar0^2
+/// eta^2` rounding error of its entries, so the factored matrix is not the
+/// intended one and the direction violates the scaled-complementarity row
+/// `W^{-1} ds + W dz = rc`. The oracle applies the `O(d)` operators
+/// `apply_w`/`apply_winv` (independent of how `W^2` is stored in the KKT) to
+/// the returned direction, with `ds` from `solve_dir` (the primal form on SOC
+/// rows), so the residual vanishes iff the KKT `dz` row was solved accurately.
+#[test]
+fn conic_kkt_direction_accurate_for_soc_near_boundary() {
+    use super::cone::{self, Blocks};
+    use super::kkt;
+    use otspot_num::linalg::kkt_solver::KktConfig;
+
+    /// Relative scaled-complementarity residual budget. Even an exact-order
+    /// border solve is conditioning-limited at `wbar0 ~ 6e5` (measured
+    /// `6e-3` at `a = 14`); the dense `W^2` block measured `9` there.
+    const RESIDUAL_BUDGET: f64 = 5e-2;
+    let d = 8usize;
+    // Only the first `n` cone rows couple to `dx`; the other `d - n` rows of
+    // `dz` are determined by `W^2` alone, which is where an inexact `W^2`
+    // shows up undamped by the `G dx` terms.
+    let n = 2usize;
+    let mut rng = Lcg(153);
+    for (case, a_s, a_z) in [
+        ("boundary_10", 10.0, 10.0),
+        ("boundary_12", 12.0, 12.0),
+        ("boundary_14", 14.0, 14.0),
+    ] {
+        let e: Vec<f64> = {
+            let raw: Vec<f64> = (0..d - 1).map(|_| rng.next_f(-1.0, 1.0)).collect();
+            let nrm = raw.iter().map(|v| v * v).sum::<f64>().sqrt();
+            raw.iter().map(|v| v / nrm).collect()
+        };
+        // z along -e so that `s + J z` aligns: wbar0 = cosh((a_s + a_z) / 2).
+        let s = soc_point_near_boundary(1.0, a_s, &e);
+        let neg_e: Vec<f64> = e.iter().map(|v| -v).collect();
+        let z = soc_point_near_boundary(1.0, a_z, &neg_e);
+
+        let cone = ConeSpec { l: 0, soc: vec![d] };
+        let blk = Blocks::new(&cone);
+        let sc = cone::nt_scaling(&blk, &s, &z);
+        let lambda = sc.apply_winv(&blk, &s);
+
+        let rows: Vec<Vec<f64>> = (0..d)
+            .map(|i| (0..n).map(|j| if i == j { -1.0 } else { 0.0 }).collect())
+            .collect();
+        let g = csc(&rows, d, n);
+        let a = csc(&[vec![1.0; n]], 1, n);
+        let rx: Vec<f64> = (0..n).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        let ry = vec![rng.next_f(-1.0, 1.0)];
+        let rz: Vec<f64> = (0..d).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        let rc: Vec<f64> = lambda.iter().map(|v| -v).collect();
+
+        let mut caches = kkt::build_kkt_caches(&a, &g, &blk, n, 1, None);
+        let probe = kkt::build_rhs(&sc, &blk, n, 1, d, &rx, &ry, &rz, &rc);
+        let factor =
+            kkt::factorize_with_retry(&mut caches, &sc, &blk, &probe, None, &KktConfig::default())
+                .unwrap_or_else(|| panic!("{case}: factorize failed"));
+        let (dx, _dy, dz, ds) =
+            kkt::solve_dir(&factor, &g, &sc, &blk, n, 1, d, &rx, &ry, &rz, &rc, None)
+                .unwrap_or_else(|e| panic!("{case}: solve failed: {e:?}"));
+        assert!(
+            dx.iter().chain(&dz).all(|v| v.is_finite()),
+            "{case}: non-finite"
+        );
+
+        let w_dz = sc.apply_w(&blk, &dz);
+        let winv_ds = sc.apply_winv(&blk, &ds);
+        let resid: f64 = (0..d)
+            .map(|i| (winv_ds[i] + w_dz[i] - rc[i]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let scale: f64 = rc.iter().chain(&w_dz).map(|v| v * v).sum::<f64>().sqrt();
+        assert!(
+            resid <= RESIDUAL_BUDGET * scale.max(1.0),
+            "{case}: scaled-complementarity residual {resid:e} (scale {scale:e})"
+        );
+    }
+}
+
+/// Issue 153 sentinel: `jdet` must be evaluated without catastrophic
+/// cancellation. Both SOC points are strictly interior in exact arithmetic
+/// (exact `v0^2 - |v1|^2` of the binary64 entries via rationals:
+/// `3.8178230130651857e-16` and `7.600432646980629e-17`, from the
+/// `qcqp_ball_s2_b1000` / `s3_b100000` iterates):
+/// - `b1000_it23_blk4`: the naive evaluation gives exactly `0`, so the NT
+///   normalisation `s / sqrt(jdet)` becomes inf/NaN -- caught by the finiteness
+///   assert.
+/// - `s3_b100000_it23_blk656`: the naive value is `+1.776e-15` (positive, NT
+///   finite) but 23x too large; this case is caught only by the accuracy assert
+///   on `jdet(s)`.
+#[test]
+fn nt_scaling_finite_for_interior_soc_with_cancelling_jdet() {
+    use super::cone::{self, Blocks};
+
+    #[rustfmt::skip]
+    let cases: [(&str, [u64; 27], [u64; 27], f64); 2] = [
+        ("b1000_it23_blk4", [
+            0x400b7352dab3fc60, 0x4009349f823b00ea, 0xbfe2b6a26e49b776, 0xbfb977afe854ca47, 0xbfac2e53d3e5128a, 0xbfc0730f70a0b519, 0x3fc412d76fa5b49c, 0x3fc0070e2f9bfa8b, 0x3fbdbe289b9078a2, 0x3fcd8e444273f686, 0xbfbe14c99fdcc577, 0x3fdf8958841b4667, 0x3f7404f63a5efb3b, 0x3fccc321982324f0, 0x3fd5cbf84e04a07c, 0x3fc723a934176f7c, 0x3fe5e2b397c49063, 0x3fbc6f9eae294a98, 0x3fb5799c5bab1b9f, 0xbfd06ebf1088607f, 0xbfb3614455ac7715, 0x3fc84d49e10124cd, 0x3fd5283e4e4d9cd4, 0x3fc07d43c65b1c6d, 0xbfc69c099e94c8db, 0x3fd44898ffd7ebf0, 0xbfcf712cc53e4cbe],
+            [
+            0x400376948a3e5b92, 0xc001df19d8c95e52, 0x3fda8968ae49da94, 0x3fb20ebefec5facf, 0x3fa3fb22a1bcd39f, 0x3fb75380d35ce99c, 0xbfbc773e50c03814, 0xbfb6ba3e52d5c189, 0xbfb516a2d470130f, 0xbfc4f4bb2297001b, 0x3fb55416cd3518cc, 0xbfd65c3e68142527, 0xbf6c6241a785c341, 0xbfc464ac873ee02f, 0xbfcee8b053ac2e6e, 0xbfc06809b462e25d, 0xbfdf08f630444a1d, 0xbfb4297084eccb23, 0xbfae73a2c4a2826a, 0x3fc74d6a35a83fe9, 0x3fab7b67a65b9dd2, 0xbfc13b13bcc3f7f5, 0xbfce008c88dce34d, 0xbfb76208063e8912, 0x3fc007e389585d18, 0xbfccc3635379db52, 0x3fc64b16fc30bfa9],
+            3.8178230130651857e-16),
+        ("s3_b100000_it23_blk656", [
+            0x400a4504ce84fcf9, 0x400806517607617a, 0x3fd568a6a7241ef2, 0x3fcc7d3f3f11feaf, 0x3fc88068868bdf15, 0x3fd4109b06da4241, 0x3fcc97354f746ec1, 0x3fe104b612059bbc, 0xbfc187f54aaea43b, 0x3fd383762ee59e32, 0x3fd4b1a501084c6f, 0x3fd2b82ac3f92a8e, 0xbfa3b704224a5420, 0xbfb1d28bfce2a33c, 0xbfbe7359c7d1af01, 0x3f43c4630eb5bf43, 0xbfcdfb907ec8b164, 0xbfbf65067683b79b, 0xbfd5fd78811a566a, 0xbfb93e51b43a52a1, 0x3fda36d706fe5850, 0xbfd8abac4180eeae, 0x3fc95367293eebf8, 0x3fc39a885d21aa40, 0x3fd70762c5454386, 0x3fcb49feb65dba63, 0xbfcfa97ec2c576e5],
+            [
+            0x400cb2ea60eb02d5, 0xc00a3f11d914eee9, 0xbfd763736761bf08, 0xbfcf1fb41daad0dd, 0xbfcac47bdab47c75, 0xbfd5eb9d342ac21c, 0xbfcf3c1af691a139, 0xbfe2979a41edf88e, 0x3fc326fc156f14e8, 0xbfd55168aea8d50d, 0xbfd69b8704285770, 0xbfd4735455573a36, 0x3fa589bb27445b65, 0x3fb3786236facc07, 0x3fc0a21ae6366e9f, 0xbf4588c526bad5af, 0x3fd060b1c5353bf8, 0x3fc1262760788012, 0x3fd8061216a3a542, 0x3fbb93d651be77bf, 0xbfdca36ce3f071ed, 0x3fdaf3afa3733ebf, 0xbfcbaaf15d5313bf, 0xbfc56a9e1fe02f44, 0xbfd9288eca5b7538, 0xbfcdd00ac16ddca8, 0x3fd14b8715bdb045],
+            7.600432646980629e-17),
+    ];
+    for (name, s_bits, z_bits, exact_jdet_s) in cases {
+        let s: Vec<f64> = s_bits.iter().map(|&b| f64::from_bits(b)).collect();
+        let z: Vec<f64> = z_bits.iter().map(|&b| f64::from_bits(b)).collect();
+        let blk = Blocks::new(&ConeSpec {
+            l: 0,
+            soc: vec![27],
+        });
+        let sc = cone::nt_scaling(&blk, &s, &z);
+        let ws = sc.apply_winv(&blk, &s);
+        assert!(
+            ws.iter().all(|v| v.is_finite()),
+            "{name}: NT scaling produced non-finite lambda {ws:?}"
+        );
+        // Compensated evaluation agrees with the exact (rational) value.
+        let got = cone::jdet(&s);
+        assert!(
+            (got - exact_jdet_s).abs() <= 1e-9 * exact_jdet_s,
+            "{name}: jdet(s) = {got:e}, exact {exact_jdet_s:e}"
+        );
+    }
+}
+
+/// Independent oracle for [`cone::max_step`] on one SOC: bisection on the
+/// membership predicate `w0 + a dw0 >= ||w1 + a dw1||` (the largest `a` in
+/// `[0, hi]` with the point still in the cone, assuming `a = 0` is inside and
+/// the feasible set along the ray is an interval).
+fn bisect_soc_step(w: &[f64], dw: &[f64], hi: f64) -> f64 {
+    let inside = |a: f64| {
+        let p: Vec<f64> = w.iter().zip(dw).map(|(x, d)| x + a * d).collect();
+        let tail = p[1..].iter().map(|v| v * v).sum::<f64>().sqrt();
+        p[0] >= tail
+    };
+    if inside(hi) {
+        return hi;
+    }
+    let (mut lo, mut up) = (0.0, hi);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + up);
+        if inside(mid) {
+            lo = mid;
+        } else {
+            up = mid;
+        }
+    }
+    lo
+}
+
+/// `max_step` with a step nearly along the cone boundary (`|aa| ~ 5e-18`,
+/// concave): the quadratic's true smallest root is `4.94e7`, while replacing
+/// it by its linear limit `-cc/bb = 5e7` (the former `|a| < 1e-14` branch)
+/// overshoots by 1.2% and leaves the cone.
+#[test]
+fn max_step_near_boundary_direction_does_not_overshoot_true_root() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let w = [1.0, 0.0, 0.0];
+    let dw = [-1e-8, 1.0246950765959598e-8, 0.0];
+    let got = cone::max_step(&blk, &w, &dw, 1e16);
+    let want = bisect_soc_step(&w, &dw, 1e9);
+    assert!(
+        (got - want).abs() <= 1e-6 * want,
+        "max_step {got:e} vs bisection {want:e}"
+    );
+}
+
+/// A point a rounding error outside the cone (`jdet < 0`, as left by
+/// `s += 0.99 * max_step * ds` at relative `1e-16` from the boundary: measured
+/// `c = -6.6e-7`) or exactly on it has no step budget in a direction that
+/// leaves the cone, and keeps the exact exit root in a direction that enters
+/// it. `w = (1, 1 + 1e-8, 0)` has `jdet = -2e-8 < 0`; `(1, 1, 0)` is on the
+/// boundary. Hand-derived: for `dw = (1, 1/2, 2)` from the boundary,
+/// `f(t) = (1+t)^2 - (1+t/2)^2 - 4t^2 = t - 3.25 t^2`, exit at `1/3.25`.
+#[test]
+fn max_step_from_boundary_or_outside_is_exact() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let cap = 1e16;
+    let outside = [1.0, 1.0 + 1e-8, 0.0];
+    assert!(cone::jdet(&outside) < 0.0);
+    for dw in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.5, 2.0]] {
+        assert_eq!(
+            cone::max_step(&blk, &outside, &dw, cap),
+            0.0,
+            "outside {dw:?}"
+        );
+    }
+    let edge = [1.0, 1.0, 0.0];
+    assert_eq!(cone::jdet(&edge), 0.0);
+    assert_eq!(
+        cone::max_step(&blk, &edge, &[0.0, 1.0, 0.0], cap),
+        0.0,
+        "outward"
+    );
+    assert_eq!(
+        cone::max_step(&blk, &edge, &[-1.0, 0.0, 0.0], cap),
+        0.0,
+        "w0 shrinks"
+    );
+    assert_eq!(
+        cone::max_step(&blk, &edge, &[0.0, 0.0, 1.0], cap),
+        0.0,
+        "tangent f=-t^2"
+    );
+    assert_eq!(
+        cone::max_step(&blk, &edge, &[1.0, 0.0, 0.0], cap),
+        cap,
+        "inward"
+    );
+    let exit = cone::max_step(&blk, &edge, &[1.0, 0.5, 2.0], cap);
+    assert!((exit - 1.0 / 3.25).abs() < 1e-15, "exit {exit}");
+}
+
+/// Randomised `max_step` vs the bisection oracle, concentrated on nearly
+/// null directions at small step scale, where `aa = dw0^2 - |dw1|^2` falls
+/// below the former linear-branch threshold `1e-14` while `bb` is small too
+/// (`aa * cc / bb^2` stays `~1e-3..1e-6`, so the linear limit is off by far
+/// more than the tolerance). Every third case is generic; the others scale
+/// `dw` by `10^-(4..10)` and tune the null-ness by `10^-(1..5)`. Asserts that
+/// a substantial share of cases actually has `|aa| < 1e-14`.
+#[test]
+fn max_step_matches_bisection_oracle_randomized() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![5] });
+    let mut rng = Lcg(2024);
+    let mut tiny_aa = 0usize;
+    for case in 0..300usize {
+        let w = random_interior_soc_point(&mut rng, 5);
+        let mut dw: Vec<f64> = (0..5).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        if case % 3 != 0 {
+            let tail = dw[1..].iter().map(|v| v * v).sum::<f64>().sqrt();
+            let nullness = rng.next_f(-1.0, 1.0) * 10f64.powi(-(1 + (case / 3 % 5) as i32));
+            let scale = 10f64.powi(-(4 + (case / 15 % 7) as i32));
+            dw[0] = -(tail * (1.0 + nullness));
+            dw.iter_mut().for_each(|v| *v *= scale);
+        }
+        if cone::jdet(&dw).abs() < 1e-14 {
+            tiny_aa += 1;
+        }
+        let hi = 1e14;
+        let want = bisect_soc_step(&w, &dw, hi);
+        let got = cone::max_step(&blk, &w, &dw, hi);
+        assert!(
+            (got - want).abs() <= 1e-6 * want.max(1e-3),
+            "case {case}: max_step {got:e} vs bisection {want:e}"
+        );
+    }
+    assert!(tiny_aa >= 50, "only {tiny_aa} cases with |aa| < 1e-14");
+}
+
+/// Sentinel (#153 review, (A) counterexample): relative-threshold root
+/// finders mis-linearize a small-curvature exit. For `w = (1, 0)`,
+/// `dw = (0, 1e-8)`, `cap = 1e16` the membership quadratic is
+/// `f(t) = 1 - (1e-8 t)^2`, so the mathematical maximum step is exactly
+/// `1e8`. The diagnostic F1 `q`-formula compares `|aa| = 1e-16` against the
+/// relative threshold `8u(|aa|+|bb|+|cc|) = 8.9e-16`, treats `aa` as zero,
+/// and with `bb = 0` reports "unbounded" — returning the full cap `1e16`,
+/// a step `1e8` times past the cone (`f(1e16) = -1e16`). Production must
+/// return the quadratic root at every coefficient scale (unit-band
+/// normalization, EFT discriminant, cancellation-free root pair); this
+/// pins the counterexample and its exact-power-of-two scalings.
+#[test]
+fn max_step_small_curvature_returns_quadratic_root_not_cap() {
+    use super::cone::{self, Blocks};
+    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![2] });
+    // (kw, kd): w = (2^kw, 0), dw = (0, 1e-8 * 2^kd) -> true root
+    // 1e8 * 2^(kw - kd), always representable and below the cap used.
+    for (kw, kd) in [
+        (0, 0),
+        (300, 0),
+        (0, 300),
+        (-300, 0),
+        (0, -300),
+        (-400, 200),
+    ] {
+        let w = [2f64.powi(kw), 0.0];
+        let dw = [0.0, 1e-8 * 2f64.powi(kd)];
+        let cap = if (kw, kd) == (0, 0) { 1e16 } else { f64::MAX };
+        let want = 1e8 * 2f64.powi(kw - kd);
+        let got = cone::max_step(&blk, &w, &dw, cap);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "k=({kw},{kd}): max_step {got:e}, true root {want:e} \
+             (relative-eps linearization would answer the cap {cap:e})"
+        );
+        // The returned step itself must stay inside the cone.
+        let upd = [w[0] + got * dw[0], w[1] + got * dw[1]];
+        assert!(
+            upd[0] > 0.0 && cone::jdet(&upd) >= 0.0,
+            "k=({kw},{kd}): exit lands out"
+        );
+    }
+}
+
+/// Contract sentinel (#153 review, (A)): every IPM state update
+/// `w += 0.99 * max_step(w, dw) * dw` used by the solver loop keeps the SOC
+/// strictly interior (`head > 0`, `jdet > 0`) for all inputs whose interior
+/// margin is representable — near-boundary points (`jdet ~ e^-2a` against
+/// the coordinate magnitude, `a <= 12` keeps the margin above the update's
+/// own rounding), random and nearly-null step directions, and iterate
+/// scales down to `2^±300`. A root finder that mis-linearizes (see
+/// [`max_step_small_curvature_returns_quadratic_root_not_cap`]) or
+/// overestimates the exit root by more than the 1% fraction-to-boundary
+/// margin fails this test; so does any regression that loses the
+/// compensated-dot or unit-band normalization in `max_step`.
+#[test]
+fn fraction_to_boundary_update_keeps_cone_interior() {
+    use super::cone::{self, Blocks};
+    let mut rng = Lcg(0x153F_2C1E);
+    for case in 0..600usize {
+        let d = 2 + case % 6;
+        let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+        let scale = 2f64.powi((rng.next_f(0.0, 1.0) * 601.0) as i32 - 300);
+        let a = 1.0 + rng.next_f(0.0, 11.0);
+        let mut e: Vec<f64> = (1..d).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        let nrm = e.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-300);
+        e.iter_mut().for_each(|x| *x /= nrm);
+        let w = soc_point_near_boundary(scale, a, &e);
+        assert!(
+            w[0] > 0.0 && cone::jdet(&w) > 0.0,
+            "case {case}: constructed point not interior (a={a}, d={d})"
+        );
+        let mut dw: Vec<f64> = (0..d).map(|_| rng.next_f(-1.0, 1.0)).collect();
+        if case % 2 == 0 {
+            // Near-null direction: `dw0 = -|dw1| (1 + nu)`, `nu ~ 10^-k`,
+            // `|aa|` far below any relative eps threshold.
+            let tail = dw[1..]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-300);
+            let nu = rng.next_f(-1.0, 1.0) * 10f64.powi(-1 - (case % 12) as i32);
+            dw[0] = -tail * (1.0 + nu);
+        }
+        dw.iter_mut()
+            .for_each(|v| *v *= 2f64.powi((rng.next_f(0.0, 1.0) * 40.0) as i32 - 20));
+        // The production default fraction (ConicOptions::validate enforces
+        // step_frac in (0,1); the loop uses exactly this value by default)
+        // and the loop's cap, so `alpha <= 1` always and the exit step is
+        // never truncated: a cone-interior root `r` satisfies
+        // `r * |dw| <= |w| + r |dw| < 2 * |w|_max`, far below the cap.
+        let step = super::ConicOptions::default().step_frac * cone::max_step(&blk, &w, &dw, 1e16);
+        assert!(step > 0.0, "case {case}: zero step from an interior point");
+        let upd: Vec<f64> = w.iter().zip(&dw).map(|(wi, di)| wi + step * di).collect();
+        assert!(
+            upd.iter().all(|v| v.is_finite()) && upd[0] > 0.0 && cone::jdet(&upd) > 0.0,
+            "case {case} (d={d}, a={a}, scale={scale:e}): 0.99-fraction step {step:e} \
+             leaves the cone (head {}, jdet {:e})",
+            upd[0],
+            cone::jdet(&upd)
+        );
+    }
 }

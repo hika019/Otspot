@@ -11,6 +11,7 @@
 
 mod bridge;
 mod cone;
+pub mod dump;
 mod parser;
 mod token_stream;
 

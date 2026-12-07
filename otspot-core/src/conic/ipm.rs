@@ -444,7 +444,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
             }
         };
 
-        // combined step length
+        // combined step length; interior-preserving contract and the alpha<=0 fail-closed path: see docs/investigations/issue153/l6/nt_range_audit.md (sentinel: fraction_to_boundary_update_keeps_cone_interior).
         let a_s = cone::max_step(&blk, &s, &ds, 1e16);
         let a_z = cone::max_step(&blk, &z, &dz, 1e16);
         let alpha = (opts.step_frac * a_s.min(a_z)).min(1.0);

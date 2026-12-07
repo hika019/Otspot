@@ -13,20 +13,23 @@ use faer::sparse::SymbolicSparseColMatRef;
 
 /// AMD 再順序化を計算する（deadline 付き）。
 ///
-/// # 引数
-/// - `n`: 行列サイズ
-/// - `col_ptr`: 上三角 CSC 形式の列ポインタ（対角を含んでも含まなくてもよい）
-/// - `row_ind`: 上三角 CSC 形式の行インデックス
-/// - `deadline`: タイムアウト時刻。超過した場合は残りノードを自然順で埋めた有効な置換を返す。
+/// 引数 `col_ptr`/`row_ind` は上三角 CSC 形式（対角を含んでもよい）。
+/// 戻り値 `perm` は `perm[k] = i`（消去ステップ `k` に元ノード `i`）。
 ///
-/// # 戻り値
-/// 置換ベクトル `perm` で `perm[k] = i` は
-/// 消去ステップ `k` に元のノード `i` を割り当てることを意味する。
-/// AMD 再順序化を計算する（deadline 付き）。
-///
-/// deadline が指定された場合、faer AMD-2 呼び出し前に1回チェックし、
-/// 超過時は identity 置換 (0..n) を返す。
-/// faer amd::order() がエラーを返した場合も identity fallback を返す。
+/// # 契約（#153 §4-5: ordering の期限・取消・予算）
+/// - **期限**: deadline は faer AMD-2 呼び出し**直前**に 1 回だけ検査する。
+///   faer AMD-2 は非中断計算だが Θ(n+nnz)（シンボリック因数分解を下回る）
+///   なので、粒度上限 Θ(n+nnz) が solve 全体の追加遅延の保証となる。
+/// - **失効・エラー時の返り値**: identity 置換 (0..n)。常に有効な置換で、
+///   数値的健全性は保たれ劣化するのはフィルイン品質のみ（健全性は
+///   呼び出し側の健康性 probe が担保する）。
+/// - **作業予算**: CPU・メモリに個別予算は持たせない。メモリは faer の
+///   scratch 確保 1 回（Θ(n+nnz)、`MemBuffer`）で、シンボリック因数分解と
+///   同オーダーの確保であり順序付けが solve の支配的メモリ需要にならない
+///   ことで solve 全体のメモリ契約に含める。取消（cancel）は呼び出し側の
+///   deadline/cancel_flag が solve ループ粒度で担当し、本関数は deadline
+///   のみ尊重する。
+/// - sentinel: `test_amd_expired_deadline_identity_fallback`。
 pub fn amd_with_deadline(
     n: usize,
     col_ptr: &[usize],
@@ -158,6 +161,20 @@ mod tests {
         let row_ind: Vec<usize> = vec![];
         let perm = amd_with_deadline(1, &col_ptr, &row_ind, None);
         assert_eq!(perm, vec![0]);
+    }
+
+    /// Sentinel (#153 §4-5): 失効 deadline では faer を走らせず、必ず
+    /// identity 置換を返す（ordering 品質のみ劣化させ、数値は呼び出し側の
+    /// 健康性 probe に委ねる契約）。星グラフは AMD が必ず組み替える形状
+    /// なので、deadline 検査を取り除くと revert 検出で fail する。
+    #[test]
+    fn test_amd_expired_deadline_identity_fallback() {
+        let n = 5;
+        let col_ptr = vec![0, 0, 1, 2, 3, 4];
+        let row_ind = vec![0, 0, 0, 0];
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let perm = amd_with_deadline(n, &col_ptr, &row_ind, Some(expired));
+        assert_eq!(perm, (0..n).collect::<Vec<usize>>());
     }
 
     #[test]
