@@ -193,3 +193,74 @@ fn dump_dual_residual_holds_with_active_equality_multiplier() {
     assert!(r.comp <= 1e-6, "file-layout complementarity {}", r.comp);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `min x0` s.t. `x0 <= 0` (`VAR L-`), `x0 + 1 >= 0` (`CON L+`).
+/// Exact KKT solution: `x0 = -1`, nonnegative orthant slack for `L-` is
+/// `-x0 = +1`, paired with solver row `G = +e_0, h = 0`.
+const CBF_VAR_LNEG: &str = "\
+VER
+1
+OBJSENSE
+MIN
+VAR
+1 1
+L- 1
+CON
+1 1
+L+ 1
+OBJACOORD
+1
+0 1
+ACOORD
+1
+0 0 1
+BCOORD
+1
+0 1
+";
+
+#[test]
+fn dump_primal_residual_holds_for_var_lneg_slot() {
+    let cbf = parse_cbf_str(CBF_VAR_LNEG).expect("L- CBF must parse");
+    let CbfProblem::Socp { ref problem, .. } = cbf else {
+        panic!("expected an SOCP");
+    };
+    let res = solve_socp(problem, &ConicOptions::default());
+    assert_eq!(res.status, SolveStatus::Optimal, "status {:?}", res.status);
+    assert!(
+        (res.x[0] + 1.0).abs() <= 1e-6,
+        "x0 = {:?}, expected -1",
+        res.x[0]
+    );
+
+    let map = cbf.dump_map().expect("SOCP carries a dump map");
+    use otspot_io::cbf::dump::{SlotKind, SlotValue};
+    assert_eq!(map.slots[0].kind, SlotKind::Lneg);
+    assert!(
+        matches!(map.slots[0].s, SlotValue::Orth(_)),
+        "VAR L- slack must come from solver orthant entry, got {:?}",
+        map.slots[0].s
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "otspot-cbf-dump-lneg-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let req = DumpRequest {
+        c: &problem.c,
+        x: &res.x,
+        y: &res.y,
+        z: &res.z,
+        s: &res.s,
+        objective: res.objective,
+        status: "Optimal",
+        iterations: res.iterations as u64,
+        map,
+    };
+    let r = write_dump(&dir, &req).expect("dump write");
+    assert!(r.primal <= 1e-6, "file-layout primal residual {}", r.primal);
+    assert!(r.dual <= 1e-6, "file-layout dual residual {}", r.dual);
+    assert!(r.comp <= 1e-6, "file-layout complementarity {}", r.comp);
+    let _ = std::fs::remove_dir_all(&dir);
+}

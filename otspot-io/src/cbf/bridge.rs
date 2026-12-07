@@ -421,13 +421,17 @@ fn var_orth_slot(
 ) -> crate::cbf::dump::DumpSlot {
     use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
     match kind {
-        ConeKind::Lpos | ConeKind::Lneg => DumpSlot {
-            kind: if kind == ConeKind::Lpos {
-                SlotKind::Lpos
-            } else {
-                SlotKind::Lneg
-            },
+        ConeKind::Lpos => DumpSlot {
+            kind: SlotKind::Lpos,
             s: SlotValue::X(v),
+            z: SlotValue::Orth(orth_i),
+            g_row,
+            h,
+            check_primal: true,
+        },
+        ConeKind::Lneg => DumpSlot {
+            kind: SlotKind::Lneg,
+            s: SlotValue::Orth(orth_i),
             z: SlotValue::Orth(orth_i),
             g_row,
             h,

@@ -140,6 +140,43 @@ fn parse_dump_flag(args: Vec<String>) -> (Option<String>, Vec<String>) {
     (dir, rest)
 }
 
+fn unique_dump_dir_names(files: &[PathBuf]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    let stems: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string()
+        })
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for stem in &stems {
+        *counts.entry(stem.as_str()).or_insert(0) += 1;
+    }
+    let mut used: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut out = Vec::with_capacity(files.len());
+    for (idx, stem) in stems.iter().enumerate() {
+        let dir_name = if counts[stem.as_str()] == 1 && !used.contains(stem) {
+            stem.clone()
+        } else {
+            let mut suffix = idx;
+            loop {
+                let candidate = format!("{stem}__{suffix}");
+                if !used.contains(&candidate) && !counts.contains_key(candidate.as_str()) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+        used.insert(dir_name.clone());
+        out.push(dir_name);
+    }
+    out
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let (eps, args) = parse_eps_flag(raw_args);
@@ -164,9 +201,10 @@ fn main() {
         gap_tol: eps,
         ..BbOptions::default()
     };
+    let dump_names = unique_dump_dir_names(&files);
 
     println!("problem,status,objective,iterations,time_sec");
-    for path in &files {
+    for (path, dump_name) in files.iter().zip(dump_names.iter()) {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -198,7 +236,7 @@ fn main() {
                 );
                 if let Some(base) = &dump_dir {
                     if let Some(map) = cbf.dump_map() {
-                        let dir = Path::new(base).join(&name);
+                        let dir = Path::new(base).join(dump_name);
                         let status = format!("{:?}", res.status);
                         let req = otspot_io::cbf::dump::DumpRequest {
                             c: &problem.c,
