@@ -414,6 +414,18 @@ def audit(cbf_path, dump_path):
             dobj -= hu * z2[slot[st]] + hv * z2[slot[st + 1]]
             for k in range(st + 2, en):
                 dobj -= b[k] * z2[slot[k]]
+    z_cone = ([z2[j] for j in range(n) if dom[j] == "L+"]
+              + [z2[slot[i]] for i in crow])
+    eq_slot_s_max = ZERO
+    eq_slot_z_err = ZERO
+    if layout == "full":
+        for i in eq_rows:
+            eq_slot_s_max = max(eq_slot_s_max, abs(s2[n + i]))
+            yi = y[yidx[i]]
+            eq_slot_z_err = max(
+                eq_slot_z_err,
+                abs(z2[n + i] + yi) / (ONE + abs(yi)),
+            )
     # 診断期との突合用に s_head/z_head を分離したが、診断期 verify_all は
     # s/z 共通 min に集約していた — 互換欄として s_soc_head_min は両者の
     # min を入れる (diag_replica が診断期と同じ集合で判定するため)。
@@ -425,11 +437,13 @@ def audit(cbf_path, dump_path):
         "norm_h_con": float(norm_h_con), "norm_b_eq": float(norm_b_eq),
         "norm_c": float(l2(c)), "z_norm": float(l2(z2)),
         "cone_scale_s": 1.0 + float(norm_h_con),
-        "cone_scale_z": max(1.0, float(l2(z2))),
+        "cone_scale_z": max(1.0, float(l2(z_cone))),
         "cone_s_min": float(min(s_orth, QR2lin, QR2uv, soc_s_lin_min,
                                 s_head_min)),
         "cone_z_min": float(min(z_orth, ZQ2lin, ZQ2uv, soc_z_lin_min,
                                 z_head_min)),
+        "eq_slot_s_maxabs": float(eq_slot_s_max),
+        "eq_slot_z_err_max": float(eq_slot_z_err),
         # 診断期 verify_* 互換欄
         "rp_inf": float(max((abs(r) for r in rp), default=0.0)),
         "rp_rel_l2": float(l2(rp) / (ONE + l2(b))),
@@ -481,6 +495,10 @@ def acceptance_gates(a, eps):
         reasons.append(f"cone_z={a['cone_z_min']:.3e}< {cone_z_thr:.3e}")
     if not (a["s_eq_maxabs"] <= thr):
         reasons.append(f"eq_res={a['s_eq_maxabs']:.3e}> {thr:.3e}")
+    if not (a["eq_slot_s_maxabs"] <= thr):
+        reasons.append(f"eq_slot_s={a['eq_slot_s_maxabs']:.3e}> {thr:.3e}")
+    if not (a["eq_slot_z_err_max"] <= thr):
+        reasons.append(f"eq_slot_z={a['eq_slot_z_err_max']:.3e}> {thr:.3e}")
     if not (a["z_free_maxabs"] <= thr):
         reasons.append(f"z_free={a['z_free_maxabs']:.3e}> {thr:.3e}")
     # 検証器自己整合: pobj - dobj - s.z = 0 は定義恒等式 (独立演算の
@@ -749,6 +767,15 @@ P9_CBF = (
     "BCOORD 3 0 1.0 1 1.0 2 1.0\n")
 
 
+# L= (y=-1e6) と Q 2 円錐を併設: full-layout の大きい z_eq=1e6 が cone_scale_z を
+# 水増しせず、無効な Q dual (0, 1e-3) が cone_z で fail すること。
+P10_CBF = (
+    "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 3 2 L= 1 Q 2\n"
+    "OBJACOORD 1 0 1000000.0\n"
+    "ACOORD 1 0 0 1.0\n"
+    "BCOORD 1 0 -1.0\n")
+
+
 def _dump_lines(x, y, z, s):
     def arr(v):
         return " ".join(repr(float(v)) for v in v)
@@ -778,6 +805,8 @@ def selftest():
         cbf8.write_text(P8_CBF)
         cbf9 = tmp / "p9.cbf"
         cbf9.write_text(P9_CBF)
+        cbf10 = tmp / "p10.cbf"
+        cbf10.write_text(P10_CBF)
         base_x, base_y = [3.0, 0.0], []
         base_z, base_s = [0.0, 0.0, 1.0], [3.0, 0.0, 0.0]
         # オラクルキャッシュ手作り (cvxpy 無しでも自己テストが走るように)
@@ -879,6 +908,21 @@ def selftest():
         check("t_fulley", "full_kkt", cbf=cbf4,
               cache=one_line_cache("p4", cbf4, 1.0),
               x=[1.0], y=[-1.0], z=[0.0, 1.0], s=[1.0, 0.0], obj=1.0)
+        # full-layout dump の L= スロット s_eq != 0 は fail すること。
+        check("t_fulley_bad_seq", "fail", cbf=cbf4,
+              cache=one_line_cache("p4_seq", cbf4, 1.0),
+              x=[1.0], y=[-1.0], z=[0.0, 0.0], s=[1.0, 123.0], obj=1.0,
+              reason_substr="eq_slot_s=")
+        # full-layout dump の L= スロット z_eq != -y は fail すること。
+        check("t_fulley_bad_zeq", "fail", cbf=cbf4,
+              cache=one_line_cache("p4_zeq", cbf4, 1.0),
+              x=[1.0], y=[-1.0], z=[0.0, 0.0], s=[1.0, 0.0], obj=1.0,
+              reason_substr="eq_slot_z=")
+        # full-layout で大きい L= 乗数 z_eq=1e6 が cone_scale_z を水増ししないこと。
+        check("t_fulley_zeq_no_inflate", "fail", cbf=cbf10,
+              cache=one_line_cache("p10", cbf10, 1e6),
+              x=[1.0], y=[-1e6], z=[0.0, 1e6, 0.0, 1e-3],
+              s=[1.0, 0.0, 0.0, 0.0], obj=1e6, reason_substr="cone_z=")
         # OBJBCOORD ≠ 0 (単一スカラー): G7 恒等式の両辺に定数。
         check("t_objb", "full_kkt", cbf=cbf5,
               cache=one_line_cache("p5", cbf5, -1.0), obj=-1.0)
@@ -907,7 +951,7 @@ def selftest():
         # oracle 目的値 NaN は独立検証と認めず oracle_missing にすること。
         check("t_nan_oracle_obj", "oracle_missing",
               cache=one_line_cache("p1_nan", cbf1, float("nan")))
-    n = 18
+    n = 21
     print("SELFTEST:", "FAIL" if fails else "OK", f"({n} sentinels)")
     for f in fails:
         print("  FAIL:", f)

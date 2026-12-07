@@ -523,6 +523,28 @@ fn build_banded_mid_soc_socp() -> ConicProblem {
     }
 }
 
+/// Matrix side for the pre-measurement GEMM warmup: strictly above faer's
+/// `NANO_GEMM_THRESHOLD` (`16^3`) so `faer::linalg::matmul::matmul` enters
+/// `private-gemm-x86` / `gemm` and initializes its one-time per-thread scratch
+/// slab (`thread_local! static MEM`, sized `2 * L3_scaled`: 4 MiB on QEMU,
+/// 180 MiB on 2-vCPU Xeon, 960 MiB on high-L3 CI runners) before `reset_peak()`.
+const GEMM_TLS_WARMUP_DIM: usize = 32;
+
+fn warmup_faer_gemm_tls() {
+    let a = faer::Mat::<f64>::zeros(GEMM_TLS_WARMUP_DIM, GEMM_TLS_WARMUP_DIM);
+    let b = faer::Mat::<f64>::zeros(GEMM_TLS_WARMUP_DIM, GEMM_TLS_WARMUP_DIM);
+    let mut c = faer::Mat::<f64>::zeros(GEMM_TLS_WARMUP_DIM, GEMM_TLS_WARMUP_DIM);
+    faer::linalg::matmul::matmul(
+        c.as_mut(),
+        faer::Accum::Replace,
+        a.as_ref(),
+        b.as_ref(),
+        1.0,
+        faer::Par::Seq,
+    );
+    std::hint::black_box(&c);
+}
+
 /// Setup-memory fence for the elimination-order search: one IPM iteration on
 /// the shape above, so the peak is dominated by order selection and the first
 /// factorization. Status and objective are irrelevant (the point is
@@ -530,6 +552,7 @@ fn build_banded_mid_soc_socp() -> ConicProblem {
 #[test]
 fn conic_many_mid_soc_banded_ordering_peak_within_budget() {
     let _serial = lock_measurement();
+    warmup_faer_gemm_tls();
     let problem = build_banded_mid_soc_socp();
     let opts = ConicOptions {
         max_iter: 1,
