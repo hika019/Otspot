@@ -57,7 +57,7 @@ fn singleton_eq(
     let c_orig = st.c[j];
     let col_orig_entries: Vec<(usize, f64)> = st.col_entries[j]
         .iter()
-        .filter(|&&(r, v)| r != i && !st.removed_rows[r] && v.abs() >= ZERO_TOL)
+        .filter(|&&(r, v)| r != i && !st.removed_rows[r] && v != 0.0)
         .copied()
         .collect();
 
@@ -112,7 +112,7 @@ fn singleton_ineq(
     let c_orig = st.c[j];
     let col_orig_entries: Vec<(usize, f64)> = st.col_entries[j]
         .iter()
-        .filter(|&&(r, v)| r != i && !st.removed_rows[r] && v.abs() >= ZERO_TOL)
+        .filter(|&&(r, v)| r != i && !st.removed_rows[r] && v != 0.0)
         .copied()
         .collect();
 
@@ -136,7 +136,7 @@ fn fix_and_remove(st: &mut PresolveState, row: usize, col: usize, value: f64) {
     let col_copy = st.col_entries[col].clone();
     for (r, val) in col_copy {
         if !st.removed_rows[r] && r != row {
-            st.b[r] -= val * value;
+            st.sub_rhs(r, val, value);
         }
     }
     st.obj_offset += st.c[col] * value;

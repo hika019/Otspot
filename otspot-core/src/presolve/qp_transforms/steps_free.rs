@@ -45,9 +45,10 @@ pub(super) fn step7_free_var(
                 }
                 let active: Vec<_> = ws.row_entries[i]
                     .iter()
-                    .filter(|&&(jj, v)| !ws.removed_cols[jj] && v.abs() > ZERO_TOL)
+                    .filter(|&&(jj, v)| !ws.removed_cols[jj] && v != 0.0)
                     .collect();
-                (active.len() == 1 && active[0].0 == j).then_some((i, active[0].1))
+                (active.len() == 1 && active[0].0 == j && active[0].1.abs() >= ZERO_TOL)
+                    .then_some((i, active[0].1))
             })
             .collect();
 

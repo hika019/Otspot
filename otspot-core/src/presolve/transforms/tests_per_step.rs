@@ -48,7 +48,7 @@ fn count_linear_subst(st: &PresolveState) -> usize {
 // -----------------------------------------------------------
 
 #[test]
-fn add_to_entry_updates_prunes_and_keeps_row_col_in_sync() {
+fn add_to_entry_preserves_sub_zero_tol_and_prunes_at_drop_tol() {
     let mut st = make_state(
         vec![0.0; 3],
         &[0, 0, 1],
@@ -76,8 +76,18 @@ fn add_to_entry_updates_prunes_and_keeps_row_col_in_sync() {
     assert!(!st.row_entries[0].iter().any(|&(j, _)| j == 1));
     assert!(!st.col_entries[1].iter().any(|&(i, _)| i == 0));
 
-    st.add_to_entry(1, 2, crate::tolerances::ZERO_TOL * 0.5);
-    assert_eq!(st.coeff(1, 2), -4.0);
+    // Sub-ZERO_TOL but above DROP_TOL must be preserved.
+    let tiny = 1e-13;
+    st.add_to_entry(0, 2, tiny);
+    assert_eq!(st.coeff(0, 2), tiny);
+    assert!(st.row_entries[0].contains(&(2, tiny)));
+    assert!(st.col_entries[2].contains(&(0, tiny)));
+
+    // Exact cancellation below DROP_TOL prunes the entry from both sides.
+    st.add_to_entry(0, 2, -tiny);
+    assert_eq!(st.coeff(0, 2), 0.0);
+    assert!(!st.row_entries[0].iter().any(|&(j, _)| j == 2));
+    assert!(!st.col_entries[2].iter().any(|&(i, _)| i == 0));
 }
 
 // -----------------------------------------------------------

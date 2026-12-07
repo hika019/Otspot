@@ -383,6 +383,7 @@ struct RowState {
     entries: Vec<(usize, f64)>,
     ctype: ConstraintType,
     rhs: f64,
+    rhs_dd: twofloat::TwoFloat,
     alive: bool,
 }
 
@@ -508,21 +509,12 @@ fn forcing_margin(entries: &[(usize, f64)], bounds: &[(f64, f64)], at_min: bool)
     movement.min(ROOT_PRESOLVE_ACT_ABS_TOL)
 }
 
-/// Min/max activity of a row over the current box. `None` when the needed
-/// side is unbounded (∞ coefficients — the caller skips activity rules).
+/// Min/max activity of a row over the current box. `None` when either side is
+/// unbounded or overflows (caller skips activity rules).
 fn row_activity_bounds(entries: &[(usize, f64)], bounds: &[(f64, f64)]) -> Option<(f64, f64)> {
-    let mut min_act = 0.0;
-    let mut max_act = 0.0;
-    for &(j, a) in entries {
-        let (lb, ub) = bounds[j];
-        let (lo, hi) = if a > 0.0 { (lb, ub) } else { (ub, lb) };
-        if !lo.is_finite() || !hi.is_finite() {
-            return None;
-        }
-        min_act += a * if a > 0.0 { lb } else { ub };
-        max_act += a * if a > 0.0 { ub } else { lb };
-    }
-    Some((min_act, max_act))
+    let (min_act, max_act, lb_fin, ub_fin) =
+        crate::presolve::activity::activity_range(entries, bounds, None);
+    (lb_fin && ub_fin).then_some((min_act, max_act))
 }
 
 /// Integer value inside `[lb, ub]`, preferring the one nearest 0; `None` when
@@ -571,6 +563,7 @@ impl RedState {
                 entries: Vec::new(),
                 ctype: problem.lp.constraint_types[i],
                 rhs: problem.lp.b[i],
+                rhs_dd: twofloat::TwoFloat::from(problem.lp.b[i]),
                 alive: true,
             })
             .collect();
@@ -607,7 +600,15 @@ impl RedState {
         for &i in &self.col_rows[j] {
             if self.rows[i].alive {
                 if let Some(&(_, a)) = self.rows[i].entries.iter().find(|&&(k, _)| k == j) {
-                    self.rows[i].rhs -= a * v;
+                    let prod = twofloat::TwoFloat::new_mul(a, v);
+                    let next = self.rows[i].rhs_dd - prod;
+                    if prod.is_valid() && next.is_valid() {
+                        self.rows[i].rhs_dd = next;
+                        self.rows[i].rhs = f64::from(next);
+                    } else {
+                        self.rows[i].rhs -= a * v;
+                        self.rows[i].rhs_dd = twofloat::TwoFloat::from(self.rows[i].rhs);
+                    }
                 }
             }
         }

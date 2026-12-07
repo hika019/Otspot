@@ -10,7 +10,6 @@ use super::free::{step7_free_var_substitution, step8_free_singleton_col};
 use super::singleton::step2_singleton_row;
 use super::state::{PresolveFlags, PresolveResult, PresolveState, PresolveStatus};
 use crate::problem::{ConstraintType, LpProblem};
-use crate::tolerances::ZERO_TOL;
 use otspot_num::sparse::CscMatrix;
 use otspot_num::DROP_TOL;
 use otspot_num::{run_fixpoint, run_step, PipelineStop, SolveControl};
@@ -270,7 +269,7 @@ fn build_reduced_result(
         }
         let mut count = 0usize;
         for &(row, val) in &st.col_entries[j] {
-            if st.removed_rows[row] || val.abs() < ZERO_TOL {
+            if st.removed_rows[row] || val == 0.0 {
                 continue;
             }
             if !val.is_finite() {
@@ -310,7 +309,7 @@ fn build_reduced_result(
         // `pos` must be re-bounded against the pass-1 bound per column in
         // case pass-1/2 predicates ever diverge; see the vetting note above.
         debug_assert!(pos <= col_bound_ptr[col_ptr.len() - 1]);
-        scratch.retain(|&(row, val)| !st.removed_rows[row] && val.abs() >= ZERO_TOL);
+        scratch.retain(|&(row, val)| !st.removed_rows[row] && val != 0.0);
         for entry in scratch.iter_mut() {
             entry.0 = row_map[entry.0].unwrap();
         }
