@@ -121,3 +121,75 @@ fn full_layout_dump_covers_free_and_eq_slots_with_independent_residuals() {
     assert_eq!(s_vals[3], 0.0, "L= slot s = 0");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `min x0` s.t. `x0 = 1` (`x0 >= 0` domain). The unique KKT point has
+/// equality multiplier `y = -1` (stationarity `c + A^T y = 0`), unlike the
+/// fixture above whose `L=` row carries `y = 0` and is therefore blind to
+/// the equality-slot sign.
+const CBF_ACTIVE_EQ: &str = "\
+VER
+1
+OBJSENSE
+MIN
+VAR
+1 1
+L+ 1
+CON
+1 1
+L= 1
+OBJACOORD
+1
+0 1
+ACOORD
+1
+0 0 1
+BCOORD
+1
+0 -1
+";
+
+/// Sentinel (#153 review): the dump writer's dual self-check must re-derive
+/// the solver stationarity `c + A^T y + G^T z`, which for the `L=` slot
+/// means entering `z = -y` against the *negated* `A` row. Reverting that
+/// flip reports `|2 a^T y| = 2` on this exact solve, so this test is
+/// red without the fix (verified by reverting `write_dump`).
+#[test]
+fn dump_dual_residual_holds_with_active_equality_multiplier() {
+    let cbf = parse_cbf_str(CBF_ACTIVE_EQ).expect("active-eq CBF must parse");
+    let CbfProblem::Socp { ref problem, .. } = cbf else {
+        panic!("expected an SOCP");
+    };
+    let res = solve_socp(problem, &ConicOptions::default());
+    assert_eq!(res.status, SolveStatus::Optimal, "status {:?}", res.status);
+    // The sentinel only exercises the y != 0 path if the solve really
+    // carries the hand-derived multiplier y = -1.
+    assert!(
+        (res.y[0] + 1.0).abs() <= 1e-6,
+        "equality multiplier y = {:?}, expected -1",
+        res.y[0]
+    );
+
+    let map = cbf.dump_map().expect("SOCP carries a dump map");
+    assert_eq!(map.len(), 2, "slot count = n_var + n_con rows");
+    let dir = std::env::temp_dir().join(format!(
+        "otspot-cbf-dump-eq-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let req = DumpRequest {
+        c: &problem.c,
+        x: &res.x,
+        y: &res.y,
+        z: &res.z,
+        s: &res.s,
+        objective: res.objective,
+        status: "Optimal",
+        iterations: res.iterations as u64,
+        map,
+    };
+    let r = write_dump(&dir, &req).expect("dump write");
+    assert!(r.primal <= 1e-6, "file-layout primal residual {}", r.primal);
+    assert!(r.dual <= 1e-6, "file-layout dual residual {}", r.dual);
+    assert!(r.comp <= 1e-6, "file-layout complementarity {}", r.comp);
+    let _ = std::fs::remove_dir_all(&dir);
+}

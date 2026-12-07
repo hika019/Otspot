@@ -19,7 +19,9 @@
 //! `max |G x + s - h|` holds by construction on the solver's own rows and
 //! catches any slot mis-mapping; the dual `max |c + G^T z|` is a
 //! genuinely independent check of the slot *signs* (the `L=` `z = -y`
-//! flip lives here); complementarity is reported for the header. All
+//! flip lives here, and the dual recomputation negates that slot's row so
+//! it re-derives the solver's `+A^T y`); complementarity is reported for
+//! the header. All
 //! three are written into the dump header, so a broken mapping can never
 //! masquerade as a verified solve.
 
@@ -150,7 +152,9 @@ pub struct DumpRequest<'a> {
 pub struct DumpResiduals {
     /// `max |G x + s - h|` over checkable slots.
     pub primal: f64,
-    /// `max_i |c_i + (G^T z)_i|`.
+    /// `max_i |c_i + (G^T z)_i|`, with the `L=` slots' equality rows entering
+    /// as `-(z_slot * g_row)` (see [`write_dump`]) so the residual re-derives
+    /// the solver stationarity `c + A^T y + G^T z`.
     pub dual: f64,
     /// `|s_file . z_file|` (file layout).
     pub comp: f64,
@@ -214,8 +218,20 @@ pub fn write_dump(dir: &Path, req: &DumpRequest<'_>) -> std::io::Result<DumpResi
         }
         comp += sv * zv;
         if zv != 0.0 {
+            // Stationarity sign: cone slots store the solver's `G` row, whose
+            // contribution to `c + A^T y + G^T z` is exactly `z_slot * g_row`.
+            // An `L=` slot is the exception: its `g_row` is the *un-negated*
+            // solver `A` row (`push_row(Lzero)` stores `a` as-is) while the
+            // slot value is `z = -y`, so its solver contribution `+a*y` is
+            // `-z_slot * g_row`. Without this flip an exact solve with an
+            // active equality multiplier would self-report `|2 a^T y|`.
+            let eq_flip = if slot.kind == SlotKind::Lzero {
+                -1.0
+            } else {
+                1.0
+            };
             for &(col, val) in &slot.g_row {
-                rd[col] += zv * val;
+                rd[col] += eq_flip * zv * val;
             }
         }
     }
