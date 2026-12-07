@@ -593,13 +593,17 @@ fn compute_node_lower_bound(
             deadline,
             alpha_bb_warm_in,
         ) {
-            lb = lb.max(ab_lb);
+            if ab_lb.is_finite() {
+                lb = lb.max(ab_lb);
+            }
             ab_warm_out = ab_warm;
         }
     }
     if use_mccormick {
         if let Some(mc_lb) = mccormick_lower_bound(problem, bounds, base_opts, deadline) {
-            lb = lb.max(mc_lb);
+            if mc_lb.is_finite() {
+                lb = lb.max(mc_lb);
+            }
         }
     }
     (lb, ab_warm_out)
