@@ -16,23 +16,102 @@ use crate::problem::SolverResult;
 use crate::qp::problem::QpProblem;
 use otspot_num::linalg::gershgorin::psd_shift_from_gershgorin;
 use otspot_num::sparse::CscMatrix;
+use twofloat::TwoFloat;
 
-use super::bound::{all_bounds_finite, is_feasible_result};
+use std::collections::BTreeMap;
+
+use super::bound::{
+    all_bounds_finite, certified_convex_qp_dual_lower_bound, dd_upper_f64, safe_dd_mul, DD_EPS,
+    DUAL_BOUND_DD_ULPS,
+};
+
+/// Outward ULP safety factor applied to diagonal addition rounding so
+/// `fl(Q[j,j] + 2α) >= Σ_{k≠j} |Q[j,k]|` holds in exact arithmetic.
+const GERSHGORIN_DIAG_ADD_ULPS: f64 = 4.0;
 
 /// α-BB underestimator `Q + 2α·I` が PSD となる最小 α を Gershgorin で取得。
 ///
-/// `α = max(0, max_j(R_j − Q[j,j])) / 2 = psd_shift_from_gershgorin(Q) / 2`。
-/// 共通 helper は `linalg::gershgorin` を参照。
+/// `psd_shift_from_gershgorin(Q) <= 0` なら `0.0` を返す。正のときは double-double で
+/// 各行の `R_j - Q[j,j]` を外向きに上界評価し、`fl(Q[j,j] + 2α)` の丸め落ち分も
+/// 上乗せして `Q + 2α·I ⪰ 0` を厳密保証する。
 pub(crate) fn gershgorin_alpha(q: &CscMatrix) -> f64 {
-    0.5 * psd_shift_from_gershgorin(q)
+    let shift = psd_shift_from_gershgorin(q);
+    if shift <= 0.0 {
+        return 0.0;
+    }
+    if !shift.is_finite() {
+        return f64::INFINITY;
+    }
+    let n = q.nrows();
+    let mut diag = vec![0.0_f64; n];
+    let mut canonical: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    for col in 0..n {
+        for k in q.col_ptr()[col]..q.col_ptr()[col + 1] {
+            let row = q.row_ind()[k];
+            let val = q.values()[k];
+            if !val.is_finite() {
+                return f64::INFINITY;
+            }
+            if row == col {
+                diag[col] = val;
+            } else {
+                let key = if row < col { (row, col) } else { (col, row) };
+                let abs_val = val.abs();
+                let entry = canonical.entry(key).or_insert(0.0);
+                if abs_val > *entry {
+                    *entry = abs_val;
+                }
+            }
+        }
+    }
+    let mut row_dd = vec![TwoFloat::from(0.0); n];
+    let mut row_cnt = vec![0usize; n];
+    for ((i, j), abs_val) in canonical {
+        row_dd[i] += TwoFloat::from(abs_val);
+        row_cnt[i] += 1;
+        row_dd[j] += TwoFloat::from(abs_val);
+        row_cnt[j] += 1;
+        if !row_dd[i].is_valid() || !row_dd[j].is_valid() {
+            return f64::INFINITY;
+        }
+    }
+    let mut max_shift = shift;
+    for j in 0..n {
+        let need_dd = row_dd[j] - TwoFloat::from(diag[j]);
+        if !need_dd.is_valid() {
+            return f64::INFINITY;
+        }
+        let err = DUAL_BOUND_DD_ULPS
+            * ((row_cnt[j] + 1) as f64)
+            * DD_EPS
+            * (row_dd[j].hi() + diag[j].abs());
+        let Some(upper) = dd_upper_f64(need_dd, err) else {
+            return f64::INFINITY;
+        };
+        if upper > 0.0 {
+            let diag_pad = GERSHGORIN_DIAG_ADD_ULPS * f64::EPSILON * (diag[j].abs() + upper);
+            let padded = (upper + diag_pad).next_up();
+            if !padded.is_finite() {
+                return f64::INFINITY;
+            }
+            max_shift = max_shift.max(padded);
+        }
+    }
+    let alpha = (0.5 * max_shift).next_up();
+    if alpha.is_finite() && (2.0 * alpha).is_finite() {
+        alpha
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// `Q` の対角に `value` を加えた新しい CSC を返す。
 ///
-/// Q の対角 entry が存在しない列にも `value` の単独 entry を生成する。
-/// `from_triplets` の重複 entry sum 仕様 (csc.rs::test_from_triplets_duplicate_entries)
-/// を利用して既存 entry と新 diag 寄与を統合する。
-fn add_scalar_to_diagonal(q: &CscMatrix, value: f64) -> CscMatrix {
+/// 対角加算が非有限になった場合は `None` を返す (panic しない)。
+fn try_add_scalar_to_diagonal(q: &CscMatrix, value: f64) -> Option<CscMatrix> {
+    if !value.is_finite() {
+        return None;
+    }
     let n = q.nrows();
     debug_assert_eq!(q.nrows(), q.ncols(), "Q must be square");
     let mut rows = Vec::with_capacity(q.values().len() + n);
@@ -48,42 +127,140 @@ fn add_scalar_to_diagonal(q: &CscMatrix, value: f64) -> CscMatrix {
         cols.push(col);
         vals.push(value);
     }
-    CscMatrix::from_triplets(&rows, &cols, &vals, n, n).expect("from_triplets diag add")
+    CscMatrix::from_triplets(&rows, &cols, &vals, n, n).ok()
 }
 
-/// α-BB underestimator 凸化問題を構築。
+#[cfg(test)]
+fn add_scalar_to_diagonal(q: &CscMatrix, value: f64) -> CscMatrix {
+    try_add_scalar_to_diagonal(q, value).expect("from_triplets diag add")
+}
+
+/// 元の対角成分 `Q[j, j]` を取得 (格納なしなら 0.0)。
+fn diag_entry(q: &CscMatrix, j: usize) -> f64 {
+    for k in q.col_ptr()[j]..q.col_ptr()[j + 1] {
+        if q.row_ind()[k] == j {
+            return q.values()[k];
+        }
+    }
+    0.0
+}
+
+/// α-BB underestimator 凸化問題を DD 精度で構築し、`(sub, residual_offset_dd, model_err)`
+/// を返す。
 ///
 /// `L(x) = 0.5 x'(Q + 2α·I)x + (c − α(l+u))' x + (obj_offset + α Σ l_i u_i)`。
-/// box / 線形制約 / constraint type は元と同一。
+/// 係数・対角・オフセットの `f64` 格納丸め誤差を box 全体の上界 `model_err` として
+/// 追跡し、非有限や検証失敗時は `None` を返す。
+fn try_build_convex_relaxation(
+    problem: &QpProblem,
+    node_bounds: &[(f64, f64)],
+    alpha: f64,
+) -> Option<(QpProblem, TwoFloat, f64)> {
+    let n = problem.num_vars;
+    debug_assert_eq!(node_bounds.len(), n);
+    let two_alpha = 2.0 * alpha;
+    if !two_alpha.is_finite() || !problem.obj_offset.is_finite() {
+        return None;
+    }
+
+    let q_sub = try_add_scalar_to_diagonal(&problem.q, two_alpha)?;
+    let mut sub = problem.clone();
+    sub.q = q_sub;
+    let mut off_dd = TwoFloat::from(problem.obj_offset);
+    let mut off_abs = problem.obj_offset.abs();
+    let mut off_extra = 0.0_f64;
+    let mut model_err = 0.0_f64;
+
+    for i in 0..n {
+        let (l, u) = node_bounds[i];
+        let x_max = l.abs().max(u.abs());
+
+        // 対角格納丸め誤差: |fl(Q[i,i] + 2α) − (Q[i,i] + 2α)| * 0.5 * max(l², u²).
+        let q_ii = diag_entry(&problem.q, i);
+        let q_sum_dd = TwoFloat::new_add(q_ii, two_alpha);
+        if !q_sum_dd.is_valid() {
+            return None;
+        }
+        let diag_discrep = q_sum_dd.lo().abs();
+        let x2_max = x_max * x_max;
+        if !x2_max.is_finite() {
+            return None;
+        }
+        model_err += 0.5 * diag_discrep * x2_max;
+
+        // 線形項 c_sub[i] = c[i] − α·l − α·u を DD で評価し f64 格納誤差を追跡。
+        let (al, e_al) = safe_dd_mul(alpha, l)?;
+        let (au, e_au) = safe_dd_mul(alpha, u)?;
+        let c_dd = TwoFloat::from(problem.c[i]) - al - au;
+        if !c_dd.is_valid() {
+            return None;
+        }
+        let c_f64 = f64::from(c_dd);
+        if !c_f64.is_finite() {
+            return None;
+        }
+        sub.c[i] = c_f64;
+        let c_abs = problem.c[i].abs() + al.hi().abs() + au.hi().abs();
+        let c_discrep = (c_dd - TwoFloat::from(c_f64)).hi().abs()
+            + e_al
+            + e_au
+            + DUAL_BOUND_DD_ULPS * DD_EPS * c_abs;
+        model_err += c_discrep * x_max;
+
+        // 定数オフセット α·l·u を DD で累積。
+        let (lu, e_lu) = safe_dd_mul(l, u)?;
+        let alu = TwoFloat::from(alpha) * lu;
+        if !alu.is_valid() {
+            return None;
+        }
+        off_dd += alu;
+        off_abs += alu.hi().abs();
+        off_extra += alpha.abs() * e_lu + DUAL_BOUND_DD_ULPS * DD_EPS * alu.hi().abs();
+        if !off_dd.is_valid()
+            || !off_abs.is_finite()
+            || !off_extra.is_finite()
+            || !model_err.is_finite()
+        {
+            return None;
+        }
+    }
+
+    let off_f64 = f64::from(off_dd);
+    if !off_f64.is_finite() {
+        return None;
+    }
+    let residual_off_dd = off_dd - TwoFloat::from(off_f64);
+    let total_model_err =
+        model_err + off_extra + DUAL_BOUND_DD_ULPS * ((n + 1) as f64) * DD_EPS * off_abs;
+    if !residual_off_dd.is_valid() || !total_model_err.is_finite() {
+        return None;
+    }
+
+    sub.obj_offset = off_f64;
+    sub.bounds = node_bounds.to_vec();
+    if sub.validate().is_err() {
+        return None;
+    }
+    Some((sub, residual_off_dd, total_model_err))
+}
+
+#[cfg(test)]
 fn build_convex_relaxation(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
     alpha: f64,
 ) -> QpProblem {
-    let n = problem.num_vars;
-    debug_assert_eq!(node_bounds.len(), n);
-    let mut sub = problem.clone();
-    sub.q = add_scalar_to_diagonal(&problem.q, 2.0 * alpha);
-    let mut new_offset = problem.obj_offset;
-    for i in 0..n {
-        let (l, u) = node_bounds[i];
-        sub.c[i] = problem.c[i] - alpha * (l + u);
-        new_offset += alpha * l * u;
-    }
-    sub.obj_offset = new_offset;
-    sub.bounds = node_bounds.to_vec();
-    sub
+    try_build_convex_relaxation(problem, node_bounds, alpha)
+        .expect("test convex relaxation must be finite and valid")
+        .0
 }
 
 /// α-BB lower bound on the given box。
 ///
-/// 戻り値 `Some(lb)`: convex relaxation が feasible 解を返した = lb は元問題下界として有効。
-/// 戻り値 `None`: semi-infinite box / α=0 (= Q PSD で α-BB は trivial、caller 側で
-/// `solve_local_upper_bound` の obj が同時に lb になる) / convex solve が infeasible 等で
-/// lb を得られない。caller は interval lb (or `-∞`) へ fall back する。
-///
-/// convex relaxation は cold solve で実行 (= warm 継承なし、`opts.warm_start_qp = None`)。
-/// 元 non-convex の warm は凸化後の最適解と一致せず再固着 risk があるため。
+/// 戻り値 `Some((lb, warm))`: convex relaxation が `Optimal` かつ双対下界が有限に
+/// 認証できた場合、`lb` は元問題の certified lower bound。
+/// 戻り値 `None`: semi-infinite box / α=0 or 非有限 / relaxation 構築失敗 /
+/// convex solve 非最適 / 双対認証不能の場合。caller は interval lb (or `-∞`) へ fall back する。
 pub(crate) fn alpha_bb_lower_bound(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
@@ -92,13 +269,14 @@ pub(crate) fn alpha_bb_lower_bound(
     deadline: Option<Instant>,
     warm_start: Option<crate::options::QpWarmStart>,
 ) -> Option<(f64, Option<crate::options::QpWarmStart>)> {
-    if alpha <= 0.0 {
+    if !alpha.is_finite() || alpha <= 0.0 {
         return None;
     }
     if !all_bounds_finite(node_bounds) {
         return None;
     }
-    let sub = build_convex_relaxation(problem, node_bounds, alpha);
+    let (sub, residual_off_dd, model_err) =
+        try_build_convex_relaxation(problem, node_bounds, alpha)?;
     let mut opts = base_opts.clone();
     opts.multistart = None;
     opts.global_optimization = None;
@@ -112,9 +290,7 @@ pub(crate) fn alpha_bb_lower_bound(
     opts.warm_start_lp = None;
     opts.deadline = deadline;
     let res: SolverResult = crate::qp::solve_qp_with(&sub, &opts);
-    if !is_feasible_result(&res.status) {
-        return None;
-    }
+    let lb = certified_convex_qp_dual_lower_bound(&sub, &res, residual_off_dd, model_err)?;
     let warm_out = if res.solution.is_empty() {
         None
     } else {
@@ -128,7 +304,7 @@ pub(crate) fn alpha_bb_lower_bound(
                 .max(1e-10),
         })
     };
-    Some((res.objective, warm_out))
+    Some((lb, warm_out))
 }
 
 #[cfg(test)]
@@ -340,5 +516,79 @@ mod tests {
             ws.x[0],
             node_bounds[0].1
         );
+    }
+
+    #[test]
+    fn alpha_bb_certified_dual_lb_underestimates_under_coarse_tolerance_and_large_offset() {
+        use crate::options::Tolerance;
+
+        // f(x, y) = -x^2 - 0.5*y^2 + 0.2*x*y - 0.3*x + 0.4*y + 1e6 on [-1.5, 2.0] x [-1.0, 1.5].
+        // Q = [[-2.0, 0.2], [0.2, -1.0]] is negative definite, so global min is attained at a corner.
+        let q =
+            CscMatrix::from_triplets(&[0, 1, 0, 1], &[0, 0, 1, 1], &[-2.0, 0.2, 0.2, -1.0], 2, 2)
+                .unwrap();
+        let a = CscMatrix::from_triplets(&[], &[], &[], 0, 2).unwrap();
+        let mut problem = QpProblem::new(
+            q,
+            vec![-0.3, 0.4],
+            a,
+            vec![],
+            vec![(-1.5, 2.0), (-1.0, 1.5)],
+            vec![],
+        )
+        .unwrap();
+        problem.obj_offset = 1.0e6;
+
+        let eval = |x: f64, y: f64| -x * x - 0.5 * y * y + 0.2 * x * y - 0.3 * x + 0.4 * y + 1.0e6;
+        let true_min = [(-1.5, -1.0), (-1.5, 1.5), (2.0, -1.0), (2.0, 1.5)]
+            .into_iter()
+            .map(|(x, y)| eval(x, y))
+            .fold(f64::INFINITY, f64::min);
+
+        let alpha = gershgorin_alpha(&problem.q);
+        let opts = SolverOptions {
+            tolerance: Some(Tolerance::Custom(1e-2)),
+            ..SolverOptions::default()
+        };
+        let (lb, _) = alpha_bb_lower_bound(&problem, &problem.bounds, alpha, &opts, None, None)
+            .expect("coarse-tolerance convex relaxation must certify a dual lower bound");
+        assert!(
+            lb <= true_min,
+            "certified alpha-BB lb {lb} must not exceed true global min {true_min}"
+        );
+    }
+
+    #[test]
+    fn alpha_bb_overflow_box_returns_none_without_panic() {
+        let problem = build_problem(&[-2.0], &[0.0], vec![(-1e200, 1e200)]);
+        let alpha = gershgorin_alpha(&problem.q);
+        let opts = SolverOptions::default();
+        assert!(
+            alpha_bb_lower_bound(&problem, &problem.bounds, alpha, &opts, None, None).is_none()
+        );
+    }
+
+    #[test]
+    fn gershgorin_alpha_guarantees_exact_diagonal_dominance_under_cancellation() {
+        let off = -(1.0e15_f64 + 1.0);
+        let q = CscMatrix::from_triplets(
+            &[0, 1, 0, 1],
+            &[0, 0, 1, 1],
+            &[1.0e15, off, off, 1.0e15],
+            2,
+            2,
+        )
+        .unwrap();
+        let alpha = gershgorin_alpha(&q);
+        assert!(alpha.is_finite() && alpha > 0.0, "alpha={alpha}");
+        let q_sub = try_add_scalar_to_diagonal(&q, 2.0 * alpha).expect("finite Q_sub");
+        for i in 0..2 {
+            let d = diag_entry(&q_sub, i);
+            assert!(
+                d >= off.abs(),
+                "shifted diagonal Q_sub[{i},{i}]={d} must dominate |off|={}",
+                off.abs()
+            );
+        }
     }
 }
