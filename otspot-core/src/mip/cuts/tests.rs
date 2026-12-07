@@ -1359,6 +1359,62 @@ fn implied_bound_cut_ge_row_validity() {
     }
 }
 
+/// Sentinel: cancellation and large-integer scale in `generate_implied_bound_cuts`
+/// must never emit a cut that removes a valid integer-feasible point.
+#[test]
+fn implied_bound_cut_cancellation_and_large_integer_never_cut_feasible_point() {
+    // 1e16*y1 - 0.6*z - 1e16*y2 + x <= 0.5 with y1=y2=1, z in [0,1], x in [0,2] int.
+    // Feasible integer point: (1, 1, 1, 1) -> x = 1.
+    let l1 = lp(
+        vec![0.0, 0.0, 0.0, -1.0],
+        &[0, 0, 0, 0],
+        &[0, 1, 2, 3],
+        &[1e16, -0.6, -1e16, 1.0],
+        1,
+        vec![0.5],
+        vec![ConstraintType::Le],
+        vec![(1.0, 1.0), (0.0, 1.0), (1.0, 1.0), (0.0, 2.0)],
+    );
+    let x_star1 = vec![1.0, 1.0, 1.0, 1.1];
+    let cuts1 = generate_implied_bound_cuts(&l1, &[false, false, false, true], &x_star1);
+    let feas1 = [1.0, 1.0, 1.0, 1.0];
+    for cut in &cuts1 {
+        let lhs: f64 = cut
+            .coeffs
+            .iter()
+            .zip(feas1.iter())
+            .map(|(g, x)| g * x)
+            .sum();
+        assert!(
+            lhs >= cut.rhs - 1e-9,
+            "cancellation cut removed feasible integer x=1: lhs={lhs} < rhs={}",
+            cut.rhs
+        );
+    }
+
+    // Large integer: 0.1*x <= 0.1*100_000_001 with x in [100_000_000, 100_000_005] int.
+    let k = 100_000_001.0_f64;
+    let l2 = lp(
+        vec![-1.0],
+        &[0],
+        &[0],
+        &[0.1],
+        1,
+        vec![0.1 * k],
+        vec![ConstraintType::Le],
+        vec![(k - 1.0, k + 4.0)],
+    );
+    let cuts2 = generate_implied_bound_cuts(&l2, &[true], &[k]);
+    for cut in &cuts2 {
+        let lhs = cut.coeffs[0] * k;
+        assert!(
+            lhs >= cut.rhs - 1e-9,
+            "large-integer cut removed feasible x={k}: lhs={lhs} < rhs={}",
+            cut.rhs
+        );
+    }
+}
+
 /// **Structural cuts end-to-end:** `add_root_cuts` with structural cuts must
 /// not change the integer optimum for any of the standard test problems.
 #[test]

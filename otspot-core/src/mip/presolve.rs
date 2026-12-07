@@ -276,9 +276,10 @@ type BuiltRowStructures = (Vec<Vec<(usize, f64)>>, Vec<Vec<usize>>);
 
 /// Scan the CSC once into row lists, optionally also filling the column-to-
 /// row incidence (`want_cols`). Both directions see exactly the same stored
-/// entries (`|a| >= ZERO_TOL` filter applied once), so the col lists are the
-/// exact transpose of the row lists by construction. The counter pair is
-/// bumped once per call regardless of direction.
+/// nonzero entries (`val != 0.0` filter applied once), so the col lists are
+/// the exact transpose of the row lists by construction and sub-`ZERO_TOL`
+/// entries remain visible to activity calculation. The counter pair is bumped
+/// once per call regardless of direction.
 fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltRowStructures {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
     let mut cols: Vec<Vec<usize>> = if want_cols {
@@ -293,7 +294,7 @@ fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltR
             let row = a.row_ind()[k];
             let val = a.values()[k];
             scanned += 1;
-            if val.abs() >= ZERO_TOL {
+            if val != 0.0 {
                 rows[row].push((j, val));
                 if want_cols {
                     cols[j].push(row);
@@ -2632,15 +2633,13 @@ mod tests {
         }
     }
 
-    /// The col incidence is the EXACT transpose of the row lists, including
-    /// the `ZERO_TOL` filter (an entry strictly below it must vanish from
-    /// BOTH directions), plus a hand-computed asymmetric layout. Sentinel:
-    /// `want_cols` drifting onto a different filter (or a second build
-    /// site) breaks the transpose or the counted-once contract.
+    /// The col incidence is the EXACT transpose of the row lists, preserving
+    /// sub-`ZERO_TOL` nonzero entries in BOTH directions so activity bounds
+    /// never lose tiny coefficients.
     #[test]
-    fn col_rows_is_exact_transpose_of_row_lists() {
-        // (row, col, val): col0 → rows {0,1,2}; col1 → rows {0,1} (its row-2
-        // slot holds 1e-13 < ZERO_TOL and must be filtered from BOTH lists).
+    fn col_rows_is_exact_transpose_preserving_sub_zero_tol_entries() {
+        // (row, col, val): col0 → rows {0,1,2}; col1 → rows {0,1,2} including
+        // the 1e-13 (< ZERO_TOL, > DROP_TOL) entry at (2, 1).
         let a = CscMatrix::from_triplets(
             &[0, 0, 1, 1, 2, 2],
             &[0, 1, 0, 1, 0, 1],
@@ -2650,11 +2649,11 @@ mod tests {
         )
         .unwrap();
         let rows = LinearRows::build(2, &a, 3);
-        // Row direction: the tiny entry is filtered out of row 2 col 1.
-        assert_eq!(rows.rows[2], vec![(0, 5.0)]);
+        // Row direction: the tiny nonzero entry is preserved in row 2.
+        assert_eq!(rows.rows[2], vec![(0, 5.0), (1, 1e-13)]);
         // Col direction must agree exactly (transpose invariant, hand-oracle):
         assert_eq!(rows.cols.col_rows[0], vec![0, 1, 2]);
-        assert_eq!(rows.cols.col_rows[1], vec![0, 1]);
+        assert_eq!(rows.cols.col_rows[1], vec![0, 1, 2]);
         // Generic transpose cross-check against the row lists themselves.
         for (j, col) in rows.cols.col_rows.iter().enumerate() {
             let mut from_rows: Vec<usize> = (0..rows.rows.len())
@@ -2664,7 +2663,7 @@ mod tests {
             assert_eq!(col, &from_rows, "col {j} must be the exact transpose");
         }
 
-        // Asymmetric hand-computed layout: rows {(1)}, {(0,2),(1,3)}-style.
+        // Asymmetric hand-computed layout.
         let a2 = CscMatrix::from_triplets(&[0, 1, 1], &[1, 0, 1], &[1.0, 2.0, 3.0], 2, 2).unwrap();
         let rows2 = LinearRows::build(2, &a2, 2);
         assert_eq!(rows2.cols.col_rows[0], vec![1]);

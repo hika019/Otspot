@@ -961,7 +961,7 @@ fn append_ge_rows_with_integer_mask(
     for (k, cut) in cuts.iter().enumerate() {
         let r = m_old + k;
         for (col, &v) in cut.coeffs.iter().enumerate() {
-            if v.abs() > ZERO_TOL {
+            if v != 0.0 {
                 trip_rows.push(r);
                 trip_cols.push(col);
                 trip_vals.push(v);
@@ -1278,13 +1278,10 @@ fn generate_clique_cuts(lp: &LpProblem, integer_mask: &[bool], x_star: &[f64]) -
 /// This creates a violation gap when the LP solution is fractional between
 /// the integer implied bound and the variable's original bound.
 ///
-/// Le row, integer var i with a_i > 0:
-///   implied_ub_int = floor((b − activity_min_without_i) / a_i)
-///   Cut: −x_i ≥ −implied_ub_int
-///
-/// Ge row, integer var i with a_i > 0:
-///   implied_lb_int = ceil((b − activity_max_without_i) / a_i)
-///   Cut: x_i ≥ implied_lb_int
+/// Le row: `a_i > 0` implies `x_i <= floor((b - min_without_i) / a_i)` (`-x_i >= -ub`),
+/// `a_i < 0` implies `x_i >= ceil((b - min_without_i) / a_i)`.
+/// Ge row: `a_i > 0` implies `x_i >= ceil((b - max_without_i) / a_i)`,
+/// `a_i < 0` implies `x_i <= floor((b - max_without_i) / a_i)` (`-x_i >= -ub`).
 fn generate_implied_bound_cuts(
     lp: &LpProblem,
     integer_mask: &[bool],
@@ -1295,100 +1292,57 @@ fn generate_implied_bound_cuts(
         lp.num_vars,
         "implied-bound separation requires one LP value per variable"
     );
-    use crate::tolerances::INT_ROUND_TOL;
     let frac_tol = feas_rel_tol();
     let rows = row_lists(&lp.a, lp.num_constraints);
     let mut cuts = Vec::new();
 
-    'row: for r in 0..lp.num_constraints {
+    for r in 0..lp.num_constraints {
         if cuts.len() >= MAX_CUTS_PER_ROUND {
             break;
         }
-        let b = lp.b[r];
+        let ct = lp.constraint_types[r];
+        if ct == ConstraintType::Eq {
+            continue;
+        }
         let row = &rows[r];
         if row.is_empty() {
             continue;
         }
+        let Some(updates) = crate::presolve::activity::propagate_row_bounds(
+            row,
+            &lp.bounds,
+            ct,
+            lp.b[r],
+            Some(integer_mask),
+        ) else {
+            continue;
+        };
 
-        match lp.constraint_types[r] {
-            ConstraintType::Le => {
-                // activity_min: a_j * lb_j (a_j > 0) + a_j * ub_j (a_j < 0)
-                let mut activity_min = 0.0_f64;
-                for &(j, v) in row {
-                    let (lb, ub) = lp.bounds[j];
-                    let bound = if v > 0.0 { lb } else { ub };
-                    if !bound.is_finite() {
-                        continue 'row;
-                    }
-                    activity_min += v * bound;
-                }
-
-                for &(i, ai) in row {
-                    if cuts.len() >= MAX_CUTS_PER_ROUND {
-                        break;
-                    }
-                    if ai <= ZERO_TOL || !integer_mask[i] {
-                        continue;
-                    }
-                    let (lb_i, ub_i) = lp.bounds[i];
-                    if !ub_i.is_finite() {
-                        continue;
-                    }
-                    let lb_i_val = if lb_i.is_finite() { lb_i } else { continue };
-                    // Remove var i's own contribution (positive coeff → used lb_i).
-                    let activity_min_i = activity_min - ai * lb_i_val;
-                    let raw_ub = (b - activity_min_i) / ai;
-                    // Floor to integer (INT_ROUND_TOL guards floating-point drift).
-                    let implied_ub = (raw_ub + INT_ROUND_TOL).floor();
-                    if implied_ub >= ub_i - frac_tol {
-                        continue; // not tighter than current bound
-                    }
-                    let mut g = vec![0.0; lp.num_vars];
-                    g[i] = -1.0;
-                    if let Some(cut) = finalize_cut(g, -implied_ub, x_star, frac_tol) {
-                        cuts.push(cut);
-                    }
+        for (i, new_lb, new_ub) in updates {
+            if cuts.len() >= MAX_CUTS_PER_ROUND {
+                break;
+            }
+            if !integer_mask[i] {
+                continue;
+            }
+            let (lb_i, ub_i) = lp.bounds[i];
+            if ub_i.is_finite() && new_ub.is_finite() && new_ub < ub_i - frac_tol {
+                let mut g = vec![0.0; lp.num_vars];
+                g[i] = -1.0;
+                if let Some(cut) = finalize_cut(g, -new_ub, x_star, frac_tol) {
+                    cuts.push(cut);
                 }
             }
-            ConstraintType::Ge => {
-                // activity_max: a_j * ub_j (a_j > 0) + a_j * lb_j (a_j < 0)
-                let mut activity_max = 0.0_f64;
-                for &(j, v) in row {
-                    let (lb, ub) = lp.bounds[j];
-                    let bound = if v > 0.0 { ub } else { lb };
-                    if !bound.is_finite() {
-                        continue 'row;
-                    }
-                    activity_max += v * bound;
-                }
-
-                for &(i, ai) in row {
-                    if cuts.len() >= MAX_CUTS_PER_ROUND {
-                        break;
-                    }
-                    if ai <= ZERO_TOL || !integer_mask[i] {
-                        continue;
-                    }
-                    let (lb_i, ub_i) = lp.bounds[i];
-                    if !lb_i.is_finite() {
-                        continue;
-                    }
-                    let ub_i_val = if ub_i.is_finite() { ub_i } else { continue };
-                    let activity_max_i = activity_max - ai * ub_i_val;
-                    let raw_lb = (b - activity_max_i) / ai;
-                    // Ceil to integer.
-                    let implied_lb = (raw_lb - INT_ROUND_TOL).ceil();
-                    if implied_lb <= lb_i + frac_tol {
-                        continue;
-                    }
-                    let mut g = vec![0.0; lp.num_vars];
-                    g[i] = 1.0;
-                    if let Some(cut) = finalize_cut(g, implied_lb, x_star, frac_tol) {
-                        cuts.push(cut);
-                    }
+            if cuts.len() >= MAX_CUTS_PER_ROUND {
+                break;
+            }
+            if lb_i.is_finite() && new_lb.is_finite() && new_lb > lb_i + frac_tol {
+                let mut g = vec![0.0; lp.num_vars];
+                g[i] = 1.0;
+                if let Some(cut) = finalize_cut(g, new_lb, x_star, frac_tol) {
+                    cuts.push(cut);
                 }
             }
-            ConstraintType::Eq => {}
         }
     }
     cuts

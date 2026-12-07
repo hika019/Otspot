@@ -21,7 +21,7 @@ pub(super) fn step5_redundant(
         }
         let active_entries: Vec<(usize, f64)> = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, _)| !ws.removed_cols[j])
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .copied()
             .collect();
         let (row_lb, row_ub, lb_fin, ub_fin) = activity_range(&active_entries, &ws.bounds, None);
@@ -67,7 +67,7 @@ pub(super) fn step12_redundant_final(
         }
         let entries: Vec<(usize, f64)> = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, v)| !ws.removed_cols[j] && v.abs() > ZERO_TOL)
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .copied()
             .collect();
         let (row_lb, row_ub, lb_fin, ub_fin) = activity_range(&entries, &ws.bounds, None);

@@ -29,11 +29,11 @@ use crate::tolerances::ZERO_TOL;
 pub(super) fn fill_in_exceeds_budget(st: &PresolveState, piv_row: usize, j: usize) -> bool {
     let piv_others = st.row_entries[piv_row]
         .iter()
-        .filter(|&&(jj, v)| jj != j && !st.removed_cols[jj] && v.abs() >= ZERO_TOL)
+        .filter(|&&(jj, v)| jj != j && !st.removed_cols[jj] && v != 0.0)
         .count();
     let col_j_other_rows = st.col_entries[j]
         .iter()
-        .filter(|&&(ii, v)| ii != piv_row && !st.removed_rows[ii] && v.abs() >= ZERO_TOL)
+        .filter(|&&(ii, v)| ii != piv_row && !st.removed_rows[ii] && v != 0.0)
         .count();
     let markowitz_fill = col_j_other_rows.saturating_mul(piv_others);
     let removed_nnz = 1 + piv_others + col_j_other_rows;
@@ -57,13 +57,13 @@ pub(super) fn eliminate_variable_via_eq_row(
 
     let piv_others: Vec<(usize, f64)> = st.row_entries[piv_row]
         .iter()
-        .filter(|&&(jj, v)| jj != j && !st.removed_cols[jj] && v.abs() >= ZERO_TOL)
+        .filter(|&&(jj, v)| jj != j && !st.removed_cols[jj] && v != 0.0)
         .copied()
         .collect();
 
     let col_j_others: Vec<(usize, f64)> = st.col_entries[j]
         .iter()
-        .filter(|&&(ii, v)| ii != piv_row && !st.removed_rows[ii] && v.abs() >= ZERO_TOL)
+        .filter(|&&(ii, v)| ii != piv_row && !st.removed_rows[ii] && v != 0.0)
         .copied()
         .collect();
 
@@ -74,7 +74,7 @@ pub(super) fn eliminate_variable_via_eq_row(
     let c_orig = st.c[j];
 
     for (i, a_ij) in col_j_others {
-        st.b[i] -= a_ij * (piv_b / pivot);
+        st.sub_rhs(i, a_ij, piv_b / pivot);
         for &(k_col, a_pk) in &piv_others {
             let delta = -a_ij * a_pk / pivot;
             st.add_to_entry(i, k_col, delta);
@@ -82,7 +82,7 @@ pub(super) fn eliminate_variable_via_eq_row(
         st.add_to_entry(i, j, -a_ij);
     }
 
-    if c_orig.abs() >= ZERO_TOL {
+    if c_orig != 0.0 {
         st.obj_offset += c_orig * piv_b / pivot;
         for &(k_col, a_pk) in &piv_others {
             st.c[k_col] -= c_orig * a_pk / pivot;

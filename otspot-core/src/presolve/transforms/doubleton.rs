@@ -81,6 +81,17 @@ pub(super) fn step6_doubleton_equation(
         if new_lb_o > new_ub_o + ZERO_TOL {
             return Err(PresolveStatus::Infeasible);
         }
+        let (new_lb_o, new_ub_o) = if new_lb_o > new_ub_o {
+            let mid = new_lb_o + 0.5 * (new_ub_o - new_lb_o);
+            let clamped = if lb_o_old <= ub_o_old {
+                mid.clamp(lb_o_old, ub_o_old)
+            } else {
+                mid
+            };
+            (clamped, clamped)
+        } else {
+            (new_lb_o, new_ub_o)
+        };
         if fill_in_exceeds_budget(st, i, pivot_col) {
             continue;
         }

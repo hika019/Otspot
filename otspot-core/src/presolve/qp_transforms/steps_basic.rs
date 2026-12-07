@@ -59,7 +59,7 @@ pub(super) fn step2_singleton_row(
         }
         let active: Vec<(usize, f64)> = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, _)| !ws.removed_cols[j])
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .copied()
             .collect();
         if active.len() != 1 {
@@ -134,7 +134,7 @@ pub(super) fn step3_singleton_col(
                 }
                 ws.row_entries[i]
                     .iter()
-                    .find_map(|&(jj, v)| (jj == j && v.abs() > ZERO_TOL).then_some((i, v)))
+                    .find_map(|&(jj, v)| (jj == j && v != 0.0).then_some((i, v)))
             })
             .collect();
 
@@ -142,6 +142,9 @@ pub(super) fn step3_singleton_col(
             continue;
         }
         let (i, a_ij) = active_rows[0];
+        if a_ij.abs() < ZERO_TOL {
+            continue;
+        }
 
         // Only Le rows are safe; Eq/Ge are handled by step 7 or by the solver.
         if prob.constraint_types[i] != crate::problem::ConstraintType::Le {
@@ -202,7 +205,7 @@ pub(super) fn step4_empty(prob: &QpProblem, ws: &mut Workspace) -> Result<(), Qp
         }
         let active_count = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, _)| !ws.removed_cols[j])
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .count();
         if active_count == 0 {
             let infeasible = match prob.constraint_types[i] {
@@ -228,7 +231,7 @@ pub(super) fn step4_empty(prob: &QpProblem, ws: &mut Workspace) -> Result<(), Qp
             (start..end)
                 .filter(|&k| {
                     let row = prob.a.row_ind()[k];
-                    !ws.removed_rows[row] && prob.a.values()[k].abs() > ZERO_TOL
+                    !ws.removed_rows[row] && prob.a.values()[k] != 0.0
                 })
                 .count()
         };

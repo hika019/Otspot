@@ -24,7 +24,7 @@ pub(super) fn step1_fixed_variable(
             let col_copy = st.col_entries[j].clone();
             for (row, val) in col_copy {
                 if !st.removed_rows[row] {
-                    st.b[row] -= val * value;
+                    st.sub_rhs(row, val, value);
                 }
             }
             st.obj_offset += st.c[j] * value;
