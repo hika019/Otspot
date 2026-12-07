@@ -2,7 +2,7 @@
 //! per-transform flag toggles, and the mutable working state passed across steps.
 
 use crate::problem::{ConstraintType, LpProblem};
-use crate::tolerances::ZERO_TOL;
+use crate::tolerances::DROP_TOL;
 
 /// Inverse of one presolve operation. Pushed in forward order; postsolve
 /// replays it in LIFO order.
@@ -170,6 +170,7 @@ pub(crate) struct PresolveState {
     pub(crate) row_entries: Vec<Vec<(usize, f64)>>,
     pub(crate) col_entries: Vec<Vec<(usize, f64)>>,
     pub(crate) b: Vec<f64>,
+    pub(crate) b_dd: Vec<twofloat::TwoFloat>,
     pub(crate) bounds: Vec<(f64, f64)>,
     pub(crate) orig_bounds: Vec<(f64, f64)>,
     pub(crate) constraint_types: Vec<ConstraintType>,
@@ -191,7 +192,7 @@ impl PresolveState {
             let (rows, vals) = problem.a.column(j);
             for (k, &row) in rows.iter().enumerate() {
                 let v = vals[k];
-                if v.abs() < ZERO_TOL {
+                if v == 0.0 {
                     continue;
                 }
                 row_entries[row].push((j, v));
@@ -203,6 +204,11 @@ impl PresolveState {
             row_entries,
             col_entries,
             b: problem.b.clone(),
+            b_dd: problem
+                .b
+                .iter()
+                .map(|&v| twofloat::TwoFloat::from(v))
+                .collect(),
             bounds: problem.bounds.clone(),
             orig_bounds: problem.bounds.clone(),
             constraint_types: problem.constraint_types.clone(),
@@ -214,10 +220,25 @@ impl PresolveState {
         }
     }
 
+    /// Subtract `coeff * value` from `b[row]` in double-double precision so
+    /// cancelling substitutions preserve low-order RHS bits.
+    #[inline]
+    pub(crate) fn sub_rhs(&mut self, row: usize, coeff: f64, value: f64) {
+        let prod = twofloat::TwoFloat::new_mul(coeff, value);
+        let next = self.b_dd[row] - prod;
+        if prod.is_valid() && next.is_valid() {
+            self.b_dd[row] = next;
+            self.b[row] = f64::from(next);
+        } else {
+            self.b[row] -= coeff * value;
+            self.b_dd[row] = twofloat::TwoFloat::from(self.b[row]);
+        }
+    }
+
     pub(crate) fn active_row_entries(&self, i: usize) -> Vec<(usize, f64)> {
         self.row_entries[i]
             .iter()
-            .filter(|&&(j, v)| !self.removed_cols[j] && v.abs() >= ZERO_TOL)
+            .filter(|&&(j, v)| !self.removed_cols[j] && v != 0.0)
             .copied()
             .collect()
     }
@@ -225,7 +246,7 @@ impl PresolveState {
     pub(crate) fn active_col_entries(&self, j: usize) -> Vec<(usize, f64)> {
         self.col_entries[j]
             .iter()
-            .filter(|&&(i, v)| !self.removed_rows[i] && v.abs() >= ZERO_TOL)
+            .filter(|&&(i, v)| !self.removed_rows[i] && v != 0.0)
             .copied()
             .collect()
     }
@@ -241,9 +262,9 @@ impl PresolveState {
         s
     }
 
-    /// `A[i,j] += delta`, merging duplicate entries and pruning if the result is ~0.
+    /// `A[i,j] += delta`, merging duplicate entries and pruning cancellations at `DROP_TOL`.
     pub(crate) fn add_to_entry(&mut self, i: usize, j: usize, delta: f64) {
-        if delta.abs() < ZERO_TOL {
+        if delta == 0.0 {
             return;
         }
         update_sparse_entry(&mut self.row_entries[i], j, delta);
@@ -254,10 +275,10 @@ impl PresolveState {
 fn update_sparse_entry(entries: &mut Vec<(usize, f64)>, index: usize, delta: f64) {
     if let Some(pos) = entries.iter().position(|&(idx, _)| idx == index) {
         entries[pos].1 += delta;
-        if entries[pos].1.abs() < ZERO_TOL {
+        if entries[pos].1.abs() <= DROP_TOL {
             entries.remove(pos);
         }
-    } else {
+    } else if delta.abs() > DROP_TOL {
         entries.push((index, delta));
     }
 }
@@ -342,22 +363,19 @@ mod rebuild_residency_sentinel {
         );
     }
 
-    /// Independent-oracle pin for the direct builder's merge contract, which
-    /// `CscMatrix::from_triplets` used to provide: per-column row indices in
-    /// ascending order, duplicate `(row, col)` sums, `DROP_TOL` pruning of
-    /// merged cancellations, and `ZERO_TOL` filtering of structural zeros —
-    /// with the expected arrays hand-computed.
+    /// Independent-oracle pin for the direct builder's merge contract:
+    /// per-column row indices in ascending order, duplicate `(row, col)` sums,
+    /// `DROP_TOL` pruning of merged cancellations, and preservation of
+    /// sub-`ZERO_TOL` (> `DROP_TOL`) live entries.
     #[test]
-    fn direct_rebuild_merges_prunes_and_sorts_like_independent_oracle() {
+    fn direct_rebuild_merges_sorts_and_preserves_sub_zero_tol_entries() {
         let a = CscMatrix::from_triplets(&[0, 1, 0, 1], &[0, 0, 1, 1], &[1.0, 1.0, 1.0, 1.0], 2, 2)
             .unwrap();
         let problem = LpProblem::new(vec![1.0, 1.0], a.clone(), vec![1.0, 1.0]).unwrap();
         let mut st = PresolveState::from_problem(&problem);
-        // Hand-built column contents: column 0 carries an unsorted order,
-        // a duplicate pair (rows 0) that must merge to 5.0, and a duplicate
-        // pair (rows 1) that cancels to 0.0 and must be pruned at DROP_TOL;
-        // column 1 carries a sub-ZERO_TOL entry and an entry in a removed
-        // row, both of which must vanish.
+        // Column 0 carries an unsorted order, a duplicate pair (row 0) that
+        // merges to 5.0, and a cancelled pair in row 1; column 1 carries a
+        // removed-row entry (must vanish) and a live 1e-13 entry (must stay).
         st.col_entries[0] = vec![(1, 1.0), (1, -1.0), (0, 2.0), (0, 3.0)];
         st.col_entries[1] = vec![(1, 9.0), (0, 1e-13)];
         st.removed_rows[1] = true;
@@ -367,17 +385,9 @@ mod rebuild_residency_sentinel {
         let reduced = &out.reduced_problem.a;
         assert_eq!(reduced.nrows(), 1);
         assert_eq!(reduced.ncols(), 2);
-        assert_eq!(reduced.col_ptr(), &[0, 1, 1], "column 1 fully pruned");
-        assert_eq!(
-            reduced.row_ind(),
-            &[0],
-            "merged column keeps one live entry"
-        );
-        assert_eq!(
-            reduced.values(),
-            &[5.0],
-            "duplicate rows sum in place: 2.0 + 3.0"
-        );
+        assert_eq!(reduced.col_ptr(), &[0, 1, 2], "column 1 keeps live 1e-13");
+        assert_eq!(reduced.row_ind(), &[0, 0]);
+        assert_eq!(reduced.values(), &[5.0, 1e-13]);
         assert!(out.was_reduced);
     }
 }

@@ -224,13 +224,7 @@ fn equality_constraint_qr(
                 if (b_i + prob.b[j]).abs() > ZERO_TOL * (1.0 + b_i.abs()) {
                     continue;
                 }
-                let is_neg = entries_i
-                    .iter()
-                    .zip(entries_j.iter())
-                    .all(|((c1, v1), (c2, v2))| {
-                        *c1 == *c2 && (v1 + v2).abs() < ZERO_TOL * (1.0 + v1.abs())
-                    });
-                if is_neg {
+                if rows_are_negated_pair(entries_i, entries_j) {
                     eq_pos_rows.push(i);
                     paired[i] = true;
                     paired[j] = true;
@@ -362,6 +356,17 @@ fn equality_constraint_qr(
         }
     }
     true
+}
+
+/// True when two same-length row entry slices are exact sign-negated matches
+/// under a purely relative tolerance (never pairing same-sign tiny entries).
+fn rows_are_negated_pair(a: &[(usize, f64)], b: &[(usize, f64)]) -> bool {
+    a.iter().zip(b.iter()).all(|((c1, v1), (c2, v2))| {
+        *c1 == *c2
+            && ((*v1 == 0.0 && *v2 == 0.0)
+                || ((*v1 > 0.0) != (*v2 > 0.0)
+                    && (v1 + v2).abs() <= ZERO_TOL * v1.abs().max(v2.abs())))
+    })
 }
 
 /// Normalise constraint rows by `σ_i = max|A[i,*]|⁻¹` (capped at `SCALING_SIGMA_FLOOR`).

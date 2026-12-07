@@ -2,7 +2,7 @@
 
 use super::helpers::{col_has_structural_q, skip_step};
 use super::state::{QpPostsolveStep, QpPresolveResult, Workspace};
-use crate::presolve::activity::activity_range;
+use crate::presolve::activity::propagate_row_bounds;
 use crate::problem::ConstraintType;
 use crate::qp::QpProblem;
 use crate::tolerances::ZERO_TOL;
@@ -39,13 +39,16 @@ pub(super) fn step9_singleton_ineq_to_bound(
         }
         let active: Vec<(usize, f64)> = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, v)| !ws.removed_cols[j] && v.abs() > ZERO_TOL)
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .copied()
             .collect();
         if active.len() != 1 {
             continue;
         }
         let (j, a_ij) = active[0];
+        if a_ij.abs() < ZERO_TOL {
+            continue;
+        }
         let rhs = ws.b[i] / a_ij;
         let (lb, ub) = ws.bounds[j];
 
@@ -70,7 +73,14 @@ pub(super) fn step9_singleton_ineq_to_bound(
         if new_lb > new_ub + ZERO_TOL {
             return Err(QpPresolveResult::infeasible(prob));
         }
-        ws.bounds[j] = (new_lb, new_ub);
+        let (final_lb, final_ub) = if new_lb > new_ub {
+            let mid = new_lb + 0.5 * (new_ub - new_lb);
+            let clamped = if lb <= ub { mid.clamp(lb, ub) } else { mid };
+            (clamped, clamped)
+        } else {
+            (new_lb, new_ub)
+        };
+        ws.bounds[j] = (final_lb, final_ub);
         ws.removed_rows[i] = true;
         ws.postsolve_stack
             .push(QpPostsolveStep::SingletonIneqToBound { row: i, col: j, ct });
@@ -80,7 +90,7 @@ pub(super) fn step9_singleton_ineq_to_bound(
 
 /// Step 10: detect infeasibility from implied bounds. Bounds themselves are not
 /// mutated; dense rows and pathological implied magnitudes are skipped to avoid
-/// KKT blowup. O(m·avg_row²) inner — caller must respect the deadline.
+/// KKT blowup.
 pub(super) fn step10_implied_bounds(
     prob: &QpProblem,
     ws: &mut Workspace,
@@ -100,7 +110,7 @@ pub(super) fn step10_implied_bounds(
         }
         let entries: Vec<(usize, f64)> = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, v)| !ws.removed_cols[j] && v.abs() > ZERO_TOL)
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .copied()
             .collect();
 
@@ -109,64 +119,39 @@ pub(super) fn step10_implied_bounds(
         }
 
         let ct = prob.constraint_types[i];
-        let do_le_dir = matches!(
-            ct,
-            crate::problem::ConstraintType::Le | crate::problem::ConstraintType::Eq
-        );
-        let do_ge_dir = matches!(
-            ct,
-            crate::problem::ConstraintType::Ge | crate::problem::ConstraintType::Eq
-        );
-
-        for &(j, a_ij) in &entries {
+        let Some(updates) = propagate_row_bounds(&entries, &impl_bounds, ct, ws.b[i], None) else {
+            return Err(QpPresolveResult::infeasible(prob));
+        };
+        for (j, new_lb, new_ub) in updates {
             let (old_lb, old_ub) = impl_bounds[j];
-            let (rest_lb, rest_ub, rest_lb_fin, rest_ub_fin) =
-                activity_range(&entries, &impl_bounds, Some(j));
-
-            let mut new_lb = old_lb;
-            let mut new_ub = old_ub;
-
-            if do_le_dir && rest_lb_fin {
-                if a_ij > 0.0 {
-                    let implied_ub = (ws.b[i] - rest_lb) / a_ij;
-                    if (implied_ub.abs() <= IMPLIED_BOUND_SANITY || !old_ub.is_infinite())
-                        && implied_ub < new_ub - ZERO_TOL
-                    {
-                        new_ub = implied_ub;
-                    }
-                } else if a_ij < 0.0 {
-                    let implied_lb = (ws.b[i] - rest_lb) / a_ij;
-                    if (implied_lb.abs() <= IMPLIED_BOUND_SANITY || !old_lb.is_infinite())
-                        && implied_lb > new_lb + ZERO_TOL
-                    {
-                        new_lb = implied_lb;
-                    }
-                }
+            let keep_lb = if new_lb != old_lb
+                && (new_lb.abs() <= IMPLIED_BOUND_SANITY || !old_lb.is_infinite())
+            {
+                new_lb
+            } else {
+                old_lb
+            };
+            let keep_ub = if new_ub != old_ub
+                && (new_ub.abs() <= IMPLIED_BOUND_SANITY || !old_ub.is_infinite())
+            {
+                new_ub
+            } else {
+                old_ub
+            };
+            if keep_lb > keep_ub + ZERO_TOL {
+                return Err(QpPresolveResult::infeasible(prob));
             }
-            if do_ge_dir && rest_ub_fin {
-                if a_ij > 0.0 {
-                    let implied_lb = (ws.b[i] - rest_ub) / a_ij;
-                    if (implied_lb.abs() <= IMPLIED_BOUND_SANITY || !old_lb.is_infinite())
-                        && implied_lb > new_lb + ZERO_TOL
-                    {
-                        new_lb = implied_lb;
-                    }
-                } else if a_ij < 0.0 {
-                    let implied_ub = (ws.b[i] - rest_ub) / a_ij;
-                    if (implied_ub.abs() <= IMPLIED_BOUND_SANITY || !old_ub.is_infinite())
-                        && implied_ub < new_ub - ZERO_TOL
-                    {
-                        new_ub = implied_ub;
-                    }
-                }
-            }
-
-            if (new_lb - old_lb).abs() > ZERO_TOL || (new_ub - old_ub).abs() > ZERO_TOL {
-                if new_lb > new_ub + ZERO_TOL {
-                    return Err(QpPresolveResult::infeasible(prob));
-                }
-                impl_bounds[j] = (new_lb, new_ub);
-            }
+            impl_bounds[j] = if keep_lb > keep_ub {
+                let mid = keep_lb + 0.5 * (keep_ub - keep_lb);
+                let clamped = if old_lb <= old_ub {
+                    mid.clamp(old_lb, old_ub)
+                } else {
+                    mid
+                };
+                (clamped, clamped)
+            } else {
+                (keep_lb, keep_ub)
+            };
         }
     }
     Ok(())
@@ -194,7 +179,7 @@ pub(super) fn step11_dual_fixing(
             (start..end)
                 .filter(|&k| {
                     let row = prob.a.row_ind()[k];
-                    !ws.removed_rows[row] && prob.a.values()[k].abs() > ZERO_TOL
+                    !ws.removed_rows[row] && prob.a.values()[k] != 0.0
                 })
                 .count()
         };

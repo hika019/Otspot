@@ -70,7 +70,7 @@ pub(super) fn step8_parallel_row(
         }
         let active: Vec<(usize, f64)> = ws.row_entries[i]
             .iter()
-            .filter(|&&(j, v)| !ws.removed_cols[j] && v.abs() > ZERO_TOL)
+            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
             .copied()
             .collect();
         if active.is_empty() {
@@ -105,10 +105,10 @@ pub(super) fn step8_parallel_row(
             }
             let entries1: Vec<(usize, f64)> = ws.row_entries[i1]
                 .iter()
-                .filter(|&&(j, v)| !ws.removed_cols[j] && v.abs() > ZERO_TOL)
+                .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
                 .copied()
                 .collect();
-            if entries1.is_empty() {
+            if entries1.is_empty() || entries1[0].1.abs() < ZERO_TOL {
                 continue;
             }
 
@@ -118,20 +118,26 @@ pub(super) fn step8_parallel_row(
                 }
                 let entries2: Vec<(usize, f64)> = ws.row_entries[i2]
                     .iter()
-                    .filter(|&&(j, v)| !ws.removed_cols[j] && v.abs() > ZERO_TOL)
+                    .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
                     .copied()
                     .collect();
-                if entries1.len() != entries2.len() {
+                if entries1.len() != entries2.len() || entries2[0].1.abs() < ZERO_TOL {
                     continue;
                 }
 
                 let alpha = entries2[0].1 / entries1[0].1;
+                if !alpha.is_finite() || alpha <= 0.0 {
+                    continue;
+                }
                 let is_parallel =
                     entries1
                         .iter()
                         .zip(entries2.iter())
                         .all(|((c1, v1), (c2, v2))| {
-                            *c1 == *c2 && (v2 - alpha * v1).abs() < ZERO_TOL * (1.0 + v1.abs())
+                            *c1 == *c2
+                                && (*v1 > 0.0) == (*v2 > 0.0)
+                                && (v2 - alpha * v1).abs()
+                                    <= ZERO_TOL * v2.abs().max((alpha * v1).abs())
                         });
 
                 if !is_parallel {
@@ -151,6 +157,9 @@ pub(super) fn step8_parallel_row(
 
                 if both_eq && alpha > ZERO_TOL {
                     let eff_b2 = ws.b[i2] / alpha;
+                    if !eff_b2.is_finite() {
+                        continue;
+                    }
                     if (eff_b2 - ws.b[i1]).abs() <= ZERO_TOL * (1.0 + ws.b[i1].abs()) {
                         ws.removed_rows[i2] = true;
                     } else {
@@ -158,6 +167,9 @@ pub(super) fn step8_parallel_row(
                     }
                 } else if both_le && alpha > ZERO_TOL {
                     let eff_b2 = ws.b[i2] / alpha;
+                    if !eff_b2.is_finite() {
+                        continue;
+                    }
                     if eff_b2 >= ws.b[i1] - ZERO_TOL {
                         ws.removed_rows[i2] = true;
                     } else {
@@ -166,6 +178,9 @@ pub(super) fn step8_parallel_row(
                     }
                 } else if both_ge && alpha > ZERO_TOL {
                     let eff_b2 = ws.b[i2] / alpha;
+                    if !eff_b2.is_finite() {
+                        continue;
+                    }
                     if eff_b2 <= ws.b[i1] + ZERO_TOL {
                         ws.removed_rows[i2] = true;
                     } else {

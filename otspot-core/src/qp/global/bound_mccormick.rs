@@ -16,8 +16,12 @@ use crate::problem::{ConstraintType, SolverResult};
 use crate::qp::problem::QpProblem;
 use crate::tolerances::REDUCED_COST_ZERO_TOL;
 use otspot_num::sparse::CscMatrix;
+use twofloat::TwoFloat;
 
-use super::bound::{all_bounds_finite, is_feasible_result};
+use super::bound::{
+    add_err_up, all_bounds_finite, certified_convex_qp_dual_lower_bound, dd_lower_f64, dd_sum_err,
+    dd_upper_f64, mul_err_up, safe_dd_mul, MIN_SUBNORMAL,
+};
 
 /// 1 つの off-diag bilinear 項に対する McCormick 不等式数 (LB×2 + UB×2)。
 const MCCORMICK_INEQ_PER_OFF_DIAG: usize = 4;
@@ -27,9 +31,10 @@ const MCCORMICK_INEQ_PER_DIAG: usize = 3;
 
 /// McCormick lower bound on the given box.
 ///
-/// `Some(lb)`: lifted LP が feasible、`lb` は元問題の有効 lower bound。
-/// `None`: semi-infinite box / Q が実質ゼロ (= McCormick 寄与なし) / LP infeasible
-/// / unbounded で lb を得られない場合。caller は他の lb 経路に倒す。
+/// `Some(lb)`: lifted LP が `Optimal` かつ双対下界が有限に認証できた場合、`lb` は
+/// 元問題の certified lower bound。
+/// `None`: semi-infinite box / Q が実質ゼロ / LP 非最適 / 双対認証不能の場合。
+/// caller は他の lb 経路に倒す。
 pub(crate) fn mccormick_lower_bound(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
@@ -46,8 +51,8 @@ pub(crate) fn mccormick_lower_bound(
 }
 
 /// 共通 driver: lifted LP を構築 (`include_envelope=false` で McCormick 不等式を省略) し
-/// `solve_qp_with` 経由で min を返す。`false` 経路は in-source unit test の no-op teeth
-/// proof 専用 (envelope 不等式を機械的に剥がす単一切替点を 1 つに集約)。
+/// `solve_qp_with` 経由で解いた双対解から独立に certified lower bound を算出する。
+/// `false` 経路は in-source unit test の no-op teeth proof 専用。
 fn solve_lifted_lp(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
@@ -55,15 +60,20 @@ fn solve_lifted_lp(
     deadline: Option<Instant>,
     include_envelope: bool,
 ) -> Option<f64> {
-    if !all_bounds_finite(node_bounds) {
+    if problem.has_qcqp_constraints() || !all_bounds_finite(node_bounds) {
         return None;
     }
-    let pairs = collect_bilinear_pairs(&problem.q);
+    let pairs = try_collect_bilinear_pairs(&problem.q)?;
     if pairs.is_empty() {
         return None;
     }
-    let mut lifted = build_mccormick_lp(problem, node_bounds, &pairs, include_envelope)?;
-    let interval_correction = extract_subpricing_objective_terms(&mut lifted);
+    let (mut lifted, model_err) =
+        build_mccormick_lp(problem, node_bounds, &pairs, include_envelope)?;
+    let (extra_offset_dd, subpricing_err) = extract_subpricing_objective_terms_dd(&mut lifted)?;
+    let extra_err = add_err_up(model_err, subpricing_err);
+    if !extra_err.is_finite() {
+        return None;
+    }
     let mut opts = base_opts.clone();
     opts.multistart = None;
     opts.global_optimization = None;
@@ -74,58 +84,134 @@ fn solve_lifted_lp(
     opts.warm_start_lp = None;
     opts.deadline = deadline;
     let res: SolverResult = crate::qp::solve_qp_with(&lifted, &opts);
-    if !is_feasible_result(&res.status) {
+    certified_convex_qp_dual_lower_bound(&lifted, &res, extra_offset_dd, extra_err)
+}
+
+/// Move terms invisible to simplex reduced-cost pricing into an independent
+/// double-double box lower bound, returning `(offset_dd, error_bound)`.
+fn extract_subpricing_objective_terms_dd(lifted: &mut QpProblem) -> Option<(TwoFloat, f64)> {
+    if !lifted.obj_offset.is_finite() {
         return None;
     }
-    Some(res.objective + interval_correction)
+    let mut acc = TwoFloat::from(lifted.obj_offset);
+    let mut abs_sum = lifted.obj_offset.abs();
+    let mut extra_err = 0.0_f64;
+    let mut count = 1usize;
+    lifted.obj_offset = 0.0;
+    for (coefficient, &(lower, upper)) in lifted.c.iter_mut().zip(&lifted.bounds) {
+        if *coefficient != 0.0 && coefficient.abs() <= REDUCED_COST_ZERO_TOL {
+            let (p_lo, e_lo) = safe_dd_mul(*coefficient, lower)?;
+            let (p_hi, e_hi) = safe_dd_mul(*coefficient, upper)?;
+            let mn = if p_lo <= p_hi { p_lo } else { p_hi };
+            let e_mn = e_lo.max(e_hi);
+            acc += mn;
+            abs_sum = add_err_up(abs_sum, mn.hi().abs());
+            extra_err = add_err_up(extra_err, e_mn);
+            count += 1;
+            if !acc.is_valid() || !abs_sum.is_finite() || !extra_err.is_finite() {
+                return None;
+            }
+            *coefficient = 0.0;
+        }
+    }
+    let err = add_err_up(extra_err, dd_sum_err(count, abs_sum));
+    err.is_finite().then_some((acc, err))
 }
 
 /// Move terms invisible to simplex reduced-cost pricing into an independent
 /// box lower bound. Relaxing their correlations can only lower the bound.
+#[cfg(test)]
 fn extract_subpricing_objective_terms(lifted: &mut QpProblem) -> f64 {
-    let mut correction = lifted.obj_offset;
-    lifted.obj_offset = 0.0;
-    for (coefficient, &(lower, upper)) in lifted.c.iter_mut().zip(&lifted.bounds) {
-        if *coefficient != 0.0 && coefficient.abs() <= REDUCED_COST_ZERO_TOL {
-            correction += (*coefficient * lower).min(*coefficient * upper);
-            *coefficient = 0.0;
-        }
-    }
-    correction
+    let (acc, err) =
+        extract_subpricing_objective_terms_dd(lifted).expect("finite subpricing extraction");
+    dd_lower_f64(acc, err).expect("finite subpricing correction")
 }
 
-/// 1 unordered pair (i ≤ j) と objective 係数 `0.5 · (Q[i,j] + Q[j,i])` 相当。
+/// 1 unordered pair (i ≤ j) と objective 係数 `0.5 · (Q[i,j] + Q[j,i])` および
+/// `f64` 格納丸め誤差の上界 `coef_err`。
 #[derive(Clone, Copy)]
 struct BilinearTerm {
     i: usize,
     j: usize,
     /// w_{ij} に乗じる係数。`0.5 x'Q x` を lifted 表現 `Σ coef · w` に書き直したときの値。
     coef: f64,
+    /// `|coef - 0.5 · (Q[i,j] + Q[j,i])|` の厳密上界。
+    coef_err: f64,
 }
 
-/// Q の nnz 全 entry を unordered (i, j) でグルーピングし、各 pair に `0.5·v` を集約。
-/// full-symmetric storage では off-diag pair (i<j) が `(i,j)`/`(j,i)` の 2 entry に
-/// 分かれて格納されるが、ここでまとめることで storage 規約に依存しない係数を得る。
-fn collect_bilinear_pairs(q: &CscMatrix) -> Vec<BilinearTerm> {
-    let mut acc: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+/// Q の nnz 全 entry を unordered (i, j) で DD 集約してから `0.5` を乗じる。
+/// サブノーマル成分の消失を防ぎ、非対称 Q での丸め誤差も `coef_err` として保持する。
+fn try_collect_bilinear_pairs(q: &CscMatrix) -> Option<Vec<BilinearTerm>> {
+    let mut acc: BTreeMap<(usize, usize), (TwoFloat, f64, usize)> = BTreeMap::new();
     for col in 0..q.ncols() {
         for k in q.col_ptr()[col]..q.col_ptr()[col + 1] {
             let row = q.row_ind()[k];
             let v = q.values()[k];
+            if !v.is_finite() {
+                return None;
+            }
             if v == 0.0 {
                 continue;
             }
             let key = if row <= col { (row, col) } else { (col, row) };
-            *acc.entry(key).or_insert(0.0) += 0.5 * v;
+            let entry = acc.entry(key).or_insert((TwoFloat::from(0.0), 0.0, 0));
+            entry.0 += TwoFloat::from(v);
+            entry.1 = add_err_up(entry.1, v.abs());
+            entry.2 += 1;
+            if !entry.0.is_valid() || !entry.1.is_finite() {
+                return None;
+            }
         }
     }
-    acc.into_iter()
-        .filter(|(_, c)| *c != 0.0)
-        .map(|((i, j), coef)| BilinearTerm { i, j, coef })
-        .collect()
+    let mut out = Vec::with_capacity(acc.len());
+    for ((i, j), (sum_dd, abs_sum, cnt)) in acc {
+        if sum_dd == TwoFloat::from(0.0) && cnt <= 2 {
+            continue;
+        }
+        let coef_dd = TwoFloat::from(0.5) * sum_dd;
+        if !coef_dd.is_valid() {
+            return None;
+        }
+        let coef = coef_dd.hi();
+        if !coef.is_finite() {
+            return None;
+        }
+        let sum_err = if cnt <= 2 {
+            0.0
+        } else {
+            dd_sum_err(cnt, abs_sum)
+        };
+        let half_subnormal_err = if TwoFloat::from(2.0) * coef_dd == sum_dd {
+            0.0
+        } else {
+            MIN_SUBNORMAL
+        };
+        let coef_err = add_err_up(
+            add_err_up(coef_dd.lo().abs(), mul_err_up(0.5, sum_err)),
+            half_subnormal_err,
+        );
+        if !coef_err.is_finite() {
+            return None;
+        }
+        if coef != 0.0 || coef_err > 0.0 {
+            out.push(BilinearTerm {
+                i,
+                j,
+                coef,
+                coef_err,
+            });
+        }
+    }
+    Some(out)
 }
 
-/// box 上で w_{ij} = x_i · x_j が取りうる値域 (LP の w 変数 box bound に用いる)。
+#[cfg(test)]
+fn collect_bilinear_pairs(q: &CscMatrix) -> Vec<BilinearTerm> {
+    try_collect_bilinear_pairs(q).expect("finite Q entries")
+}
+
+/// box 上で w_{ij} = x_i · x_j が取りうる値域のテスト用 f64 helper。
+#[cfg(test)]
 fn w_interval(bounds: &[(f64, f64)], i: usize, j: usize) -> (f64, f64) {
     let (li, ui) = bounds[i];
     if i == j {
@@ -152,12 +238,43 @@ fn w_interval(bounds: &[(f64, f64)], i: usize, j: usize) -> (f64, f64) {
     (lo, hi)
 }
 
-/// 行 push helper (3 列構成: x_var + w_var)。`coef_x == 0` の場合は entry を省略し
-/// 後段 LP solver が空 col を扱わずに済むよう保つ。
-fn push_row_3(
-    rows: &mut Vec<usize>,
-    cols: &mut Vec<usize>,
-    vals: &mut Vec<f64>,
+/// Outward-rounded interval enclosing `x_i · x_j` on `bounds`, returning `None`
+/// if any endpoint product overflows.
+fn w_interval_outward(bounds: &[(f64, f64)], i: usize, j: usize) -> Option<(f64, f64)> {
+    let (li, ui) = bounds[i];
+    if i == j {
+        let (l2, e_l2) = safe_dd_mul(li, li)?;
+        let (u2, e_u2) = safe_dd_mul(ui, ui)?;
+        let lo = if li <= 0.0 && ui >= 0.0 {
+            0.0
+        } else {
+            dd_lower_f64(l2, e_l2)?
+                .min(dd_lower_f64(u2, e_u2)?)
+                .max(0.0)
+        };
+        let hi = dd_upper_f64(l2, e_l2)?.max(dd_upper_f64(u2, e_u2)?);
+        return Some((lo, hi));
+    }
+    let (lj, uj) = bounds[j];
+    let prods = [
+        safe_dd_mul(li, lj)?,
+        safe_dd_mul(li, uj)?,
+        safe_dd_mul(ui, lj)?,
+        safe_dd_mul(ui, uj)?,
+    ];
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for (p, e) in prods {
+        lo = lo.min(dd_lower_f64(p, e)?);
+        hi = hi.max(dd_upper_f64(p, e)?);
+    }
+    Some((lo, hi))
+}
+
+/// 列別ベクタへ 3 列構成 (x_var + w_var) の非零 entry を追加 (DROP_TOL なし)。
+#[inline]
+fn push_col_row_3(
+    col_entries: &mut [Vec<(usize, f64)>],
     row: usize,
     var_x: usize,
     var_w: usize,
@@ -165,20 +282,15 @@ fn push_row_3(
     coef_w: f64,
 ) {
     if coef_x != 0.0 {
-        rows.push(row);
-        cols.push(var_x);
-        vals.push(coef_x);
+        col_entries[var_x].push((row, coef_x));
     }
-    rows.push(row);
-    cols.push(var_w);
-    vals.push(coef_w);
+    col_entries[var_w].push((row, coef_w));
 }
 
-/// 行 push helper (4 列構成: x_i + x_j + w_var)。
-fn push_row_4(
-    rows: &mut Vec<usize>,
-    cols: &mut Vec<usize>,
-    vals: &mut Vec<f64>,
+/// 列別ベクタへ 4 列構成 (x_i + x_j + w_var) の非零 entry を追加 (DROP_TOL なし)。
+#[inline]
+fn push_col_row_4(
+    col_entries: &mut [Vec<(usize, f64)>],
     row: usize,
     var_xi: usize,
     var_xj: usize,
@@ -188,41 +300,50 @@ fn push_row_4(
     coef_w: f64,
 ) {
     if coef_xi != 0.0 {
-        rows.push(row);
-        cols.push(var_xi);
-        vals.push(coef_xi);
+        col_entries[var_xi].push((row, coef_xi));
     }
     if coef_xj != 0.0 {
-        rows.push(row);
-        cols.push(var_xj);
-        vals.push(coef_xj);
+        col_entries[var_xj].push((row, coef_xj));
     }
-    rows.push(row);
-    cols.push(var_w);
-    vals.push(coef_w);
+    col_entries[var_w].push((row, coef_w));
+}
+
+/// 列別 `(row, val)` リストを `DROP_TOL` フィルタなしで CSC 化する。
+fn assemble_csc_exact(total_rows: usize, col_entries: Vec<Vec<(usize, f64)>>) -> Option<CscMatrix> {
+    let total_vars = col_entries.len();
+    let total_nnz: usize = col_entries.iter().map(Vec::len).sum();
+    let mut col_ptr = Vec::with_capacity(total_vars + 1);
+    let mut row_ind = Vec::with_capacity(total_nnz);
+    let mut values = Vec::with_capacity(total_nnz);
+    col_ptr.push(0);
+    for col in col_entries {
+        for (r, v) in col {
+            if !v.is_finite() {
+                return None;
+            }
+            row_ind.push(r);
+            values.push(v);
+        }
+        col_ptr.push(row_ind.len());
+    }
+    Some(CscMatrix::from_raw_parts(
+        total_rows, total_vars, col_ptr, row_ind, values,
+    ))
 }
 
 /// lifted LP 構築。変数順: `[x_0, …, x_{n-1}, w_0, …, w_{p-1}]`。
-/// Q = 0 (実質 LP) で組み立て、`solve_qp_with` 内の `is_zero_q` 判定で LP 経路に流れる。
-///
-/// `include_envelope=false` の場合は McCormick 不等式行を省略し box+linear だけ残す。
-/// これは "no-op proof teeth" 用の差分 = envelope を剥がすと lb は w 変数 box の min
-/// に退化し strict に緩む、を機械的に観測するための専用経路。production では常に true。
+/// `CscMatrix::from_raw_parts` で直接構築し、`DROP_TOL` による微小係数ドロップを回避する。
+/// 戻り値 `(lifted, model_err)` の `model_err` は `coef_err` 由来の上界誤差。
 fn build_mccormick_lp(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
     pairs: &[BilinearTerm],
     include_envelope: bool,
-) -> Option<QpProblem> {
+) -> Option<(QpProblem, f64)> {
     let n = problem.num_vars;
     let p = pairs.len();
     let total_vars = n + p;
-
-    // Empty triplet lists can never fail from_triplets: rows/cols/vals are all
-    // len()==0 (no length mismatch), there are no values to fail the finiteness
-    // check, and no indices to fail the bounds check — true for any total_vars.
-    let q = CscMatrix::from_triplets(&[], &[], &[], total_vars, total_vars)
-        .expect("empty triplets are always well-formed for any total_vars");
+    let q = CscMatrix::new(total_vars, total_vars);
 
     let mut c = vec![0.0_f64; total_vars];
     c[..n].copy_from_slice(&problem.c);
@@ -232,11 +353,19 @@ fn build_mccormick_lp(
 
     let mut bounds = Vec::with_capacity(total_vars);
     bounds.extend_from_slice(node_bounds);
+    let mut model_err = 0.0_f64;
     for term in pairs {
-        bounds.push(w_interval(node_bounds, term.i, term.j));
+        let (w_lo, w_hi) = w_interval_outward(node_bounds, term.i, term.j)?;
+        bounds.push((w_lo, w_hi));
+        if term.coef_err > 0.0 {
+            let w_max = w_lo.abs().max(w_hi.abs());
+            model_err = add_err_up(model_err, mul_err_up(term.coef_err, w_max));
+            if !model_err.is_finite() {
+                return None;
+            }
+        }
     }
 
-    // 既存 A の re-emit + McCormick 行追加 (envelope OFF なら 0 行)
     let extra_rows: usize = if include_envelope {
         pairs
             .iter()
@@ -253,18 +382,19 @@ fn build_mccormick_lp(
     };
     let total_rows = problem.num_constraints + extra_rows;
 
-    let nnz_estimate = problem.a.values().len() + extra_rows * 3;
-    let mut rows: Vec<usize> = Vec::with_capacity(nnz_estimate);
-    let mut cols: Vec<usize> = Vec::with_capacity(nnz_estimate);
-    let mut vals: Vec<f64> = Vec::with_capacity(nnz_estimate);
+    let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); total_vars];
     let mut b: Vec<f64> = Vec::with_capacity(total_rows);
     let mut types: Vec<ConstraintType> = Vec::with_capacity(total_rows);
 
     for col in 0..n {
-        for k in problem.a.col_ptr()[col]..problem.a.col_ptr()[col + 1] {
-            rows.push(problem.a.row_ind()[k]);
-            cols.push(col);
-            vals.push(problem.a.values()[k]);
+        let start = problem.a.col_ptr()[col];
+        let end = problem.a.col_ptr()[col + 1];
+        col_entries[col].reserve(end - start);
+        for k in start..end {
+            let v = problem.a.values()[k];
+            if v != 0.0 {
+                col_entries[col].push((problem.a.row_ind()[k], v));
+            }
         }
     }
     b.extend_from_slice(&problem.b);
@@ -273,17 +403,10 @@ fn build_mccormick_lp(
     let mut row = problem.num_constraints;
     if !include_envelope {
         debug_assert_eq!(row, total_rows);
-        // Genuine fallback, not dead: `bounds` already includes w_interval(node_bounds)
-        // products (li*li, li*lj, ...) computed above regardless of include_envelope.
-        // all_bounds_finite (checked by the caller) only requires is_finite(), not a
-        // magnitude bound, so extreme-but-finite node_bounds can make these products
-        // overflow to ±inf, which QpProblem::new legitimately rejects via its b/bounds
-        // finiteness check. The doc comment on this fn already treats `None` here as
-        // an expected "fall back to another lower-bound method" outcome.
-        let a = CscMatrix::from_triplets(&rows, &cols, &vals, total_rows, total_vars).ok()?;
+        let a = assemble_csc_exact(total_rows, col_entries)?;
         let mut lifted = QpProblem::new(q, c, a, b, bounds, types).ok()?;
         lifted.obj_offset = problem.obj_offset;
-        return Some(lifted);
+        return Some((lifted, model_err));
     }
     for (k, term) in pairs.iter().enumerate() {
         let (li, ui) = node_bounds[term.i];
@@ -291,93 +414,76 @@ fn build_mccormick_lp(
         let w_col = n + k;
 
         if term.i == term.j {
-            // x² LB tangent at l: w − 2l x ≥ −l²
-            push_row_3(
-                &mut rows,
-                &mut cols,
-                &mut vals,
-                row,
-                term.i,
-                w_col,
-                -2.0 * li,
-                1.0,
-            );
-            b.push(-li * li);
+            let neg_2li = -2.0 * li;
+            let neg_2ui = -2.0 * ui;
+            if !neg_2li.is_finite() || !neg_2ui.is_finite() {
+                return None;
+            }
+            let (l2, e_l2) = safe_dd_mul(li, li)?;
+            let (u2, e_u2) = safe_dd_mul(ui, ui)?;
+            let (lu, e_lu) = safe_dd_mul(li, ui)?;
+            let sum_lu = TwoFloat::new_add(li, ui);
+            if !sum_lu.is_valid() {
+                return None;
+            }
+            let neg_sum = -sum_lu.hi();
+            if !neg_sum.is_finite() {
+                return None;
+            }
+            let x_max = li.abs().max(ui.abs());
+            let secant_coeff_err = mul_err_up(sum_lu.lo().abs(), x_max);
+            let secant_err = add_err_up(e_lu, secant_coeff_err);
+            if !secant_err.is_finite() {
+                return None;
+            }
+
+            push_col_row_3(&mut col_entries, row, term.i, w_col, neg_2li, 1.0);
+            b.push(dd_lower_f64(-l2, e_l2)?);
             types.push(ConstraintType::Ge);
             row += 1;
-            // x² LB tangent at u: w − 2u x ≥ −u²
-            push_row_3(
-                &mut rows,
-                &mut cols,
-                &mut vals,
-                row,
-                term.i,
-                w_col,
-                -2.0 * ui,
-                1.0,
-            );
-            b.push(-ui * ui);
+
+            push_col_row_3(&mut col_entries, row, term.i, w_col, neg_2ui, 1.0);
+            b.push(dd_lower_f64(-u2, e_u2)?);
             types.push(ConstraintType::Ge);
             row += 1;
-            // x² UB secant: w − (l+u) x ≤ −l u
-            push_row_3(
-                &mut rows,
-                &mut cols,
-                &mut vals,
-                row,
-                term.i,
-                w_col,
-                -(li + ui),
-                1.0,
-            );
-            b.push(-li * ui);
+
+            push_col_row_3(&mut col_entries, row, term.i, w_col, neg_sum, 1.0);
+            b.push(dd_upper_f64(-lu, secant_err)?);
             types.push(ConstraintType::Le);
             row += 1;
         } else {
-            // LB: w − l_j x_i − l_i x_j ≥ −l_i l_j
-            push_row_4(
-                &mut rows, &mut cols, &mut vals, row, term.i, term.j, w_col, -lj, -li, 1.0,
-            );
-            b.push(-li * lj);
+            let (p_ll, e_ll) = safe_dd_mul(li, lj)?;
+            let (p_uu, e_uu) = safe_dd_mul(ui, uj)?;
+            let (p_lu, e_lu) = safe_dd_mul(li, uj)?;
+            let (p_ul, e_ul) = safe_dd_mul(ui, lj)?;
+
+            push_col_row_4(&mut col_entries, row, term.i, term.j, w_col, -lj, -li, 1.0);
+            b.push(dd_lower_f64(-p_ll, e_ll)?);
             types.push(ConstraintType::Ge);
             row += 1;
-            // LB: w − u_j x_i − u_i x_j ≥ −u_i u_j
-            push_row_4(
-                &mut rows, &mut cols, &mut vals, row, term.i, term.j, w_col, -uj, -ui, 1.0,
-            );
-            b.push(-ui * uj);
+
+            push_col_row_4(&mut col_entries, row, term.i, term.j, w_col, -uj, -ui, 1.0);
+            b.push(dd_lower_f64(-p_uu, e_uu)?);
             types.push(ConstraintType::Ge);
             row += 1;
-            // UB: w − u_j x_i − l_i x_j ≤ −l_i u_j
-            push_row_4(
-                &mut rows, &mut cols, &mut vals, row, term.i, term.j, w_col, -uj, -li, 1.0,
-            );
-            b.push(-li * uj);
+
+            push_col_row_4(&mut col_entries, row, term.i, term.j, w_col, -uj, -li, 1.0);
+            b.push(dd_upper_f64(-p_lu, e_lu)?);
             types.push(ConstraintType::Le);
             row += 1;
-            // UB: w − l_j x_i − u_i x_j ≤ −u_i l_j
-            push_row_4(
-                &mut rows, &mut cols, &mut vals, row, term.i, term.j, w_col, -lj, -ui, 1.0,
-            );
-            b.push(-ui * lj);
+
+            push_col_row_4(&mut col_entries, row, term.i, term.j, w_col, -lj, -ui, 1.0);
+            b.push(dd_upper_f64(-p_ul, e_ul)?);
             types.push(ConstraintType::Le);
             row += 1;
         }
     }
     debug_assert_eq!(row, total_rows);
 
-    // Genuine fallback, not dead: the envelope rows above push coefficients
-    // (li*lj, li*li, -(li+ui), ...) synthesized from node_bounds. all_bounds_finite
-    // (checked by the caller) only requires is_finite(), not a magnitude bound, so
-    // extreme-but-finite node_bounds can make these products overflow to ±inf, which
-    // from_triplets/QpProblem::new legitimately reject via their vals/b finiteness
-    // checks. The doc comment on this fn already treats `None` here as an expected
-    // "fall back to another lower-bound method" outcome.
-    let a = CscMatrix::from_triplets(&rows, &cols, &vals, total_rows, total_vars).ok()?;
-
+    let a = assemble_csc_exact(total_rows, col_entries)?;
     let mut lifted = QpProblem::new(q, c, a, b, bounds, types).ok()?;
     lifted.obj_offset = problem.obj_offset;
-    Some(lifted)
+    Some((lifted, model_err))
 }
 
 #[cfg(test)]
@@ -739,5 +845,129 @@ mod tests {
             lb <= f_corner + 1e-5,
             "n=8 lb {lb} must underestimate corner f={f_corner}"
         );
+    }
+
+    #[test]
+    fn mccormick_certified_dual_lb_catches_unpriced_reduced_cost_smoking_gun() {
+        // min -0.01*x^2 - 0.05*x + 1.01e-8*x*y on [-0.9, 0.9] x [0, 2e7].
+        // Hand oracle:
+        //   y = 0   => min at x = +0.9: -0.01*0.81 - 0.05*0.9 = -0.0531 (local KKT min)
+        //   y = 2e7 => f(x, 2e7) = -0.01*x^2 + 0.152*x, min at x = -0.9: -0.1449 (global min)
+        let q = CscMatrix::from_triplets(&[0, 1, 0], &[0, 0, 1], &[-0.02, 1.01e-8, 1.01e-8], 2, 2)
+            .unwrap();
+        let problem = build_problem(q, vec![-0.05, 0.0], vec![(-0.9, 0.9), (0.0, 2.0e7)]);
+        let true_global_min = -0.1449_f64;
+
+        let lb = mccormick_lower_bound(&problem, &problem.bounds, &SolverOptions::default(), None)
+            .expect("smoking-gun McCormick LP must certify a dual lower bound");
+        assert!(
+            lb <= true_global_min + 1e-15,
+            "certified dual lb {lb} must not exceed true global min {true_global_min}"
+        );
+    }
+
+    #[test]
+    fn global_qp_smoking_gun_never_falsely_certifies_local_min() {
+        use crate::options::GlobalOptimizationConfig;
+        use crate::problem::SolveStatus;
+        use crate::qp::global::solve_qp_global_with_stats;
+
+        let q = CscMatrix::from_triplets(&[0, 1, 0], &[0, 0, 1], &[-0.02, 1.01e-8, 1.01e-8], 2, 2)
+            .unwrap();
+        let problem = build_problem(q, vec![-0.05, 0.0], vec![(-0.9, 0.9), (0.0, 2.0e7)]);
+        let true_global_min = -0.1449_f64;
+        let opts = SolverOptions::default();
+
+        for use_alpha_bb in [false, true] {
+            let cfg = GlobalOptimizationConfig {
+                use_alpha_bb,
+                use_mccormick: true,
+                max_nodes: 200,
+                ..GlobalOptimizationConfig::default()
+            };
+            let (res, stats) = solve_qp_global_with_stats(&problem, &opts, &cfg);
+            assert!(
+                res.objective.is_finite(),
+                "use_alpha_bb={use_alpha_bb}: expected finite incumbent, got status={:?}",
+                res.status
+            );
+            assert!(
+                matches!(
+                    res.status,
+                    SolveStatus::NonconvexGlobal
+                        | SolveStatus::NonconvexLocal
+                        | SolveStatus::LocallyOptimal
+                        | SolveStatus::Optimal
+                ),
+                "use_alpha_bb={use_alpha_bb}: unexpected status {:?}",
+                res.status
+            );
+            if let Some(cert) = &res.bound_gap_cert {
+                assert!(
+                    cert.lower_bound() <= true_global_min + 1e-12,
+                    "use_alpha_bb={use_alpha_bb}: certified lower_bound {} exceeded true global min {}",
+                    cert.lower_bound(),
+                    true_global_min
+                );
+            }
+            if stats.remaining_lb.is_finite() {
+                assert!(
+                    stats.remaining_lb <= true_global_min + 1e-12,
+                    "use_alpha_bb={use_alpha_bb}: remaining_lb {} exceeded true global min {}",
+                    stats.remaining_lb,
+                    true_global_min
+                );
+            }
+            if res.status == SolveStatus::NonconvexGlobal {
+                assert!(
+                    res.objective <= true_global_min + 1e-4,
+                    "use_alpha_bb={use_alpha_bb}: false NonconvexGlobal at {} (true min {})",
+                    res.objective,
+                    true_global_min
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mccormick_drop_tol_box_edge_never_drops_envelope_coefficient() {
+        // min x_0 * x_1 on [-2e-16, -1e-16] x [0, 1e18].
+        // Exact global min = -200.0 at (-2e-16, 1e18).
+        // With from_triplets (DROP_TOL=1e-15), -l_0 = 2e-16 was dropped, turning w - l_0 x_1 >= 0 into w >= 0!
+        let q = CscMatrix::from_triplets(&[1, 0], &[0, 1], &[1.0, 1.0], 2, 2).unwrap();
+        let problem = build_problem(q, vec![0.0, 0.0], vec![(-2.0e-16, -1.0e-16), (0.0, 1.0e18)]);
+        let true_min = -200.0_f64;
+        if let Some(lb) =
+            mccormick_lower_bound(&problem, &problem.bounds, &SolverOptions::default(), None)
+        {
+            assert!(
+                lb <= true_min + 1e-9,
+                "McCormick lb {lb} must not exceed true global min {true_min} (DROP_TOL regression)"
+            );
+        }
+    }
+
+    #[test]
+    fn mccormick_subnormal_underflow_square_never_overestimates() {
+        // f(x) = -1e307 * x^2 at x = 1e-162 => exact value = -1e-17.
+        let p_neg = build_problem(diag_q(&[-2.0e307]), vec![0.0], vec![(1.0e-162, 1.0e-162)]);
+        if let Some(lb) =
+            mccormick_lower_bound(&p_neg, &p_neg.bounds, &SolverOptions::default(), None)
+        {
+            assert!(
+                lb <= -1.0e-17,
+                "negative subnormal square McCormick lb {lb} exceeded exact -1e-17"
+            );
+        }
+        // f(x) = +1e307 * x^2 at x = 2e-162 => exact value = +4e-17.
+        let p_pos = build_problem(diag_q(&[2.0e307]), vec![0.0], vec![(2.0e-162, 2.0e-162)]);
+        if let Some(lb) =
+            mccormick_lower_bound(&p_pos, &p_pos.bounds, &SolverOptions::default(), None)
+        {
+            assert!(
+                lb <= 4.0e-17,
+                "positive subnormal square McCormick lb {lb} exceeded exact 4e-17"
+            );
+        }
     }
 }

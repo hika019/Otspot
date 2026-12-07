@@ -1,8 +1,8 @@
 # cargo nextest test inventory -- do NOT edit by hand.
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
-# tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3620 testcases, 45 ignored
+# tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
+# totals: 3653 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -383,6 +383,7 @@ otspot-core	mip::cuts::tests::cuts_preserve_optimum_multi_ge	active
 otspot-core	mip::cuts::tests::cuts_tighten_lp_bound_without_crossing_integer_optimum	active
 otspot-core	mip::cuts::tests::extend_basis_for_new_rows_shifts_ub_row_slacks_past_new_ge_rows	active
 otspot-core	mip::cuts::tests::finalize_cut_rejects_dimension_mismatch	active
+otspot-core	mip::cuts::tests::implied_bound_cut_cancellation_and_large_integer_never_cut_feasible_point	active
 otspot-core	mip::cuts::tests::implied_bound_cut_ge_row_validity	active
 otspot-core	mip::cuts::tests::implied_bound_cut_validity_brute_force	active
 otspot-core	mip::cuts::tests::le_revalidation_detects_infeasible_le_cut	active
@@ -530,7 +531,7 @@ otspot-core	mip::presolve::tests::at_node_inner_stable_skips_redundant_confirmat
 otspot-core	mip::presolve::tests::at_node_multi_pass_tightens_cascade	active
 otspot-core	mip::presolve::tests::at_node_no_change_returns_same_bounds	active
 otspot-core	mip::presolve::tests::build_rows_visits_all_csc_entries_and_counts_them	active
-otspot-core	mip::presolve::tests::col_rows_is_exact_transpose_of_row_lists	active
+otspot-core	mip::presolve::tests::col_rows_is_exact_transpose_preserving_sub_zero_tol_entries	active
 otspot-core	mip::presolve::tests::continuous_var_not_rounded	active
 otspot-core	mip::presolve::tests::dense_seed_falls_back_to_full_scan_result	active
 otspot-core	mip::presolve::tests::eq_constraint_fixes_integer_var	active
@@ -787,6 +788,21 @@ otspot-core	presolve::activity::tests::exclude_col_skips_target_entry	active
 otspot-core	presolve::activity::tests::finite_bounds_positive_and_negative_coeffs	active
 otspot-core	presolve::activity::tests::infinite_lower_bound_marks_lb_infinite_for_positive_coeff	active
 otspot-core	presolve::activity::tests::infinite_upper_bound_with_negative_coeff_flips_lb_flag	active
+otspot-core	presolve::activity::tests::presolve_parallel_and_dual_fixing_respect_sub_zero_tol_coeffs	active
+otspot-core	presolve::activity::tests::propagate_catastrophic_cancellation_preserves_integer_feasible_point	active
+otspot-core	presolve::activity::tests::propagate_division_overflow_never_emits_degenerate_infinite_bounds	active
+otspot-core	presolve::activity::tests::propagate_finite_sum_overflow_fails_open_not_infeasible	active
+otspot-core	presolve::activity::tests::propagate_large_integer_scale_aware_rounding_preserves_exact_integer	active
+otspot-core	presolve::activity::tests::propagate_near_boundary_never_emits_inverted_bounds	active
+otspot-core	presolve::activity::tests::propagate_rest_excluding_preserves_nonzero_dd_low_part_without_false_exactness	active
+otspot-core	presolve::activity::tests::propagate_rest_subtraction_absorption_preserves_feasible_point	active
+otspot-core	presolve::activity::tests::propagate_small_coeff_amplification_outward_rounding_preserves_integer	active
+otspot-core	presolve::activity::tests::propagate_sub_zero_tol_entry_contributes_to_activity_without_dividing	active
+otspot-core	presolve::activity::tests::public_api_milp_numerical_edge_cases_preserve_integer_optimum	active
+otspot-core	presolve::activity::tests::public_api_tiny_coeff_preserves_feasibility_and_optimum_across_lp_qp_milp_miqp	active
+otspot-core	presolve::activity::tests::public_api_tiny_coeff_sweep_constraint_types_and_permutations	active
+otspot-core	presolve::activity::tests::qp_phase2_does_not_pair_same_sign_tiny_coeff_le_rows_as_equality	active
+otspot-core	presolve::activity::tests::qp_presolve_singleton_ineq_near_crossing_bounds_never_panics	active
 otspot-core	presolve::activity::tests::zero_coefficient_is_skipped	active
 otspot-core	presolve::postsolve::bound_active_tol_tests::test_bound_active_tol_unit_scale	active
 otspot-core	presolve::postsolve::bound_active_tol_tests::test_sentinel_c4_independent_lb_ub_scaling_at_lb	active
@@ -909,7 +925,7 @@ otspot-core	presolve::transforms::driver::per_step_control_tests::no_interrupt_r
 otspot-core	presolve::transforms::driver::per_step_control_tests::pass_limit_hit_true_when_nonzero_budget_exhausted	active
 otspot-core	presolve::transforms::driver::per_step_control_tests::presolve_max_pass_0_disables_the_iterative_loop	active
 otspot-core	presolve::transforms::driver::per_step_control_tests::presolve_max_pass_1_stops_after_first_pass	active
-otspot-core	presolve::transforms::state::rebuild_residency_sentinel::direct_rebuild_merges_prunes_and_sorts_like_independent_oracle	active
+otspot-core	presolve::transforms::state::rebuild_residency_sentinel::direct_rebuild_merges_sorts_and_preserves_sub_zero_tol_entries	active
 otspot-core	presolve::transforms::state::rebuild_residency_sentinel::reduced_rebuild_writes_each_output_entry_exactly_once	active
 otspot-core	presolve::transforms::tests::presolve_doubleton_dual_recovery_eq_le	active
 otspot-core	presolve::transforms::tests::presolve_doubleton_eq_basic	active
@@ -959,7 +975,7 @@ otspot-core	presolve::transforms::tests::test_singleton_le_reduces_and_round_tri
 otspot-core	presolve::transforms::tests::test_singleton_row_eq	active
 otspot-core	presolve::transforms::tests::test_singleton_row_infeasible	active
 otspot-core	presolve::transforms::tests::test_step7_free_var_fillin_must_not_blow_up	active
-otspot-core	presolve::transforms::tests_per_step::add_to_entry_updates_prunes_and_keeps_row_col_in_sync	active
+otspot-core	presolve::transforms::tests_per_step::add_to_entry_preserves_sub_zero_tol_and_prunes_at_drop_tol	active
 otspot-core	presolve::transforms::tests_per_step::fill_in_budget_allows_dense_pivot_with_few_targets	active
 otspot-core	presolve::transforms::tests_per_step::fill_in_budget_blocks_high_fill	active
 otspot-core	presolve::transforms::tests_per_step::revert_redundant_added_bounds_keeps_ub_no_retained_row_implies	active
@@ -1095,10 +1111,16 @@ otspot-core	qp::diagnostics::tests::exclusive_buckets_sum_to_parent_when_complet
 otspot-core	qp::diagnostics::tests::materialize_durations_are_exclusive_assembly_and_counted_by_order	active
 otspot-core	qp::diagnostics::tests::negative_other_is_surfaced_not_clamped	active
 otspot-core	qp::global::bound::tests::bilinear_off_diagonal_handled	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_ignores_overstated_primal_objective_and_clamps_dual_sign	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_rejects_non_optimal_statuses	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_rejects_nonfinite_and_mismatched_duals	active
+otspot-core	qp::global::bound::tests::certified_dual_lb_symmetrizes_asymmetric_q	active
 otspot-core	qp::global::bound::tests::concave_diag_qp_interval_min_at_corner	active
 otspot-core	qp::global::bound::tests::convex_diag_qp_interval_matches_box_min	active
 otspot-core	qp::global::bound::tests::feasibility_classifier_accepts_only_verified_statuses	active
 otspot-core	qp::global::bound::tests::infinite_bound_returns_unbounded_interval	active
+otspot-core	qp::global::bound::tests::interval_quadratic_bounds_overflow_fails_open	active
+otspot-core	qp::global::bound::tests::interval_quadratic_bounds_subnormal_underflow_never_overestimates	active
 otspot-core	qp::global::bound::tests::linear_objective_contributes	active
 otspot-core	qp::global::bound::tests::product_interval_general	active
 otspot-core	qp::global::bound::tests::square_interval_negative_box	active
@@ -1109,19 +1131,29 @@ otspot-core	qp::global::bound::tests::warm_unsafe_when_x_on_boundary	active
 otspot-core	qp::global::bound::tests::warm_unsafe_when_x_outside_box_post_branching	active
 otspot-core	qp::global::bound_alpha_bb::tests::add_scalar_to_diagonal_inserts_missing_diag	active
 otspot-core	qp::global::bound_alpha_bb::tests::add_scalar_to_diagonal_sums_existing_diag	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_certified_dual_lb_underestimates_under_coarse_tolerance_and_large_offset	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_lb_tightens_as_box_shrinks	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_overflow_box_returns_none_without_panic	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_preserves_drop_tol_off_diagonal_entries	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_rejects_insufficient_non_psd_alpha	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_returns_none_for_infinite_box	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_returns_none_for_zero_alpha	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_returns_warm_start_with_x_clamped_to_bounds	active
+otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_subnormal_underflow_never_overestimates	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_with_linear_eq_constraint	active
 otspot-core	qp::global::bound_alpha_bb::tests::alpha_bb_yields_finite_lb_for_concave_box	active
 otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_covers_off_diag_full_symmetric	active
+otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_detects_f64_absorbed_indefiniteness	active
+otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_guarantees_exact_diagonal_dominance_under_cancellation	active
 otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_positive_on_concave_diag	active
 otspot-core	qp::global::bound_alpha_bb::tests::gershgorin_alpha_zero_on_psd	active
 otspot-core	qp::global::bound_alpha_bb::tests::relaxation_matches_original_at_corners	active
 otspot-core	qp::global::bound_alpha_bb::tests::relaxation_underestimates_strictly_in_interior	active
 otspot-core	qp::global::bound_mccormick::tests::collect_bilinear_pairs_full_symmetric_aggregates_off_diag	active
 otspot-core	qp::global::bound_mccormick::tests::collect_bilinear_pairs_upper_only_storage	active
+otspot-core	qp::global::bound_mccormick::tests::global_qp_smoking_gun_never_falsely_certifies_local_min	active
+otspot-core	qp::global::bound_mccormick::tests::mccormick_certified_dual_lb_catches_unpriced_reduced_cost_smoking_gun	active
+otspot-core	qp::global::bound_mccormick::tests::mccormick_drop_tol_box_edge_never_drops_envelope_coefficient	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_holds_on_n8_dense_bilinear	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_none_for_infinite_box	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_none_for_zero_q	active
@@ -1133,6 +1165,7 @@ otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_underestimates_obje
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_linear_eq_constraint	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_linear_ge_constraint	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_zero_coef_box_edges	active
+otspot-core	qp::global::bound_mccormick::tests::mccormick_subnormal_underflow_square_never_overestimates	active
 otspot-core	qp::global::bound_mccormick::tests::subpricing_objective_boundary_and_offset_are_accounted_once	active
 otspot-core	qp::global::bound_mccormick::tests::tiny_negative_bilinear_term_is_required_for_a_valid_lower_bound	active
 otspot-core	qp::global::bound_mccormick::tests::w_interval_diag_zero_crossing	active

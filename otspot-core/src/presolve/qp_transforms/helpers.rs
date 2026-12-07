@@ -147,7 +147,7 @@ pub(super) fn count_block_components(q: &CscMatrix, a: &CscMatrix, n: usize) -> 
         let end = a.col_ptr()[j + 1];
         for k in start..end {
             let row = a.row_ind()[k];
-            if row < m && a.values()[k].abs() > ZERO_TOL {
+            if row < m && a.values()[k] != 0.0 {
                 row_vars[row].push(j);
             }
         }

@@ -82,12 +82,14 @@ pub(super) fn step9_parallel_row(
                 }
                 let mut proportional = true;
                 for q in 0..i_sorted.len() {
-                    if i_sorted[q].0 != k_sorted[q].0 {
+                    if i_sorted[q].0 != k_sorted[q].0
+                        || (i_sorted[q].1 > 0.0) != (k_sorted[q].1 > 0.0)
+                    {
                         proportional = false;
                         break;
                     }
                     let expected = alpha * k_sorted[q].1;
-                    let tol = PROP_TOL * (1.0 + expected.abs());
+                    let tol = PROP_TOL * i_sorted[q].1.abs().max(expected.abs());
                     if (i_sorted[q].1 - expected).abs() > tol {
                         proportional = false;
                         break;
@@ -109,6 +111,9 @@ pub(super) fn step9_parallel_row(
                 }
                 let bi = st.b[i];
                 let bk_scaled = alpha * st.b[k];
+                if !bk_scaled.is_finite() {
+                    continue;
+                }
 
                 match st.constraint_types[i] {
                     ConstraintType::Eq => {
@@ -213,12 +218,14 @@ pub(super) fn step10_dup_dom_col(
                 }
                 let mut proportional = true;
                 for q in 0..j_sorted.len() {
-                    if j_sorted[q].0 != k_sorted[q].0 {
+                    if j_sorted[q].0 != k_sorted[q].0
+                        || (j_sorted[q].1 > 0.0) != (k_sorted[q].1 > 0.0)
+                    {
                         proportional = false;
                         break;
                     }
                     let expected = alpha * k_sorted[q].1;
-                    let tol = PROP_TOL * (1.0 + expected.abs());
+                    let tol = PROP_TOL * j_sorted[q].1.abs().max(expected.abs());
                     if (j_sorted[q].1 - expected).abs() > tol {
                         proportional = false;
                         break;
@@ -295,21 +302,21 @@ pub(super) fn step11_dual_fixing(
         for &(i, a) in &entries {
             match st.constraint_types[i] {
                 ConstraintType::Le => {
-                    if a > ZERO_TOL {
+                    if a > 0.0 {
                         neg_pressure = false;
-                    } else if a < -ZERO_TOL {
+                    } else if a < 0.0 {
                         pos_pressure = false;
                     }
                 }
                 ConstraintType::Ge => {
-                    if a > ZERO_TOL {
+                    if a > 0.0 {
                         pos_pressure = false;
-                    } else if a < -ZERO_TOL {
+                    } else if a < 0.0 {
                         neg_pressure = false;
                     }
                 }
                 ConstraintType::Eq => {
-                    if a.abs() > ZERO_TOL {
+                    if a != 0.0 {
                         pos_pressure = false;
                         neg_pressure = false;
                     }

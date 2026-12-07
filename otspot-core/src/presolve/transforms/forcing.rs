@@ -173,7 +173,7 @@ pub(super) fn step2b_forcing_row(
             let col_copy = st.col_entries[j].clone();
             for (row, val) in col_copy {
                 if !st.removed_rows[row] && row != i {
-                    st.b[row] -= val * value;
+                    st.sub_rhs(row, val, value);
                 }
             }
             st.obj_offset += st.c[j] * value;
