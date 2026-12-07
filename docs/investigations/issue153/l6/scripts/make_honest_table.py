@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""受入再集計 honest 表生成 (issue #153 §3-2)。
+"""受入再集計 honest 表生成 (issue 153 §3-2)。
 
 acceptance_verify.py の JSONL (d + e fam/holdout/perm/e5) を集め、
 family × 条件 × eps 行で

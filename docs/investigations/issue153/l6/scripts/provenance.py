@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provenance マニフェスト生成/監査 (issue #153 §3-4、L6 実行必須経由)。
+"""Provenance マニフェスト生成/監査 (issue 153 §3-4、L6 実行必須経由)。
 
 診断期 L4/L5 の D/E でバイナリ SHA 主張の食い違い (d/binary.sha256 と
 d/README、およびバイナリ実体の消失) が発生した。本スクリプトは

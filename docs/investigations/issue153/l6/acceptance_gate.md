@@ -1,4 +1,4 @@
-# Issue #153 L6 — 最終受入検証ゲート (数式定義と導出)
+# issue 153 L6 — 最終受入検証ゲート (数式定義と導出)
 
 作成: 検証器改修班 (feat/acceptance-verify-153)。実装:
 `scripts/acceptance_verify.py` (自己テスト sentinel 10 件、`--selftest`)。

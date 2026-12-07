@@ -1,4 +1,4 @@
-# _corrections — issue #153 §1 数学記述訂正断片 (README 差替用)
+# _corrections — issue 153 §1 数学記述訂正断片 (README 差替用)
 
 各ファイルは (種別: 誤り/不精确/補足) + 原文引用 + 訂正後命題 + README 推奨表現 +
 再計算コード参照 を含む。再計算はすべて

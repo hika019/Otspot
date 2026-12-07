@@ -1,4 +1,4 @@
-# 訂正断片 — b50000「400 ブロック中 30 で負 Rayleigh 商」照合 (issue #153 §1-2)
+# 訂正断片 — b50000「400 ブロック中 30 で負 Rayleigh 商」照合 (issue 153 §1-2)
 
 対象主張 (原文、`origin/diag/issue153-progress:docs/investigations/issue153/README.md` L38-41):
 

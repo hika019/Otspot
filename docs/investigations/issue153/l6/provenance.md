@@ -1,4 +1,4 @@
-# Issue #153 L6 — Provenance マニフェスト仕様と診断期 SHA 監査
+# issue 153 L6 — Provenance マニフェスト仕様と診断期 SHA 監査
 
 実装: `scripts/provenance.py` (`record` / `audit`)。診断期の教訓
 (バイナリ SHA 主張の食い違い・実体消失) を構造的に防ぐため、

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Weyl 閾値の独立再導出の数値検証 (issue #153 §5 rayleigh_reconcile 訂正)。
+"""Weyl 閾値の独立再導出の数値検証 (issue 153 §5 rayleigh_reconcile 訂正)。
 
 主張 (訂正後): 要素別相対丸め |δM_ij| ≤ u·|M_ij| (M 対称正定) のもと、
   (a) 十分条件:  u·c(d)·κ₂(M) < 1, c(d) = ‖ |M| ‖₂/λ_max(M) ≤ √d

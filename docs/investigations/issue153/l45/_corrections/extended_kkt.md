@@ -1,4 +1,4 @@
-# 訂正断片 — 拡張 KKT 非特異性の記述範囲 (issue #153 §1-3)
+# 訂正断片 — 拡張 KKT 非特異性の記述範囲 (issue 153 §1-3)
 
 対象主張 (原文、`c1/reports/C1_equivalence_proof.md` L58-59・L69-73・L76):
 

@@ -1,4 +1,4 @@
-# verify_tools — 訂正報告の再計算スクリプト一式 (issue #153 §5 永続化)
+# verify_tools — 訂正報告の再計算スクリプト一式 (issue 153 §5 永続化)
 
 診断期 (~/.hermes/cache/scratch) に散在していた再計算スクリプトの
 **証跡コピー** (元: `~/.hermes/cache/scratch/m153fix/scripts/*` と

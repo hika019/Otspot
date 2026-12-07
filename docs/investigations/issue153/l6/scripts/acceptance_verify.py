@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Issue #153 最終受入検証器 (acceptance gate、要求 eps と整合)。
+"""issue 153 最終受入検証器 (acceptance gate、要求 eps と整合)。
 
 診断期検証器 (l45/d/scripts/verify_all.py, l45/e/scripts/verify_generic.py)
 の「eps 整合 tier」は inf-norm ゲートが 2000·eps (= 100·max(1e-8, 20·eps))
