@@ -151,10 +151,15 @@ def parse_decimal(path):
     for _ in (range(int(ow[0])) if ow else range(0)):
         obj[int(ow[p])] += Decimal(ow[p + 1])
         p += 2
-    # CBLIB の coordinate 区切りと同様、先頭トークンは count (値は [1])。
-    # [0] を取ると count を定数項として誤用するため OBJBCOORD 1 v で常に
-    # obj_b = 1 になっていた (#153 審査の同族)。
-    obj_b = Decimal(sec["OBJBCOORD"][1]) if sec.get("OBJBCOORD") else ZERO
+    # OBJBCOORD は他セクションと異なり count 無しの単一スカラー値
+    # (`otspot-io/src/cbf/parser.rs` および `cbflib.py` と同一規約)。
+    objb_sec = sec.get("OBJBCOORD")
+    if objb_sec:
+        if len(objb_sec) != 1:
+            raise ValueError("OBJBCOORD takes exactly one scalar value")
+        obj_b = Decimal(objb_sec[0])
+    else:
+        obj_b = ZERO
     a = [[] for _ in range(m)]
     aw = sec.get("ACOORD", [])
     p = 1
@@ -328,7 +333,7 @@ def audit(cbf_path, dump_path):
     # や 2uv-|t|^2 は apex 近傍で 2 次になるため eps 線形閾値と比較できない
     # (sqrt(eps) オーダーの所属違反が素通りする)。対応する 1 次量
     # h0-|t| / (u+v)-sqrt((u-v)^2+2|t|^2) を使う (det 欄は diag_replica 互換)。
-    soc_lin_min = QR2lin = ZQ2lin = BIG
+    soc_s_lin_min = soc_z_lin_min = QR2lin = ZQ2lin = BIG
     s_head_min = z_head_min = BIG
     for kind, st, en in blocks:
         if kind == "L+":
@@ -343,13 +348,13 @@ def audit(cbf_path, dump_path):
             tw2s = sum((s2[slot[k]] * s2[slot[k]]
                         for k in range(st + 1, en)), ZERO)
             soc_margin_min = min(soc_margin_min, h0s * h0s - tw2s)
-            soc_lin_min = min(soc_lin_min, h0s - tw2s.sqrt())
+            soc_s_lin_min = min(soc_s_lin_min, h0s - tw2s.sqrt())
             s_head_min = min(s_head_min, h0s)
             h0z = z2[slot[st]]
             tw2z = sum((z2[slot[k]] * z2[slot[k]]
                         for k in range(st + 1, en)), ZERO)
             soc_margin_min = min(soc_margin_min, h0z * h0z - tw2z)
-            soc_lin_min = min(soc_lin_min, h0z - tw2z.sqrt())
+            soc_z_lin_min = min(soc_z_lin_min, h0z - tw2z.sqrt())
             z_head_min = min(z_head_min, h0z)
         elif kind == "QR":
             for v, is_s in ((s2, True), (z2, False)):
@@ -381,12 +386,10 @@ def audit(cbf_path, dump_path):
                                    - (sum(v * v for v in cv[1:])) ** 0.5)
                 c_soc_head = min(c_soc_head, cv[0])
         elif kind == "QR":
-            cv = [float(coord[i]) for i in range(st, en)]
-            # coord は既に回転後の (u, v, tail)。ここでの再回転は不要で、
-            # det 欄の二重回転 (2u'v' = u^2-v^2 ≠ 2uv) はゲート無関係な
-            # 値になっていた。1 次 margin は (u, v) 直接の Q_rot 量で計算。
-            u, vv = cv[0], cv[1]
-            tw2 = sum(w * w for w in cv[2:])
+            # coord[st..en] は標準 SOC 座標へ変換済みのため、回転円錐所属マージンは
+            # 変換前の元座標 f_aff[st..en] = (u, v, tail) 上で評価する。
+            u, vv = float(f_aff[st]), float(f_aff[st + 1])
+            tw2 = sum(float(f_aff[i]) ** 2 for i in range(st + 2, en))
             c_qr_margin = min(c_qr_margin,
                               (u + vv) - ((u - vv) ** 2 + 2 * tw2) ** 0.5)
             c_qr_uv = min(c_qr_uv, u, vv)
@@ -423,9 +426,10 @@ def audit(cbf_path, dump_path):
         "norm_c": float(l2(c)), "z_norm": float(l2(z2)),
         "cone_scale_s": 1.0 + float(norm_h_con),
         "cone_scale_z": max(1.0, float(l2(z2))),
-        "cone_s_min": float(min(s_orth, QR2lin, QR2uv, soc_lin_min,
+        "cone_s_min": float(min(s_orth, QR2lin, QR2uv, soc_s_lin_min,
                                 s_head_min)),
-        "cone_z_min": float(min(z_orth, ZQ2lin, ZQ2uv, z_head_min)),
+        "cone_z_min": float(min(z_orth, ZQ2lin, ZQ2uv, soc_z_lin_min,
+                                z_head_min)),
         # 診断期 verify_* 互換欄
         "rp_inf": float(max((abs(r) for r in rp), default=0.0)),
         "rp_rel_l2": float(l2(rp) / (ONE + l2(b))),
@@ -465,25 +469,25 @@ def acceptance_gates(a, eps):
         "cone_s_ratio": max(0.0, -a["cone_s_min"]) / abs(cone_s_thr),
         "cone_z_ratio": max(0.0, -a["cone_z_min"]) / abs(cone_z_thr),
     }
-    if a["pres"] > thr:
+    if not (a["pres"] <= thr):
         reasons.append(f"pres={a['pres']:.3e}> {thr:.3e}")
-    if a["dres"] > thr:
+    if not (a["dres"] <= thr):
         reasons.append(f"dres={a['dres']:.3e}> {thr:.3e}")
-    if abs(a["gap"]) > thr:
+    if not (abs(a["gap"]) <= thr):
         reasons.append(f"gap={a['gap']:.3e}> {thr:.3e}")
-    if a["cone_s_min"] < cone_s_thr:
+    if not (a["cone_s_min"] >= cone_s_thr):
         reasons.append(f"cone_s={a['cone_s_min']:.3e}< {cone_s_thr:.3e}")
-    if a["cone_z_min"] < cone_z_thr:
+    if not (a["cone_z_min"] >= cone_z_thr):
         reasons.append(f"cone_z={a['cone_z_min']:.3e}< {cone_z_thr:.3e}")
-    if a["s_eq_maxabs"] > thr:
+    if not (a["s_eq_maxabs"] <= thr):
         reasons.append(f"eq_res={a['s_eq_maxabs']:.3e}> {thr:.3e}")
-    if a["z_free_maxabs"] > thr:
+    if not (a["z_free_maxabs"] <= thr):
         reasons.append(f"z_free={a['z_free_maxabs']:.3e}> {thr:.3e}")
     # 検証器自己整合: pobj - dobj - s.z = 0 は定義恒等式 (独立演算の
     # 自己診断)。超えれば dump/パーサ不一致 — 解の不合格として扱う。
     id_thr = ACCEPTANCE_MULT * eps * (1.0 + abs(a["pobj"]))
     ratios["identity_ratio"] = abs(a["sz_identity"]) / id_thr
-    if abs(a["sz_identity"]) > id_thr:
+    if not (abs(a["sz_identity"]) <= id_thr):
         reasons.append(f"identity={a['sz_identity']:.3e}> {id_thr:.3e}")
     return reasons, ratios
 
@@ -495,9 +499,9 @@ def acceptance_gates_primal(a, eps):
                a["coord_soc_head_min"], a["coord_qr_margin_min"],
                a["coord_qr_uv_min"])
     reasons = []
-    if a["s_eq_maxabs"] > thr:
+    if not (a["s_eq_maxabs"] <= thr):
         reasons.append(f"eq_res={a['s_eq_maxabs']:.3e}> {thr:.3e}")
-    if cone < -thr:
+    if not (cone >= -thr):
         reasons.append(f"coord_cone_min={cone:.3e}< {-thr:.3e}")
     return reasons
 
@@ -522,7 +526,7 @@ def diag_replica(a, eps, obj, strict):
         and a["rp_rel_l2"] <= g_rel and a["rd_rel_l2"] <= g_rel
         and cone_min >= g_margin
         and a["s_eq_maxabs"] <= g_inf and a["z_free_maxabs"] <= g_inf
-        and obj is not None
+        and obj is not None and math.isfinite(obj)
         and abs(a["pobj"] - obj) <= OBJ_REPORT_TOL * (1 + abs(a["pobj"]))
         and abs(a["sz_identity"]) <= obj_gate
         and abs(a["sz"]) <= sz_gate)
@@ -542,7 +546,12 @@ def verdict_of(a, eps, status, obj, oracle, primal_only):
         rec["gate_mode"] = "full"
     if obj is None:
         reasons.append("solver-obj-missing")
-    elif abs(a["pobj"] - obj) > OBJ_REPORT_TOL * (1 + abs(a["pobj"])):
+    elif not (isinstance(obj, (int, float)) and math.isfinite(obj)):
+        reasons.append(f"solver-obj-nonfinite={obj}")
+    elif not (
+        math.isfinite(a["pobj"])
+        and abs(a["pobj"] - obj) <= OBJ_REPORT_TOL * (1 + abs(a["pobj"]))
+    ):
         reasons.append(f"obj_report pobj={a['pobj']:.6e} vs {obj:.6e}")
     if reasons:
         rec["verdict"] = "fail"
@@ -554,11 +563,15 @@ def verdict_of(a, eps, status, obj, oracle, primal_only):
             rec["clarabel_status"] = oracle[1]
         return rec
     oval = oracle[0]
+    if not (isinstance(oval, (int, float)) and math.isfinite(oval)):
+        rec["verdict"] = "oracle_missing"
+        rec["clarabel_status"] = "nonfinite-oracle-obj"
+        return rec
     rec["clarabel_obj"] = oval
     rec["clarabel_status"] = "optimal"
     orel = abs(a["pobj"] - oval) / (1 + abs(oval))
     rec["oracle_rel"] = orel
-    if orel > ORACLE_REL_TOL:
+    if not (math.isfinite(orel) and orel <= ORACLE_REL_TOL):
         rec["verdict"] = "fail"
         rec["fail_reasons"] = [f"oracle_rel={orel:.3e}> "
                                f"{ORACLE_REL_TOL:.0e}"]
@@ -597,8 +610,11 @@ def load_oracle_cache(paths):
             except json.JSONDecodeError:
                 continue
             if "cbf" in r and r.get("clarabel_status") == "optimal":
-                cache.setdefault(r["cbf"],
-                                 (r.get("clarabel_obj"), "optimal"))
+                oval = r.get("clarabel_obj")
+                if isinstance(oval, (int, float)) and math.isfinite(oval):
+                    cache.setdefault(r["cbf"], (oval, "optimal"))
+                else:
+                    cache.setdefault(r["cbf"], (None, "nonfinite-oracle-obj"))
     return cache
 
 
@@ -713,15 +729,24 @@ P4_CBF = (
     "OBJACOORD 1 0 1.0\n"
     "ACOORD 1 0 0 1.0\n"
     "BCOORD 1 0 -1.0\n")
-# P1 + OBJBCOORD 2。G7 恒等式は pobj/dobj 双方に同一定数が必要 (#153 審査)。
-P5_CBF = P1_CBF + "OBJBCOORD 1 2.0\n"
+# P1 + OBJBCOORD 2.0 (単一スカラー規約)。G7 恒等式は pobj/dobj 双方に同一定数が必要。
+P5_CBF = P1_CBF + "OBJBCOORD 2.0\n"
 # 目的ゼロ・定数ゼロの Q 2 円錐のみ (OBJACOORD/ACOORD/BCOORD は count 0)。
-# dump z の tail 違反は det 値が 2 次になるため det 閾値では素通りした (#153 審査)。
+# dump z の tail 違反は det 値が 2 次になるため det 閾値では素通りした。
 P6_CBF = (
     "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 2 1 Q 2\n"
     "OBJACOORD 0\nACOORD 0\nBCOORD 0\n")
-# P6 から 3 セクションを完全に省略した版 (生产パーサの zero 初期化経路)。
+# P6 から 3 セクションを完全に省略した版 (生産パーサの zero 初期化経路)。
 P7_CBF = "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 2 1 Q 2\n"
+# 大 RHS (1e6) の Q 2 円錐: primal scale 1e6 で dual z 違反 (1e-3) が隠されないこと。
+P8_CBF = (
+    "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 2 1 Q 2\n"
+    "BCOORD 1 0 1000000.0\n")
+# 定数 QR 3 ブロック (1, 1, 1) + 未接続 F 変数: 旧 F 省略ダンプの primal-only で
+# 既に標準 SOC 座標へ変換済みの coord を二重回転せず正当解を通すこと。
+P9_CBF = (
+    "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 3 1 QR 3\n"
+    "BCOORD 3 0 1.0 1 1.0 2 1.0\n")
 
 
 def _dump_lines(x, y, z, s):
@@ -749,6 +774,10 @@ def selftest():
         cbf6.write_text(P6_CBF)
         cbf7 = tmp / "p7.cbf"
         cbf7.write_text(P7_CBF)
+        cbf8 = tmp / "p8.cbf"
+        cbf8.write_text(P8_CBF)
+        cbf9 = tmp / "p9.cbf"
+        cbf9.write_text(P9_CBF)
         base_x, base_y = [3.0, 0.0], []
         base_z, base_s = [0.0, 0.0, 1.0], [3.0, 0.0, 0.0]
         # オラクルキャッシュ手作り (cvxpy 無しでも自己テストが走るように)
@@ -846,26 +875,39 @@ def selftest():
         # primal-only: dense-fomitted dump (F 位置 s/z 欠落) → primal_only
         check("t_primalonly", "primal_only", cbf=cbf3, cache=str(c3_cache),
               x=[3.0, 0.0, 7.0], z=[0.0, 0.0, 1.0], s=[3.0, 0.0, 0.0])
-        # full-layout dump (L= スロットあり, y=-1 ≠ 0) → full_kkt。旧版は
-        # n+m-#eq 前提の assert で検証不能だった (#153 審査)。
+        # full-layout dump (L= スロットあり, y=-1 ≠ 0) → full_kkt。
         check("t_fulley", "full_kkt", cbf=cbf4,
               cache=one_line_cache("p4", cbf4, 1.0),
               x=[1.0], y=[-1.0], z=[0.0, 1.0], s=[1.0, 0.0], obj=1.0)
-        # OBJBCOORD ≠ 0: G7 恒等式の両辺に定数。旧版は dobj 欠落で誤 fail。
+        # OBJBCOORD ≠ 0 (単一スカラー): G7 恒等式の両辺に定数。
         check("t_objb", "full_kkt", cbf=cbf5,
               cache=one_line_cache("p5", cbf5, -1.0), obj=-1.0)
-        # apex 円錐違反: z tail=1e-3 に対し det 値は -1e-6。det/線形混在の
-        # 旧ゲートは full_kkt を返した。線形化後は cone_s 違反で fail。
+        # apex 円錐違反: z tail=1e-3 は dual 側 (cone_z) で fail。
         check("t_apex", "fail", cbf=cbf6,
               cache=one_line_cache("p6", cbf6, 0.0),
               x=[0.0], z=[0.0, 0.0, 1e-3], s=[0.0, 0.0, 0.0], obj=0.0,
-              reason_substr="cone_s=")
+              reason_substr="cone_z=")
         # coord セクション省略 (count 無し) は zero 初期化として解析可能。
-        # 旧版は TypeError で検証不能だった。
         check("t_omitted", "full_kkt", cbf=cbf7,
               cache=one_line_cache("p7", cbf7, 0.0),
               x=[0.0], z=[0.0, 0.0, 0.0], s=[0.0, 0.0, 0.0], obj=0.0)
-    n = 14
+        # 大 RHS (1e6) での標準 SOC dual 違反 (1e-3) が cone_z で fail すること。
+        check("t_soc_dual_scale", "fail", cbf=cbf8,
+              cache=one_line_cache("p8", cbf8, 0.0),
+              x=[0.0], z=[0.0, 0.0, 1e-3], s=[0.0, 1e6, 0.0], obj=0.0,
+              reason_substr="cone_z=")
+        # 旧 F 省略ダンプの定数 QR=(1,1,1) が二重回転されず primal_only で通ること。
+        check("t_qr_primalonly", "primal_only", cbf=cbf9,
+              cache=one_line_cache("p9", cbf9, 0.0),
+              x=[0.0], z=[0.0, 0.0, 0.0], s=[math.sqrt(2.0), 0.0, 1.0],
+              obj=0.0)
+        # solver 申告目的値 NaN は fail-open せず fail すること。
+        check("t_nan_solver_obj", "fail", obj=float("nan"),
+              reason_substr="solver-obj-nonfinite")
+        # oracle 目的値 NaN は独立検証と認めず oracle_missing にすること。
+        check("t_nan_oracle_obj", "oracle_missing",
+              cache=one_line_cache("p1_nan", cbf1, float("nan")))
+    n = 18
     print("SELFTEST:", "FAIL" if fails else "OK", f"({n} sentinels)")
     for f in fails:
         print("  FAIL:", f)
