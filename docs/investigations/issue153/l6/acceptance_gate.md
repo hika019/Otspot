@@ -74,8 +74,8 @@ y に格納、stationarity は `c + Aᵀy + Gᵀz`); Q はファイル行順=標
   PRES  = max( ‖r_eq‖₂/(1+‖hb‖₂), ‖r_con‖₂/(1+‖hh‖₂) )
   DRES  = ‖rd‖₂/(1+‖c‖₂)
   GAP   = s·z/(1+|cᵀx|)
-  M_s   = min( 全円錐ブロックの s マージン )   (直交 min / SOC head²−‖t‖²
-          と head / rotated 2uv−‖w‖² と u,v)
+  M_s   = min( 全円錐ブロックの s マージン )   (直交 min / SOC head−‖t‖
+          と head / rotated (u+v)−√((u−v)²+2‖w‖²) と u,v)
   M_z   = 同 z 側、plus F 列 z の abs max、L= の s→0 残差 max
 
 受入ゲート (閾値超え = fail。境界は ≤ で合格):
@@ -86,10 +86,16 @@ y に格納、stationarity は `c + Aᵀy + Gᵀz`); Q はファイル行順=標
   (G5) M_z ≥ −C_CONE · eps · max(1, ‖z‖₂)
   (G6) 等式残差 maxabs ≤ C_ACCEPT·eps、F 列 z ≤ C_ACCEPT·eps
   (G7) 自己整合 |pobj − dobj − s·z| ≤ C_ACCEPT · eps · (1+|pobj|)
-       (定義恒等式。超えたら dump/パーサ不一致 = 不合格)
+       (定義恒等式。超えたら dump/パーサ不一致 = 不合格。pobj/dobj は
+       OBJBCOORD 定数を双方に含む — 単独に落とすと正当解で誤 fail)
   (G8) 申告値照合 |pobj − obj_reported| ≤ 1e-6·(1+|pobj|)   (eps 非依存)
   (G9) オラクル照合 |pobj − obj_Clarabel|/(1+|obj|) ≤ 1e-5  (eps 非依存)
 ```
+
+`M_s/M_z` を 1 次スケールで定義する (#153 審査): `h₀²−‖t‖²` や
+`2uv−‖w‖²` は apex 近傍で 2 次になるため eps 線形閾値と比較できず、
+`√eps` オーダーの所属違反 (例: `z=(0,0,1e-3)` の det 値 `−1e-6`) が
+素通りする。det 値は診断期 `diag_replica` 互換欄にのみ残す。
 
 inf-norm はゲートにしない。必要なら導出上界
 `‖rd‖∞ ≤ DRES·(1+‖c‖₂)` が G2 から自明に従う (ユーザ例の
@@ -148,18 +154,26 @@ dense 経路 dump は F (free) 変数の s/z エントリを持たない (E-3 �
 mod.rs dense 経路 ConicResult)。検証器は `len(s)==len(z)==
 n+m−#eq` なら標準、`len(s)==len(z)==n+m−#eq−#F` なら F 位置に `s:=x,
 z:=0` を補完して検証し、`dump_layout=dense-fomitted` として primal-only
-に回す。本番班が dump 出力を修正 (F エントリ追加) した新 dump は自動で
-標準レイアウトとして full 検証を経る — 同一スクリプトで両対応。
+に回す。本番が dump 出力を修正した新 dump は `L=` スロットを含む
+`len(s)==len(z)==n+m` の **full レイアウト** (#153 審査: 旧検証器はこの
+長さを弾いていた)。full は VAR n + CON m の全スロットで、slot 位置 =
+ファイル行番号 (eq 行も位置を占める) として full 検証を経る。同一
+スクリプトで full / 標準 / dense-F 欠落の 3 レイアウトに対応する。
+primal-only 側の x 由来スラックは coord が既に回転後の (u,v,tail) である
+として 1 次 margin を直接適用する (det 版はここで二重回転していた)。
 
 ## 6. 自己テスト (sentinel)
 
 `python3 scripts/acceptance_verify.py --selftest` (cvxpy 不要 — オラクルは
-手作りキャッシュで注入)。10 ケース: exact KKT 正例 (full_kkt)、オラクル
+手作りキャッシュで注入)。14 ケース: exact KKT 正例 (full_kkt)、オラクル
 欠損 (oracle_missing)、オラクル不一致 (fail+oracle_rel)、閾値内侧
 (full_kkt)、pres/dres/gap/円錐の各単独違反 (fail、fail_reasons のカテゴリ
 文字列まで照合)、閾値内外境界 (1±1e-6 の gap で合格/不合格が反転)、
-dense-F 欠落レイアウト (primal_only)。改悪 (ゲート定数の松弛化・判定
-順序の潰し) では sentinel が落ちる。2026-12-07 実行 OK。
+dense-F 欠落レイアウト (primal_only)、full レイアウト + 作用する等式乗数
+(y=-1 の dump を検証)、OBJBCOORD ≠ 0 の G7 恒等式、apex 円錐違反
+(tail 違反 1e-3 を cone 違反として検出)、coord セクション省略 (zero
+初期化)。改悪 (ゲート定数の松弛化・判定順序の潰し) では sentinel が
+落ちる。2026-12-07 実行 OK。
 
 ## 7. L6 実行運用
 

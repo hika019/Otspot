@@ -146,20 +146,25 @@ def parse_decimal(path):
     obj = [ZERO] * n
     ow = sec.get("OBJACOORD", [])
     p = 1
-    for _ in range(int(ow[0])) if ow else 0:
+    # セクション省略時は range(0) (iterable を 0 にすると TypeError:
+    # 'int' object is not iterable — 生产パーサの zero 初期化と揃える)。
+    for _ in (range(int(ow[0])) if ow else range(0)):
         obj[int(ow[p])] += Decimal(ow[p + 1])
         p += 2
-    obj_b = Decimal(sec["OBJBCOORD"][0]) if sec.get("OBJBCOORD") else ZERO
+    # CBLIB の coordinate 区切りと同様、先頭トークンは count (値は [1])。
+    # [0] を取ると count を定数項として誤用するため OBJBCOORD 1 v で常に
+    # obj_b = 1 になっていた (#153 審査の同族)。
+    obj_b = Decimal(sec["OBJBCOORD"][1]) if sec.get("OBJBCOORD") else ZERO
     a = [[] for _ in range(m)]
     aw = sec.get("ACOORD", [])
     p = 1
-    for _ in range(int(aw[0])) if aw else 0:
+    for _ in (range(int(aw[0])) if aw else range(0)):
         a[int(aw[p])].append((int(aw[p + 1]), Decimal(aw[p + 2])))
         p += 3
     b = [ZERO] * m
     bw = sec.get("BCOORD", [])
     p = 1
-    for _ in range(int(bw[0])) if bw else 0:
+    for _ in (range(int(bw[0])) if bw else range(0)):
         b[int(bw[p])] += Decimal(bw[p + 1])
         p += 2
     if sense != "MIN":
@@ -246,14 +251,19 @@ def audit(cbf_path, dump_path):
             coord[st + 1] = (fu - fv) / SQRT2
             for i in range(st + 2, en):
                 coord[i] = f_aff[i]
-    # ---- dense 経路 dump の F 変数エントリ欠落レイアウト (両 dump 互換) --
+    # ---- dump レイアウト正規化 (full / standard / dense-F 欠落: 両 dump 互換) --
+    # full: 本番 full-layout writer — VAR n + CON m の全スロットで、L= 行も
+    #   s/z の位置を占める。standard: 旧 dump (L= スロット欠落、n+m-#eq)。
+    #   dense-F 欠落: 旧 dense 経路 (F 位置も欠落) → 復元後 primal-only へ。
     layout = "standard"
     s2, z2 = list(s), list(z)
     expected = n + m - len(eq_rows)
     eqset = set(eq_rows)
     crow = [i for i in range(m) if i not in eqset]
     f_pos = [j for j in range(n) if dom[j] == "F"]
-    if len(s) == len(z) == expected:
+    if eq_rows and len(s) == len(z) == n + m:
+        layout = "full"
+    elif len(s) == len(z) == expected:
         pass
     elif f_pos and len(s) == len(z) == expected - len(f_pos):
         layout = "dense-fomitted"
@@ -263,11 +273,14 @@ def audit(cbf_path, dump_path):
         it = iter(z)
         z2 = [next(it) if j not in f_pos else ZERO for j in range(n)] \
             + list(z[len(z) - (m - len(eq_rows)):])
-    assert len(s2) == len(z2) == expected, (
-        f"dump s/z len {len(s)}/{len(z)} != n+m-#eq {expected}")
+    want = n + m if layout == "full" else expected
+    assert len(s2) == len(z2) == want, (
+        f"dump s/z len {len(s)}/{len(z)} !="
+        f"{' n+m (full)' if layout == 'full' else ' n+m-#eq'} {want}")
     slot = {}
     for k, i in enumerate(crow):
-        slot[i] = n + k
+        # full では eq 行もスロット位置を占めるので位置 = ファイル行番号。
+        slot[i] = n + (i if layout == "full" else k)
     # ---- 原始残差 (本番 pres の分割: 等式 ry と円錐 rz) ----
     r_con = [s2[k] - x[k] for k in range(n)]
     for i in crow:
@@ -311,6 +324,11 @@ def audit(cbf_path, dump_path):
                      default=ZERO)
     s_eq_max = ZERO
     soc_margin_min = QR2 = QR2uv = ZQ2 = ZQ2uv = BIG
+    # 受入ゲート用の 1 次スケール margin (acceptance_gate.md §2): h0^2-|t|^2
+    # や 2uv-|t|^2 は apex 近傍で 2 次になるため eps 線形閾値と比較できない
+    # (sqrt(eps) オーダーの所属違反が素通りする)。対応する 1 次量
+    # h0-|t| / (u+v)-sqrt((u-v)^2+2|t|^2) を使う (det 欄は diag_replica 互換)。
+    soc_lin_min = QR2lin = ZQ2lin = BIG
     s_head_min = z_head_min = BIG
     for kind, st, en in blocks:
         if kind == "L+":
@@ -325,11 +343,13 @@ def audit(cbf_path, dump_path):
             tw2s = sum((s2[slot[k]] * s2[slot[k]]
                         for k in range(st + 1, en)), ZERO)
             soc_margin_min = min(soc_margin_min, h0s * h0s - tw2s)
+            soc_lin_min = min(soc_lin_min, h0s - tw2s.sqrt())
             s_head_min = min(s_head_min, h0s)
             h0z = z2[slot[st]]
             tw2z = sum((z2[slot[k]] * z2[slot[k]]
                         for k in range(st + 1, en)), ZERO)
             soc_margin_min = min(soc_margin_min, h0z * h0z - tw2z)
+            soc_lin_min = min(soc_lin_min, h0z - tw2z.sqrt())
             z_head_min = min(z_head_min, h0z)
         elif kind == "QR":
             for v, is_s in ((s2, True), (z2, False)):
@@ -339,10 +359,13 @@ def audit(cbf_path, dump_path):
                 tw2 = sum((v[slot[k]] * v[slot[k]]
                            for k in range(st + 2, en)), ZERO)
                 q = 2 * u * vv - tw2
+                lin = (u + vv) - ((u - vv) * (u - vv) + 2 * tw2).sqrt()
                 if is_s:
                     QR2, QR2uv = min(QR2, q), min(QR2uv, u, vv)
+                    QR2lin = min(QR2lin, lin)
                 else:
                     ZQ2, ZQ2uv = min(ZQ2, q), min(ZQ2uv, u, vv)
+                    ZQ2lin = min(ZQ2lin, lin)
     # ---- x 由来スラック (primal-only ゲート用; dump s 非依存) ----
     cx_min = min((float(x[j]) for j in range(n) if dom[j] == "L+"),
                  default=float("inf"))
@@ -354,21 +377,27 @@ def audit(cbf_path, dump_path):
                 c_soc_head = min(c_soc_head, min(cv))
                 c_soc_margin = min(c_soc_margin, min(cv))
             else:
-                c_soc_margin = min(c_soc_margin, cv[0] * cv[0]
-                                   - sum(v * v for v in cv[1:]))
+                c_soc_margin = min(c_soc_margin, cv[0]
+                                   - (sum(v * v for v in cv[1:])) ** 0.5)
                 c_soc_head = min(c_soc_head, cv[0])
         elif kind == "QR":
             cv = [float(coord[i]) for i in range(st, en)]
-            u = (cv[0] + cv[1]) / 2 ** 0.5
-            vv = (cv[0] - cv[1]) / 2 ** 0.5
+            # coord は既に回転後の (u, v, tail)。ここでの再回転は不要で、
+            # det 欄の二重回転 (2u'v' = u^2-v^2 ≠ 2uv) はゲート無関係な
+            # 値になっていた。1 次 margin は (u, v) 直接の Q_rot 量で計算。
+            u, vv = cv[0], cv[1]
+            tw2 = sum(w * w for w in cv[2:])
             c_qr_margin = min(c_qr_margin,
-                              2 * u * vv - sum(w * w for w in cv[2:]))
+                              (u + vv) - ((u - vv) ** 2 + 2 * tw2) ** 0.5)
             c_qr_uv = min(c_qr_uv, u, vv)
     # ---- 目的値・恒等式・production 型残差/gap ----
     sz = dot(s2, z2)
     cx = dot(c, x)
     pobj = cx + doc["obj_b"]
-    dobj = ZERO
+    # OBJBCOORD 定数は目的関数そのものなので dual 側にも同じ定数が入る。
+    # 欠落させると G7 (pobj - dobj - s.z = 0) が OBJBCOORD ≠ 0 の正当解で
+    # 成立せず誤 fail になる。
+    dobj = doc["obj_b"]
     for kind, st, en in blocks:
         if kind in ("L+", "Q"):
             for i in range(st, en):
@@ -394,9 +423,9 @@ def audit(cbf_path, dump_path):
         "norm_c": float(l2(c)), "z_norm": float(l2(z2)),
         "cone_scale_s": 1.0 + float(norm_h_con),
         "cone_scale_z": max(1.0, float(l2(z2))),
-        "cone_s_min": float(min(s_orth, QR2, QR2uv, soc_margin_min,
+        "cone_s_min": float(min(s_orth, QR2lin, QR2uv, soc_lin_min,
                                 s_head_min)),
-        "cone_z_min": float(min(z_orth, ZQ2, ZQ2uv, z_head_min)),
+        "cone_z_min": float(min(z_orth, ZQ2lin, ZQ2uv, z_head_min)),
         # 診断期 verify_* 互換欄
         "rp_inf": float(max((abs(r) for r in rp), default=0.0)),
         "rp_rel_l2": float(l2(rp) / (ONE + l2(b))),
@@ -677,6 +706,22 @@ P3_CBF = (
     "BCOORD 1 0 3.0\n")
 # 同上 + 未接続 F 変数 x2 (目的・制約非出現)。dense 経路 dump は F 位置の
 # s/z エントリを落とす (E-3 実測レイアウト)。
+# min x0 s.t. x0-1=0 (L=)。exact KKT: x=(1), y=(-1)、full-layout dump は
+# s = (x0 | s_eq) = (1,0), z = (z_F | -y) = (0,1) — eq スロットを含む (#153 審査)。
+P4_CBF = (
+    "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 1 1 L= 1\n"
+    "OBJACOORD 1 0 1.0\n"
+    "ACOORD 1 0 0 1.0\n"
+    "BCOORD 1 0 -1.0\n")
+# P1 + OBJBCOORD 2。G7 恒等式は pobj/dobj 双方に同一定数が必要 (#153 審査)。
+P5_CBF = P1_CBF + "OBJBCOORD 1 2.0\n"
+# 目的ゼロ・定数ゼロの Q 2 円錐のみ (OBJACOORD/ACOORD/BCOORD は count 0)。
+# dump z の tail 違反は det 値が 2 次になるため det 閾値では素通りした (#153 審査)。
+P6_CBF = (
+    "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 2 1 Q 2\n"
+    "OBJACOORD 0\nACOORD 0\nBCOORD 0\n")
+# P6 から 3 セクションを完全に省略した版 (生产パーサの zero 初期化経路)。
+P7_CBF = "VER 1\nOBJSENSE MIN\nVAR 1 1 F 1\nCON 2 1 Q 2\n"
 
 
 def _dump_lines(x, y, z, s):
@@ -696,6 +741,14 @@ def selftest():
         cbf1.write_text(P1_CBF)
         cbf3 = tmp / "p3.cbf"
         cbf3.write_text(P3_CBF)
+        cbf4 = tmp / "p4.cbf"
+        cbf4.write_text(P4_CBF)
+        cbf5 = tmp / "p5.cbf"
+        cbf5.write_text(P5_CBF)
+        cbf6 = tmp / "p6.cbf"
+        cbf6.write_text(P6_CBF)
+        cbf7 = tmp / "p7.cbf"
+        cbf7.write_text(P7_CBF)
         base_x, base_y = [3.0, 0.0], []
         base_z, base_s = [0.0, 0.0, 1.0], [3.0, 0.0, 0.0]
         # オラクルキャッシュ手作り (cvxpy 無しでも自己テストが走るように)
@@ -711,6 +764,13 @@ def selftest():
         c3_cache.write_text(json.dumps(
             {"cbf": str(cbf3), "clarabel_obj": -3.0,
              "clarabel_status": "optimal"}) + "\n")
+
+        def one_line_cache(name, cbf, obj):
+            path = tmp / f"cache_{name}.jsonl"
+            path.write_text(json.dumps(
+                {"cbf": str(cbf), "clarabel_obj": obj,
+                 "clarabel_status": "optimal"}) + "\n")
+            return str(path)
 
         def check(name, expect, cbf=cbf1, x=None, y=None, z=None, s=None,
                   cache=str(good_cache), obj=-3.0, no_oracle=False,
@@ -786,7 +846,26 @@ def selftest():
         # primal-only: dense-fomitted dump (F 位置 s/z 欠落) → primal_only
         check("t_primalonly", "primal_only", cbf=cbf3, cache=str(c3_cache),
               x=[3.0, 0.0, 7.0], z=[0.0, 0.0, 1.0], s=[3.0, 0.0, 0.0])
-    n = 10
+        # full-layout dump (L= スロットあり, y=-1 ≠ 0) → full_kkt。旧版は
+        # n+m-#eq 前提の assert で検証不能だった (#153 審査)。
+        check("t_fulley", "full_kkt", cbf=cbf4,
+              cache=one_line_cache("p4", cbf4, 1.0),
+              x=[1.0], y=[-1.0], z=[0.0, 1.0], s=[1.0, 0.0], obj=1.0)
+        # OBJBCOORD ≠ 0: G7 恒等式の両辺に定数。旧版は dobj 欠落で誤 fail。
+        check("t_objb", "full_kkt", cbf=cbf5,
+              cache=one_line_cache("p5", cbf5, -1.0), obj=-1.0)
+        # apex 円錐違反: z tail=1e-3 に対し det 値は -1e-6。det/線形混在の
+        # 旧ゲートは full_kkt を返した。線形化後は cone_s 違反で fail。
+        check("t_apex", "fail", cbf=cbf6,
+              cache=one_line_cache("p6", cbf6, 0.0),
+              x=[0.0], z=[0.0, 0.0, 1e-3], s=[0.0, 0.0, 0.0], obj=0.0,
+              reason_substr="cone_s=")
+        # coord セクション省略 (count 無し) は zero 初期化として解析可能。
+        # 旧版は TypeError で検証不能だった。
+        check("t_omitted", "full_kkt", cbf=cbf7,
+              cache=one_line_cache("p7", cbf7, 0.0),
+              x=[0.0], z=[0.0, 0.0, 0.0], s=[0.0, 0.0, 0.0], obj=0.0)
+    n = 14
     print("SELFTEST:", "FAIL" if fails else "OK", f"({n} sentinels)")
     for f in fails:
         print("  FAIL:", f)
