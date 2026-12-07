@@ -9,40 +9,34 @@
 //! 半無限 box (l_i or u_i = ±∞) は underestimator が `-∞` まで落ち得るため `None`
 //! を返し、caller は interval lb / `-∞` に fall back する。
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::options::SolverOptions;
 use crate::problem::SolverResult;
 use crate::qp::problem::QpProblem;
-use otspot_num::linalg::gershgorin::psd_shift_from_gershgorin;
 use otspot_num::sparse::CscMatrix;
 use twofloat::TwoFloat;
 
-use std::collections::BTreeMap;
-
 use super::bound::{
-    all_bounds_finite, certified_convex_qp_dual_lower_bound, dd_upper_f64, safe_dd_mul, DD_EPS,
-    DUAL_BOUND_DD_ULPS,
+    add_err_up, all_bounds_finite, certified_convex_qp_dual_lower_bound, dd_sum_err, dd_upper_f64,
+    mul_err_up, safe_dd_mul, MIN_SUBNORMAL,
 };
 
 /// Outward ULP safety factor applied to diagonal addition rounding so
 /// `fl(Q[j,j] + 2α) >= Σ_{k≠j} |Q[j,k]|` holds in exact arithmetic.
 const GERSHGORIN_DIAG_ADD_ULPS: f64 = 4.0;
 
-/// α-BB underestimator `Q + 2α·I` が PSD となる最小 α を Gershgorin で取得。
+/// α-BB underestimator `Q + 2α·I` が PSD となる最小 α を double-double Gershgorin で取得。
 ///
-/// `psd_shift_from_gershgorin(Q) <= 0` なら `0.0` を返す。正のときは double-double で
-/// 各行の `R_j - Q[j,j]` を外向きに上界評価し、`fl(Q[j,j] + 2α)` の丸め落ち分も
-/// 上乗せして `Q + 2α·I ⪰ 0` を厳密保証する。
+/// 全行で厳密に `Q[j,j] >= R_j` を満たせば `0.0` を返す。1 行でも超過があれば
+/// double-double で外向き上界を算出し、`fl(Q[j,j] + 2α)` の丸め落ち分も上乗せして
+/// `Q_sym + 2α·I ⪰ 0` を厳密保証する。
 pub(crate) fn gershgorin_alpha(q: &CscMatrix) -> f64 {
-    let shift = psd_shift_from_gershgorin(q);
-    if shift <= 0.0 {
+    let n = q.nrows();
+    if n == 0 {
         return 0.0;
     }
-    if !shift.is_finite() {
-        return f64::INFINITY;
-    }
-    let n = q.nrows();
     let mut diag = vec![0.0_f64; n];
     let mut canonical: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for col in 0..n {
@@ -67,6 +61,9 @@ pub(crate) fn gershgorin_alpha(q: &CscMatrix) -> f64 {
     let mut row_dd = vec![TwoFloat::from(0.0); n];
     let mut row_cnt = vec![0usize; n];
     for ((i, j), abs_val) in canonical {
+        if abs_val == 0.0 {
+            continue;
+        }
         row_dd[i] += TwoFloat::from(abs_val);
         row_cnt[i] += 1;
         row_dd[j] += TwoFloat::from(abs_val);
@@ -75,27 +72,38 @@ pub(crate) fn gershgorin_alpha(q: &CscMatrix) -> f64 {
             return f64::INFINITY;
         }
     }
-    let mut max_shift = shift;
+    let mut max_shift = 0.0_f64;
     for j in 0..n {
-        let need_dd = row_dd[j] - TwoFloat::from(diag[j]);
+        let need_dd = if row_cnt[j] <= 1 {
+            TwoFloat::new_sub(row_dd[j].hi(), diag[j])
+        } else {
+            row_dd[j] - TwoFloat::from(diag[j])
+        };
         if !need_dd.is_valid() {
             return f64::INFINITY;
         }
-        let err = DUAL_BOUND_DD_ULPS
-            * ((row_cnt[j] + 1) as f64)
-            * DD_EPS
-            * (row_dd[j].hi() + diag[j].abs());
+        let err = if row_cnt[j] <= 1 {
+            0.0
+        } else {
+            dd_sum_err(row_cnt[j] + 1, add_err_up(row_dd[j].hi(), diag[j].abs()))
+        };
         let Some(upper) = dd_upper_f64(need_dd, err) else {
             return f64::INFINITY;
         };
         if upper > 0.0 {
-            let diag_pad = GERSHGORIN_DIAG_ADD_ULPS * f64::EPSILON * (diag[j].abs() + upper);
-            let padded = (upper + diag_pad).next_up();
+            let diag_pad = mul_err_up(
+                GERSHGORIN_DIAG_ADD_ULPS * f64::EPSILON,
+                add_err_up(diag[j].abs(), upper),
+            );
+            let padded = add_err_up(upper, diag_pad);
             if !padded.is_finite() {
                 return f64::INFINITY;
             }
             max_shift = max_shift.max(padded);
         }
+    }
+    if max_shift <= 0.0 {
+        return 0.0;
     }
     let alpha = (0.5 * max_shift).next_up();
     if alpha.is_finite() && (2.0 * alpha).is_finite() {
@@ -105,34 +113,61 @@ pub(crate) fn gershgorin_alpha(q: &CscMatrix) -> f64 {
     }
 }
 
-/// `Q` の対角に `value` を加えた新しい CSC を返す。
+/// `Q` の対角に `value` を加えた新しい CSC を `DROP_TOL` フィルタなしで直接構築する。
 ///
-/// 対角加算が非有限になった場合は `None` を返す (panic しない)。
+/// 対角加算や既存成分が非有限になった場合は `None` を返す (panic しない)。
 fn try_add_scalar_to_diagonal(q: &CscMatrix, value: f64) -> Option<CscMatrix> {
     if !value.is_finite() {
         return None;
     }
     let n = q.nrows();
     debug_assert_eq!(q.nrows(), q.ncols(), "Q must be square");
-    let mut rows = Vec::with_capacity(q.values().len() + n);
-    let mut cols = Vec::with_capacity(q.values().len() + n);
-    let mut vals = Vec::with_capacity(q.values().len() + n);
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    let mut row_ind = Vec::with_capacity(q.values().len() + n);
+    let mut values = Vec::with_capacity(q.values().len() + n);
+    col_ptr.push(0);
     for col in 0..n {
+        let mut diag_inserted = false;
         for k in q.col_ptr()[col]..q.col_ptr()[col + 1] {
-            rows.push(q.row_ind()[k]);
-            cols.push(col);
-            vals.push(q.values()[k]);
+            let row = q.row_ind()[k];
+            let val = q.values()[k];
+            if !val.is_finite() {
+                return None;
+            }
+            if !diag_inserted && row > col {
+                if value != 0.0 {
+                    row_ind.push(col);
+                    values.push(value);
+                }
+                diag_inserted = true;
+            }
+            if row == col {
+                let sum = val + value;
+                if !sum.is_finite() {
+                    return None;
+                }
+                if sum != 0.0 {
+                    row_ind.push(col);
+                    values.push(sum);
+                }
+                diag_inserted = true;
+            } else if val != 0.0 {
+                row_ind.push(row);
+                values.push(val);
+            }
         }
-        rows.push(col);
-        cols.push(col);
-        vals.push(value);
+        if !diag_inserted && value != 0.0 {
+            row_ind.push(col);
+            values.push(value);
+        }
+        col_ptr.push(row_ind.len());
     }
-    CscMatrix::from_triplets(&rows, &cols, &vals, n, n).ok()
+    Some(CscMatrix::from_raw_parts(n, n, col_ptr, row_ind, values))
 }
 
 #[cfg(test)]
 fn add_scalar_to_diagonal(q: &CscMatrix, value: f64) -> CscMatrix {
-    try_add_scalar_to_diagonal(q, value).expect("from_triplets diag add")
+    try_add_scalar_to_diagonal(q, value).expect("exact diag add")
 }
 
 /// 元の対角成分 `Q[j, j]` を取得 (格納なしなら 0.0)。
@@ -150,7 +185,7 @@ fn diag_entry(q: &CscMatrix, j: usize) -> f64 {
 ///
 /// `L(x) = 0.5 x'(Q + 2α·I)x + (c − α(l+u))' x + (obj_offset + α Σ l_i u_i)`。
 /// 係数・対角・オフセットの `f64` 格納丸め誤差を box 全体の上界 `model_err` として
-/// 追跡し、非有限や検証失敗時は `None` を返す。
+/// 上向き丸めで追跡し、非有限や検証失敗時は `None` を返す。
 fn try_build_convex_relaxation(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
@@ -173,6 +208,9 @@ fn try_build_convex_relaxation(
 
     for i in 0..n {
         let (l, u) = node_bounds[i];
+        if l > u {
+            return None;
+        }
         let x_max = l.abs().max(u.abs());
 
         // 対角格納丸め誤差: |fl(Q[i,i] + 2α) − (Q[i,i] + 2α)| * 0.5 * max(l², u²).
@@ -182,11 +220,11 @@ fn try_build_convex_relaxation(
             return None;
         }
         let diag_discrep = q_sum_dd.lo().abs();
-        let x2_max = x_max * x_max;
+        let x2_max = mul_err_up(x_max, x_max);
         if !x2_max.is_finite() {
             return None;
         }
-        model_err += 0.5 * diag_discrep * x2_max;
+        model_err = add_err_up(model_err, mul_err_up(0.5, mul_err_up(diag_discrep, x2_max)));
 
         // 線形項 c_sub[i] = c[i] − α·l − α·u を DD で評価し f64 格納誤差を追跡。
         let (al, e_al) = safe_dd_mul(alpha, l)?;
@@ -200,12 +238,13 @@ fn try_build_convex_relaxation(
             return None;
         }
         sub.c[i] = c_f64;
-        let c_abs = problem.c[i].abs() + al.hi().abs() + au.hi().abs();
-        let c_discrep = (c_dd - TwoFloat::from(c_f64)).hi().abs()
-            + e_al
-            + e_au
-            + DUAL_BOUND_DD_ULPS * DD_EPS * c_abs;
-        model_err += c_discrep * x_max;
+        let c_abs = add_err_up(add_err_up(problem.c[i].abs(), al.hi().abs()), au.hi().abs());
+        let c_trunc = (c_dd - TwoFloat::from(c_f64)).hi().abs();
+        let c_discrep = add_err_up(
+            add_err_up(c_trunc, add_err_up(e_al, e_au)),
+            dd_sum_err(3, c_abs),
+        );
+        model_err = add_err_up(model_err, mul_err_up(c_discrep, x_max));
 
         // 定数オフセット α·l·u を DD で累積。
         let (lu, e_lu) = safe_dd_mul(l, u)?;
@@ -214,8 +253,16 @@ fn try_build_convex_relaxation(
             return None;
         }
         off_dd += alu;
-        off_abs += alu.hi().abs();
-        off_extra += alpha.abs() * e_lu + DUAL_BOUND_DD_ULPS * DD_EPS * alu.hi().abs();
+        off_abs = add_err_up(off_abs, alu.hi().abs());
+        let alu_dd_err = if alpha == 0.0 || lu == TwoFloat::from(0.0) {
+            0.0
+        } else {
+            add_err_up(dd_sum_err(1, alu.hi().abs()), MIN_SUBNORMAL)
+        };
+        off_extra = add_err_up(
+            off_extra,
+            add_err_up(mul_err_up(alpha.abs(), e_lu), alu_dd_err),
+        );
         if !off_dd.is_valid()
             || !off_abs.is_finite()
             || !off_extra.is_finite()
@@ -230,8 +277,7 @@ fn try_build_convex_relaxation(
         return None;
     }
     let residual_off_dd = off_dd - TwoFloat::from(off_f64);
-    let total_model_err =
-        model_err + off_extra + DUAL_BOUND_DD_ULPS * ((n + 1) as f64) * DD_EPS * off_abs;
+    let total_model_err = add_err_up(add_err_up(model_err, off_extra), dd_sum_err(n + 1, off_abs));
     if !residual_off_dd.is_valid() || !total_model_err.is_finite() {
         return None;
     }
@@ -257,10 +303,10 @@ fn build_convex_relaxation(
 
 /// α-BB lower bound on the given box。
 ///
-/// 戻り値 `Some((lb, warm))`: convex relaxation が `Optimal` かつ双対下界が有限に
-/// 認証できた場合、`lb` は元問題の certified lower bound。
-/// 戻り値 `None`: semi-infinite box / α=0 or 非有限 / relaxation 構築失敗 /
-/// convex solve 非最適 / 双対認証不能の場合。caller は interval lb (or `-∞`) へ fall back する。
+/// 戻り値 `Some((lb, warm))`: convex relaxation が `Optimal` かつ `Q_sub ⪰ 0` と
+/// 双対下界が有限に認証できた場合、`lb` は元問題の certified lower bound。
+/// 戻り値 `None`: semi-infinite box / QCQP / α=0 or 非有限 / `Q_sub` 非 PSD /
+/// relaxation 構築失敗 / convex solve 非最適 / 双対認証不能の場合。
 pub(crate) fn alpha_bb_lower_bound(
     problem: &QpProblem,
     node_bounds: &[(f64, f64)],
@@ -269,7 +315,7 @@ pub(crate) fn alpha_bb_lower_bound(
     deadline: Option<Instant>,
     warm_start: Option<crate::options::QpWarmStart>,
 ) -> Option<(f64, Option<crate::options::QpWarmStart>)> {
-    if !alpha.is_finite() || alpha <= 0.0 {
+    if problem.has_qcqp_constraints() || !alpha.is_finite() || alpha <= 0.0 {
         return None;
     }
     if !all_bounds_finite(node_bounds) {
@@ -277,6 +323,9 @@ pub(crate) fn alpha_bb_lower_bound(
     }
     let (sub, residual_off_dd, model_err) =
         try_build_convex_relaxation(problem, node_bounds, alpha)?;
+    if gershgorin_alpha(&sub.q) > 0.0 {
+        return None;
+    }
     let mut opts = base_opts.clone();
     opts.multistart = None;
     opts.global_optimization = None;
@@ -590,5 +639,98 @@ mod tests {
                 off.abs()
             );
         }
+    }
+
+    #[test]
+    fn gershgorin_alpha_detects_f64_absorbed_indefiniteness() {
+        // diag = 1e16, off-diagonals = 1e16 and 0.5 => f64 fl(1e16 + 0.5) == 1e16,
+        // hiding λ_min ≈ -0.5 in plain f64 Gershgorin.
+        let q = CscMatrix::from_triplets(
+            &[0, 1, 2, 0, 1, 0, 2],
+            &[0, 0, 0, 1, 1, 2, 2],
+            &[1.0e16, 1.0e16, 0.5, 1.0e16, 1.0e16, 0.5, 1.0e16],
+            3,
+            3,
+        )
+        .unwrap();
+        let alpha = gershgorin_alpha(&q);
+        assert!(
+            alpha.is_finite() && alpha >= 0.25,
+            "DD gershgorin_alpha must detect 0.5 deficit on 1e16 diagonal, got {alpha}"
+        );
+    }
+
+    #[test]
+    fn alpha_bb_preserves_drop_tol_off_diagonal_entries() {
+        // Q = [[-2.0, -1e-15], [-1e-15, 0.0]] constructed via from_raw_parts.
+        // At fixed point (1.0, 1e18): 0.5*(-2*1 - 2e-15*1e18) = -1.0 - 1000.0 = -1001.0.
+        let q = CscMatrix::from_raw_parts(
+            2,
+            2,
+            vec![0, 2, 3],
+            vec![0, 1, 0],
+            vec![-2.0, -1.0e-15, -1.0e-15],
+        );
+        let a = CscMatrix::new(0, 2);
+        let problem = QpProblem::new(
+            q,
+            vec![0.0, 0.0],
+            a,
+            vec![],
+            vec![(1.0, 1.0), (1.0e18, 1.0e18)],
+            vec![],
+        )
+        .unwrap();
+        let alpha = gershgorin_alpha(&problem.q);
+        if let Some((lb, _)) = alpha_bb_lower_bound(
+            &problem,
+            &problem.bounds,
+            alpha,
+            &SolverOptions::default(),
+            None,
+            None,
+        ) {
+            assert!(
+                lb <= -1001.0,
+                "alpha-BB lb {lb} must not exceed exact objective -1001.0 (DROP_TOL regression)"
+            );
+        }
+    }
+
+    #[test]
+    fn alpha_bb_subnormal_underflow_never_overestimates() {
+        // f(x) = -1e307 * x^2 on [-1e-162, 1e-162] => exact global min = -1e-17.
+        let problem = build_problem(&[-2.0e307], &[0.0], vec![(-1.0e-162, 1.0e-162)]);
+        let alpha = gershgorin_alpha(&problem.q);
+        if let Some((lb, _)) = alpha_bb_lower_bound(
+            &problem,
+            &problem.bounds,
+            alpha,
+            &SolverOptions::default(),
+            None,
+            None,
+        ) {
+            assert!(
+                lb <= -1.0e-17,
+                "alpha-BB subnormal underflow lb {lb} must not exceed exact -1e-17"
+            );
+        }
+    }
+
+    #[test]
+    fn alpha_bb_rejects_insufficient_non_psd_alpha() {
+        let problem = build_problem(&[-2.0], &[0.0], vec![(-1.0, 1.0)]);
+        assert!(
+            alpha_bb_lower_bound(
+                &problem,
+                &problem.bounds,
+                0.25,
+                &SolverOptions::default(),
+                None,
+                None,
+            )
+            .is_none(),
+            "alpha=0.25 leaves Q + 2*alpha*I = -1.5 non-PSD and must be rejected"
+        );
     }
 }
