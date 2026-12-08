@@ -57,6 +57,8 @@ class Dataset(NamedTuple):
     extra_csv_path: str | None = None
     min_required: int = 1
     group: str = "other"
+    csv_problem_types: tuple[str, ...] | None = None
+    extra_csv_problem_types: tuple[str, ...] | None = None
 
 
 # Explicit single-source-of-truth suite catalog aligned with generators/downloaders.
@@ -68,11 +70,13 @@ DATASETS: list[Dataset] = [
     Dataset("qplib", "data/baseline_objectives/qplib.csv",
             [".qplib"], "official",
             extra_csv_path="data/baseline_objectives/qplib_qcqp.csv",
-            min_required=41, group="qp"),
+            min_required=41, group="qp",
+            extra_csv_problem_types=("CCQ", "DCQ")),
     Dataset("qplib_nonconvex_official", "data/baseline_objectives/qplib_nonconvex_official.csv",
             [".qplib"], "official", min_required=4, group="qp"),
-    Dataset("qplib_unsupported", None,
-            [".qplib"], "official", min_required=6, group="qp"),
+    Dataset("qplib_unsupported", "data/baseline_objectives/qplib_qcqp.csv",
+            [".qplib"], "official", min_required=6, group="qp",
+            csv_problem_types=("QCQ",)),
     # QP official-derived (osqp_bench.csv: 30 required OSQP_* + 32 optional SS_*)
     Dataset("osqp_bench", "data/baseline_objectives/osqp_bench.csv",
             [".qps"], "official_gen", min_required=30, group="qp"),
@@ -121,17 +125,30 @@ class ScanResult:
     broken_symlinks: list[str]
 
 
-def read_csv_rows(csv_path: Path) -> list[tuple[str, bool]]:
-    """Return (problem_name, is_optional) for each data row in the CSV."""
+def read_csv_rows(
+    csv_path: Path,
+    allowed_problem_types: tuple[str, ...] | None = None,
+) -> list[tuple[str, bool]]:
+    """Return (problem_name, is_optional) for each matching data row in the CSV."""
     rows: list[tuple[str, bool]] = []
     if not csv_path.exists():
         return rows
+    type_col: int | None = None
     for line in csv_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split(",")
+        parts = [col.strip() for col in line.split(",")]
         if parts[0] == "problem_name":
+            if "problem_type" in parts:
+                type_col = parts.index("problem_type")
+            continue
+        if (
+            allowed_problem_types is not None
+            and type_col is not None
+            and type_col < len(parts)
+            and parts[type_col] not in allowed_problem_types
+        ):
             continue
         name = parts[0]
         rows.append((name, name.startswith("SS_")))
@@ -235,9 +252,13 @@ def _evaluate_dataset(
         }
         return row, EXIT_DETECTOR_OR_IO
 
-    csv_row_list = read_csv_rows(csv_path) if csv_path else []
+    csv_row_list = (
+        read_csv_rows(csv_path, ds.csv_problem_types) if csv_path else []
+    )
     if extra_csv_path and extra_csv_path.is_file():
-        csv_row_list = csv_row_list + read_csv_rows(extra_csv_path)
+        csv_row_list = csv_row_list + read_csv_rows(
+            extra_csv_path, ds.extra_csv_problem_types
+        )
 
     name_counts: dict[str, int] = defaultdict(int)
     for name, _ in csv_row_list:

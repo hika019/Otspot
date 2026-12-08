@@ -402,7 +402,11 @@ smoke_one_suite() {
   local suite=$1
   case "$suite" in
     lp_problems|lp_problems_infeas|lp_problems_extra|lp_problems_hard|lp_problems_canary|lp_problems_unbounded)
-      smoke_qps "data/$suite"
+      local rc=0 r1=0 r2=0
+      smoke_qps "data/$suite" || r1=$?
+      smoke_mps "data/$suite" || r2=$?
+      rc=$(update_rc "$r1" "$r2")
+      return "$rc"
       ;;
     maros_meszaros|mpc_qp|osqp_bench|osqp_bench_extra|osqp_bench_illscaled)
       smoke_qps "data/$suite"

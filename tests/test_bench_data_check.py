@@ -159,7 +159,7 @@ def _build_full_fixture_repo(tmp: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Issue #63 tests
+# Scoped --check <suite> CLI contract tests
 # ---------------------------------------------------------------------------
 
 def test_63_full_check_all_present_ok():
@@ -275,7 +275,7 @@ def test_63_64_osqp_bench_optional_suitesparse_policy():
 
 
 # ---------------------------------------------------------------------------
-# Issue #65 tests (header smoke & MPS vs QPS spec differences)
+# Header smoke & MPS vs QPS spec differences tests
 # ---------------------------------------------------------------------------
 
 def test_65_mps_leading_star_comments_and_blank_lines_pass():
@@ -390,6 +390,38 @@ def test_65_miplib_small_all_commented_headers_pass_via_download_sh():
     assert "20/20 mps headers ok" in out
 
 
+
+
+def test_lp_suite_mps_files_are_header_smoked():
+    """LP suites accepting .mps files must not bypass header smoke."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        stems = [f"UNBD_{i}" for i in range(12)]
+        _write_csv(repo, "data/baseline_objectives/lp_problems_unbounded.csv", stems)
+        lp_dir = repo / "data" / "lp_problems_unbounded"
+        lp_dir.mkdir(parents=True, exist_ok=True)
+        for stem in stems:
+            (lp_dir / f"{stem}.mps").write_text("<html>404 Not Found</html>\n")
+        code, out = _run_sh(repo, "--check", "lp_problems_unbounded")
+    assert code == 1, f"Expected exit 1 for corrupted .mps in LP suite, got {code}\n{out}"
+    assert "[smoke-fail]" in out, out
+
+
+def test_qplib_header_record_ignores_plain_trailing_annotations():
+    """QPLIB header smoke reads only the first token per record, ignoring trailing annotations."""
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "qplib"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "annotated.qplib").write_text(
+            "plain_comment_fixture descriptive title here\n"
+            "lcb   inline plain-text description\n"
+            "minimize\n"
+        )
+        code, out = _run_smoke("qplib", d)
+    assert code == 0, f"Expected exit 0 for annotated QPLIB header, got {code}\n{out}"
+    assert "[smoke-ok]" in out, out
+
+
 if __name__ == "__main__":
     tests = [
         test_63_full_check_all_present_ok,
@@ -406,6 +438,8 @@ if __name__ == "__main__":
         test_65_corrupted_middle_line_passes_header_smoke_boundary,
         test_65_full_sweep_catches_bad_second_file,
         test_65_miplib_small_all_commented_headers_pass_via_download_sh,
+        test_lp_suite_mps_files_are_header_smoked,
+        test_qplib_header_record_ignores_plain_trailing_annotations,
     ]
     failed = 0
     for t in tests:

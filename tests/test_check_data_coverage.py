@@ -358,6 +358,39 @@ def test_broken_symlink_emits_read_error_exit_3():
     assert "READ_ERROR" in out
 
 
+
+
+def test_qplib_qcqp_qcq_rows_routed_to_qplib_unsupported():
+    """CCQ/DCQ rows in qplib_qcqp.csv belong to qplib; QCQ rows belong to qplib_unsupported."""
+    qcqp_csv = (
+        "problem_name,optimal_obj,problem_type,objsense,source\n"
+        "QPLIB_2546,-8668213.409,CCQ,minimize,qplib_official\n"
+        "QPLIB_8585,5.38967212,DCQ,minimize,qplib_official\n"
+        "QPLIB_1055,-33.03702314,QCQ,minimize,qplib_official\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        repo = _build_qplib_repo(
+            Path(td),
+            _QPLIB_CSV,
+            qcqp_csv,
+            ["QPLIB_10034", "QPLIB_2546", "QPLIB_8585"],
+        )
+        code, out = _run_ds(repo, "qplib")
+        assert code == 0, f"Expected exit 0 for qplib without QCQ files, got {code}\n{out}"
+        assert "CSV_GAP" not in out, out
+
+        # qplib_unsupported must enforce the QCQ row when present
+        unsup_dir = repo / "data" / "qplib_unsupported"
+        unsup_dir.mkdir(parents=True)
+        code_gap, out_gap = _run_ds(repo, "qplib_unsupported")
+        assert code_gap == 1, f"Expected CSV_GAP for missing QCQ in qplib_unsupported, got {code_gap}\n{out_gap}"
+        assert "QPLIB_1055" in out_gap, out_gap
+
+        (unsup_dir / "QPLIB_1055.qplib").write_text("")
+        code_ok, out_ok = _run_ds(repo, "qplib_unsupported")
+        assert code_ok == 0, f"Expected exit 0 once QCQ file present, got {code_ok}\n{out_ok}"
+
+
 if __name__ == "__main__":
     tests = [
         test_required_present_ok,
@@ -380,6 +413,7 @@ if __name__ == "__main__":
         test_manifest_duplicate_row_fails,
         test_unrelated_files_not_counted_alongside_valid_data,
         test_broken_symlink_emits_read_error_exit_3,
+        test_qplib_qcqp_qcq_rows_routed_to_qplib_unsupported,
     ]
     failed = 0
     for t in tests:

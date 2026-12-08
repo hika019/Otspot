@@ -112,10 +112,13 @@ def _check_qplib_file(path: Path) -> str | None:
                     continue
                 hash_idx = line.find("#")
                 effective = line[:hash_idx] if hash_idx != -1 else line
-                for tok in effective.split():
-                    tokens.append(tok)
-                    if len(tokens) >= 2:
-                        break
+                parts = effective.split()
+                if not parts:
+                    continue
+                # Match otspot-io/src/qplib/parser.rs (read_string + finish_record):
+                # each required header record consumes only its first token and
+                # ignores any plain-text trailing annotation on the same line.
+                tokens.append(parts[0])
                 if len(tokens) >= 2:
                     break
     except OSError as exc:
