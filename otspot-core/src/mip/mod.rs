@@ -454,13 +454,24 @@ pub fn solve_miqp_with_stats(
     if !problem.is_convex() {
         return (nonconvex_result(), MipStats::default());
     }
-    // MIQP root presolve: bound tightening via coefficient propagation.
-    // `tighten_bounds_linear` ignores Q (quadratic term) and operates on the
-    // same linear constraints as MILP, so it is valid for convex MIQP too.
+    // MIQP/MIQCP root presolve: bound tightening via coefficient propagation.
+    // For pure MIQP every row is linear. For MIQCP, dropping `1/2 x^T Q_k x`
+    // (`Le`: `a_k^T x <= b_k`, `Ge`: `a_k^T x >= b_k`) is sound only when `Q_k`
+    // (resp. `-Q_k`) is *certified* PSD without positive diagonal shift —
+    // `is_convex()`'s shifted LDL^T accepts jitter-band indefinite matrices whose
+    // `-η ||x||^2` term grows unboundedly on large boxes. `root_propagation_row_mask`
+    // retains all linear rows plus certified-PSD/NSD quadratic rows and skips only
+    // uncertified quadratic rows (#147).
     if !problem.integer_vars.is_empty() {
         let n = problem.qp.num_vars;
         let mask = integer_mask(n, &problem.integer_vars);
-        let rows = presolve::LinearRows::build(n, &problem.qp.a, problem.qp.b.len());
+        let prop_mask = problem.root_propagation_row_mask();
+        let rows = presolve::LinearRows::build_filtered(
+            n,
+            &problem.qp.a,
+            problem.qp.b.len(),
+            prop_mask.as_deref(),
+        );
         match presolve::tighten_bounds_linear(
             &rows,
             &problem.qp.b,
