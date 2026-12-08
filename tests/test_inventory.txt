@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3654 testcases, 45 ignored
+# totals: 3658 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1804,6 +1804,7 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::bland_entering_returns_
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_breaks_ties_by_smallest_index	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_tie_band_excludes_non_exact_near_ties	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_mint_refactor_guard_both_sides	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::bounded_warm_start_with_at_upper_falls_back_safely_on_bound_tightening	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_dual_le_only_terminates_immediately	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::cold_state_from_bsf_has_consistent_dimensions	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::expired_deadline_early_exits_before_verification_with_bounded_obj	active
@@ -1812,7 +1813,10 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounde
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_multi_fixture	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounded_noop_proof	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::force_bland_reaches_same_optimum_as_devex	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::ge_neg_sub_pivot_tol_rhs_negates_to_positive_slack_without_artificial	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::ge_pos_sub_pivot_tol_rhs_respects_tighter_primal_tol_via_phase1	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::iterate_rejects_stale_x_b_inconsistent_with_b_rhs	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::le_neg_sub_pivot_tol_rhs_respects_tighter_primal_tol_infeasibility	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::obj_plateau_bail_advances_by_check_interval_per_sampled_call	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::obj_plateau_bail_fires_exactly_at_trigger_with_frozen_objective	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::obj_plateau_bail_ignores_sub_threshold_noise_and_stops	active

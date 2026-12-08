@@ -2,13 +2,17 @@
 //!
 //! Issue 149 removed the priced dual iteration body (BTRAN rho, PRICE,
 //! BFRT entering selection, LU eta commits, DSE weight updates and the
-//! anti-cycling fallback that guarded them). Issue 139's structural proof
-//! and 47-solve measurement showed that body cannot be entered under
-//! production routing: the `num_artificial == 0` cold start always has
-//! `x_b = B^{-1} b = b >= 0` (row normalization in `standard_form` routes
-//! every negative-RHS / Ge row to an artificial, so `iterate` is only
-//! reached with an lb-feasible cold state), and the warm-start dispatch in
-//! `dispatch.rs` explicitly rejects lb-violating warm bases. Measured
+//! anti-cycling fallback that guarded them). Issue 157 re-verified the
+//! threshold boundary of issue 139's argument: previously, a `Ge` row with
+//! `-PIVOT_TOL <= b < 0` and `options.primal_tol < |b|` could enter the old
+//! priced loop (where its sign-inverted cold `x_b = b` caused false
+//! `Infeasible` or cycling), and `0 < b <= PIVOT_TOL` with
+//! `options.primal_tol < b` skipped Phase I and stalled at mint. With
+//! `standard_form` now negating all `Ge` rows with `b < 0.0` and gating
+//! near-zero RHS on `primal_tol.min(PIVOT_TOL)`, `num_artificial == 0`
+//! genuinely guarantees `B^{-1} b >= -primal_tol` for every `primal_tol > 0`,
+//! while `dispatch.rs` rejects lb-violating warm bases (see issue 123 for
+//! `at_upper`-aware bounded reoptimization). Measured
 //! `lpw_pivot_commits = 0` / `lpw_price_cols_scanned = 0` across netlib
 //! 9x2 methods, 7 generated LP classes and MIP 5 problems (600k+ nodes).
 //!

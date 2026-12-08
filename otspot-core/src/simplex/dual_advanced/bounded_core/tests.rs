@@ -2416,3 +2416,297 @@ fn rc_window_deadline_checks_are_chunked_not_per_column() {
         );
     }
 }
+
+// ── Issue 157: threshold-boundary & warm-start soundness regressions ─────────
+
+fn make_ge_active_fixture_157(b_val: f64) -> LpProblem {
+    // min -x0 - 2 x1  s.t. x0 - x1 >= b_val, x0 + 2 x1 <= 4, 0 <= x0,x1 <= 3
+    let a = CscMatrix::from_triplets(&[0, 0, 1, 1], &[0, 1, 0, 1], &[1.0, -1.0, 1.0, 2.0], 2, 2)
+        .unwrap();
+    LpProblem::new_general(
+        vec![-1.0, -2.0],
+        a,
+        vec![b_val, 4.0],
+        vec![ConstraintType::Ge, ConstraintType::Le],
+        vec![(0.0, 3.0), (0.0, 3.0)],
+        None,
+    )
+    .unwrap()
+}
+
+fn make_ge_minpos_fixture_157(b_val: f64) -> LpProblem {
+    // min x0 + 2 x1  s.t. x0 + x1 >= b_val, x0 + 3 x1 <= 5, 2 x0 + x1 <= 5, 0 <= x0,x1 <= 2
+    let a = CscMatrix::from_triplets(
+        &[0, 0, 1, 1, 2, 2],
+        &[0, 1, 0, 1, 0, 1],
+        &[1.0, 1.0, 1.0, 3.0, 2.0, 1.0],
+        3,
+        2,
+    )
+    .unwrap();
+    LpProblem::new_general(
+        vec![1.0, 2.0],
+        a,
+        vec![b_val, 5.0, 5.0],
+        vec![ConstraintType::Ge, ConstraintType::Le, ConstraintType::Le],
+        vec![(0.0, 2.0), (0.0, 2.0)],
+        None,
+    )
+    .unwrap()
+}
+
+fn max_orig_constraint_violation_157(lp: &LpProblem, x: &[f64]) -> f64 {
+    let ax = lp.a.mat_vec_mul(x).unwrap();
+    let mut max_v = 0.0f64;
+    for i in 0..lp.num_constraints {
+        let v = match lp.constraint_types[i] {
+            ConstraintType::Le => (ax[i] - lp.b[i]).max(0.0),
+            ConstraintType::Ge => (lp.b[i] - ax[i]).max(0.0),
+            ConstraintType::Eq => (ax[i] - lp.b[i]).abs(),
+        };
+        max_v = max_v.max(v);
+    }
+    max_v
+}
+
+/// Sentinel (issue 157): a `Ge` row with `-PIVOT_TOL <= b < 0` must negate to
+/// positive slack (`slack_coeff = +1`, `b > 0`, `num_artificial == 0`) so
+/// cold-start `x_b = b >= 0` holds unconditionally and every simplex method
+/// solves to `Optimal` even when `primal_tol < |b|`.
+///
+/// Revert-then-fail: reverting `if b[i] < 0.0` back to `if b[i] < -PIVOT_TOL`
+/// in `standard_form.rs` leaves `b[0] = -5e-9` and `slack_coeff = -1`, failing
+/// both the `bsf.b[0] > 0.0` invariant and the `Legacy`/`Dual` `Optimal` checks.
+#[test]
+fn ge_neg_sub_pivot_tol_rhs_negates_to_positive_slack_without_artificial() {
+    use crate::lp::solve_lp_with;
+    use crate::options::SimplexMethod;
+    use crate::problem::SolveStatus;
+    use crate::simplex::build_bounded_standard_form_with_deadline_and_tol;
+
+    let lp_min = make_ge_minpos_fixture_157(-5e-9);
+    let lp_act = make_ge_active_fixture_157(-5e-9);
+
+    let bsf = build_bounded_standard_form_with_deadline_and_tol(&lp_min, None, 1e-9).unwrap();
+    assert_eq!(bsf.num_artificial, 0);
+    assert!(bsf.row_negated[0], "Ge with b=-5e-9 must negate row");
+    assert!(bsf.b[0] > 0.0, "negated Ge RHS must be strictly positive");
+    let cold = BoundedDualState::cold(&bsf, &bsf.b);
+    assert!(
+        cold.x_b.iter().all(|&v| v >= 0.0),
+        "cold x_b must be nonnegative: {:?}",
+        cold.x_b
+    );
+
+    for (lp, expected_obj) in [(&lp_min, 0.0), (&lp_act, -4.0)] {
+        for &(method, disable_bounded) in &[
+            (SimplexMethod::DualAdvanced, false),
+            (SimplexMethod::DualAdvanced, true),
+            (SimplexMethod::Primal, false),
+            (SimplexMethod::Dual, false),
+        ] {
+            for &presolve in &[false, true] {
+                for &ruiz in &[false, true] {
+                    let opts = SolverOptions {
+                        simplex_method: method,
+                        disable_bounded_dispatch: disable_bounded,
+                        primal_tol: 1e-9,
+                        presolve,
+                        use_ruiz_scaling: ruiz,
+                        timeout_secs: Some(2.0),
+                        ..Default::default()
+                    };
+                    let res = solve_lp_with(lp, &opts);
+                    assert_eq!(
+                        res.status, SolveStatus::Optimal,
+                        "method={method:?} disable_bounded={disable_bounded} pre={presolve} ruiz={ruiz}"
+                    );
+                    assert!(
+                        (res.objective - expected_obj).abs() < 1e-7,
+                        "obj={} expected={expected_obj}",
+                        res.objective
+                    );
+                    assert!(
+                        max_orig_constraint_violation_157(lp, &res.solution) <= 1e-9,
+                        "orig constraint violation exceeded primal_tol"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Sentinel (issue 157): a `Ge` row with `0 < b <= PIVOT_TOL` must require an
+/// artificial variable whenever `options.primal_tol < b`, routing to Phase I
+/// instead of stalling at terminal mint with `SuboptimalSolution`.
+///
+/// Revert-then-fail: reverting `rhs_tol = primal_tol.min(PIVOT_TOL)` back to
+/// hardcoded `PIVOT_TOL` in `standard_form.rs` skips Phase I for `b = 5e-9,
+/// primal_tol = 1e-9`, causing `Bounded`/`Legacy`/`Dual` to return
+/// `SuboptimalSolution` instead of `Optimal`.
+#[test]
+fn ge_pos_sub_pivot_tol_rhs_respects_tighter_primal_tol_via_phase1() {
+    use crate::lp::solve_lp_with;
+    use crate::options::SimplexMethod;
+    use crate::problem::SolveStatus;
+    use crate::simplex::build_bounded_standard_form_with_deadline_and_tol;
+
+    let lp_min = make_ge_minpos_fixture_157(5e-9);
+    let lp_act = make_ge_active_fixture_157(5e-9);
+
+    let bsf_tight = build_bounded_standard_form_with_deadline_and_tol(&lp_min, None, 1e-9).unwrap();
+    assert_eq!(
+        bsf_tight.num_artificial, 1,
+        "b=5e-9 > primal_tol=1e-9 must require an artificial"
+    );
+    let bsf_default =
+        build_bounded_standard_form_with_deadline_and_tol(&lp_min, None, 1e-8).unwrap();
+    assert_eq!(
+        bsf_default.num_artificial, 0,
+        "b=5e-9 <= primal_tol=1e-8 may skip the artificial"
+    );
+
+    for (lp, expected_obj) in [(&lp_min, 5e-9), (&lp_act, -4.0)] {
+        for &(method, disable_bounded) in &[
+            (SimplexMethod::DualAdvanced, false),
+            (SimplexMethod::DualAdvanced, true),
+            (SimplexMethod::Primal, false),
+            (SimplexMethod::Dual, false),
+        ] {
+            for &presolve in &[false, true] {
+                for &ruiz in &[false, true] {
+                    let opts = SolverOptions {
+                        simplex_method: method,
+                        disable_bounded_dispatch: disable_bounded,
+                        primal_tol: 1e-9,
+                        presolve,
+                        use_ruiz_scaling: ruiz,
+                        ..Default::default()
+                    };
+                    let res = solve_lp_with(lp, &opts);
+                    assert_eq!(
+                        res.status, SolveStatus::Optimal,
+                        "method={method:?} disable_bounded={disable_bounded} pre={presolve} ruiz={ruiz}"
+                    );
+                    assert!(
+                        (res.objective - expected_obj).abs() < 1e-7,
+                        "obj={} expected={expected_obj}",
+                        res.objective
+                    );
+                    assert!(
+                        max_orig_constraint_violation_157(lp, &res.solution) <= 1e-9,
+                        "orig constraint violation exceeded primal_tol"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Sentinel (issue 157): a `Le` row with `-PIVOT_TOL <= b < -primal_tol` must
+/// not be silently clamped to `0.0` when the caller sets `primal_tol < |b|`.
+///
+/// Revert-then-fail: reverting `if b[i] < -rhs_tol` back to `if b[i] < -PIVOT_TOL`
+/// clamps `x0 + x1 <= -5e-9` to `<= 0` and reports false `Optimal` at `primal_tol = 1e-9`.
+#[test]
+fn le_neg_sub_pivot_tol_rhs_respects_tighter_primal_tol_infeasibility() {
+    use crate::lp::solve_lp_with;
+    use crate::options::SimplexMethod;
+    use crate::problem::SolveStatus;
+
+    let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+    let lp = LpProblem::new_general(
+        vec![1.0, 2.0],
+        a,
+        vec![-5e-9],
+        vec![ConstraintType::Le],
+        vec![(0.0, 2.0), (0.0, 2.0)],
+        None,
+    )
+    .unwrap();
+
+    for &disable_bounded in &[false, true] {
+        let opts_tight = SolverOptions {
+            simplex_method: SimplexMethod::DualAdvanced,
+            disable_bounded_dispatch: disable_bounded,
+            primal_tol: 1e-9,
+            presolve: false,
+            use_ruiz_scaling: false,
+            ..Default::default()
+        };
+        let res_tight = solve_lp_with(&lp, &opts_tight);
+        if !disable_bounded {
+            assert_eq!(
+                res_tight.status,
+                SolveStatus::Infeasible,
+                "bounded path: x0+x1 <= -5e-9 must be Infeasible at primal_tol=1e-9"
+            );
+        } else {
+            assert_ne!(
+                res_tight.status,
+                SolveStatus::Optimal,
+                "legacy path: x0+x1 <= -5e-9 must not silently clamp to Optimal at primal_tol=1e-9"
+            );
+        }
+
+        let mut opts_default = opts_tight.clone();
+        opts_default.primal_tol = 1e-8;
+        let res_default = solve_lp_with(&lp, &opts_default);
+        assert_eq!(
+            res_default.status, SolveStatus::Optimal,
+            "disable_bounded={disable_bounded}: x0+x1 <= -5e-9 remains Optimal within default primal_tol=1e-8"
+        );
+    }
+}
+
+/// Regression (issue 157): warm-starting the bounded path with a parent basis
+/// whose optimum has non-basic variables at their upper bound safely falls back
+/// to cold start (without `at_upper` in `WarmStartBasis`) and matches the exact
+/// cold-start optimum after bound tightening.
+#[test]
+fn bounded_warm_start_with_at_upper_falls_back_safely_on_bound_tightening() {
+    use crate::lp::solve_lp_with;
+    use crate::options::SimplexMethod;
+    use crate::problem::SolveStatus;
+
+    // min -3 x0 - 2 x1 - x2  s.t. x0 + x1 + x2 <= 4.5, 0 <= x_j <= 2
+    // Optimum: x0 = 2 (at_upper), x1 = 2 (at_upper), x2 = 0.5 (basic), obj = -10.5
+    let a = CscMatrix::from_triplets(&[0, 0, 0], &[0, 1, 2], &[1.0, 1.0, 1.0], 1, 3).unwrap();
+    let root_lp = LpProblem::new_general(
+        vec![-3.0, -2.0, -1.0],
+        a,
+        vec![4.5],
+        vec![ConstraintType::Le],
+        vec![(0.0, 2.0), (0.0, 2.0), (0.0, 2.0)],
+        None,
+    )
+    .unwrap();
+
+    let base_opts = SolverOptions {
+        simplex_method: SimplexMethod::DualAdvanced,
+        presolve: false,
+        use_ruiz_scaling: false,
+        ..Default::default()
+    };
+    let root_res = solve_lp_with(&root_lp, &base_opts);
+    assert_eq!(root_res.status, SolveStatus::Optimal);
+    assert!((root_res.objective - (-10.5)).abs() < 1e-9);
+    let ws = root_res
+        .warm_start_basis
+        .expect("bounded Optimal must return a warm_start_basis");
+
+    // Tighten x0 UB from 2.0 -> 1.0 (child optimum: x0=1, x1=2, x2=1.5, obj=-8.5)
+    let mut child_lp = root_lp.clone();
+    child_lp.bounds[0].1 = 1.0;
+
+    let cold_res = solve_lp_with(&child_lp, &base_opts);
+    let mut warm_opts = base_opts.clone();
+    warm_opts.warm_start = Some(ws);
+    let warm_res = solve_lp_with(&child_lp, &warm_opts);
+
+    assert_eq!(cold_res.status, SolveStatus::Optimal);
+    assert_eq!(warm_res.status, SolveStatus::Optimal);
+    assert!((cold_res.objective - (-8.5)).abs() < 1e-9);
+    assert!((warm_res.objective - cold_res.objective).abs() < 1e-9);
+    assert!(max_orig_constraint_violation_157(&child_lp, &warm_res.solution) <= 1e-8);
+}

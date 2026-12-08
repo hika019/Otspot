@@ -10,7 +10,7 @@ use crate::qp::kkt_resid::f64_impl::primal_residual_rel;
 use super::dual;
 use super::dual_advanced;
 use super::primal::two_phase_simplex;
-use super::standard_form::build_standard_form_with_deadline;
+use super::standard_form::build_standard_form_with_deadline_and_tol;
 
 // Test-only hook: forces the was_reduced=true branch to treat the reduced solve
 // as if it returned Timeout with a reduced-space solution, bypassing wall-clock.
@@ -542,7 +542,9 @@ fn solve_without_presolve_inner(problem: &LpProblem, options: &SolverOptions) ->
             ..Default::default()
         };
     }
-    let Some(sf) = build_standard_form_with_deadline(problem, options.deadline) else {
+    let Some(sf) =
+        build_standard_form_with_deadline_and_tol(problem, options.deadline, options.primal_tol)
+    else {
         return SolverResult {
             status: SolveStatus::Timeout,
             objective: f64::INFINITY,
