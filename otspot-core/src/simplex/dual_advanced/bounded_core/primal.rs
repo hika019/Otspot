@@ -337,9 +337,10 @@ pub(crate) fn phase2_primal_bounded(
                 if !force_bland {
                     bland_mode = false;
                 }
-                basis_mgr.refactor_if_needed_timed(a, &state.basis, options.deadline);
-                if basis_mgr.refactor_failed {
-                    return if basis_mgr.singular_basis {
+                if let Err(reason) =
+                    basis_mgr.refactor_if_needed_timed(a, &state.basis, options.deadline)
+                {
+                    return if reason.is_singular_or_numerical() {
                         (SimplexOutcome::SingularBasis, state)
                     } else {
                         (
@@ -406,9 +407,10 @@ pub(crate) fn phase2_primal_bounded(
         state.basis[r] = q;
 
         if basis_mgr.needs_refactor() {
-            basis_mgr.refactor_if_needed_timed(a, &state.basis, options.deadline);
-            if basis_mgr.refactor_failed {
-                return if basis_mgr.singular_basis {
+            if let Err(reason) =
+                basis_mgr.refactor_if_needed_timed(a, &state.basis, options.deadline)
+            {
+                return if reason.is_singular_or_numerical() {
                     (SimplexOutcome::SingularBasis, state)
                 } else {
                     (
@@ -732,9 +734,10 @@ pub(super) fn primal_simplex_aug(
                 if !force_bland {
                     bland_mode = false;
                 }
-                basis_mgr.refactor_if_needed_timed(a_aug, &state.basis, options.deadline);
-                if basis_mgr.refactor_failed {
-                    return if basis_mgr.singular_basis {
+                if let Err(reason) =
+                    basis_mgr.refactor_if_needed_timed(a_aug, &state.basis, options.deadline)
+                {
+                    return if reason.is_singular_or_numerical() {
                         SimplexOutcome::SingularBasis
                     } else {
                         timeout_obj(state)
@@ -811,9 +814,10 @@ pub(super) fn primal_simplex_aug(
             };
         }
         if basis_mgr.needs_refactor() {
-            basis_mgr.refactor_if_needed_timed(a_aug, &state.basis, options.deadline);
-            if basis_mgr.refactor_failed {
-                return if basis_mgr.singular_basis {
+            if let Err(reason) =
+                basis_mgr.refactor_if_needed_timed(a_aug, &state.basis, options.deadline)
+            {
+                return if reason.is_singular_or_numerical() {
                     SimplexOutcome::SingularBasis
                 } else {
                     timeout_obj(state)

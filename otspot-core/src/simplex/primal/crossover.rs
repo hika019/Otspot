@@ -297,7 +297,12 @@ pub(crate) fn crossover_dual_from_primal(
                 is_basic[j] = true;
                 basis[row] = j;
                 seat_pivots += 1;
-                basis_mgr.refactor_if_needed_timed(&a_ext, &basis, deadline);
+                if basis_mgr
+                    .refactor_if_needed_timed(&a_ext, &basis, deadline)
+                    .is_err()
+                {
+                    return None;
+                }
             }
         }
         trace_crossover(format_args!(

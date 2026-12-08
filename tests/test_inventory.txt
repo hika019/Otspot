@@ -1,8 +1,8 @@
 # cargo nextest test inventory -- do NOT edit by hand.
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
-# tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3658 testcases, 45 ignored
+# tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
+# totals: 3665 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -27,9 +27,13 @@ otspot-core	basis::lu::tests::test_lu_singular_detection	active
 otspot-core	basis::lu::tests::test_lu_stop_path_bitwise_identical_to_plain	active
 otspot-core	basis::lu::tests::test_lu_structurally_singular_no_panic	active
 otspot-core	basis::tests::invalid_eta_update_is_rejected_atomically	active
+otspot-core	basis::tests::issue150_fail_recover_update_separates_validity_from_sticky_diagnostics	active
+otspot-core	basis::tests::issue150_fail_then_fail_preserves_latest_reason_without_cross_contamination	active
+otspot-core	basis::tests::issue150_parallel_independent_lu_basis_instances_do_not_interfere	active
+otspot-core	basis::tests::issue150_singular_then_basis_change_recovers_only_after_successful_refactor	active
 otspot-core	basis::tests::test_lu_basis_ftran_btran	active
-otspot-core	basis::tests::test_lu_basis_refactor	active
-otspot-core	basis::tests::test_lu_basis_refactor_after_50_etas	active
+otspot-core	basis::tests::test_lu_basis_refactor_after_50_etas_returns_ok	active
+otspot-core	basis::tests::test_lu_basis_refactor_returns_ok	active
 otspot-core	basis::tests::test_lu_basis_update	active
 otspot-core	conic::equil::tests::equil_matches_unscaled_solve_on_well_conditioned_problem	active
 otspot-core	conic::equil::tests::equil_preserves_cone_spec	active
@@ -1815,6 +1819,7 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::extract_solution_bounde
 otspot-core	simplex::dual_advanced::bounded_core::tests::force_bland_reaches_same_optimum_as_devex	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::ge_neg_sub_pivot_tol_rhs_negates_to_positive_slack_without_artificial	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::ge_pos_sub_pivot_tol_rhs_respects_tighter_primal_tol_via_phase1	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::issue150_bounded_mint_fail_recover_update_and_true_stop_contract	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::iterate_rejects_stale_x_b_inconsistent_with_b_rhs	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::le_neg_sub_pivot_tol_rhs_respects_tighter_primal_tol_infeasibility	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::obj_plateau_bail_advances_by_check_interval_per_sampled_call	active
@@ -2044,6 +2049,8 @@ otspot-core	simplex::tests::cleanup_stall_bail_restores_best_df_basis	active
 otspot-core	simplex::tests::cleanup_target_df_returns_before_plateau_patience	active
 otspot-core	simplex::tests::dual_mint_reverify_refactor_guard_both_sides	active
 otspot-core	simplex::tests::extract_solution_rejects_short_nonempty_col_scale	active
+otspot-core	simplex::tests::issue150_dual_mint_fail_recover_update_avoids_false_timeout	active
+otspot-core	simplex::tests::issue150_dual_mint_rejects_stale_or_unrecovered_zero_eta_and_honors_stops	active
 otspot-core	simplex::tests::primal_pivot_clean_early_exit_fires_when_no_degenerate_artificials	active
 otspot-core	simplex::tests::primal_pivot_cleanup_runs_when_degenerate_artificial_in_basis	active
 otspot-core	simplex::tests::primal_verify_refactor_guard_both_sides	active
