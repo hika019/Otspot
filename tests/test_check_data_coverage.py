@@ -229,6 +229,135 @@ def test_dataset_scoped_missing_csv_fails():
     assert "MISSING_CSV" in out
 
 
+
+
+def _make_empty_repo(tmp: Path) -> Path:
+    (tmp / "scripts").mkdir(parents=True, exist_ok=True)
+    (tmp / "data" / "baseline_objectives").mkdir(parents=True, exist_ok=True)
+    return tmp
+
+
+def test_lp_suites_accept_qps_extension():
+    """#64 sentinel: lp_problems/_infeas/_canary accept emps-converted .QPS files."""
+    cases = [
+        ("lp_problems", "netlib_lp.csv", "afiro"),
+        ("lp_problems_infeas", "netlib_lp_infeas.csv", "bgdbg1"),
+        ("lp_problems_canary", "netlib_lp_canary.csv", "afiro"),
+    ]
+    for ds_name, csv_name, stem in cases:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_empty_repo(Path(td))
+            d = repo / "data" / ds_name
+            d.mkdir(parents=True)
+            (d / f"{stem}.QPS").write_text("NAME TEST\nENDATA\n")
+            (repo / "data" / "baseline_objectives" / csv_name).write_text(
+                f"problem_name,optimal_obj,source\n{stem},0.0,netlib\n"
+            )
+            code, out = _run_ds(repo, ds_name)
+        assert code == 0, f"{ds_name} with .QPS must pass, got {code}.\nOutput:\n{out}"
+        assert "DETECTOR_STALE" not in out
+        assert "CSV_GAP" not in out
+
+
+def test_qp_infeasible_unbounded_accept_qplib_extension():
+    """#64 sentinel: qp_infeasible and qp_unbounded accept .qplib generator output."""
+    cases = [
+        ("qp_infeasible", "qp_infeasible.csv", "qp_infeas_01"),
+        ("qp_unbounded", "qp_unbounded.csv", "qp_unbdd_01"),
+    ]
+    for ds_name, csv_name, stem in cases:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_empty_repo(Path(td))
+            d = repo / "data" / ds_name
+            d.mkdir(parents=True)
+            (d / f"{stem}.qplib").write_text("TEST\nQCL\n")
+            (repo / "data" / "baseline_objectives" / csv_name).write_text(
+                f"problem_name,optimal_obj,source\n{stem},infeasible,synth\n"
+            )
+            code, out = _run_ds(repo, ds_name)
+        assert code == 0, f"{ds_name} with .qplib must pass, got {code}.\nOutput:\n{out}"
+        assert "DETECTOR_STALE" not in out
+
+
+def test_detector_stale_unknown_and_compressed_formats_exit_3():
+    """#64 sentinel: non-empty dir with 0 whitelist matches emits DETECTOR_STALE (exit 3)."""
+    for fname in ("afiro.unknown", "afiro.mps.gz", "afiro.qps"):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_empty_repo(Path(td))
+            d = repo / "data" / "maros_meszaros"
+            d.mkdir(parents=True)
+            (d / fname).write_text("NAME AFIRO\nENDATA\n")
+            (repo / "data" / "baseline_objectives" / "maros_meszaros.csv").write_text(
+                "problem_name,optimal_obj,source\nAFIRO,0.0,maros\n"
+            )
+            code, out = _run_ds(repo, "maros_meszaros")
+        assert code == 3, f"{fname}: expected exit 3 (DETECTOR_STALE), got {code}.\nOutput:\n{out}"
+        assert "DETECTOR_STALE" in out
+
+
+def test_empty_dir_no_csv_suite_fails():
+    """#64 sentinel: empty dir for a suite without CSV and min_required > 0 emits EMPTY_DIR (exit 1)."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _make_empty_repo(Path(td))
+        (repo / "data" / "osqp_bench_extra").mkdir(parents=True)
+        code, out = _run_ds(repo, "osqp_bench_extra")
+    assert code == 1, f"expected exit 1 (EMPTY_DIR), got {code}.\nOutput:\n{out}"
+    assert "EMPTY_DIR" in out
+
+
+def test_duplicate_id_across_extensions_fails():
+    """#64 sentinel: two matched files sharing a stem emit DUPLICATE_ID (exit 1)."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _make_empty_repo(Path(td))
+        d = repo / "data" / "lp_problems"
+        d.mkdir(parents=True)
+        (d / "afiro.QPS").write_text("NAME AFIRO\nENDATA\n")
+        (d / "afiro.mps").write_text("NAME AFIRO\nENDATA\n")
+        (repo / "data" / "baseline_objectives" / "netlib_lp.csv").write_text(
+            "problem_name,optimal_obj,source\nafiro,-464.75,netlib\n"
+        )
+        code, out = _run_ds(repo, "lp_problems")
+    assert code == 1, f"expected exit 1 (DUPLICATE_ID), got {code}.\nOutput:\n{out}"
+    assert "DUPLICATE_ID" in out
+
+
+def test_manifest_duplicate_row_fails():
+    """#64 sentinel: duplicate problem_name rows in CSV emit MANIFEST_DUP (exit 1)."""
+    csv = SENTINEL_CSV_HEADER + "OSQP_A,1.0,src\nOSQP_A,1.0,src\n"
+    with tempfile.TemporaryDirectory() as td:
+        repo = _build_repo(Path(td), csv, ["OSQP_A"])
+        code, out = _run_ds(repo, "osqp_bench")
+    assert code == 1, f"expected exit 1 (MANIFEST_DUP), got {code}.\nOutput:\n{out}"
+    assert "MANIFEST_DUP" in out
+
+
+def test_unrelated_files_not_counted_alongside_valid_data():
+    """#64 sentinel: unrelated files (README.txt) do not inflate files count or strict no_ref."""
+    csv = SENTINEL_CSV_HEADER + "OSQP_TEST_A,1.0,source\n"
+    with tempfile.TemporaryDirectory() as td:
+        repo = _build_repo(Path(td), csv, ["OSQP_TEST_A"])
+        (repo / "data" / "osqp_bench" / "README.txt").write_text("notes")
+        (repo / "data" / "osqp_bench" / "Highs.log").write_text("log")
+        code, out = _run(repo, strict=True)
+    assert code == 0, f"expected exit 0, got {code}.\nOutput:\n{out}"
+    assert "NO_REF" not in out
+
+
+def test_broken_symlink_emits_read_error_exit_3():
+    """#64 sentinel: broken symlink (e.g. in lp_problems_canary) emits READ_ERROR (exit 3)."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _make_empty_repo(Path(td))
+        d = repo / "data" / "lp_problems_canary"
+        d.mkdir(parents=True)
+        (d / "afiro.QPS").symlink_to("../lp_problems/does_not_exist.QPS")
+        (repo / "data" / "baseline_objectives" / "netlib_lp_canary.csv").write_text(
+            "problem_name,optimal_obj,source\nafiro,-464.75,netlib\n"
+        )
+        code, out = _run_ds(repo, "lp_problems_canary")
+    assert code == 3, f"expected exit 3 (READ_ERROR), got {code}.\nOutput:\n{out}"
+    assert "READ_ERROR" in out
+
+
 if __name__ == "__main__":
     tests = [
         test_required_present_ok,
@@ -243,6 +372,14 @@ if __name__ == "__main__":
         test_dataset_unknown_name_fails_closed,
         test_dataset_scoped_missing_dir_fails,
         test_dataset_scoped_missing_csv_fails,
+        test_lp_suites_accept_qps_extension,
+        test_qp_infeasible_unbounded_accept_qplib_extension,
+        test_detector_stale_unknown_and_compressed_formats_exit_3,
+        test_empty_dir_no_csv_suite_fails,
+        test_duplicate_id_across_extensions_fails,
+        test_manifest_duplicate_row_fails,
+        test_unrelated_files_not_counted_alongside_valid_data,
+        test_broken_symlink_emits_read_error_exit_3,
     ]
     failed = 0
     for t in tests:

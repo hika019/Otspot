@@ -49,9 +49,10 @@ CI が red になる主要 gate (ローカルでも意識):
 gitignored。`data/baseline_objectives/*.csv` (期待値参照) と `data/baseline_objectives/proofs/**` (厳密認証の証跡。契約文書 `docs/baseline-certificate-contract.md` 参照) のみ git 追跡。
 
 ```bash
-bash scripts/download_all_bench_data.sh             # 全取得
-bash scripts/download_all_bench_data.sh --ci-subset # CI 相当 (~1.2 GiB)
-bash scripts/download_all_bench_data.sh --check     # 現状確認
+bash scripts/download_all_bench_data.sh                 # 全取得
+bash scripts/download_all_bench_data.sh --ci-subset     # CI 相当 (~1.2 GiB)
+bash scripts/download_all_bench_data.sh --check         # 全 suite 厳格確認 (exit 0/1/2/3)
+bash scripts/download_all_bench_data.sh --check <suite> # 対象 suite / group のみ確認
 ```
 
 - Netlib LP は事前に `bash scripts/ensure_emps.sh` で emps decoder を build する必要あり

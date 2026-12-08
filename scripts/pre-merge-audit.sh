@@ -48,6 +48,7 @@ if [ "$TODO_COUNT" -gt 0 ]; then
   exit 1
 fi
 python3 tests/test_check_data_coverage.py
+python3 tests/test_bench_data_check.py
 python3 tests/test_check_test_data_requirements.py
 python3 tests/test_iso_25010_quality_matrix.py
 python3 tests/test_check_new_ignore_attrs.py
