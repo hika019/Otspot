@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -156,11 +157,30 @@ def test_timing_separation(td: Path, reps: int) -> None:
               f"{sum(w - i for w, i in zip(walls, internals))/len(s):13.1f} | "
               f"{sum(ohs)/len(ohs):.1f}")
 
-    # v1 の終了後 sleep 床 (実測 ≥120ms) が復活したら赤になる sentinel。
-    noop = [x[0] for x in runs[0]]
-    assert max(noop) <= 60, (
-        f"no-op の wall_ms 最大 {max(noop)}ms — 終了後 sleep/収集が "
-        f"WALL_MS に混入している (v1 の ≥120ms 床への revert)")
+    # 決定的な終了後収集遅延テスト: 180ms の収集遅延を注入しても WALL_MS には
+    # 乗らず、MEASUREMENT_OVERHEAD_MS / HARNESS_TOTAL_MS 側だけに現れること。
+    # マシン起動速度の揺らぎ (60ms 超の Python 起動等) に依存しない sentinel。
+    noop_mean = sum(x[0] for x in runs[0]) / len(runs[0])
+    delay_ms = 180
+    rc_d, env_d = run_measure(
+        td / "t_post_delay",
+        [sys.executable, "-c", "pass"],
+        unit="t156-post-delay",
+        no_scope=True,
+        env={"OTSPOT_MS156_TEST_POST_EXIT_DELAY_MS": str(delay_ms)},
+    )
+    assert rc_d == 0 and env_d["RUN_CLASS"] == "OK", env_d
+    wall_d = _i(env_d["WALL_MS"])
+    oh_d = _i(env_d["MEASUREMENT_OVERHEAD_MS"])
+    total_d = _i(env_d["HARNESS_TOTAL_MS"])
+    assert wall_d is not None and oh_d is not None and total_d is not None, env_d
+    assert oh_d >= delay_ms - 30, (
+        f"post-exit delay {delay_ms}ms not reflected in MEASUREMENT_OVERHEAD_MS={oh_d}")
+    assert total_d - wall_d >= delay_ms - 30, (
+        f"post-exit delay leaked into WALL_MS: wall={wall_d} total={total_d}")
+    assert wall_d - noop_mean < delay_ms - 40, (
+        f"WALL_MS ({wall_d}ms) absorbed injected post-exit delay "
+        f"(baseline noop mean {noop_mean:.1f}ms)")
     # 内部 sleep と wall の差は起動系有界 (CI 負荷を見て緩めで 300ms)。
     for dur, s in runs.items():
         for wall, internal, _oh, _pi in s:
@@ -378,9 +398,12 @@ def test_classify_exit_table() -> None:
         ("EXTERNAL_TIMEOUT_KILL", dict(events_final_observed=True,
                                         oom_kill=0, oom_attempts=1,
                                         limit_events=5, wall_ms=15_000)),
-        # deadline 判定境界: slack 内 / 外。
-        ("EXTERNAL_TIMEOUT_KILL", dict(proximity_bytes=0, wall_ms=15_000 - 200)),
-        ("KILLED_UNKNOWN", dict(proximity_bytes=0, wall_ms=15_000 - 600)),
+        # deadline 判定境界: 到達済み / 1ms 未到達 (期限前 kill は誤分類しない)。
+        ("EXTERNAL_TIMEOUT_KILL", dict(proximity_bytes=0, wall_ms=15_000)),
+        ("KILLED_UNKNOWN", dict(proximity_bytes=0, wall_ms=15_000 - 1)),
+        # 短い timeout (0.1s + 0.1s = 200ms) で 71ms の期限前 kill → UNKNOWN。
+        ("KILLED_UNKNOWN", dict(proximity_bytes=0, ext_timeout_s=0.1,
+                                kill_after_s=0.1, wall_ms=71)),
     ]
     for want, over in cases:
         kwargs = dict(base, exit_code=137, **over)
@@ -599,7 +622,8 @@ def test_jsonl_schema(td: Path) -> None:
     rows = [ln.split("|") for ln in table.splitlines()[2:4]]
     assert rows[0][11] != "n/a", table  # v2 行の cg_peak
     assert rows[1][11] == "n/a", table  # v1 行は cg_peak 非所持
-    assert rows[0][10] != "n/a" and rows[1][10] != "n/a", table  # 両版 proc_rss
+    assert rows[0][10] != "n/a", table  # v2 行は process_maxrss_bytes を表示
+    assert rows[1][10] == "n/a", table  # v1 行 (PEAK_SOURCE=cgroup) は proc_rss に混入させない
     print("[ok] test_jsonl_schema")
 
 
@@ -615,6 +639,56 @@ def test_run_env_compat_keys(td: Path) -> None:
     assert _i(env["MEM_MAX_BYTES"]) == _i(env["CONFIGURED_LIMIT_BYTES"])
     assert env["PEAK_SOURCE"] == "process-maxrss"
     print("[ok] test_run_env_compat_keys")
+
+
+
+def test_timeout_suffixes_and_signals(td: Path) -> None:
+    """GNU timeout 接尾辞・リアルタイムシグナル・期限前自害 SIGKILL の回帰検証。"""
+    # 1. parse_timeout_duration_s: s / m / h / d 接尾辞
+    assert ms.parse_timeout_duration_s("1s") == 1.0
+    assert ms.parse_timeout_duration_s("15m") == 900.0
+    assert ms.parse_timeout_duration_s("0.5h") == 1800.0
+    assert ms.parse_timeout_duration_s("1d") == 86400.0
+    assert ms.parse_timeout_duration_s("2.5") == 2.5
+
+    # 実走: --ext-timeout 1s --kill-after 0.5s で正常終了する
+    rc, env = run_measure(
+        td / "timeout_suffix",
+        [sys.executable, "-c", "pass"],
+        unit="t156-suffix",
+        no_scope=True,
+        extra=["--ext-timeout", "1s", "--kill-after", "0.5s"],
+    )
+    assert rc == 0 and env["RUN_CLASS"] == "OK", env
+    assert env["EXT_TIMEOUT"] == "1s" and env["KILL_AFTER"] == "0.5", env
+
+    # 2. リアルタイムシグナル (SIGRTMIN + 1): ValueError で INTERNAL_ERROR にしない
+    rtmin = getattr(signal, "SIGRTMIN", None)
+    if isinstance(rtmin, int):
+        rtsig = rtmin + 1
+        assert ms.exit_signal_name(-rtsig) == "SIGRTMIN+1"
+        rc_rt, env_rt = run_measure(
+            td / "rt_signal",
+            [sys.executable, "-c", f"import os; os.kill(os.getpid(), {rtsig})"],
+            unit="t156-rtsig",
+            no_scope=True,
+        )
+        assert rc_rt in (-rtsig, (-rtsig) & 0xFF), (rc_rt, env_rt)
+        assert env_rt["EXIT"] == str(-rtsig), env_rt
+        assert env_rt["EXIT_SIGNAL"] == "SIGRTMIN+1", env_rt
+        assert env_rt["RUN_CLASS"] == "CRASH", env_rt
+
+    # 3. 短い timeout 下の期限前 SIGKILL 自害 → EXTERNAL_TIMEOUT_KILL に誤分類しない
+    rc_pre, env_pre = run_measure(
+        td / "pre_deadline_kill",
+        [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
+        unit="t156-prekill",
+        no_scope=True,
+        extra=["--ext-timeout", "0.5", "--kill-after", "0.5"],
+    )
+    assert rc_pre in (137, -9, (-9) & 0xFF), (rc_pre, env_pre)
+    assert env_pre["RUN_CLASS"] == "KILLED_UNKNOWN", env_pre
+    print("[ok] test_timeout_suffixes_and_signals")
 
 
 def main() -> int:
@@ -633,6 +707,7 @@ def main() -> int:
         test_rusage_isolation(td)
         test_multi_child_semantics(td)
         test_run_env_compat_keys(td)
+        test_timeout_suffixes_and_signals(td)
         test_jsonl_schema(td)
         if scope:
             test_file_cache_separation(td)

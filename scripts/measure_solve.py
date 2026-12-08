@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import resource
 import signal
@@ -99,13 +100,34 @@ DEFAULT_KILL_AFTER_S = 10.0
 OOM_SUSPECT_PEAK_NUM = 19
 OOM_SUSPECT_PEAK_DEN = 20
 
-# 「kill-after 期待時刻に到達していた」判定の許容誤差 (ms)。
-# 根拠: systemd-run の dbus 起動 + fork/exec で timeout の deadline 時計は
-# WALL_MS 起点より後ろに開始する (実測 systemd-run 起動 ≈30ms、exec 経由
-# ≈40ms、reap 起床 ≈ms)。250ms は実測 worst ≈40ms の ~6 倍の余裕。
-# 超過して大きく取ると「timeout 起源の kill を見逃して UNKNOWN に寄せる」
-# 側にはたらく (誤って EXTERNAL_TIMEOUT_KILL と断定しない方向)。
-EXTERNAL_DEADLINE_SLACK_MS = 250
+# timeout wrapper の deadline 時計は WALL_MS 起点 (t_start) より後ろ
+# (fork/exec 後) に開始するため、wrapper の kill-after SIGKILL は必ず
+# wall_ms >= (ext_timeout_s + kill_after_s) * 1000 で観測される。
+# 事前マージンを足すと短い timeout で期限前の無関係な SIGKILL を
+# EXTERNAL_TIMEOUT_KILL に誤分類するため、slack は 0 (到達必須) とする。
+EXTERNAL_DEADLINE_SLACK_MS = 0
+
+_TIMEOUT_SUFFIX_MULT = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def parse_timeout_duration_s(raw: str | float | int) -> float:
+    """GNU timeout 互換の期間表記 (数値 + 任意接尾辞 s/m/h/d) を秒に変換。"""
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"invalid timeout duration: {raw!r}")
+        return val
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty timeout duration")
+    mult = 1.0
+    if s[-1] in _TIMEOUT_SUFFIX_MULT:
+        mult = _TIMEOUT_SUFFIX_MULT[s[-1]]
+        s = s[:-1]
+    val = float(s)
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"invalid timeout duration: {raw!r}")
+    return val * mult
 
 # 終了直後の cgroup 最終読取リトライ (回数・間隔秒)。--collect の単位消滅
 # との競合窓対策で、v1 の 10×10ms (終了後 sleep を WALL に計上する誤りの
@@ -226,12 +248,23 @@ def user_scope_available() -> bool:
     return _SCOPE_OK
 
 
+def _signal_name_for_num(sig: int) -> str:
+    try:
+        return signal.Signals(sig).name
+    except ValueError:
+        rtmin = getattr(signal, "SIGRTMIN", None)
+        rtmax = getattr(signal, "SIGRTMAX", None)
+        if isinstance(rtmin, int) and isinstance(rtmax, int) and rtmin <= sig <= rtmax:
+            return "SIGRTMIN" if sig == rtmin else f"SIGRTMIN+{sig - rtmin}"
+        return f"SIG{sig}"
+
+
 def exit_signal_name(exit_code: int) -> str:
-    """終了コードからシグナル名 (诊断用。分類ロジックは exit_code を使う)。"""
+    """終了コードからシグナル名 (診断用。分類ロジックは exit_code を使う)。"""
     if exit_code < 0:
-        return signal.Signals(-exit_code).name
+        return _signal_name_for_num(-exit_code)
     if exit_code in (137, 143):  # wrapper 等が 128+sig 表現で素通しした場合
-        return signal.Signals(exit_code - 128).name
+        return _signal_name_for_num(exit_code - 128)
     return ""
 
 
@@ -416,6 +449,12 @@ def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
     if thr is not None:
         thr.join()
 
+    # テスト seam: 終了後収集に既知の遅延を注入し、WALL_MS に混入しないことを
+    # マシン起動速度に依存せず決定的に検証する (運用経路では未設定)。
+    post_delay_ms = int(os.environ.get("OTSPOT_MS156_TEST_POST_EXIT_DELAY_MS", "0"))
+    if post_delay_ms > 0:
+        time.sleep(post_delay_ms / 1000.0)
+
     # 終了直後の有界リトライ (収集)。wall 計測は既に t_reap で確定しており、
     # ここ以降は MEASUREMENT_OVERHEAD_MS として分離開示される。
     # 計器ごとに独立して読む — memory.peak が読めなくても memory.events が
@@ -536,8 +575,8 @@ def main() -> int:
     ap.add_argument("--unit-name", required=True)
     ap.add_argument("--mem-max", default="12G")
     ap.add_argument("--ext-timeout", default=None)
-    ap.add_argument("--kill-after", type=float, default=DEFAULT_KILL_AFTER_S,
-                    help="timeout wrapper の TERM→KILL 猶予秒")
+    ap.add_argument("--kill-after", default=f"{DEFAULT_KILL_AFTER_S:g}",
+                    help="timeout wrapper の TERM→KILL 猶予 (GNU timeout 期間表記可)")
     ap.add_argument("--poll-interval", type=float,
                     default=DEFAULT_POLL_INTERVAL_S)
     ap.add_argument("--no-scope", action="store_true",
@@ -588,7 +627,12 @@ def main() -> int:
                 # 退避に逃げて OOM 分類が緩む (issue 121 実測: 1G cap 下で
                 # footprint 1.5G が生存 exit 0)。超過を即座の cgroup kill にする。
                 "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"]
-    ext_timeout_s = float(args.ext_timeout) if args.ext_timeout else None
+    ext_timeout_s = (
+        parse_timeout_duration_s(args.ext_timeout)
+        if args.ext_timeout is not None and str(args.ext_timeout).strip() != ""
+        else None
+    )
+    kill_after_s = parse_timeout_duration_s(args.kill_after)
     wrapper_present = ext_timeout_s is not None
     if wrapper_present:
         full += ["timeout", "-k", str(args.kill_after), str(args.ext_timeout)]
@@ -596,7 +640,7 @@ def main() -> int:
 
     class_ctx = {"wrapper_present": wrapper_present,
                  "ext_timeout_s": ext_timeout_s,
-                 "kill_after_s": args.kill_after}
+                 "kill_after_s": kill_after_s}
 
     stdout_f = (run_dir / "stdout.log").open("wb")
     stderr_f = (run_dir / "stderr.log").open("wb")
@@ -692,7 +736,7 @@ def main() -> int:
         f"MEM_MAX={args.mem_max}",
         f"MEM_MAX_BYTES={configured}",
         f"EXT_TIMEOUT={args.ext_timeout or ''}",
-        f"KILL_AFTER={args.kill_after:g}",
+        f"KILL_AFTER={kill_after_s:g}",
     ]
     (run_dir / "run.env").write_text("\n".join(env) + "\n")
     return report["EXIT"] if isinstance(report["EXIT"], int) else 2

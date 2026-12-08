@@ -371,7 +371,7 @@ def render_table(records: list[dict]) -> str:
             v = r.get(key or k)
             return "n/a" if v is None else f"{v / scale:.2f}" if scale != 1.0 else str(v)
 
-        peak = r["peak_rss_bytes"]
+        peak = r.get("process_maxrss_bytes")
         cg_peak = r.get("cgroup_memory_peak_bytes")
         alloc = r["alloc_bytes"]
         lines.append("|".join([
