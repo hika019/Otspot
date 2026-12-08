@@ -280,7 +280,13 @@ type BuiltRowStructures = (Vec<Vec<(usize, f64)>>, Vec<Vec<usize>>);
 /// the exact transpose of the row lists by construction and sub-`ZERO_TOL`
 /// entries remain visible to activity calculation. The counter pair is bumped
 /// once per call regardless of direction.
-fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltRowStructures {
+fn build_rows_impl(
+    n: usize,
+    a: &CscMatrix,
+    m: usize,
+    want_cols: bool,
+    row_mask: Option<&[bool]>,
+) -> BuiltRowStructures {
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
     let mut cols: Vec<Vec<usize>> = if want_cols {
         vec![Vec::new(); n]
@@ -294,7 +300,7 @@ fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltR
             let row = a.row_ind()[k];
             let val = a.values()[k];
             scanned += 1;
-            if val != 0.0 {
+            if val != 0.0 && row_mask.is_none_or(|mask| mask[row]) {
                 rows[row].push((j, val));
                 if want_cols {
                     cols[j].push(row);
@@ -308,7 +314,7 @@ fn build_rows_impl(n: usize, a: &CscMatrix, m: usize, want_cols: bool) -> BuiltR
 }
 
 fn build_rows(n: usize, a: &CscMatrix, m: usize) -> Vec<Vec<(usize, f64)>> {
-    build_rows_impl(n, a, m, false).0
+    build_rows_impl(n, a, m, false, None).0
 }
 
 /// Column-to-row incidence lists: the sibling of [`LinearRows`]' row lists,
@@ -357,9 +363,23 @@ impl LinearRows {
     /// counted construction site for BOTH directions: node propagation never
     /// rebuilds, it only borrows this result).
     pub(crate) fn build(n: usize, a: &CscMatrix, m: usize) -> Self {
+        Self::build_filtered(n, a, m, None)
+    }
+
+    /// Build row lists and col incidence, skipping rows where `row_mask[k] == false`.
+    ///
+    /// Skipped rows remain empty `Vec::new()` so row indices stay aligned 1-to-1
+    /// with `b` and `constraint_types`, while `propagate_row_bounds` treats empty
+    /// rows as O(1) no-ops.
+    pub(crate) fn build_filtered(
+        n: usize,
+        a: &CscMatrix,
+        m: usize,
+        row_mask: Option<&[bool]>,
+    ) -> Self {
         #[cfg(test)]
         test_record_row_list_build();
-        let (rows, col_rows) = build_rows_impl(n, a, m, true);
+        let (rows, col_rows) = build_rows_impl(n, a, m, true, row_mask);
         INCIDENCE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             rows,

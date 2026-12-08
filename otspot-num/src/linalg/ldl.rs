@@ -156,7 +156,7 @@ impl LdlFactorizationAmd {
 /// CSC は既に列優先・行昇順で整列されている前提なので、triplet を経由せず
 /// SymbolicSparseColMat::new_checked + SparseColMat::new で直接構築する。
 /// `try_new_from_triplets` の sort/compress を回避し、BOYD2 で 5ms → ~1ms 級。
-fn csc_upper_to_faer_upper(mat: &CscMatrix) -> SparseColMat<usize, f64> {
+pub(super) fn csc_upper_to_faer_upper(mat: &CscMatrix) -> SparseColMat<usize, f64> {
     let n = mat.nrows;
     let symbolic =
         SymbolicSparseColMat::new_checked(n, n, mat.col_ptr.clone(), None, mat.row_ind.clone());
@@ -202,7 +202,7 @@ pub(crate) fn extract_diagonal_signs(
 ///
 /// Side::Upper で渡すため a_upper は上三角 faer SparseColMat であること。
 /// SymmetricOrdering::Identity: AMD は外部で処理済みのため faer 内部では行わない。
-fn build_symbolic_hl(
+pub(super) fn build_symbolic_hl(
     a_upper: &SparseColMat<usize, f64>,
 ) -> Result<SymbolicCholesky<usize>, LdlError> {
     factorize_symbolic_cholesky(
@@ -595,6 +595,8 @@ fn is_q_psd_by_cholesky_impl(
         }
     }
 }
+
+pub use super::ldl_psd::{is_csc_symmetric, is_q_certified_psd};
 
 /// 正定値疎行列の LDL^T 分解を実行する (per-call parallelism = `Par::Seq`、既存互換)。
 pub fn factorize(mat: &CscMatrix) -> Result<LdlFactorization, LdlError> {

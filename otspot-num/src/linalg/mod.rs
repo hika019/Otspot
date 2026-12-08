@@ -3,6 +3,7 @@ pub mod gershgorin;
 pub mod kkt_solver;
 pub mod ldl;
 pub mod ldl_dd;
+pub mod ldl_psd;
 pub mod minres;
 pub mod parallelism;
 pub mod ruiz;

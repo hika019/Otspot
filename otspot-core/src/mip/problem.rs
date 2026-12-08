@@ -12,7 +12,7 @@ use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};
 use crate::qp::QpProblem;
 use crate::tolerances::{FIXED_POINT_FEAS_TOL, INT_ROUND_TOL};
-use otspot_num::linalg::ldl::is_q_psd_by_cholesky;
+use otspot_num::linalg::ldl::{is_csc_symmetric, is_q_certified_psd, is_q_psd_by_cholesky};
 
 /// Construction error for [`MilpProblem`] / [`MiqpProblem`].
 #[non_exhaustive]
@@ -221,12 +221,52 @@ impl MiqpProblem {
                     return true;
                 }
                 let p = crate::conic::qcqp_matrix_to_csc(qc);
+                if !is_csc_symmetric(&p) {
+                    return false;
+                }
                 match ct {
                     ConstraintType::Le => is_q_psd_by_cholesky(&p),
                     ConstraintType::Ge => is_q_psd_by_cholesky(&p.scale_values(-1.0)),
                     ConstraintType::Eq => false,
                 }
             })
+    }
+
+    /// Per-row soundness mask for root linear bound propagation (`tighten_bounds_linear`).
+    ///
+    /// Returns `None` when `quadratic_constraints` is empty (pure MIQP: every row is
+    /// linear and safe to propagate with zero overhead). Otherwise returns `Some(mask)`
+    /// where `mask[k]` is `true` iff `a_k^T x {<=,>=,=} b_k` is a mathematically
+    /// certified necessary condition for row `k`:
+    /// - linear rows (`qc.nnz() == 0` or all stored values zero): always `true`,
+    /// - quadratic `Le` row: `is_q_certified_psd(&Q_k)` (zero positive shift),
+    /// - quadratic `Ge` row: `is_q_certified_psd(&(-Q_k))`,
+    /// - quadratic `Eq` row: `false`.
+    pub(crate) fn root_propagation_row_mask(&self) -> Option<Vec<bool>> {
+        if self.qp.quadratic_constraints.is_empty() {
+            return None;
+        }
+        let mask = self
+            .qp
+            .quadratic_constraints
+            .iter()
+            .zip(&self.qp.constraint_types)
+            .map(|(qc, &ct)| {
+                if qc.nnz() == 0 {
+                    return true;
+                }
+                let p = crate::conic::qcqp_matrix_to_csc(qc);
+                if p.nnz() == 0 {
+                    return true;
+                }
+                match ct {
+                    ConstraintType::Le => is_q_certified_psd(&p),
+                    ConstraintType::Ge => is_q_certified_psd(&p.scale_values(-1.0)),
+                    ConstraintType::Eq => false,
+                }
+            })
+            .collect();
+        Some(mask)
     }
 }
 
@@ -251,7 +291,7 @@ impl Relaxation for MiqpProblem {
         sub.bounds = bounds.to_vec();
         crate::qp::solve_qp_with(&sub, opts)
     }
-    /// Node bound propagation over the linear rows, independent of `Q` (#131).
+    /// Node bound propagation over the linear rows, independent of `Q` (issue 131).
     ///
     /// Propagation reads only `A x {<=,>=,=} b` plus the node box, so it is
     /// objective-independent: every removed value is excluded by a linear row
