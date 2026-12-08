@@ -93,7 +93,10 @@ python3 scripts/run_conic_sweep.py --suite-root data/conic_bench_1m \
 
 `OK / OBJ_MISMATCH / NO_OPT_PROOF / NON_CONVERGED / SOLVER_TIMEOUT /
 SOLVER_INFEASIBLE / PARSE_ERROR / UNSUPPORTED / EXTERNAL_TIMEOUT /
-MEMCG_OOM / CRASH / KILLED_UNKNOWN / MISSING_RUN / NO_ORACLE`
+EXTERNAL_TIMEOUT_KILL / MEMCG_OOM / MEMCG_OOM_SUSPECTED / KILLED_SIGTERM /
+KILLED_UNKNOWN / INTERNAL_ERROR / CRASH / MISSING_RUN / NO_ORACLE`
+(solver 実行系のクラスは計測契約 v2 の run_class を素通し。証拠階層で
+断定は実測証拠があるときだけ — scripts/README-measure-mvp.md「計測契約 v2」)
 
 * 外部 timeout・memcg OOM・クラッシュは `measure_solve.py` の run_class を
   素通し (solver 側の出力が途中でも解を 0 埋めしない — null 規律)。

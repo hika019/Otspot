@@ -106,7 +106,13 @@ def binary_provenance(binary: Path, repo: Path) -> dict:
 def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
               run_root: Path, unit_prefix: str, mem_max: str,
               ext_timeout: float, eps: float) -> dict:
-    """1 問題を measure_solve.py 経由で解いて記録 dict を返す。"""
+    """1 問題を measure_solve.py 経由で解いて記録 dict を返す。
+
+    メモリ・終了関係のフィールドは計測契約 v2 (issue 156) で分離:
+    cgroup_memory_peak_bytes (charge 高水位・cache 含む) と
+    process_maxrss_bytes (ツリー RSS 高水位) は別の物理量。peak_rss_bytes
+    は process_maxrss_bytes の互換コピーで、異なる指標の max ではない。
+    """
     run_dir = run_root / name
     cmd = [sys.executable, str(measure_solve), "--run-dir", str(run_dir),
            "--unit-name", f"{unit_prefix}-{name[:40]}",
@@ -118,8 +124,23 @@ def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
         "run_class": env.get("RUN_CLASS", "MISSING_RUN"),
         "exit_code": _int(env.get("EXIT")),
         "wall_ms": _int(env.get("WALL_MS")),
-        "peak_rss_bytes": _int(env.get("PEAK_BYTES")),
+        "measurement_overhead_ms": _int(env.get("MEASUREMENT_OVERHEAD_MS")),
+        "cgroup_memory_peak_bytes": _int(env.get("CGROUP_PEAK_BYTES")),
+        "cgroup_peak_status": env.get("CGROUP_PEAK_STATUS") or None,
+        "process_maxrss_bytes": _int(env.get("PROCESS_MAXRSS_BYTES")),
+        # 互換: v2 の peak_rss_bytes は process maxrss の同値コピー。
+        "peak_rss_bytes": _int(env.get("PROCESS_MAXRSS_BYTES"))
+                          or _int(env.get("PEAK_BYTES")),
+        "scope_applied": {"1": True, "0": False}.get(env.get("SCOPE_APPLIED", "")),
+        "effective_limit_bytes": _int(env.get("EFFECTIVE_LIMIT_BYTES")),
         "oom_kill": _int(env.get("OOM_KILL")),
+        # memory.events 張力カウンタ (oom = OOM 発火, max = hard limit 衝突)。
+        # 観測状態は oom_kill_status 共通。0 は「読めて発生なし」確認値。
+        "oom_attempts": _int(env.get("OOM_ATTEMPTS")),
+        "limit_events": _int(env.get("LIMIT_EVENTS")),
+        "oom_kill_status": env.get("OOM_KILL_STATUS") or None,
+        "oom_evidence": env.get("OOM_EVIDENCE") or None,
+        "run_env_schema": _int(env.get("RUN_ENV_SCHEMA")),
         "solver_status": None, "objective": None,
         "solver_iters": None, "solver_time_s": None,
     }
