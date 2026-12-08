@@ -435,13 +435,20 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 // empty eta file the live LU already is the exact
                 // factorization of `basis`, so the FTRAN below runs on a
                 // clean factorization without the redundant re-factorization.
-                if basis_mgr.eta_count() > 0 {
-                    basis_mgr.force_refactor_timed(a, basis, options.deadline);
+                if options
+                    .cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
+                }
+                if !basis_mgr.is_fresh_factor_for(basis) {
+                    let refactor_res = basis_mgr.force_refactor_timed(a, basis, options.deadline);
                     crate::simplex::mint_work::note_primal_verify_refactor();
-                    if basis_mgr.refactor_failed {
+                    if let Err(reason) = refactor_res {
                         // Cannot recompute x_b to verify the vertex; never claim
                         // Optimal on a stale x_b.
-                        if basis_mgr.singular_basis {
+                        if reason.is_singular_or_numerical() {
                             return SimplexOutcome::SingularBasis;
                         }
                         return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
@@ -491,9 +498,8 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             let d_corrupt =
                 !d_max_abs.is_finite() || (orig_col_norm > 0.0 && d_max_abs > 1e12 * orig_col_norm);
             if d_corrupt && basis_mgr.eta_count() > 0 {
-                basis_mgr.force_refactor_timed(a, basis, options.deadline);
-                if basis_mgr.refactor_failed {
-                    if basis_mgr.singular_basis {
+                if let Err(reason) = basis_mgr.force_refactor_timed(a, basis, options.deadline) {
+                    if reason.is_singular_or_numerical() {
                         blocked_at_basis.insert(entering_col);
                         consecutive_blocks += 1;
                         if consecutive_blocks > max_consecutive_blocks {
@@ -702,14 +708,14 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             }
         }
 
-        if pivot_unstable {
-            basis_mgr.force_refactor_timed(a, basis, options.deadline);
+        let refactor_res = if pivot_unstable {
+            basis_mgr.force_refactor_timed(a, basis, options.deadline)
         } else {
-            basis_mgr.refactor_if_needed_timed(a, basis, options.deadline);
-        }
+            basis_mgr.refactor_if_needed_timed(a, basis, options.deadline)
+        };
 
-        if basis_mgr.refactor_failed {
-            if basis_mgr.singular_basis {
+        if let Err(reason) = refactor_res {
+            if reason.is_singular_or_numerical() {
                 blocked_at_basis.insert(entering_col);
                 consecutive_blocks += 1;
 

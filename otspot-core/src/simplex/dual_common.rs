@@ -585,11 +585,18 @@ pub(super) fn mint_optimal_after_fresh_reverify(
     // the current basis, so `eta_count() == 0` means the live LU is already
     // the exact factorization of `basis` — a second refactorization there
     // recomputes the identical LU. The fresh FTRAN below is the verification.
-    if basis_mgr.eta_count() > 0 {
-        basis_mgr.force_refactor_timed(a, basis, options.deadline);
+    if options
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
+    }
+    if !basis_mgr.is_fresh_factor_for(basis) {
+        let refactor_res = basis_mgr.force_refactor_timed(a, basis, options.deadline);
         super::mint_work::note_dual_mint_refactor();
-        if basis_mgr.refactor_failed {
-            if basis_mgr.singular_basis {
+        if let Err(reason) = refactor_res {
+            if reason.is_singular_or_numerical() {
                 return SimplexOutcome::SingularBasis;
             }
             return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));

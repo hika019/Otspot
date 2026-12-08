@@ -2495,3 +2495,157 @@ fn primal_verify_refactor_guard_both_sides() {
         "eta 非空なら検証ごとに再因子分解ちょうど 1 回 (s{s:?})"
     );
 }
+
+// ── Issue 150: current validity vs sticky diagnostics & mint state contract ──
+
+/// Revert-then-fail sentinel (dual mint):
+/// 過去に refactor が deadline 超過で失敗し (`ever_refactor_failed() == true`)、
+/// その後 refactor が成功して回復したあとに `update` で eta 非空になった状態で
+/// `mint_optimal_after_fresh_reverify` を呼ぶと、旧設計 (sticky `refactor_failed`)
+/// では偽 `Timeout` になるが、修正後は正常に `Optimal` を返すこと。
+#[test]
+fn issue150_dual_mint_fail_recover_update_avoids_false_timeout() {
+    use crate::basis::{BasisManager, LuBasis, RefactorFailureReason};
+    use crate::simplex::dual_common::mint_optimal_after_fresh_reverify;
+    use otspot_num::sparse::SparseVec;
+    use std::time::{Duration, Instant};
+
+    // min -x0 s.t. x0 + x1 = 1, x >= 0. Hand oracle: x = (1, 0), obj = -1, y = [-1].
+    let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+    let c = vec![-1.0, 0.0];
+    let b = vec![1.0];
+    let opts = SolverOptions::default();
+
+    let mut bm = LuBasis::new_timed(&a, &[1usize], opts.max_etas, None).unwrap();
+
+    // Step 1: Inject expired-deadline refactor failure -> sticky diagnostic becomes true.
+    let past = Instant::now() - Duration::from_secs(1);
+    assert_eq!(
+        bm.force_refactor_timed(&a, &[1usize], Some(past)),
+        Err(RefactorFailureReason::DeadlineExceeded)
+    );
+    assert!(bm.ever_refactor_failed());
+    assert!(!bm.is_current_factor_valid());
+
+    // Step 2: Recovery refactor succeeds.
+    bm.force_refactor_timed(&a, &[1usize], None).unwrap();
+    assert!(bm.is_current_factor_valid());
+    assert!(bm.ever_refactor_failed());
+
+    // Step 3: Commit eta update so eta_count() > 0 at the mint.
+    let (col_rows, col_vals) = a.column(0);
+    let mut alpha_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), 1);
+    bm.ftran(&mut alpha_sv);
+    bm.update(0, 0, &alpha_sv).unwrap();
+    assert_eq!(bm.eta_count(), 1);
+
+    // Step 4: Mint must NOT emit false Timeout; must verify and mint Optimal(-1.0).
+    let basis = vec![0usize];
+    let mut x_b = vec![1.0];
+    let outcome = mint_optimal_after_fresh_reverify(&a, &mut x_b, &c, &b, &basis, &mut bm, 1, &opts);
+    match outcome {
+        SimplexOutcome::Optimal(obj, y) => {
+            assert!((obj - (-1.0)).abs() < 1e-9, "expected obj -1.0, got {obj}");
+            assert!((x_b[0] - 1.0).abs() < 1e-9, "primal certificate x_b={x_b:?}");
+            assert!((y[0] - (-1.0)).abs() < 1e-9, "dual certificate y={y:?}");
+        }
+        other => panic!(
+            "recovered basis with non-empty eta must mint Optimal, not false Timeout/SingularBasis: {other:?}"
+        ),
+    }
+    assert!(bm.is_fresh_factor_for(&basis));
+    assert!(bm.ever_refactor_failed(), "sticky diagnostic remains recorded");
+}
+
+/// Revert-then-fail sentinel (dual mint, eta_count() == 0 loophole + true stop preservation):
+/// 1) `eta_count() == 0` でも未回復の特異基底失敗が残る / 呼び出し側 `basis` が
+///    `LuBasis` の基底と不一致な場合、mint はスキップせず安全に `SingularBasis` で拒否すること。
+/// 2) 真の deadline 超過 / `cancel_flag == true` は決して `Optimal` にせず `Timeout` を返すこと。
+#[test]
+fn issue150_dual_mint_rejects_stale_or_unrecovered_zero_eta_and_honors_stops() {
+    use crate::basis::{BasisManager, LuBasis, RefactorFailureReason};
+    use crate::simplex::dual_common::mint_optimal_after_fresh_reverify;
+    use otspot_num::sparse::SparseVec;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // A = [[1, 0, 1], [0, 1, 0]]: basis [0, 1] is identity, basis [0, 2] is singular.
+    let a = CscMatrix::from_triplets(&[0, 1, 0], &[0, 1, 2], &[1.0, 1.0, 1.0], 2, 3).unwrap();
+    let c = vec![0.0, 0.0, 0.0];
+    let b = vec![1.0, 1.0];
+    let opts = SolverOptions::default();
+
+    // Case A: eta_count() == 0, but caller passes singular basis [0, 2] != bm's [0, 1].
+    // Old `eta_count() > 0` check would skip refactor and falsely mint Optimal!
+    let mut bm = LuBasis::new_timed(&a, &[0, 1], opts.max_etas, None).unwrap();
+    assert_eq!(bm.eta_count(), 0);
+    let mut x_b = vec![1.0, 1.0];
+    let singular_basis = vec![0usize, 2];
+    let outcome = mint_optimal_after_fresh_reverify(
+        &a,
+        &mut x_b,
+        &c,
+        &b,
+        &singular_basis,
+        &mut bm,
+        2,
+        &opts,
+    );
+    assert!(
+        matches!(outcome, SimplexOutcome::SingularBasis),
+        "mismatched/singular basis with eta==0 must never mint Optimal; got {outcome:?}"
+    );
+    assert!(matches!(
+        bm.current_refactor_failure(),
+        Some(RefactorFailureReason::SingularBasis { .. })
+    ));
+
+    // Case B: True expired deadline at eta non-empty mint must return Timeout.
+    let mut bm_dl = LuBasis::new_timed(&a, &[0, 1], opts.max_etas, None).unwrap();
+    let mut piv = SparseVec::from_dense(&[1.0, 0.0]);
+    bm_dl.ftran(&mut piv);
+    bm_dl.update(2, 0, &piv).unwrap();
+    assert_eq!(bm_dl.eta_count(), 1);
+    let expired_opts = SolverOptions {
+        deadline: Some(Instant::now() - Duration::from_secs(1)),
+        ..SolverOptions::default()
+    };
+    let mut x_b_dl = vec![1.0, 1.0];
+    let out_dl = mint_optimal_after_fresh_reverify(
+        &a,
+        &mut x_b_dl,
+        &c,
+        &b,
+        &[2, 1],
+        &mut bm_dl,
+        2,
+        &expired_opts,
+    );
+    assert!(
+        matches!(out_dl, SimplexOutcome::Timeout(_)),
+        "true expired deadline at mint must return Timeout; got {out_dl:?}"
+    );
+
+    // Case C: Preset cancel_flag=true at eta==0 mint must return Timeout (never Optimal).
+    let mut bm_cancel = LuBasis::new_timed(&a, &[0, 1], opts.max_etas, None).unwrap();
+    let cancel_opts = SolverOptions {
+        cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+        ..SolverOptions::default()
+    };
+    let mut x_b_cancel = vec![1.0, 1.0];
+    let out_cancel = mint_optimal_after_fresh_reverify(
+        &a,
+        &mut x_b_cancel,
+        &c,
+        &b,
+        &[0, 1],
+        &mut bm_cancel,
+        2,
+        &cancel_opts,
+    );
+    assert!(
+        matches!(out_cancel, SimplexOutcome::Timeout(_)),
+        "cancel_flag=true at mint must return Timeout; got {out_cancel:?}"
+    );
+}

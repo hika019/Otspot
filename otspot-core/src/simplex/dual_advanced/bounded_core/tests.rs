@@ -2416,3 +2416,120 @@ fn rc_window_deadline_checks_are_chunked_not_per_column() {
         );
     }
 }
+
+/// Issue 150 revert-then-fail sentinel (bounded mint):
+/// 1) 過去の deadline 超過失敗 -> 回復 -> eta 非空 -> bounded mint が偽 Timeout にならないこと。
+/// 2) 過去の特異失敗 -> 基底回復 -> eta 非空 -> bounded mint が偽 SingularBasis にならないこと。
+/// 3) 真の expired deadline / cancel_flag は確実に Timeout を返すこと。
+#[test]
+fn issue150_bounded_mint_fail_recover_update_and_true_stop_contract() {
+    use crate::basis::RefactorFailureReason;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // Simple feasible bounded LP: min -x0 s.t. x0 <= 1, 0 <= x0 <= 2.
+    // Standard form: x0 + s0 = 1, ubs = [2.0, inf]. Basis [0] gives x0 = 1.0 in [0, 2].
+    let lp = LpProblem::new_general(
+        vec![-1.0],
+        CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap(),
+        vec![1.0],
+        vec![ConstraintType::Le],
+        vec![(0.0, 2.0)],
+        None,
+    )
+    .unwrap();
+    let bsf = build_bounded_standard_form(&lp);
+    let opts = SolverOptions::default();
+
+    // 1) Past deadline failure -> recovery -> hand pivot (eta == 1) -> mint MUST return Optimal
+    // (old sticky refactor_failed would emit false Timeout here).
+    let mut state = BoundedDualState::cold(&bsf, &bsf.b);
+    let mut bm = LuBasis::new_timed(&bsf.a, &state.basis, opts.max_etas, None).unwrap();
+    let past = Instant::now() - Duration::from_secs(1);
+    assert_eq!(
+        bm.force_refactor_timed(&bsf.a, &state.basis, Some(past)),
+        Err(RefactorFailureReason::DeadlineExceeded)
+    );
+    assert!(bm.ever_refactor_failed());
+    bm.force_refactor_timed(&bsf.a, &state.basis, None).unwrap();
+
+    let (col_rows, col_vals) = bsf.a.column(0);
+    let mut alpha_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), bsf.m);
+    bm.ftran(&mut alpha_sv);
+    bm.update(0, 0, &alpha_sv).unwrap();
+    assert_eq!(bm.eta_count(), 1);
+    state.basis[0] = 0;
+    state.is_basic[0] = true;
+    state.is_basic[1] = false;
+    state.x_b[0] = 1.0;
+
+    let outcome = iterate::mint_bounded_optimal_for_test(
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &bsf.upper_bounds,
+        &mut state,
+        &mut bm,
+        &opts,
+    );
+    assert!(
+        matches!(outcome, BoundedOutcome::Optimal),
+        "recovered valid basis with non-empty eta must mint Optimal (not false Timeout); got {outcome:?}"
+    );
+    assert!(
+        (state.x_b[0] - 1.0).abs() < 1e-9,
+        "fresh certificate x0=1.0; got {:?}",
+        state.x_b
+    );
+    assert!(bm.is_fresh_factor_for(&state.basis));
+    assert!(bm.ever_refactor_failed());
+
+    // 2) True expired deadline at eta non-empty mint must return Timeout.
+    let mut state_dl = BoundedDualState::cold(&bsf, &bsf.b);
+    let mut bm_dl = LuBasis::new_timed(&bsf.a, &state_dl.basis, opts.max_etas, None).unwrap();
+    let mut alpha_sv2 = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), bsf.m);
+    bm_dl.ftran(&mut alpha_sv2);
+    bm_dl.update(0, 0, &alpha_sv2).unwrap();
+    state_dl.basis[0] = 0;
+    state_dl.is_basic[0] = true;
+    state_dl.is_basic[1] = false;
+    let expired_opts = SolverOptions {
+        deadline: Some(Instant::now() - Duration::from_secs(1)),
+        ..SolverOptions::default()
+    };
+    let out_dl = iterate::mint_bounded_optimal_for_test(
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &bsf.upper_bounds,
+        &mut state_dl,
+        &mut bm_dl,
+        &expired_opts,
+    );
+    assert!(
+        matches!(out_dl, BoundedOutcome::Timeout(_)),
+        "true expired deadline must yield Timeout; got {out_dl:?}"
+    );
+
+    // 3) Preset cancel_flag=true must return Timeout even when eta == 0.
+    let mut state_c = BoundedDualState::cold(&bsf, &bsf.b);
+    let mut bm_c = LuBasis::new_timed(&bsf.a, &state_c.basis, opts.max_etas, None).unwrap();
+    let cancel_opts = SolverOptions {
+        cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+        ..SolverOptions::default()
+    };
+    let out_c = iterate::mint_bounded_optimal_for_test(
+        &bsf.a,
+        &bsf.b,
+        &bsf.c,
+        &bsf.upper_bounds,
+        &mut state_c,
+        &mut bm_c,
+        &cancel_opts,
+    );
+    assert!(
+        matches!(out_c, BoundedOutcome::Timeout(_)),
+        "preset cancel_flag must yield Timeout; got {out_c:?}"
+    );
+}

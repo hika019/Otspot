@@ -43,21 +43,57 @@ pub(crate) trait BasisManager: Send {
     ) -> Result<(), SolverError>;
 }
 
+/// `LuBasis` の再因子分解（refactor）が失敗した理由の型付き分類 (issue 150)。
+///
+/// 「現在の因子化の有効性 / 直近の失敗理由」を「過去の診断履歴 (sticky)」および
+/// 呼び出し側の停止理由（`SimplexOutcome` / `BoundedOutcome`）から分離する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefactorFailureReason {
+    /// 基底行列が構造的または数値的に特異（`SolverError::SingularBasis`）。
+    SingularBasis { step: usize },
+    /// 時間予算超過（`SolverError::DeadlineExceeded`）。
+    DeadlineExceeded,
+    /// 入力不整合・範囲外・その他の数値エラー（外部タイムアウトではない）。
+    NumericalError,
+}
+
+impl RefactorFailureReason {
+    fn from_solver_error(err: &SolverError) -> Self {
+        match err {
+            SolverError::SingularBasis { step } => Self::SingularBasis { step: *step },
+            SolverError::DeadlineExceeded => Self::DeadlineExceeded,
+            _ => Self::NumericalError,
+        }
+    }
+
+    /// 外部タイムアウトではなく、特異基底または数値/入力エラーによる失敗か。
+    pub(crate) fn is_singular_or_numerical(self) -> bool {
+        matches!(self, Self::SingularBasis { .. } | Self::NumericalError)
+    }
+}
+
 /// eta ファイル更新付きの LU 分解ベース基底管理構造体
 ///
 /// 初期因子分解後は eta ファイルにより逐次更新し、
 /// 蓄積誤差が閾値を超えると全再因子分解（refactoring）を行う。
+///
+/// # 状態契約 (issue 150)
+/// - `basis_generation`: `update` 成功または別基底での再因子分解成功ごとに増加。
+/// - `factor_generation`: 現在の `lu` が対応する基底世代。再因子分解成功時に
+///   `factor_generation = basis_generation` かつ `eta_count() == 0` となる。
+/// - `current_refactor_error`: 直近の再因子分解試行が失敗して未回復なら `Some(reason)`。
+///   再因子分解が成功した場合のみ `None` に回復する（`update` 単独では回復しない）。
+/// - `ever_refactor_failed` / `ever_singular_basis`: ライフタイム中の過去診断（sticky）。
+///   再因子分解成功後もリセットされず、現在の因子化有効性の判定には用いない。
 pub(crate) struct LuBasis {
     lu: lu::LuFactorization,
     eta_file: eta::EtaFile,
     basis_indices: Vec<usize>,
-    /// 再因子分解が特異基底（SingularBasis）により失敗した場合 true。
-    /// DeadlineExceeded では false のまま。
-    /// 呼び出し元はこのフラグを確認して適切な outcome を返すこと。
-    pub(crate) singular_basis: bool,
-    /// 再因子分解が失敗した場合 true（SingularBasis または DeadlineExceeded）。
-    /// 呼び出し元はこのフラグを確認してsolverを安全に打ち切ること。
-    pub(crate) refactor_failed: bool,
+    basis_generation: u64,
+    factor_generation: u64,
+    current_refactor_error: Option<RefactorFailureReason>,
+    ever_refactor_failed: bool,
+    ever_singular_basis: bool,
     solve_scratch: MemBuffer,
 }
 
@@ -85,8 +121,11 @@ impl LuBasis {
             lu,
             eta_file: eta::EtaFile::new(effective_max_etas),
             basis_indices: basis.to_vec(),
-            singular_basis: false,
-            refactor_failed: false,
+            basis_generation: 0,
+            factor_generation: 0,
+            current_refactor_error: None,
+            ever_refactor_failed: false,
+            ever_singular_basis: false,
             solve_scratch,
         })
     }
@@ -101,29 +140,85 @@ impl LuBasis {
         self.eta_file.etas.len()
     }
 
+    /// 現在の基底世代番号を返す。
+    #[cfg(test)]
+    pub(crate) fn basis_generation(&self) -> u64 {
+        self.basis_generation
+    }
+
+    /// 現在の `lu` が対応する因子化世代番号を返す。
+    #[cfg(test)]
+    pub(crate) fn factor_generation(&self) -> u64 {
+        self.factor_generation
+    }
+
+    /// 直近の再因子分解試行が失敗して未回復の場合、その理由を返す。
+    #[cfg(test)]
+    pub(crate) fn current_refactor_failure(&self) -> Option<RefactorFailureReason> {
+        self.current_refactor_error
+    }
+
+    /// 現在の因子化が有効（未回復の再因子分解失敗がない）か。
+    #[cfg(test)]
+    pub(crate) fn is_current_factor_valid(&self) -> bool {
+        self.current_refactor_error.is_none()
+    }
+
+    /// 過去の診断フラグ（sticky）: この `LuBasis` で一度でも再因子分解が失敗したか。
+    #[cfg(test)]
+    pub(crate) fn ever_refactor_failed(&self) -> bool {
+        self.ever_refactor_failed
+    }
+
+    /// 過去の診断フラグ（sticky）: この `LuBasis` で一度でも特異基底に遭遇したか。
+    #[cfg(test)]
+    pub(crate) fn ever_singular_basis(&self) -> bool {
+        self.ever_singular_basis
+    }
+
+    /// 現在の `lu` が指定された `basis` の厳密な fresh 因子分解であり、
+    /// 未回復の失敗も eta 蓄積もないことを検証する。
+    ///
+    /// mint 経路の重複因子化スキップはこの契約を満たす場合のみ許可される。
+    pub(crate) fn is_fresh_factor_for(&self, basis: &[usize]) -> bool {
+        self.current_refactor_error.is_none()
+            && self.eta_file.etas.is_empty()
+            && self.factor_generation == self.basis_generation
+            && self.basis_indices.as_slice() == basis
+    }
+
     /// eta ファイルをクリアして強制的に基底行列を再因子分解する。
     ///
-    /// 数値的に不安定なピボット（|pivot| / max_col が極めて小さい）の場合に
-    /// 呼び出し元が使用する。成功すれば eta クリア + LU 更新、失敗は `refactor_failed = true`。
+    /// 成功時は `lu`・`basis_indices`・`factor_generation` を更新して eta をクリアし、
+    /// `current_refactor_error` を `None` に回復させる（過去の sticky 診断フラグは保持）。
+    /// 失敗時は既存の `lu`・eta・`basis_indices` を保持し、`current_refactor_error` を
+    /// 今回の失敗理由で上書きするとともに sticky 診断フラグを記録する。
     pub(crate) fn force_refactor_timed(
         &mut self,
         a: &CscMatrix,
         basis: &[usize],
         deadline: Option<Instant>,
-    ) {
+    ) -> Result<(), RefactorFailureReason> {
         match refactor::refactor_timed(a, basis, deadline) {
             Ok(new_lu) => {
                 self.lu = new_lu;
                 self.eta_file.etas.clear();
-                self.basis_indices = basis.to_vec();
+                if self.basis_indices.as_slice() != basis {
+                    self.basis_generation = self.basis_generation.wrapping_add(1);
+                    self.basis_indices = basis.to_vec();
+                }
+                self.factor_generation = self.basis_generation;
+                self.current_refactor_error = None;
+                Ok(())
             }
-            Err(otspot_num::SolverError::SingularBasis { .. }) => {
-                self.singular_basis = true;
-                self.refactor_failed = true;
-            }
-            Err(_) => {
-                // DeadlineExceeded など
-                self.refactor_failed = true;
+            Err(err) => {
+                let reason = RefactorFailureReason::from_solver_error(&err);
+                self.current_refactor_error = Some(reason);
+                self.ever_refactor_failed = true;
+                if matches!(reason, RefactorFailureReason::SingularBasis { .. }) {
+                    self.ever_singular_basis = true;
+                }
+                Err(reason)
             }
         }
     }
@@ -133,29 +228,20 @@ impl LuBasis {
     /// # timeout audit fix
     /// refactor_if_needed の deadline 対応版。O(m²〜m³) の LU 再因子分解に
     /// deadline を渡すことで大規模 Simplex でのハングを防止する。
-    /// 特異基底または deadline 超過どちらの場合も `refactor_failed = true` を設定する。
+    /// `needs_refactor()` が false でも未回復の失敗状態が残っている場合は
+    /// `Err(reason)` を返して呼び出し元へ通知する。
     pub(crate) fn refactor_if_needed_timed(
         &mut self,
         a: &CscMatrix,
         basis: &[usize],
         deadline: Option<Instant>,
-    ) {
+    ) -> Result<(), RefactorFailureReason> {
         if self.eta_file.needs_refactor() {
-            match refactor::refactor_timed(a, basis, deadline) {
-                Ok(new_lu) => {
-                    self.lu = new_lu;
-                    self.eta_file.etas.clear();
-                    self.basis_indices = basis.to_vec();
-                }
-                Err(otspot_num::SolverError::SingularBasis { .. }) => {
-                    // 特異基底: SingularBasis フラグを立て、呼び出し元が NumericalError を返せるようにする
-                    self.singular_basis = true;
-                    self.refactor_failed = true;
-                }
-                Err(_) => {
-                    // DeadlineExceeded など: refactor_failed のみ
-                    self.refactor_failed = true;
-                }
+            self.force_refactor_timed(a, basis, deadline)
+        } else {
+            match self.current_refactor_error {
+                Some(reason) => Err(reason),
+                None => Ok(()),
             }
         }
     }
@@ -231,6 +317,7 @@ impl BasisManager for LuBasis {
         let eta = eta::add_eta_sparse(pivot_col, leaving_row, pivot);
         self.eta_file.etas.push(eta);
         self.basis_indices[leaving_row] = entering_col;
+        self.basis_generation = self.basis_generation.wrapping_add(1);
         Ok(())
     }
 }
@@ -373,7 +460,7 @@ mod tests {
         );
 
         // refactor後: etaクリア、ftran/btran正常動作
-        lb.refactor_if_needed_timed(&a, &basis, None);
+        lb.refactor_if_needed_timed(&a, &basis, None).unwrap();
         assert!(
             !lb.eta_file.needs_refactor(),
             "After refactor, should not need refactor"
@@ -421,7 +508,7 @@ mod tests {
         assert!(lb.eta_file.needs_refactor());
 
         // Refactor should reset etas
-        lb.refactor_if_needed_timed(&a, &basis, None);
+        lb.refactor_if_needed_timed(&a, &basis, None).unwrap();
         assert!(!lb.eta_file.needs_refactor());
         assert_eq!(lb.eta_file.etas.len(), 0);
 
@@ -433,5 +520,195 @@ mod tests {
 
         let check = a.mat_vec_mul(&x).unwrap();
         assert_vec_near(&check, &rhs_orig, 1e-10);
+    }
+
+    #[test]
+    fn issue150_fail_recover_update_separates_validity_from_sticky_diagnostics() {
+        // A = [[2, 1, 0, 3], [1, 3, 1, 1], [0, 1, 2, 2]]
+        let dense = vec![
+            vec![2.0, 1.0, 0.0, 3.0],
+            vec![1.0, 3.0, 1.0, 1.0],
+            vec![0.0, 1.0, 2.0, 2.0],
+        ];
+        let a = dense_to_csc(&dense, 3, 4);
+        let basis = vec![0, 1, 2];
+        let mut lb = LuBasis::new(&a, &basis, 50).unwrap();
+
+        assert_eq!(lb.basis_generation(), 0);
+        assert_eq!(lb.factor_generation(), 0);
+        assert!(lb.is_current_factor_valid());
+        assert!(lb.is_fresh_factor_for(&basis));
+        assert!(!lb.ever_refactor_failed());
+        assert!(!lb.ever_singular_basis());
+
+        // 1) Expired deadline fault injection: fails with DeadlineExceeded.
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        let err = lb.force_refactor_timed(&a, &basis, Some(past)).unwrap_err();
+        assert_eq!(err, RefactorFailureReason::DeadlineExceeded);
+        assert_eq!(
+            lb.current_refactor_failure(),
+            Some(RefactorFailureReason::DeadlineExceeded)
+        );
+        assert!(!lb.is_current_factor_valid());
+        assert!(!lb.is_fresh_factor_for(&basis));
+        assert!(lb.ever_refactor_failed());
+        assert!(!lb.ever_singular_basis());
+
+        // 2) Recovery refactor succeeds: current validity recovers, sticky diagnostic remains true.
+        lb.force_refactor_timed(&a, &basis, None)
+            .expect("recovery refactor must succeed");
+        assert_eq!(lb.current_refactor_failure(), None);
+        assert!(lb.is_current_factor_valid());
+        assert!(lb.is_fresh_factor_for(&basis));
+        assert_eq!(lb.eta_count(), 0);
+        assert_eq!(lb.basis_generation(), lb.factor_generation());
+        assert!(
+            lb.ever_refactor_failed(),
+            "historical diagnostic flag must stay sticky after recovery"
+        );
+        assert!(!lb.ever_singular_basis());
+
+        // 3) Eta update after recovery advances basis_generation without re-triggering error.
+        let mut pivot_sv = SparseVec::from_dense(&[3.0, 1.0, 2.0]);
+        lb.ftran(&mut pivot_sv);
+        lb.update(3, 1, &pivot_sv).unwrap();
+        let new_basis = vec![0, 3, 2];
+        assert_eq!(lb.eta_count(), 1);
+        assert_eq!(lb.basis_generation(), lb.factor_generation() + 1);
+        assert!(lb.is_current_factor_valid());
+        assert!(!lb.is_fresh_factor_for(&new_basis));
+
+        // 4) Subsequent refactor on new_basis succeeds and restores fresh-factor invariant.
+        lb.force_refactor_timed(&a, &new_basis, None).unwrap();
+        assert_eq!(lb.eta_count(), 0);
+        assert_eq!(lb.basis_generation(), lb.factor_generation());
+        assert!(lb.is_fresh_factor_for(&new_basis));
+        assert!(lb.ever_refactor_failed());
+    }
+
+    #[test]
+    fn issue150_fail_then_fail_preserves_latest_reason_without_cross_contamination() {
+        // Col 0 and Col 2 are identical -> basis [0, 2] is singular; [0, 1] is identity.
+        let a = dense_to_csc(&[vec![1.0, 0.0, 1.0], vec![0.0, 1.0, 0.0]], 2, 3);
+        let good_basis = vec![0, 1];
+        let singular_basis = vec![0, 2];
+        let mut lb = LuBasis::new(&a, &good_basis, 50).unwrap();
+
+        // Fail 1: SingularBasis
+        let err1 = lb
+            .force_refactor_timed(&a, &singular_basis, None)
+            .unwrap_err();
+        assert!(matches!(err1, RefactorFailureReason::SingularBasis { .. }));
+        assert!(lb.ever_refactor_failed());
+        assert!(lb.ever_singular_basis());
+
+        // Fail 2: DeadlineExceeded must NOT be misclassified as SingularBasis.
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        let err2 = lb
+            .force_refactor_timed(&a, &good_basis, Some(past))
+            .unwrap_err();
+        assert_eq!(err2, RefactorFailureReason::DeadlineExceeded);
+        assert_eq!(
+            lb.current_refactor_failure(),
+            Some(RefactorFailureReason::DeadlineExceeded)
+        );
+        assert!(
+            lb.ever_singular_basis(),
+            "historical singular diagnostic stays sticky"
+        );
+
+        // Fail 3: Out-of-bounds basis column maps to NumericalError (not DeadlineExceeded).
+        let oob_basis = vec![0, 99];
+        let err3 = lb.force_refactor_timed(&a, &oob_basis, None).unwrap_err();
+        assert_eq!(err3, RefactorFailureReason::NumericalError);
+        assert!(err3.is_singular_or_numerical());
+    }
+
+    #[test]
+    fn issue150_singular_then_basis_change_recovers_only_after_successful_refactor() {
+        // A = [[1, 0, 1, 2], [0, 1, 0, 1]]
+        let a = dense_to_csc(&[vec![1.0, 0.0, 1.0, 2.0], vec![0.0, 1.0, 0.0, 1.0]], 2, 4);
+        let basis_init = vec![0, 1];
+        let singular_basis = vec![0, 2];
+        let recovered_basis = vec![3, 1];
+        let mut lb = LuBasis::new(&a, &basis_init, 50).unwrap();
+
+        // Singular refactor fails; existing LU/basis_indices remain intact.
+        let err = lb
+            .force_refactor_timed(&a, &singular_basis, None)
+            .unwrap_err();
+        assert!(matches!(err, RefactorFailureReason::SingularBasis { .. }));
+        assert_eq!(lb.basis_indices, basis_init);
+        assert!(!lb.is_fresh_factor_for(&basis_init));
+
+        // An eta update alone must NOT clear current_refactor_failure.
+        let mut col3 = SparseVec::from_dense(&[2.0, 1.0]);
+        lb.ftran(&mut col3);
+        lb.update(3, 0, &col3).unwrap();
+        assert!(
+            matches!(
+                lb.current_refactor_failure(),
+                Some(RefactorFailureReason::SingularBasis { .. })
+            ),
+            "update alone must not clear an unrecovered refactor failure"
+        );
+        // refactor_if_needed_timed with needs_refactor() == false still surfaces the unrecovered error.
+        assert!(matches!(
+            lb.refactor_if_needed_timed(&a, &recovered_basis, None),
+            Err(RefactorFailureReason::SingularBasis { .. })
+        ));
+
+        // Full refactor on the new non-singular basis recovers validity and FTRAN accuracy.
+        lb.force_refactor_timed(&a, &recovered_basis, None).unwrap();
+        assert!(lb.is_current_factor_valid());
+        assert!(lb.is_fresh_factor_for(&recovered_basis));
+        assert!(lb.ever_singular_basis());
+
+        let rhs = vec![5.0, 4.0];
+        let mut sv = SparseVec::from_dense(&rhs);
+        lb.ftran(&mut sv);
+        let x = sv.to_dense();
+        // B_new = [[2, 0], [1, 1]] -> x = [2.5, 1.5]
+        assert_vec_near(&x, &[2.5, 1.5], 1e-10);
+    }
+
+    #[test]
+    fn issue150_parallel_independent_lu_basis_instances_do_not_interfere() {
+        let a = std::sync::Arc::new(dense_to_csc(
+            &[vec![1.0, 0.0, 1.0], vec![0.0, 1.0, 0.0]],
+            2,
+            3,
+        ));
+        let a_fail = std::sync::Arc::clone(&a);
+        let a_ok = std::sync::Arc::clone(&a);
+
+        let t_fail = std::thread::spawn(move || {
+            let mut lb = LuBasis::new(&a_fail, &[0, 1], 10).unwrap();
+            let past = Instant::now() - std::time::Duration::from_secs(1);
+            for _ in 0..20 {
+                assert!(lb.force_refactor_timed(&a_fail, &[0, 2], None).is_err());
+                assert!(lb
+                    .force_refactor_timed(&a_fail, &[0, 1], Some(past))
+                    .is_err());
+            }
+            assert!(lb.ever_singular_basis());
+            assert!(lb.ever_refactor_failed());
+        });
+
+        let t_ok = std::thread::spawn(move || {
+            let mut lb = LuBasis::new(&a_ok, &[0, 1], 10).unwrap();
+            for _ in 0..20 {
+                lb.force_refactor_timed(&a_ok, &[0, 1], None).unwrap();
+                assert!(lb.is_fresh_factor_for(&[0, 1]));
+                assert!(!lb.ever_refactor_failed());
+                assert!(!lb.ever_singular_basis());
+                let mut rhs = SparseVec::from_dense(&[3.0, 7.0]);
+                lb.ftran(&mut rhs);
+                assert_vec_near(&rhs.to_dense(), &[3.0, 7.0], 1e-10);
+            }
+        });
+
+        t_fail.join().unwrap();
+        t_ok.join().unwrap();
     }
 }

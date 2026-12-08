@@ -294,11 +294,18 @@ fn mint_bounded_optimal_after_fresh_reverify(
     // per bounded-dispatch LP solve. The fresh FTRAN below still recomputes
     // `x_b` from scratch on the clean factorization — verification strength
     // is unchanged whenever any eta was ever applied.
-    if basis_mgr.eta_count() > 0 {
-        basis_mgr.force_refactor_timed(a, &state.basis, options.deadline);
+    if options
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
+    }
+    if !basis_mgr.is_fresh_factor_for(&state.basis) {
+        let refactor_res = basis_mgr.force_refactor_timed(a, &state.basis, options.deadline);
         REVERIFY_REFACTORS.set(REVERIFY_REFACTORS.get() + 1);
-        if basis_mgr.refactor_failed {
-            if basis_mgr.singular_basis {
+        if let Err(reason) = refactor_res {
+            if reason.is_singular_or_numerical() {
                 return BoundedOutcome::SingularBasis;
             }
             return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
