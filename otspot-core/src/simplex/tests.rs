@@ -2542,7 +2542,8 @@ fn issue150_dual_mint_fail_recover_update_avoids_false_timeout() {
     // Step 4: Mint must NOT emit false Timeout; must verify and mint Optimal(-1.0).
     let basis = vec![0usize];
     let mut x_b = vec![1.0];
-    let outcome = mint_optimal_after_fresh_reverify(&a, &mut x_b, &c, &b, &basis, &mut bm, 1, &opts);
+    let outcome =
+        mint_optimal_after_fresh_reverify(&a, &mut x_b, &c, &b, &basis, &mut bm, 1, &opts);
     match outcome {
         SimplexOutcome::Optimal(obj, y) => {
             assert!((obj - (-1.0)).abs() < 1e-9, "expected obj -1.0, got {obj}");
@@ -2554,7 +2555,10 @@ fn issue150_dual_mint_fail_recover_update_avoids_false_timeout() {
         ),
     }
     assert!(bm.is_fresh_factor_for(&basis));
-    assert!(bm.ever_refactor_failed(), "sticky diagnostic remains recorded");
+    assert!(
+        bm.ever_refactor_failed(),
+        "sticky diagnostic remains recorded"
+    );
 }
 
 /// Revert-then-fail sentinel (dual mint, eta_count() == 0 loophole + true stop preservation):
@@ -2582,16 +2586,8 @@ fn issue150_dual_mint_rejects_stale_or_unrecovered_zero_eta_and_honors_stops() {
     assert_eq!(bm.eta_count(), 0);
     let mut x_b = vec![1.0, 1.0];
     let singular_basis = vec![0usize, 2];
-    let outcome = mint_optimal_after_fresh_reverify(
-        &a,
-        &mut x_b,
-        &c,
-        &b,
-        &singular_basis,
-        &mut bm,
-        2,
-        &opts,
-    );
+    let outcome =
+        mint_optimal_after_fresh_reverify(&a, &mut x_b, &c, &b, &singular_basis, &mut bm, 2, &opts);
     assert!(
         matches!(outcome, SimplexOutcome::SingularBasis),
         "mismatched/singular basis with eta==0 must never mint Optimal; got {outcome:?}"
