@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lu_basis_refactor_after_50_etas() {
+    fn test_lu_basis_refactor_after_50_etas_returns_ok() {
         // max_etas=50 で 50個のeta蓄積後にrefactorが発動すること
         let dense = vec![
             vec![2.0, 1.0, 0.0],
@@ -488,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lu_basis_refactor() {
+    fn test_lu_basis_refactor_returns_ok() {
         // Test that refactor_if_needed works correctly
         let dense = vec![
             vec![2.0, 1.0, 0.0],
