@@ -117,29 +117,56 @@ v2 実測は proc_rss=78.0MiB / cg_peak=83.4MiB に分離 — v1 単一列の 79
 
 ## 4. 再基準化
 
-### 4.1 #121 measure_mvp full tier
+### 4.1 #121 measure_mvp full tier — 完了
 
-実行中 (この PR の生命周期中に follow-up commit で成果物を反映)。
-main repo クリーン HEAD 85dd0e06 ビルドバイナリ、jobs=1 / timeout 600 /
-ext-timeout 900 / mem-max 12G / eps 1e-6 — 旧 baseline
-(`bench_results/measure_mvp_baseline_20261202`, commit be03128b 計測・
-MemorySwapMax=1G 混合環境) と同一条件。出力:
-`bench_results/measure_mvp_baseline_156.{jsonl,md}`。
+条件: main repo クリーン HEAD 85dd0e06 バイナリ / jobs=1 / timeout 600 /
+ext-timeout 900 / mem-max 12G / eps 1e-6 / MemorySwapMax=0。
+成果物: `tables/baseline_156.jsonl` / `tables/baseline_156.md` (18 問、
+`check-schema` 18 records OK)、新旧対照: `tables/baseline_121_oldnew.md`。
+旧 baseline は `bench_results/measure_mvp_baseline_20261202`
+(commit be03128b 計測・MemorySwapMax=1G 混在 era)。
 
-新旧 diff の着眼点: (a) 短時間 row の wall_ms がsolver 実時間 + ≈10ms に
-収まること (A/B §3 で実証済み、旧 wall との差はハーネス由来の定数)、
-(b) `peak_rss_bytes` が maxrss 単独指標になり `cgroup_memory_peak_bytes` と
-分離されること、(c) MemorySwapMax=0 (v1 後期~v2) により LP/MILP の
-peak/生存性が旧 1G-cap 行と別物になること (README 互換注記参照)。
-solver 挙動は無変更のため、Optimal/Timeout の判定点 (medium/large の
-600s 到達) は再現するはずで、再現しない場合はハーネスでなく solver 側の
-差異として調査する。
+| 観察点 | 結果 |
+|---|---|
+| 短時間 row の wall | qp 全系・milp_small で Δwall -87〜-167ms。§3 の同一バイナリ A/B が示したハーネス定数 (-98〜-113ms) と整合 (例 milp_small_s1: 旧ハーネス×新バイナリ 649ms → 新 baseline 535ms = -114ms) |
+| 長時間 row の wall | lp/milp の 600s 台 row はsolver 支配で差はノイズ範囲 (±1.2s 内)。内部 timeout 記録 (status=Timeout) は無変化 |
+| 合計 wall | 5476.8s → 4841.4s。ただしこれは (a) ハーネス -100ms×18 と (b) be03128b→85dd0e06 の solver 変更 (#153/#154 系) の合計で、内訳は下の 2 row のsolver 挙動変化が主因 |
+| solver 挙動変化 (ハーネスと無関係、注記) | lp_large ×2: 旧は 600s 内部 timeout に到達せず 900s 外部 kill (EXTERNAL_TIMEOUT) → 新バイナリは 600s で内部 Timeout 記録し exit 0 (run_class=OK)。milp_medium: s1 が Timeout 600s→Optimal 189s、s2 が Optimal 211s→Timeout 600s に反転 (B&B 挙動変更。obj_rel_err 8.00e-03 は同じ値が seed 間で行き来しており、#121 ラウンドの「判定反転」とは性質が異なる。solver 側 issue として別途注視) |
+| peak 分離の実証 | lp_small_s1: 旧 mixed 92.6MiB vs 新 maxrss 81.3MiB、差 11.3MiB ≈ probe (`systemd-run true`) footprint 11.25MiB — E4 の混入が旧 baseline 数値に実際に載っていた。charge (cg) は全 row で別値として分離記録された |
+| 分類 | 18/18 OK (process 正常終了)。solver 側 Timeout は status 側に記録 (契約通り run_class に潰さない)。OOM/kill 系はゼロ |
 
-### 4.2 #132 conic sweep
+### 4.2 #132 conic sweep — 完了
 
-#121 再基準化完了後 (CPU 競合回避のため順次)、§5 のコマンドで
-`bench_results/conic_sweep_156.{jsonl,csv,md}` を生成し、CSV 列変更
- (混成 peak 列 → 分離 2 列) を含む新旧対照を追記する。
+旧 sweep 成果物が worktree 整理で残っていないため、#132 系は
+**同一 suite・同一 solve_cbf (85dd0e06) での新旧ハーネス直接 A/B** を行った。
+条件: 既定 grid (4 family × 3 scale × 2 seed = 24 問)、jobs=4、timeout 120、
+mem-max 12G。新ハーネス sweep → 旧ハーネス sweep (`--skip-generate` で
+同一 suite 再利用) の順で逐次実行。対照表: `tables/conic_132_oldnew.md`、
+成果物: `tables/conic_sweep_156.{jsonl,csv,md}`。
+
+- result / objective 一致 24/24 → ハーネス差が solver 結果に無干渉である
+  ことの対照実験を兼ねる。
+- wall(old−new) = +68〜+123ms (median +99ms) — §3 と同じハーネス定数が
+  conic 系にも一律に載っていたことの確認。
+- 分類: 新旧とも 24/24 OK。OOM counters observed 18/24 (全て 0 = 張力ゼロの
+  確認値)、not-observed 6/24 は wall ≈30ms の超短 run (scope 生成 ≈30ms と
+  初回サンプルの競合)。**旧ハーネスは同じ run に sleep で 122ms の wall を
+  作って「観測」していた** — 水増しで得た観測と、正直な観測不能の対比そのもの。
+- 混成 peak の実証: b1000 群の旧値 13.0MiB は new 分離値 (rss 12MiB /
+  cg 0〜12MiB) のどちらでもない異指標 max で、scope 内包範囲 (systemd-run
+  exec 以降) と maxrss 伝播 (測量子 footprint) の差がそのまま数値差になった。
+
+### 4.3 再基準化の结论
+
+- 短時間問題の wall は「solver 実時間 + ≈10ms」に収束し、v1 系の
+  「wall ≈ 実時間 + 100〜120ms」水増しが baseline 表・README 性能表・
+  issue 121/132 の全数値比較から除去された。
+- メモリは 3 指標 (process maxrss / cgroup charge / reclaim 不能 charge) が
+  別列で記録され、旧 mixed peak との復元不能な連続性は §5 の再現手順で
+  切り分け可能。
+- OOM 断定は実測証拠制約となり、制御試験 (視覚不能化 → KILLED_UNKNOWN、
+  実 OOM → oom_kill カウンタ確定) と実 sweep (24/24 で張力ゼロ確認) の
+  両面で検証した。
 
 ## 5. 再現コマンド
 
@@ -166,4 +193,14 @@ python3 scripts/run_conic_sweep.py \
     --jsonl bench_results/conic_sweep_156.jsonl \
     --csv bench_results/conic_sweep_156.csv \
     --table-out bench_results/conic_sweep_156.md
+
+# conic 新旧ハーネス A/B (上と同 suite・同 binary。旧スクリプトは
+# 85dd0e06 から復元して --skip-generate で実行)
+git show 85dd0e06:scripts/run_conic_sweep.py > /tmp/old_scripts/run_conic_sweep.py
+git show 85dd0e06:scripts/conic_harness.py > /tmp/old_scripts/conic_harness.py
+git show 85dd0e06:scripts/measure_solve.py > /tmp/old_scripts/measure_solve.py
+git show 85dd0e06:scripts/gen_conic_bench.py > /tmp/old_scripts/gen_conic_bench.py
+git show 85dd0e06:scripts/cbflib.py > /tmp/old_scripts/cbflib.py
+cd /tmp/old_scripts && python3 run_conic_sweep.py --suite-root <repo>/data/conic_bench \
+    --skip-generate --binary <repo-main>/target/release/examples/solve_cbf ...
 ```
