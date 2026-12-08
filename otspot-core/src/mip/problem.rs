@@ -291,7 +291,7 @@ impl Relaxation for MiqpProblem {
         sub.bounds = bounds.to_vec();
         crate::qp::solve_qp_with(&sub, opts)
     }
-    /// Node bound propagation over the linear rows, independent of `Q` (#131).
+    /// Node bound propagation over the linear rows, independent of `Q` (issue 131).
     ///
     /// Propagation reads only `A x {<=,>=,=} b` plus the node box, so it is
     /// objective-independent: every removed value is excluded by a linear row

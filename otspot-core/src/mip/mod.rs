@@ -77,7 +77,7 @@ pub(crate) trait Relaxation {
     ///
     /// MILP and pure MIQP return `Some((&A, &b, &constraint_types))` so the B&B
     /// driver calls [`presolve::tighten_bounds_at_node`] before each node solve
-    /// (#111 / #131: propagation reads only the linear rows and the node box,
+    /// (#111 / issue 131: propagation reads only the linear rows and the node box,
     /// so it is independent of the LP/QP objective and applies to both).
     /// Relaxations without a sound linear row set — e.g. an MIQCP instance
     /// whose rows carry quadratic terms — keep the default `None` and skip
@@ -461,7 +461,7 @@ pub fn solve_miqp_with_stats(
     // `is_convex()`'s shifted LDL^T accepts jitter-band indefinite matrices whose
     // `-η ||x||^2` term grows unboundedly on large boxes. `root_propagation_row_mask`
     // retains all linear rows plus certified-PSD/NSD quadratic rows and skips only
-    // uncertified quadratic rows (#147).
+    // uncertified quadratic rows (issue 147).
     if !problem.integer_vars.is_empty() {
         let n = problem.qp.num_vars;
         let mask = integer_mask(n, &problem.integer_vars);
@@ -1122,7 +1122,7 @@ fn solve_node_relaxation<R: Relaxation>(
 }
 
 /// Per-node bound propagation for every relaxation exposing
-/// [`Relaxation::propagation_data`] (MILP and pure MIQP, #111 / #131;
+/// [`Relaxation::propagation_data`] (MILP and pure MIQP, #111 / issue 131;
 /// `Ok(None)` when the relaxation exposes none).
 /// `Err(Infeasible)` means propagation proved the node's bounds infeasible;
 /// the caller must count it pruned and `continue`. `Err(Interrupted)` means

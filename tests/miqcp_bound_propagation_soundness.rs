@@ -1,4 +1,4 @@
-//! Issue #147: Soundness of MIQCP root/node linear bound propagation.
+//! issue 147: Soundness of MIQCP root/node linear bound propagation.
 //!
 //! Covers:
 //! - Revert-then-fail sentinels for jitter-band indefinite `Le`/`Ge` matrices
@@ -50,7 +50,12 @@ fn sentinel_jitter_indefinite_le_no_false_infeasible() {
     )
     .unwrap();
     let mut qc = QcqpMatrix::new(2);
-    qc.triplets = vec![(0, 0, 1.0), (0, 1, 1.0 + eta), (1, 0, 1.0 + eta), (1, 1, 1.0)];
+    qc.triplets = vec![
+        (0, 0, 1.0),
+        (0, 1, 1.0 + eta),
+        (1, 0, 1.0 + eta),
+        (1, 1, 1.0),
+    ];
     qp.set_quadratic_constraints(vec![qc]).unwrap();
 
     let miqp = MiqpProblem::new(qp, vec![0, 1]).unwrap();
@@ -90,7 +95,12 @@ fn sentinel_jitter_indefinite_le_no_false_optimum() {
     )
     .unwrap();
     let mut qc0 = QcqpMatrix::new(2);
-    qc0.triplets = vec![(0, 0, 1.0), (0, 1, 1.0 + eta), (1, 0, 1.0 + eta), (1, 1, 1.0)];
+    qc0.triplets = vec![
+        (0, 0, 1.0),
+        (0, 1, 1.0 + eta),
+        (1, 0, 1.0 + eta),
+        (1, 1, 1.0),
+    ];
     qp.set_quadratic_constraints(vec![qc0, QcqpMatrix::new(2)])
         .unwrap();
 
@@ -299,8 +309,16 @@ fn certified_nsd_ge_row_tightens_at_root_and_solves_feasible() {
         res2.status,
         SolveStatus::Optimal | SolveStatus::NonconvexGlobal
     ));
-    assert!((res2.solution[0] - 2.0).abs() < 1e-5, "got {:?}", res2.solution);
-    assert!((res2.objective - (-2.0)).abs() < 1e-4, "got {}", res2.objective);
+    assert!(
+        (res2.solution[0] - 2.0).abs() < 1e-5,
+        "got {:?}",
+        res2.solution
+    );
+    assert!(
+        (res2.objective - (-2.0)).abs() < 1e-4,
+        "got {}",
+        res2.objective
+    );
 }
 
 /// Non-convex quadratic constraints (indefinite Le, PSD Ge, nonzero Eq) must be

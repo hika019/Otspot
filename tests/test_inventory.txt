@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.152 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3654 testcases, 45 ignored
+# totals: 3666 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2942,6 +2942,9 @@ otspot-num	linalg::ldl_dd::tests::dd_ldl_outperforms_f64_for_ill_conditioned	act
 otspot-num	linalg::ldl_dd::tests::dd_ldl_pd_3x3	active
 otspot-num	linalg::ldl_dd::tests::dd_ldl_quasidefinite_2x2	active
 otspot-num	linalg::ldl_dd::tests::dd_ldl_quasidefinite_5x5_with_amd	active
+otspot-num	linalg::ldl_psd::tests::is_q_certified_psd_accepts_diagonal_dd_and_rump_pd_with_inactive_vars	active
+otspot-num	linalg::ldl_psd::tests::is_q_certified_psd_rejects_jitter_indefinite_and_asymmetric	active
+otspot-num	linalg::ldl_psd::tests::is_q_certified_psd_rejects_sub_drop_tol_indefinite_matrix	active
 otspot-num	linalg::minres::tests::minres_2x2_indefinite	active
 otspot-num	linalg::minres::tests::minres_2x2_spd	active
 otspot-num	linalg::minres::tests::minres_5x5_matches_ldl	active
@@ -3437,6 +3440,15 @@ otspot::mip_bnb_attribution	attribution_covers_loop_wall_clock	active
 otspot::mip_bnb_attribution	attribution_covers_wall_clock_including_root_overhead	active
 otspot::mip_bnb_attribution	attribution_is_deterministic_across_repeated_runs	active
 otspot::mip_bnb_attribution	sub_mip_nodes_total_reflects_heuristic_work	active
+otspot::miqcp_bound_propagation_soundness	boundary_empty_zero_and_duplicate_symmetric_triplets	active
+otspot::miqcp_bound_propagation_soundness	certified_nsd_ge_row_tightens_at_root_and_solves_feasible	active
+otspot::miqcp_bound_propagation_soundness	certified_psd_le_rows_still_tighten_at_root	active
+otspot::miqcp_bound_propagation_soundness	malformed_quadratic_constraints_rejected_with_numerical_error	active
+otspot::miqcp_bound_propagation_soundness	nonconvex_quadratic_constraints_rejected	active
+otspot::miqcp_bound_propagation_soundness	sentinel_asymmetric_lower_only_qcqp_rejected_as_nonconvex	active
+otspot::miqcp_bound_propagation_soundness	sentinel_jitter_indefinite_ge_no_false_infeasible	active
+otspot::miqcp_bound_propagation_soundness	sentinel_jitter_indefinite_le_no_false_infeasible	active
+otspot::miqcp_bound_propagation_soundness	sentinel_jitter_indefinite_le_no_false_optimum	active
 otspot::model_api_correctness	model_constraint_macro_single_variable	active
 otspot::model_api_correctness	model_dual_variables	active
 otspot::model_api_correctness	model_lp_equality_constraint	active
