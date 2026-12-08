@@ -269,10 +269,13 @@ docker run -it --rm -v "$PWD":/workspace -w /workspace otspot-dev bash
 ### Benchmark data
 
 ```bash
-bash scripts/download_all_bench_data.sh          # Netlib LP + Maros-Meszaros + QPLIB + synthetic QP
-bash scripts/download_all_bench_data.sh --lp     # LP only
-bash scripts/download_all_bench_data.sh --check  # check what is present
+bash scripts/download_all_bench_data.sh                       # Netlib LP + Maros-Meszaros + QPLIB + synthetic QP
+bash scripts/download_all_bench_data.sh --lp                  # LP only
+bash scripts/download_all_bench_data.sh --check               # verify all suites (exit 0/1/2/3)
+bash scripts/download_all_bench_data.sh --check maros_meszaros # verify a single suite or group (lp/qp/mip/ci-subset)
 ```
+
+`--check` runs directory count / sha256 manifest checks, header-only smoke checks (full syntax/semantic validation requires running `otspot-io` via `cargo test` or `scripts/bench_parallel.sh`), and baseline CSV coverage checks.
 
 QP data generation (synthetic suites) requires `numpy scipy cvxpy clarabel` (`pip install`).
 

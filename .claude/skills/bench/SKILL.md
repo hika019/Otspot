@@ -7,7 +7,7 @@ description: ベンチマーク実行時に必ず読む。実行コマンド・�
 
 ## 基準値
 - 実行前に `df -h /` (AGENTS.md「ディスク規律」。80% 超では先に掃除。容量満杯は bench 途中脱落と出力捕捉失敗を起こす)。
-- 実行前に `bash scripts/download_all_bench_data.sh --check` で data の取得版を検証する。判定は全体の終了コードでなく**対象 suite の行が `[ok]` か**で行う (未取得の他 suite があっても exit 1 になるため。`[stale]` は再取得)。maros では sha256 manifest 照合により旧取得経路の残存ファイル (例: .mat 変換由来で目的行 RHS 定数なし) を検出できる。古い cache の取り違えは OBJ_MISMATCH として静かに現れる (2026-11-01 の実事故: PR #61 の経緯参照。他 suite の sha256 照合・`--check <suite>` は #63 管理)。
+- 実行前に `bash scripts/download_all_bench_data.sh --check <suite>` (例: `--check maros_meszaros`, `--check lp`, `--check ci-subset`；全 suite 厳格検査は `--check`) で対象 data を検証し、**終了コード 0** を確認する (0=正常、1=対象欠損/件数不足/sha256 `[stale]`/smoke 失敗/CSV 不整合、2=未知 suite・不正引数、3=検出器陳腐化 `DETECTOR_STALE`/読取エラー)。対象外 suite の未取得で対象判定は失敗しない。`osqp_bench` の任意 SuiteSparse 行 (`SS_*`) 欠損は `opt-gap` 警告のみで exit 0。maros では sha256 manifest 照合により旧取得経路の残存ファイル (例: .mat 変換由来で目的行 RHS 定数なし) を検出できる。なお `smoke_mps` / `smoke_qps` / `smoke_qplib` は高速な header smoke のみであり、本文の完全妥当性検証が必要な場合は `otspot-io` 実パーサ (`cargo test` / `scripts/bench_parallel.sh`) を実行する。
 - timeout=1000s (バグ再現の短縮時は 400s 可)、eps=1e-6 (任意で 1e-4 / 1e-8 の3点)。
 - jobs=6 固定。CPU 取り合いを避けるため、問題集 (suite) は並行させず順次実行する。
 - 実行は haiku subagent へ委譲し、background で完了通知を待つ。

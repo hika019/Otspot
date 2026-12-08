@@ -27,6 +27,8 @@ jobs:
       - run: cargo audit
       - name: data coverage sentinel
         run: python3 tests/test_check_data_coverage.py
+      - name: bench data check CLI & header smoke sentinel
+        run: python3 tests/test_bench_data_check.py
       - name: test data requirements sentinel
         run: python3 tests/test_check_test_data_requirements.py
       - name: ISO 25010 quality matrix sentinel

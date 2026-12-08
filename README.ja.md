@@ -264,10 +264,13 @@ docker run -it --rm -v "$PWD":/workspace -w /workspace otspot-dev bash
 ### ベンチマークデータ
 
 ```bash
-bash scripts/download_all_bench_data.sh          # Netlib LP + Maros-Meszaros + QPLIB + 合成 QP
-bash scripts/download_all_bench_data.sh --lp     # LP のみ
-bash scripts/download_all_bench_data.sh --check  # 取得状況確認
+bash scripts/download_all_bench_data.sh                        # Netlib LP + Maros-Meszaros + QPLIB + 合成 QP
+bash scripts/download_all_bench_data.sh --lp                   # LP のみ
+bash scripts/download_all_bench_data.sh --check                # 全 suite を厳格検証 (exit 0/1/2/3)
+bash scripts/download_all_bench_data.sh --check maros_meszaros # 対象 suite / group (lp/qp/mip/ci-subset) のみ検証
 ```
+
+`--check` は件数・sha256 manifest・header smoke・baseline CSV 突合を検証する（header smoke は先頭ヘッダのみの確認であり、本文の完全解析には `otspot-io` 実パーサを `cargo test` または `scripts/bench_parallel.sh` で実行する）。
 
 合成 QP データ生成には `numpy scipy cvxpy clarabel` が必要（`pip install`）。
 

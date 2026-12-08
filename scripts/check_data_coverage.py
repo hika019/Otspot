@@ -1,187 +1,395 @@
 #!/usr/bin/env python3
 """Verify baseline CSV vs actual data directory consistency.
 
-Checks:
-  1. Every required CSV row has a corresponding data file (CSV_GAP → exit 1).
-  2. Optional CSV rows (name starts with ``SS_``) with no data file emit
-     [opt-gap] but do not fail.
-  3. Files present in the directory but missing from the CSV are reported as
-     no_ref.  no_ref alone does not fail unless --strict is passed.
+Separated diagnostic states:
+  - ok             : valid matched files cover all required manifest rows.
+  - opt-gap:N      : optional external rows (``SS_*``, SuiteSparse) absent;
+                     warn-only (exit 0) and kept separate from required gaps
+                     and detector staleness.
+  - MISSING_DIR    : data directory absent (exit 1 when explicitly selected via
+                     ``--dataset``; noted in full sweep for partial checkouts).
+  - EMPTY_DIR      : directory exists with 0 non-ignored files for a dataset
+                     that expects >= 1 file and has no CSV to report CSV_GAP.
+  - CSV_GAP:N      : required CSV row has no matching valid data file (exit 1).
+  - MISSING_CSV    : configured baseline CSV is missing on disk (exit 1).
+  - DUPLICATE_ID:N : multiple matched files share the same problem stem (exit 1).
+  - MANIFEST_DUP:N : duplicate problem_name rows inside baseline CSV (exit 1).
+  - NO_REF:N       : matched data file absent from CSV (exit 1 only with --strict).
+  - DETECTOR_STALE : directory contains non-ignored files, yet 0 match the
+                     configured extension whitelist (exit 3; never silent 0).
+  - READ_ERROR     : directory I/O failure or broken symlinks detected (exit 3).
 
-Exit code: 0 = all checks pass, 1 = CSV_GAP (required row missing) or --strict + no_ref.
+Exit codes:
+  0 = all checks pass (optional ``opt-gap`` is warn-only)
+  1 = missing data, manifest mismatch, duplicate ID, unknown --dataset, or --strict no_ref
+  3 = detector staleness (DETECTOR_STALE) or read error (READ_ERROR)
 
 Usage:
     python3 scripts/check_data_coverage.py [--repo-root DIR] [--strict] [--dataset NAME ...]
 
-Options:
-    --repo-root DIR   Path to repo root (default: parent of this script's dir).
-    --strict          Exit 1 if any no_ref files exist.
-    --dataset NAME    Check only these datasets (repeatable). Selection is a
-                      target choice, not a verification shrink: unknown names,
-                      and missing dirs/CSVs of selected datasets, fail closed.
-
 Optional-row detection: rows whose ``problem_name`` starts with ``SS_`` are
-treated as optional.  This prefix-based rule is regen-stable — tools such as
-``baseline_from_bench_log.py --merge`` that emit only 3 CSV columns cannot
-silently strip the optional marker.
-
-Policies (fact-based, updated 2026-05-30):
-  MIPLIB gate (miplib_small):
-    No CSV baseline. MIP bench is informational only; not a CI gate until
-    B&B cut/presolve lands (Plan#9 #22). When promoted: create
-    data/baseline_objectives/miplib_small.csv and add routing to
-    bench_parallel.sh.
-
-  Minimum tracked fixtures (#17):
-    Small QP/LP fixture files (< 50KB) can be tracked in git under
-    tests/fixtures/ (or tests/data/). These bypass the data/ download
-    requirement for unit tests. Implementation: task 17.
-    Candidates: QPLIB_8495, AUG2D (Maros), afiro (Netlib LP).
-
-  osqp_bench optional rows (SS_*):
-    SuiteSparse matrix problems added by setup_extra_benches.sh (skipped
-    with --no-suitesparse). Detected by ``SS_`` name prefix (regen-stable;
-    4th-column marker was dropped to eliminate fragility).
-    Missing SS_* files → [opt-gap] warning only, exit 0.
-
-    Design note: an earlier split design (case a) used a separate
-    osqp_bench_optional.csv loaded only by check_data_coverage.py, not by
-    bench_utils::detect_csv_path. This caused SS_* baselines to be silently
-    excluded from bench runner regression checks (PASS[no_ref] regression).
-    Single-file design (case b, current) avoids that coverage gap.
+treated as optional (SuiteSparse problems added by ``setup_extra_benches.sh``
+without ``--no-suitesparse``). Prefix-based detection is regen-stable across
+tools that emit only 3 CSV columns.
 """
+from __future__ import annotations
 
 import argparse
-import os
 import sys
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
+
+IGNORED_FILENAMES = frozenset({"Highs.log"})
+COMPRESSED_EXTS = frozenset({".gz", ".bz2", ".xz", ".zip", ".zst"})
+
+EXIT_OK = 0
+EXIT_DATA_OR_MANIFEST = 1
+EXIT_DETECTOR_OR_IO = 3
 
 
 class Dataset(NamedTuple):
     name: str
     csv_path: str | None
-    exts: list[str] | None
+    exts: list[str]
     origin: str
-    # Additional baseline CSV merged into csv_path's rows before coverage is
-    # computed (same data_dir, disjoint problem IDs, different provenance —
-    # kept as a separate file on disk rather than merged, mirroring
-    # bench_utils::qplib_qcqp_csv_path on the Rust side).
     extra_csv_path: str | None = None
+    min_required: int = 1
+    group: str = "other"
+    csv_problem_types: tuple[str, ...] | None = None
+    extra_csv_problem_types: tuple[str, ...] | None = None
 
 
+# Explicit single-source-of-truth suite catalog aligned with generators/downloaders.
 # origin: "official" | "official_gen" | "synthetic"
 DATASETS: list[Dataset] = [
     # QP official
     Dataset("maros_meszaros", "data/baseline_objectives/maros_meszaros.csv",
-            [".QPS"], "official"),
-    # qplib_qcqp.csv covers the CCQ/DCQ/QCQ (quadratic-constraint) instances
-    # physically mixed into data/qplib alongside the DCL/QCL ones qplib.csv
-    # covers; without merging it in here, those files show up as `no_ref`
-    # instead of being coverage-tracked (PR #25 review).
+            [".QPS"], "official", min_required=138, group="qp"),
     Dataset("qplib", "data/baseline_objectives/qplib.csv",
             [".qplib"], "official",
-            extra_csv_path="data/baseline_objectives/qplib_qcqp.csv"),
+            extra_csv_path="data/baseline_objectives/qplib_qcqp.csv",
+            min_required=41, group="qp",
+            extra_csv_problem_types=("CCQ", "DCQ")),
     Dataset("qplib_nonconvex_official", "data/baseline_objectives/qplib_nonconvex_official.csv",
-            [".qplib"], "official"),
-    # QP official-derived (generated from official problem definitions)
-    # osqp_bench.csv contains both required OSQP_* rows and optional SS_* rows
-    # (detected by SS_* prefix); bench_utils::detect_csv_path loads this single file.
+            [".qplib"], "official", min_required=4, group="qp"),
+    Dataset("qplib_unsupported", "data/baseline_objectives/qplib_qcqp.csv",
+            [".qplib"], "official", min_required=6, group="qp",
+            csv_problem_types=("QCQ",)),
+    # QP official-derived (osqp_bench.csv: 30 required OSQP_* + 32 optional SS_*)
     Dataset("osqp_bench", "data/baseline_objectives/osqp_bench.csv",
-            [".qps"], "official_gen"),
+            [".qps"], "official_gen", min_required=30, group="qp"),
     Dataset("mpc_qp", "data/baseline_objectives/mpc_qp.csv",
-            [".qps"], "official_gen"),
-    # QP synthetic (no external reference by design)
-    Dataset("osqp_bench_extra", None, None, "synthetic"),
-    Dataset("osqp_bench_illscaled", None, None, "synthetic"),
+            [".qps"], "official_gen", min_required=64, group="qp"),
+    # QP synthetic
+    Dataset("osqp_bench_extra", None,
+            [".qps"], "synthetic", min_required=238, group="qp"),
+    Dataset("osqp_bench_illscaled", None,
+            [".qps"], "synthetic", min_required=126, group="qp"),
+    Dataset("qp_dense_a", None,
+            [".qplib"], "synthetic", min_required=8, group="qp"),
     Dataset("qplib_nonconvex", "data/baseline_objectives/qplib_nonconvex_synthetic.csv",
-            [".qplib", ".npz", ".mat"], "synthetic"),
-    # LP official
-    Dataset("lp_problems", "data/baseline_objectives/netlib_lp.csv",
-            [".mps", ".lp", ".SIF"], "official"),
-    Dataset("lp_problems_infeas", "data/baseline_objectives/netlib_lp_infeas.csv",
-            [".mps", ".lp", ".SIF"], "official"),
-    Dataset("lp_problems_canary", "data/baseline_objectives/netlib_lp_canary.csv",
-            [".mps", ".lp", ".SIF", ".gz"], "official"),
-    # LP without baseline (extension sets or synthetic)
-    Dataset("lp_problems_extra", None, None, "official"),
-    Dataset("lp_problems_hard", None, None, "official"),
-    Dataset("lp_problems_unbounded", "data/baseline_objectives/lp_problems_unbounded.csv",
-            [".QPS", ".mps", ".lp"], "synthetic"),
-    # QP generated infeasible / unbounded
+            [".qplib"], "synthetic", min_required=45, group="qp"),
     Dataset("qp_infeasible", "data/baseline_objectives/qp_infeasible.csv",
-            [".npz", ".mat"], "synthetic"),
+            [".qplib"], "synthetic", min_required=12, group="qp"),
     Dataset("qp_unbounded", "data/baseline_objectives/qp_unbounded.csv",
-            [".npz", ".mat"], "synthetic"),
+            [".qplib"], "synthetic", min_required=9, group="qp"),
+    # LP official (emps converts Netlib/Plato to .QPS; legacy .mps/.lp/.SIF also accepted)
+    Dataset("lp_problems", "data/baseline_objectives/netlib_lp.csv",
+            [".QPS", ".mps", ".lp", ".SIF"], "official", min_required=109, group="lp"),
+    Dataset("lp_problems_infeas", "data/baseline_objectives/netlib_lp_infeas.csv",
+            [".QPS", ".mps", ".lp", ".SIF"], "official", min_required=29, group="lp"),
+    Dataset("lp_problems_canary", "data/baseline_objectives/netlib_lp_canary.csv",
+            [".QPS", ".mps", ".lp", ".SIF"], "official", min_required=27, group="lp"),
+    Dataset("lp_problems_extra", None,
+            [".QPS", ".mps", ".lp"], "official", min_required=4, group="lp"),
+    Dataset("lp_problems_hard", None,
+            [".QPS", ".mps", ".lp"], "official", min_required=53, group="lp"),
+    Dataset("lp_problems_unbounded", "data/baseline_objectives/lp_problems_unbounded.csv",
+            [".QPS", ".mps", ".lp"], "synthetic", min_required=12, group="lp"),
     # MIP
-    Dataset("miplib_small", None, None, "official"),
+    Dataset("miplib_small", None,
+            [".mps"], "official", min_required=20, group="mip"),
+    Dataset("miplib_2017", None,
+            [".mps"], "official", min_required=1, group="miplib-ext"),
 ]
 
 
-def read_csv_rows(csv_path: Path) -> list[tuple[str, bool]]:
-    """Return (problem_name, is_optional) for each data row in the CSV.
+@dataclass
+class ScanResult:
+    matched_stems: set[str]
+    duplicate_stems: dict[str, list[str]]
+    unmatched_files: list[str]
+    seen_unmatched_exts: list[str]
+    broken_symlinks: list[str]
 
-    Rows whose name starts with ``SS_`` are optional (SuiteSparse problems
-    added by setup_extra_benches.sh without --no-suitesparse).  All other
-    rows are required.  The 4th column is not used; prefix-based detection
-    is regen-stable across tools that emit only 3 columns.
-    """
+
+def read_csv_rows(
+    csv_path: Path,
+    allowed_problem_types: tuple[str, ...] | None = None,
+) -> list[tuple[str, bool]]:
+    """Return (problem_name, is_optional) for each matching data row in the CSV."""
     rows: list[tuple[str, bool]] = []
     if not csv_path.exists():
         return rows
+    type_col: int | None = None
     for line in csv_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split(",")
+        parts = [col.strip() for col in line.split(",")]
         if parts[0] == "problem_name":
+            if "problem_type" in parts:
+                type_col = parts.index("problem_type")
+            continue
+        if (
+            allowed_problem_types is not None
+            and type_col is not None
+            and type_col < len(parts)
+            and parts[type_col] not in allowed_problem_types
+        ):
             continue
         name = parts[0]
-        optional = name.startswith("SS_")
-        rows.append((name, optional))
+        rows.append((name, name.startswith("SS_")))
     return rows
 
 
-def data_files(data_dir: Path, extensions: list[str] | None) -> set[str]:
-    """Return stems of data files (excluding Highs.log and hidden files).
+def scan_data_dir(data_dir: Path, extensions: list[str] | None) -> ScanResult:
+    """Scan *data_dir* separating matched files, duplicates, unmatched files, and broken symlinks."""
+    stem_to_files: dict[str, list[str]] = defaultdict(list)
+    unmatched: list[str] = []
+    unmatched_exts: set[str] = set()
+    broken_symlinks: list[str] = []
 
-    If *extensions* is None, all file suffixes are accepted.
-    """
-    result: set[str] = set()
     if not data_dir.is_dir():
-        return result
-    for entry in data_dir.iterdir():
-        if entry.name.startswith(".") or entry.name == "Highs.log":
+        return ScanResult(set(), {}, [], [], [])
+
+    for entry in sorted(data_dir.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.name in IGNORED_FILENAMES:
+            continue
+        if entry.is_symlink() and not entry.exists():
+            broken_symlinks.append(entry.name)
             continue
         if not entry.is_file():
             continue
         if extensions is None or entry.suffix in extensions:
-            result.add(entry.stem)
-    return result
+            stem_to_files[entry.stem].append(entry.name)
+        else:
+            unmatched.append(entry.name)
+            unmatched_exts.add(entry.suffix or "<no-ext>")
+
+    duplicates = {s: sorted(fs) for s, fs in stem_to_files.items() if len(fs) > 1}
+    return ScanResult(
+        matched_stems=set(stem_to_files.keys()),
+        duplicate_stems=duplicates,
+        unmatched_files=unmatched,
+        seen_unmatched_exts=sorted(unmatched_exts),
+        broken_symlinks=broken_symlinks,
+    )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+def data_files(data_dir: Path, extensions: list[str] | None) -> set[str]:
+    """Return stems of matched data files (excluding Highs.log and hidden files)."""
+    return scan_data_dir(data_dir, extensions).matched_stems
+
+
+def _evaluate_dataset(
+    ds: Dataset,
+    root: Path,
+    *,
+    explicitly_selected: bool,
+    strict: bool,
+) -> tuple[dict, int]:
+    """Inspect a single dataset and return (row_dict, exit_code)."""
+    data_dir = root / "data" / ds.name
+    csv_path = root / ds.csv_path if ds.csv_path else None
+    extra_csv_path = root / ds.extra_csv_path if ds.extra_csv_path else None
+
+    if not data_dir.is_dir():
+        row = {
+            "dataset": ds.name,
+            "origin": ds.origin,
+            "files": 0,
+            "csv_rows": 0,
+            "no_ref": 0,
+            "csv_gap": 0,
+            "opt_gap": 0,
+            "status": "MISSING_DIR",
+        }
+        if explicitly_selected:
+            print(f"[MISSING_DIR] {ds.name}: explicitly selected but {data_dir} does not exist")
+            return row, EXIT_DATA_OR_MANIFEST
+        return row, EXIT_OK
+
+    if csv_path and not csv_path.is_file():
+        print(f"[MISSING_CSV] {ds.name}: {csv_path} does not exist")
+        row = {
+            "dataset": ds.name,
+            "origin": ds.origin,
+            "files": 0,
+            "csv_rows": 0,
+            "no_ref": 0,
+            "csv_gap": 0,
+            "opt_gap": 0,
+            "status": "MISSING_CSV",
+        }
+        return row, EXIT_DATA_OR_MANIFEST
+
+    try:
+        scan = scan_data_dir(data_dir, ds.exts)
+    except OSError as exc:
+        print(f"[READ_ERROR] {ds.name}: {exc}", file=sys.stderr)
+        row = {
+            "dataset": ds.name,
+            "origin": ds.origin,
+            "files": 0,
+            "csv_rows": 0,
+            "no_ref": 0,
+            "csv_gap": 0,
+            "opt_gap": 0,
+            "status": "READ_ERROR",
+        }
+        return row, EXIT_DETECTOR_OR_IO
+
+    csv_row_list = (
+        read_csv_rows(csv_path, ds.csv_problem_types) if csv_path else []
+    )
+    if extra_csv_path and extra_csv_path.is_file():
+        csv_row_list = csv_row_list + read_csv_rows(
+            extra_csv_path, ds.extra_csv_problem_types
+        )
+
+    name_counts: dict[str, int] = defaultdict(int)
+    for name, _ in csv_row_list:
+        name_counts[name] += 1
+    manifest_dups = sorted(n for n, c in name_counts.items() if c > 1)
+
+    csv_all_names = {name for name, _ in csv_row_list}
+    csv_required = {name for name, opt in csv_row_list if not opt}
+    csv_optional = {name for name, opt in csv_row_list if opt}
+
+    all_files = scan.matched_stems
+    no_ref = all_files - csv_all_names
+    csv_gap = csv_required - all_files
+    opt_gap = csv_optional - all_files
+
+    status_parts: list[str] = []
+    rc = EXIT_OK
+
+    if scan.broken_symlinks:
+        status_parts.append(f"READ_ERROR:broken_symlink({len(scan.broken_symlinks)})")
+        rc = EXIT_DETECTOR_OR_IO
+
+    detector_stale = len(all_files) == 0 and len(scan.unmatched_files) > 0
+    if detector_stale:
+        status_parts.append(f"DETECTOR_STALE:{len(scan.unmatched_files)}")
+        rc = EXIT_DETECTOR_OR_IO
+
+    if scan.duplicate_stems:
+        status_parts.append(f"DUPLICATE_ID:{len(scan.duplicate_stems)}")
+        rc = max(rc, EXIT_DATA_OR_MANIFEST)
+
+    if manifest_dups:
+        status_parts.append(f"MANIFEST_DUP:{len(manifest_dups)}")
+        rc = max(rc, EXIT_DATA_OR_MANIFEST)
+
+    if csv_gap:
+        status_parts.append(f"CSV_GAP:{len(csv_gap)}")
+        rc = max(rc, EXIT_DATA_OR_MANIFEST)
+
+    if not detector_stale and not scan.broken_symlinks and len(all_files) == 0:
+        if csv_path is None and ds.min_required > 0:
+            status_parts.append("EMPTY_DIR")
+            rc = max(rc, EXIT_DATA_OR_MANIFEST)
+
+    if opt_gap:
+        status_parts.append(f"opt-gap:{len(opt_gap)}")
+
+    if no_ref and strict:
+        status_parts.append(f"NO_REF:{len(no_ref)}")
+        rc = max(rc, EXIT_DATA_OR_MANIFEST)
+
+    status = " ".join(status_parts) if status_parts else "ok"
+    row = {
+        "dataset": ds.name,
+        "origin": ds.origin,
+        "files": len(all_files),
+        "csv_rows": len(csv_row_list),
+        "no_ref": len(no_ref),
+        "csv_gap": len(csv_gap),
+        "opt_gap": len(opt_gap),
+        "status": status,
+        "no_ref_names": sorted(no_ref),
+        "csv_gap_names": sorted(csv_gap),
+        "opt_gap_names": sorted(opt_gap),
+        "duplicate_stems": scan.duplicate_stems,
+        "manifest_dups": manifest_dups,
+        "broken_symlinks": scan.broken_symlinks,
+        "detector_stale": detector_stale,
+        "unmatched_count": len(scan.unmatched_files),
+        "seen_unmatched_exts": scan.seen_unmatched_exts,
+        "expected_exts": ds.exts,
+    }
+    return row, rc
+
+
+def _print_details(rows: list[dict], *, strict: bool) -> None:
+    for r in rows:
+        if r.get("detector_stale"):
+            seen = r["seen_unmatched_exts"]
+            compressed_seen = [e for e in seen if e in COMPRESSED_EXTS]
+            extra = (
+                f" (compressed files {compressed_seen} are not supported directly by otspot-io)"
+                if compressed_seen else ""
+            )
+            print(
+                f"\n[DETECTOR_STALE] {r['dataset']}: {r['unmatched_count']} file(s) present "
+                f"but 0 matched expected extensions {r['expected_exts']} (seen: {seen}){extra}"
+            )
+        if r.get("broken_symlinks"):
+            print(f"\n[READ_ERROR] {r['dataset']}: broken symlink(s): {r['broken_symlinks'][:20]}")
+        if r.get("duplicate_stems"):
+            print(f"\n[DUPLICATE_ID] {r['dataset']}: duplicate problem stems ({len(r['duplicate_stems'])}):")
+            for stem, files in sorted(r["duplicate_stems"].items())[:20]:
+                print(f"  {stem}: {files}")
+        if r.get("manifest_dups"):
+            print(f"\n[MANIFEST_DUP] {r['dataset']}: duplicate CSV rows: {r['manifest_dups'][:20]}")
+        if r.get("csv_gap_names"):
+            print(f"\n[CSV_GAP] {r['dataset']}: in CSV but not in dir ({len(r['csv_gap_names'])} files):")
+            for n in r["csv_gap_names"]:
+                print(f"  {n}")
+        if r.get("opt_gap_names"):
+            print(f"\n[opt-gap] {r['dataset']}: optional CSV rows with no data file ({len(r['opt_gap_names'])} files):")
+            for n in r["opt_gap_names"][:20]:
+                print(f"  {n}")
+            if len(r["opt_gap_names"]) > 20:
+                print(f"  ... ({len(r['opt_gap_names']) - 20} more)")
+        if r.get("no_ref_names") and (strict or r.get("csv_gap_names")):
+            print(f"\n[no_ref] {r['dataset']}: in dir but not in CSV ({len(r['no_ref_names'])} files):")
+            for n in sorted(r["no_ref_names"])[:20]:
+                print(f"  {n}")
+            if len(r["no_ref_names"]) > 20:
+                print(f"  ... ({len(r['no_ref_names']) - 20} more)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--repo-root", default=None,
                         help="Repo root directory (default: parent of scripts/)")
     parser.add_argument("--strict", action="store_true",
                         help="Exit 1 if any no_ref data files exist")
-    parser.add_argument("--dataset", action="append", default=None,
-                        metavar="NAME",
-                        help="only check these datasets (repeatable). An "
-                             "unknown name fails closed. For selected "
-                             "datasets a missing data dir or CSV is a FAIL, "
-                             "not a MISSING_DIR note: explicit selection "
-                             "demands the target exists. Without --dataset "
-                             "the historical full-sweep behavior stands "
-                             "(absent dirs are noted, tolerated).")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--dataset", action="append", default=None, metavar="NAME",
+        help="only check these datasets (repeatable). Unknown names and missing "
+             "dirs/CSVs of selected datasets fail closed.",
+    )
+    args = parser.parse_args(argv)
 
-    if args.repo_root:
-        root = Path(args.repo_root).resolve()
-    else:
-        root = Path(__file__).resolve().parent.parent
+    root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parent.parent
 
     datasets = DATASETS
     if args.dataset:
@@ -189,81 +397,23 @@ def main() -> int:
         unknown = sorted(set(args.dataset) - known)
         if unknown:
             print(f"unknown --dataset: {unknown}; known: {sorted(known)}")
-            return 1
-        datasets = [ds for ds in DATASETS if ds.name in set(args.dataset)]
+            return EXIT_DATA_OR_MANIFEST
+        selected = set(args.dataset)
+        datasets = [ds for ds in DATASETS if ds.name in selected]
 
-    ok = True
-    rows = []
-
+    overall_rc = EXIT_OK
+    rows: list[dict] = []
     for ds in datasets:
-        data_dir = root / "data" / ds.name
-        csv_path = root / ds.csv_path if ds.csv_path else None
-        extra_csv_path = root / ds.extra_csv_path if ds.extra_csv_path else None
+        row, rc = _evaluate_dataset(
+            ds, root, explicitly_selected=bool(args.dataset), strict=args.strict
+        )
+        rows.append(row)
+        if rc == EXIT_DETECTOR_OR_IO:
+            overall_rc = EXIT_DETECTOR_OR_IO
+        elif rc != EXIT_OK and overall_rc != EXIT_DETECTOR_OR_IO:
+            overall_rc = rc
 
-        if not data_dir.is_dir():
-            if args.dataset:
-                print(f"[MISSING_DIR] {ds.name}: explicitly selected but "
-                      f"{data_dir} does not exist")
-                ok = False
-            else:
-                rows.append({
-                    "dataset": ds.name,
-                    "origin": ds.origin,
-                    "files": 0,
-                    "csv_rows": 0,
-                    "no_ref": 0,
-                    "csv_gap": 0,
-                    "opt_gap": 0,
-                    "status": "MISSING_DIR",
-                })
-            continue
-        if csv_path and not csv_path.is_file():
-            # An explicitly requested dataset without its baseline CSV must
-            # not pass as "nothing to check" (restriction = target choice,
-            # never verification shrink).
-            print(f"[MISSING_CSV] {ds.name}: {csv_path} does not exist")
-            ok = False
-            continue
-
-        all_files = data_files(data_dir, ds.exts)
-        csv_row_list = read_csv_rows(csv_path) if csv_path else []
-        if extra_csv_path:
-            csv_row_list = csv_row_list + read_csv_rows(extra_csv_path)
-        csv_all_names = {name for name, _ in csv_row_list}
-        csv_required = {name for name, opt in csv_row_list if not opt}
-        csv_optional = {name for name, opt in csv_row_list if opt}
-
-        no_ref = all_files - csv_all_names
-        csv_gap = csv_required - all_files      # required rows with no file → fail
-        opt_gap = csv_optional - all_files      # optional rows with no file → warn only
-
-        status_parts = []
-        if csv_gap:
-            status_parts.append(f"CSV_GAP:{len(csv_gap)}")
-            ok = False
-        if opt_gap:
-            status_parts.append(f"opt-gap:{len(opt_gap)}")
-        if no_ref and args.strict:
-            status_parts.append(f"NO_REF:{len(no_ref)}")
-            ok = False
-        status = " ".join(status_parts) if status_parts else "ok"
-
-        rows.append({
-            "dataset": ds.name,
-            "origin": ds.origin,
-            "files": len(all_files),
-            "csv_rows": len(csv_row_list),
-            "no_ref": len(no_ref),
-            "csv_gap": len(csv_gap),
-            "opt_gap": len(opt_gap),
-            "status": status,
-            "no_ref_names": sorted(no_ref),
-            "csv_gap_names": sorted(csv_gap),
-            "opt_gap_names": sorted(opt_gap),
-        })
-
-    # Print summary table
-    col_w = [max(len(r["dataset"]) for r in rows) + 2, 14, 5, 7, 9, 7, 7, 22]
+    col_w = [max(len(r["dataset"]) for r in rows) + 2, 14, 5, 7, 9, 7, 7, 26]
     header = ["dataset", "origin", "files", "csv_rows", "no_ref", "csv_gap", "opt_gap", "status"]
     sep = "  ".join("-" * w for w in col_w)
     fmt = "  ".join(f"{{:<{w}}}" for w in col_w)
@@ -275,31 +425,16 @@ def main() -> int:
             r["no_ref"], r["csv_gap"], r["opt_gap"], r["status"],
         ))
 
-    # Detail for gaps
-    for r in rows:
-        if r.get("csv_gap_names"):
-            print(f"\n[CSV_GAP] {r['dataset']}: in CSV but not in dir ({len(r['csv_gap_names'])} files):")
-            for n in r["csv_gap_names"]:
-                print(f"  {n}")
-        if r.get("opt_gap_names"):
-            print(f"\n[opt-gap] {r['dataset']}: optional CSV rows with no data file ({len(r['opt_gap_names'])} files):")
-            for n in r["opt_gap_names"][:20]:
-                print(f"  {n}")
-            if len(r["opt_gap_names"]) > 20:
-                print(f"  ... ({len(r['opt_gap_names']) - 20} more)")
-        if r.get("no_ref_names") and (args.strict or r.get("csv_gap_names")):
-            print(f"\n[no_ref] {r['dataset']}: in dir but not in CSV ({len(r['no_ref_names'])} files):")
-            for n in sorted(r["no_ref_names"])[:20]:
-                print(f"  {n}")
-            if len(r["no_ref_names"]) > 20:
-                print(f"  ... ({len(r['no_ref_names']) - 20} more)")
+    _print_details(rows, strict=args.strict)
 
     print()
-    if ok:
+    if overall_rc == EXIT_OK:
         print("[check_data_coverage] all checks passed")
+    elif overall_rc == EXIT_DETECTOR_OR_IO:
+        print("[check_data_coverage] DETECTOR/IO ERROR — see DETECTOR_STALE / READ_ERROR above", file=sys.stderr)
     else:
-        print("[check_data_coverage] FAILED — see CSV_GAP entries above", file=sys.stderr)
-    return 0 if ok else 1
+        print("[check_data_coverage] FAILED — see entries above", file=sys.stderr)
+    return overall_rc
 
 
 if __name__ == "__main__":
