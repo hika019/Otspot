@@ -235,7 +235,16 @@ pub(crate) fn build_standard_form_with_deadline(
     problem: &LpProblem,
     deadline: Option<std::time::Instant>,
 ) -> Option<StandardForm> {
+    build_standard_form_with_deadline_and_tol(problem, deadline, PIVOT_TOL)
+}
+
+pub(crate) fn build_standard_form_with_deadline_and_tol(
+    problem: &LpProblem,
+    deadline: Option<std::time::Instant>,
+    primal_tol: f64,
+) -> Option<StandardForm> {
     bump_build_standard_form_call_count();
+    let rhs_tol = primal_tol.min(PIVOT_TOL);
     let n_orig = problem.num_vars;
     let m_orig = problem.num_constraints;
     let (orig_var_info, n_shifted, obj_offset, new_c) =
@@ -292,12 +301,12 @@ pub(crate) fn build_standard_form_with_deadline(
         }
         match ctypes[i] {
             ConstraintType::Le => {
-                if b[i] < -PIVOT_TOL {
+                if b[i] < -rhs_tol {
                     row_negated[i] = true;
                     b[i] = -b[i];
                     slack_coeff[i] = -1.0;
                 } else {
-                    // Clamp b ∈ [-PIVOT_TOL, 0) noise to 0 so the slack
+                    // Clamp b ∈ [-rhs_tol, 0) noise to 0 so the slack
                     // doesn't start at a tiny negative value.
                     if b[i] < 0.0 {
                         b[i] = 0.0;
@@ -308,7 +317,12 @@ pub(crate) fn build_standard_form_with_deadline(
                 n_slack += 1;
             }
             ConstraintType::Ge => {
-                if b[i] < -PIVOT_TOL {
+                // Any strictly negative RHS on a Ge row (`a^T x - s = b < 0`)
+                // flips cleanly to `-a^T x + s = -b > 0` with unit positive
+                // slack and no artificial. Stopping at `-PIVOT_TOL` left
+                // `b ∈ [-PIVOT_TOL, 0)` with `slack_coeff = -1` and `b < 0`,
+                // breaking `x_b = b >= 0` for cold starts when `primal_tol < |b|`.
+                if b[i] < 0.0 {
                     row_negated[i] = true;
                     b[i] = -b[i];
                     slack_coeff[i] = 1.0; // -1 negated
@@ -319,7 +333,7 @@ pub(crate) fn build_standard_form_with_deadline(
                 n_slack += 1;
             }
             ConstraintType::Eq => {
-                if b[i] < -PIVOT_TOL {
+                if b[i] < 0.0 {
                     row_negated[i] = true;
                     b[i] = -b[i];
                 }
@@ -345,8 +359,8 @@ pub(crate) fn build_standard_form_with_deadline(
                 if slack_coeff[i] > 0.0 {
                     // Le: slack >= 0 → no artificial needed
                     initial_basis[i] = col;
-                } else if b[i].abs() <= PIVOT_TOL {
-                    // Ge with b≈0: surplus at 0 is feasible, so skip the artificial
+                } else if b[i].abs() <= rhs_tol {
+                    // Ge with b≈0 (within primal_tol): surplus at 0 is feasible, so skip the artificial
                     // (which would otherwise sit in the Phase II basis and let the
                     // constraint drift, since Phase I terminates with obj=0).
                     initial_basis[i] = col;
@@ -476,6 +490,15 @@ pub(crate) fn build_bounded_standard_form_with_deadline(
     problem: &LpProblem,
     deadline: Option<std::time::Instant>,
 ) -> Option<BoundedStandardForm> {
+    build_bounded_standard_form_with_deadline_and_tol(problem, deadline, PIVOT_TOL)
+}
+
+pub(crate) fn build_bounded_standard_form_with_deadline_and_tol(
+    problem: &LpProblem,
+    deadline: Option<std::time::Instant>,
+    primal_tol: f64,
+) -> Option<BoundedStandardForm> {
+    let rhs_tol = primal_tol.min(PIVOT_TOL);
     let n_orig = problem.num_vars;
     let m_orig = problem.num_constraints;
 
@@ -555,7 +578,7 @@ pub(crate) fn build_bounded_standard_form_with_deadline(
         }
         match problem.constraint_types[i] {
             ConstraintType::Le => {
-                if b[i] < -PIVOT_TOL {
+                if b[i] < -rhs_tol {
                     row_negated[i] = true;
                     b[i] = -b[i];
                     slack_coeff[i] = -1.0;
@@ -569,7 +592,10 @@ pub(crate) fn build_bounded_standard_form_with_deadline(
                 n_slack += 1;
             }
             ConstraintType::Ge => {
-                if b[i] < -PIVOT_TOL {
+                // Negate any strictly negative RHS on Ge (`a^T x - s = b < 0`
+                // ⇒ `-a^T x + s = -b > 0`) so `slack_coeff = +1` and `b >= 0`
+                // hold unconditionally (issue 157).
+                if b[i] < 0.0 {
                     row_negated[i] = true;
                     b[i] = -b[i];
                     slack_coeff[i] = 1.0;
@@ -580,7 +606,7 @@ pub(crate) fn build_bounded_standard_form_with_deadline(
                 n_slack += 1;
             }
             ConstraintType::Eq => {
-                if b[i] < -PIVOT_TOL {
+                if b[i] < 0.0 {
                     row_negated[i] = true;
                     b[i] = -b[i];
                 }
@@ -602,7 +628,7 @@ pub(crate) fn build_bounded_standard_form_with_deadline(
         match slack_col_idx[i] {
             Some(s_idx) => {
                 let col = n_shifted + s_idx;
-                if slack_coeff[i] > 0.0 || b[i].abs() <= PIVOT_TOL {
+                if slack_coeff[i] > 0.0 || b[i].abs() <= rhs_tol {
                     initial_basis[i] = col;
                 } else {
                     needs_artificial[i] = true;
