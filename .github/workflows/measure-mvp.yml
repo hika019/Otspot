@@ -33,6 +33,11 @@ jobs:
         # QP 対称化行優対角不変条件・µs パーサ・null 規律 (revert で red になる
         # 張りは scripts/test_gen_measure_mvp.py の docstring 参照)。
         run: python3 scripts/test_gen_measure_mvp.py
+      - name: Measurement contract v2 tests (issue 156)
+        # 時間分離 (終了後 sleep を WALL に載せない) / OOM 証拠階層 / rusage
+        # fork 隔離 / run.env・JSONL schema 互換。user manager 不在環境では
+        # scope 依存の 2 テストだけが自動 skip (他は実行される)。
+        run: python3 scripts/test_measure_contract.py
       - name: Generate ci-tier suite (deterministic, oracle-verified)
         run: python3 scripts/gen_measure_mvp.py --tier ci --out-root data/measure_mvp_ci
       - name: Measure 18 problems (3 families x 3 scales x 2 seeds)

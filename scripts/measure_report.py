@@ -1,5 +1,13 @@
 """measure_report.py — issue 121 計測 MVP の JSONL レコーダ / スキーマ検証。
 
+計測契約は issue 156 で v2 (schema_version=2): メモリ指標の分離
+(cgroup charge peak / process maxrss / 適用済み limit read-back)、終了後
+sleep を含まない WALL_MS 意味論、証拠階層による OOM 分類。v1 レコード
+(schema_version 欠落) は従来キーのまま読み通る (check-schema は版を判別)。
+過去 v1 JSONL の peak_rss_bytes は「cgroup peak か rusage のどちらか一方の
+値」(PEAK_SOURCE 参照) だが列としては混合指標であり、新計測との直接比較は
+README-measure-mvp.md の再解釈規約に従う。
+
 Subcommands:
   plan        --suite-root DIR [--families lp,qp,milp]
               manifest.json から実行計画 (problem, rel_dir, file, family) を
@@ -225,9 +233,21 @@ def build_record(suite_root: Path, run_root: Path, p: dict, opts: dict,
     log_path = run_root / p["problem"] / "stdout.log"
     log = log_path.read_text() if log_path.exists() else ""
 
+    # 計測契約 schema (measure_solve.py の RUN_ENV_SCHEMA)。v2 (issue 156) は
+    # メモリ指標を分離 (cgroup charge peak / process maxrss / 適用済み limit)
+    # し、v1 の混合 peak_rss_bytes は「max を取らない」互換フィールドへ。
+    # schema_version をレコードに写すので、過去 JSONL との混在を機械判別できる。
+    schema_version = parse_int(env.get("RUN_ENV_SCHEMA", "")) or 1
+
+    def _bool(v: str | None) -> bool | None:
+        if v in ("1", "0"):
+            return v == "1"
+        return None
+
     rec: dict = {
         "problem": p["problem"], "family": p["family"], "scale": p["scale"],
         "seed": p["seed"], "tier": meta.get("tier"),
+        "schema_version": schema_version,
         **git_facts(repo), "hardware": hardware_facts(),
         "options": {"eps": opts["eps"], "timeout_s": opts["timeout"],
                     "threads": opts["threads"],
@@ -254,6 +274,37 @@ def build_record(suite_root: Path, run_root: Path, p: dict, opts: dict,
             "construction": meta.get("construction"),
         },
     }
+    if schema_version >= 2:
+        rec["options"]["kill_after_s"] = parse_float(env.get("KILL_AFTER", ""))
+        rec["exit_signal"] = env.get("EXIT_SIGNAL") or None
+        rec["scope_applied"] = _bool(env.get("SCOPE_APPLIED", ""))
+        rec["configured_limit_bytes"] = parse_int(
+            env.get("CONFIGURED_LIMIT_BYTES", ""))
+        # effective は cgroup から read-back した実測 limit。未適用 / 観測不能
+        # は null (設定値を「適用済み」として流用しない — v1 の誤りの源泉)。
+        rec["effective_limit_bytes"] = parse_int(
+            env.get("EFFECTIVE_LIMIT_BYTES", ""))
+        rec["cgroup_memory_peak_bytes"] = parse_int(
+            env.get("CGROUP_PEAK_BYTES", ""))
+        rec["cgroup_peak_status"] = env.get("CGROUP_PEAK_STATUS") or None
+        rec["cgroup_unreclaimable_sampled_bytes"] = parse_int(
+            env.get("CGROUP_UNRECLAIMABLE_SAMPLED_BYTES", ""))
+        rec["process_maxrss_bytes"] = parse_int(
+            env.get("PROCESS_MAXRSS_BYTES", ""))
+        # 互換 peak_rss_bytes は v2 では単一指標 (process maxrss) のコピー。
+        # env 側の PEAK_BYTES も同値だが、分離フィールドから書くので契約が
+        # 一意になる (異なる指標の max は二度と peak_rss と呼ばない)。
+        rec["peak_rss_bytes"] = rec["process_maxrss_bytes"]
+        rec["measurement_overhead_ms"] = parse_int(
+            env.get("MEASUREMENT_OVERHEAD_MS", ""))
+        rec["harness_total_ms"] = parse_int(env.get("HARNESS_TOTAL_MS", ""))
+        rec["poll_interval_ms"] = parse_int(env.get("POLL_INTERVAL_MS", ""))
+        rec["oom_kill_status"] = env.get("OOM_KILL_STATUS") or None
+        rec["oom_evidence"] = env.get("OOM_EVIDENCE") or None
+        # memory.events の張力カウンタ (oom = OOM 発火, max = hard limit 衝突
+        # 回数)。oom_kill と同一読取なので観測状態は oom_kill_status に従う。
+        rec["oom_attempts"] = parse_int(env.get("OOM_ATTEMPTS", ""))
+        rec["limit_events"] = parse_int(env.get("LIMIT_EVENTS", ""))
     killed = rec["run_class"] not in ("OK",)
     if killed:
         # 外部 timeout / OOM / crash は solver 側の出力が途中で切れている。
@@ -305,10 +356,13 @@ def build_record(suite_root: Path, run_root: Path, p: dict, opts: dict,
 
 
 def render_table(records: list[dict]) -> str:
+    # proc_rss_MiB = process_maxrss_bytes (RSS 高水位。計測器 footprint を
+    # 下駄として含む上界)、cg_peak_MiB = cgroup charge 高水位 (file cache 含む)。
+    # 両者は別の物理量なので 1 列にマージしない (schema v1 レコードは n/a)。
     hdr = ("| family | scale | seed | status | obj_rel_err | wall_ms | parse_ms "
-           "| solve_ms | gen_ms | peak_rss_MiB | alloc_MiB | alloc_count "
+           "| solve_ms | gen_ms | proc_rss_MiB | cg_peak_MiB | alloc_MiB | alloc_count "
            "| nodes | build_rows_calls | build_rows_scanned_nnz | ipm_iter | schur |")
-    sep = "|" + "---|" * 17
+    sep = "|" + "---|" * 18
     lines = [hdr, sep]
     for r in records:
         c = r["counters"]
@@ -317,7 +371,8 @@ def render_table(records: list[dict]) -> str:
             v = r.get(key or k)
             return "n/a" if v is None else f"{v / scale:.2f}" if scale != 1.0 else str(v)
 
-        peak = r["peak_rss_bytes"]
+        peak = r.get("process_maxrss_bytes")
+        cg_peak = r.get("cgroup_memory_peak_bytes")
         alloc = r["alloc_bytes"]
         lines.append("|".join([
             "", r["family"], r["scale"], str(r["seed"]),
@@ -328,6 +383,7 @@ def render_table(records: list[dict]) -> str:
             "n/a" if r["solve_ms"] is None else f"{r['solve_ms']:.1f}",
             "n/a" if r["gen_ms"] is None else f"{r['gen_ms']:.1f}",
             "n/a" if peak is None else f"{peak / 2**20:.1f}",
+            "n/a" if cg_peak is None else f"{cg_peak / 2**20:.1f}",
             "n/a" if alloc is None else f"{alloc / 2**20:.1f}",
             "n/a" if r["alloc_count"] is None else str(r["alloc_count"]),
             "n/a" if c.get("nodes") is None else str(c["nodes"]),
@@ -379,6 +435,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 # schema check
 # ============================================================================
 
+# v1・v2 共通の必須キー。peak_rss_bytes は互換フィールドとして両版に存在する
+# (v1=混合 max、v2=process_maxrss_bytes のコピー。意味は schema_version で判別)。
 REQUIRED_KEYS = [
     "problem", "family", "scale", "seed", "tier", "commit", "branch",
     "hardware", "options", "run_class", "exit_code", "oom_kill",
@@ -388,11 +446,25 @@ REQUIRED_KEYS = [
     "expected_status", "obj_rel_err", "obj_match", "residual", "counters",
     "certificate",
 ]
+# schema v2 (issue 156) で追加された分離計測キー。v1 レコードには存在しない。
+REQUIRED_KEYS_V2 = [
+    "schema_version", "exit_signal", "scope_applied", "configured_limit_bytes",
+    "effective_limit_bytes", "cgroup_memory_peak_bytes", "cgroup_peak_status",
+    "cgroup_unreclaimable_sampled_bytes", "process_maxrss_bytes",
+    "measurement_overhead_ms", "harness_total_ms", "poll_interval_ms",
+    "oom_kill_status", "oom_evidence", "oom_attempts", "limit_events",
+]
 INT_OR_NONE = ["exit_code", "oom_kill", "mem_max_bytes", "wall_ms",
                "peak_rss_bytes", "alloc_bytes", "alloc_count", "free_bytes",
                "free_count"]
+INT_OR_NONE_V2 = ["configured_limit_bytes", "effective_limit_bytes",
+                  "cgroup_memory_peak_bytes",
+                  "cgroup_unreclaimable_sampled_bytes", "process_maxrss_bytes",
+                  "measurement_overhead_ms", "harness_total_ms",
+                  "poll_interval_ms", "oom_attempts", "limit_events"]
 FLOAT_OR_NONE = ["parse_ms", "solve_ms", "gen_ms", "objective",
                  "known_objective", "obj_rel_err"]
+CGROUP_PEAK_STATUSES = ("final", "sampled", "unobserved")
 
 
 def check_record(r: dict, idx: int) -> list[str]:
@@ -414,8 +486,11 @@ def check_record(r: dict, idx: int) -> list[str]:
     if (r.get("alloc_bytes") is None) != (r.get("alloc_count") is None):
         errs.append(f"[{idx}] alloc_bytes/alloc_count must be both-null or both-set")
     if r.get("run_class") == "OK":
-        if r.get("wall_ms") is None or r["wall_ms"] <= 0:
-            errs.append(f"[{idx}] OK run must have wall_ms > 0")
+        # v2 は終了後 sleep を含まない生 wall なので、極短 run は 0ms になり
+        # 得る (未計測との区別は null 側が担保)。v1 は 100ms 床で常に >0 だったが、
+        # その床こそが v1 の計測誤差であり assert の根拠にしない。
+        if r.get("wall_ms") is None or r["wall_ms"] < 0:
+            errs.append(f"[{idx}] OK run must have wall_ms >= 0")
         if r.get("peak_rss_bytes") is not None and r["peak_rss_bytes"] <= 0:
             errs.append(f"[{idx}] peak_rss_bytes must be > 0 when measured")
     # build_record は OK 以外の全 run_class (KILLED_UNKNOWN / CRASH /
@@ -425,6 +500,76 @@ def check_record(r: dict, idx: int) -> list[str]:
     if r.get("run_class") != "OK":
         if r.get("objective") is not None or r.get("counters"):
             errs.append(f"[{idx}] killed runs must keep objective/counters null")
+
+    sv = r.get("schema_version", 1) or 1
+    if sv < 2:
+        return errs
+
+    for k in REQUIRED_KEYS_V2:
+        if k not in r:
+            errs.append(f"[{idx}] key missing (v2): {k}")
+    for k in INT_OR_NONE_V2:
+        v = r.get(k)
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool)):
+            errs.append(f"[{idx}] {k} must be int|null (v2), got {type(v).__name__}")
+    rc = r.get("run_class")
+    scope = r.get("scope_applied")
+    # 互換フィールド契約: v2 の peak_rss_bytes は process_maxrss_bytes と同値
+    # (異なる指標の max を peak_rss と呼ぶ契約は v2 では禁止)。
+    if r.get("peak_rss_bytes") != r.get("process_maxrss_bytes"):
+        errs.append(f"[{idx}] v2 peak_rss_bytes must equal process_maxrss_bytes "
+                    f"(compat field is a copy, not a max)")
+    # 適用されていない制限を「適用済み limit」として書かない。
+    if r.get("effective_limit_bytes") is not None and not scope:
+        errs.append(f"[{idx}] effective_limit_bytes set without scope_applied")
+    st = r.get("cgroup_peak_status")
+    if st is not None and st not in CGROUP_PEAK_STATUSES:
+        errs.append(f"[{idx}] cgroup_peak_status invalid: {st}")
+    if st == "unobserved" and r.get("cgroup_memory_peak_bytes") is not None:
+        errs.append(f"[{idx}] unobserved cgroup peak must be null")
+    if st in ("final", "sampled") and r.get("cgroup_memory_peak_bytes") is None:
+        errs.append(f"[{idx}] observed cgroup peak must be non-null")
+    # 証拠なし断定ゲート (measure_solve.classify_exit と同じ階層を JSONL 側で
+    # 機械検証する — ランナー改版で分類契約がずれたらここで red になる)。
+    ev = r.get("oom_evidence")
+    memcg_touched = (r.get("oom_attempts") or 0) > 0 or (r.get("limit_events") or 0) > 0
+    if rc == "MEMCG_OOM":
+        if not r.get("oom_kill"):
+            errs.append(f"[{idx}] MEMCG_OOM requires observed oom_kill >= 1")
+    if rc == "MEMCG_OOM_SUSPECTED":
+        # classify_exit の 2 経路 (memcg イベント / near-limit proximity) を
+        # evidence 値で場合分けして各前提の欠落を弾く。
+        if not scope:
+            errs.append(f"[{idx}] MEMCG_OOM_SUSPECTED requires scope_applied")
+        if ev == "memcg-events-without-kill-counter":
+            if not memcg_touched:
+                errs.append(f"[{idx}] SUSPECTED(events) requires oom/max counter >= 1")
+        elif ev == "near-limit-without-counter":
+            if r.get("effective_limit_bytes") is None:
+                errs.append(f"[{idx}] SUSPECTED(near-limit) requires read-back limit")
+            if r.get("cgroup_memory_peak_bytes") is None and \
+                    r.get("cgroup_unreclaimable_sampled_bytes") is None:
+                errs.append(f"[{idx}] SUSPECTED(near-limit) requires a "
+                            "memory-evidence value")
+        else:
+            errs.append(f"[{idx}] MEMCG_OOM_SUSPECTED with unexpected "
+                        f"evidence: {ev!r}")
+    if rc == "OK" and r.get("oom_kill"):
+        errs.append(f"[{idx}] OK with observed oom_kill>=1 must be MEMCG_OOM")
+    if ev == "limit-pressure-recovered":
+        # OK + limit 張力開証の組合せは classify_exit の該当分岐のみが生成する。
+        if rc != "OK" or not scope or not memcg_touched:
+            errs.append(f"[{idx}] limit-pressure-recovered requires OK + scope "
+                        "+ oom/max counter")
+    if ev == "final-events-no-kill" and rc not in ("EXTERNAL_TIMEOUT_KILL",
+                                                   "KILLED_UNKNOWN"):
+        errs.append(f"[{idx}] final-events-no-kill implies memcg kill ruled "
+                    f"out, got run_class={rc}")
+    if ev == "ambiguous-counter-missing" and rc != "KILLED_UNKNOWN":
+        errs.append(f"[{idx}] ambiguous evidence must stay KILLED_UNKNOWN, "
+                    f"got {rc}")
+    if rc == "EXTERNAL_TIMEOUT" and r.get("exit_code") != 124:
+        errs.append(f"[{idx}] EXTERNAL_TIMEOUT requires exit_code 124")
     return errs
 
 

@@ -154,6 +154,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     header = {
         "generated_by": "scripts/run_conic_sweep.py (issue 132)",
+        "measure_contract": "v2 (issue 156): 終了後 sleep なし wall / メモリ指標分離 "
+                            "(cgroup charge peak vs process maxrss) / 証拠階層 OOM 分類",
         "binary": prov, "binary_provenance_note":
             "Rust 側は無変更 (本 branch は python/harness のみ)。バイナリは "
             "conic/cbf/otspot-num 最終更新 commit 以降のビルドを指す "
@@ -171,9 +173,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     csv_path = Path(args.csv)
+    # メモリ 2 指標は分離列 (issue 156 計測契約 v2)。peak_rss_bytes なる
+    # 混合 max 列は v2 では生成しない (process_* が RSS 高水位、
+    # cgroup_memory_peak が charge 高水位で物理量が異なる)。
     cols = ["problem", "family", "scale", "seed", "nnz", "result",
             "run_class", "solver_status", "obj_rel_err", "objective",
-            "known_objective", "solver_iters", "wall_ms", "peak_rss_bytes"]
+            "known_objective", "solver_iters", "wall_ms",
+            "process_maxrss_bytes", "cgroup_memory_peak_bytes"]
     with csv_path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
@@ -185,7 +191,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         else f"{r['obj_rel_err']:.3e}",
                         r.get("objective"), r["known_objective"],
                         r["solver_iters"], r["wall_ms"],
-                        r["peak_rss_bytes"]])
+                        r["process_maxrss_bytes"],
+                        r["cgroup_memory_peak_bytes"]])
 
     # サマリ: 分類別・family×scale 別の内訳 (CROSSCHECK 一致率の一次証跡)。
     by_class: dict[str, int] = {}
