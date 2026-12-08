@@ -72,10 +72,10 @@ pub(super) fn try_bounded(
                 // 修復する機構を持たない (issue 149 で priced iteration 本体を削除;
                 // 削除前の BFRT も lower-bound 列のみ選択・sign flip equivalent なしで
                 // lb_violation を repair 不可、cycle→timeout — 過去のレビューパスで
-                // 確認済み)。真因対処 (`WarmStartBasis` に `at_upper` field を追加 +
-                // bounded core repair algorithm) は未実装で、追跡先も存在しない (この
-                // repo に GitHub issue はゼロ件)。それまではこの cold-start fallback
-                // が正。
+                // 確認済み)。真因対処 (`WarmStartBasis` に `at_upper` 状態を持たせた
+                // bounded reoptimization) は issue 123 (persistent SolverSession /
+                // incremental relaxation) のスコープ (issue 157 で要件整理済み)。
+                // それまではこの cold-start fallback が正。
                 //
                 // Also fall through when the warm basis is dual-infeasible under
                 // the new cost vector c: the dual simplex would exit immediately as

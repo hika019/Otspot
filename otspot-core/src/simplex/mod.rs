@@ -57,7 +57,8 @@ pub(crate) fn legacy_scale_triple(
 #[cfg(test)]
 pub(crate) use standard_form::OrigVarInfo;
 pub(crate) use standard_form::{
-    build_bounded_standard_form_with_deadline, scale_upper_bounds, BoundedStandardForm,
+    build_bounded_standard_form_with_deadline, build_bounded_standard_form_with_deadline_and_tol,
+    scale_upper_bounds, BoundedStandardForm,
 };
 #[cfg(test)]
 pub(crate) use standard_form::{
