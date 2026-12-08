@@ -363,9 +363,8 @@ pub(super) fn dual_simplex_core(
         let pivot_element = alpha_dense[leaving_row];
         if pivot_element.abs() < PIVOT_TOL {
             // Unstable pivot: refactor and recompute reduced costs.
-            basis_mgr.refactor_if_needed_timed(a, basis, options.deadline);
-            if basis_mgr.refactor_failed {
-                if basis_mgr.singular_basis {
+            if let Err(reason) = basis_mgr.refactor_if_needed_timed(a, basis, options.deadline) {
+                if reason.is_singular_or_numerical() {
                     return SimplexOutcome::SingularBasis;
                 }
                 let obj: f64 = basic_obj(c, basis, x_b);
@@ -443,9 +442,8 @@ pub(super) fn dual_simplex_core(
         basis[leaving_row] = entering_col;
 
         if basis_mgr_needs_refactor_approx(_iter) {
-            basis_mgr.refactor_if_needed_timed(a, basis, options.deadline);
-            if basis_mgr.refactor_failed {
-                if basis_mgr.singular_basis {
+            if let Err(reason) = basis_mgr.refactor_if_needed_timed(a, basis, options.deadline) {
+                if reason.is_singular_or_numerical() {
                     return SimplexOutcome::SingularBasis;
                 }
                 let obj: f64 = basic_obj(c, basis, x_b);

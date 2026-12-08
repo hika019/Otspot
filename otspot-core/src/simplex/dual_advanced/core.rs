@@ -618,9 +618,9 @@ pub(crate) fn dual_simplex_core_advanced(
                 // 真の候補なしだけを Unbounded として返す。
                 if no_candidate_refreshed_basis.as_deref() != Some(&*basis) {
                     no_candidate_refreshed_basis = Some(basis.to_vec());
-                    basis_mgr.force_refactor_timed(a, basis, options.deadline);
-                    if basis_mgr.refactor_failed {
-                        if basis_mgr.singular_basis {
+                    if let Err(reason) = basis_mgr.force_refactor_timed(a, basis, options.deadline)
+                    {
+                        if reason.is_singular_or_numerical() {
                             return SimplexOutcome::SingularBasis;
                         }
                         let obj: f64 = basic_obj(c, basis, x_b);
@@ -675,8 +675,10 @@ pub(crate) fn dual_simplex_core_advanced(
             if entering_col < rejected_entering.len() {
                 rejected_entering[entering_col] = true;
             }
-            basis_mgr.force_refactor_timed(a, basis, options.deadline);
-            if basis_mgr.refactor_failed {
+            if let Err(reason) = basis_mgr.force_refactor_timed(a, basis, options.deadline) {
+                if reason.is_singular_or_numerical() {
+                    return SimplexOutcome::SingularBasis;
+                }
                 let obj: f64 = basic_obj(c, basis, x_b);
                 return SimplexOutcome::Timeout(obj);
             }
@@ -808,9 +810,8 @@ pub(crate) fn dual_simplex_core_advanced(
         // 3l: refactor判定（LuBasis::needs_refactor）+ 必要なら refactor + 被縮小費用再計算
         // needs_refactor()でeta蓄積数ベースに判定（50反復固定廃止）
         if basis_mgr.needs_refactor() {
-            basis_mgr.refactor_if_needed_timed(a, basis, options.deadline);
-            if basis_mgr.refactor_failed {
-                if basis_mgr.singular_basis {
+            if let Err(reason) = basis_mgr.refactor_if_needed_timed(a, basis, options.deadline) {
+                if reason.is_singular_or_numerical() {
                     return SimplexOutcome::SingularBasis;
                 }
                 let obj: f64 = basic_obj(c, basis, x_b);

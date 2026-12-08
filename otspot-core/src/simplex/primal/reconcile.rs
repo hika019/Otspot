@@ -221,7 +221,12 @@ fn pivot_out_sequential(
             is_basic[basis[i]] = false;
             is_basic[j] = true;
             basis[i] = j;
-            basis_mgr.refactor_if_needed_timed(a_ext, basis, options.deadline);
+            if basis_mgr
+                .refactor_if_needed_timed(a_ext, basis, options.deadline)
+                .is_err()
+            {
+                return;
+            }
         }
     }
 }

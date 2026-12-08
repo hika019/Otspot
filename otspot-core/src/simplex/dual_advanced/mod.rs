@@ -6,7 +6,7 @@
 
 use super::dual_common::outcome_to_result;
 use super::pricing::{DualLeavingStrategy, MostInfeasibleLeaving};
-use super::{build_bounded_standard_form_with_deadline, BoundedStandardForm};
+use super::{build_bounded_standard_form_with_deadline_and_tol, BoundedStandardForm};
 use super::{extract_dual_info, extract_solution, SimplexOutcome, StandardForm};
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::{DualPricing, SolverOptions};
@@ -408,7 +408,11 @@ pub(crate) fn solve_dual_advanced(
     // in that larger space (see the field's doc) and by this module's own
     // no-op-proof tests.
     if !options.disable_bounded_dispatch && problem.bounds.iter().any(|&(_, ub)| ub.is_finite()) {
-        let Some(bsf) = build_bounded_standard_form_with_deadline(problem, options.deadline) else {
+        let Some(bsf) = build_bounded_standard_form_with_deadline_and_tol(
+            problem,
+            options.deadline,
+            options.primal_tol,
+        ) else {
             return SolverResult::timeout();
         };
         if bsf.num_artificial == 0 {

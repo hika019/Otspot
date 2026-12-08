@@ -2,13 +2,17 @@
 //!
 //! Issue 149 removed the priced dual iteration body (BTRAN rho, PRICE,
 //! BFRT entering selection, LU eta commits, DSE weight updates and the
-//! anti-cycling fallback that guarded them). Issue 139's structural proof
-//! and 47-solve measurement showed that body cannot be entered under
-//! production routing: the `num_artificial == 0` cold start always has
-//! `x_b = B^{-1} b = b >= 0` (row normalization in `standard_form` routes
-//! every negative-RHS / Ge row to an artificial, so `iterate` is only
-//! reached with an lb-feasible cold state), and the warm-start dispatch in
-//! `dispatch.rs` explicitly rejects lb-violating warm bases. Measured
+//! anti-cycling fallback that guarded them). Issue 157 re-verified the
+//! threshold boundary of issue 139's argument: previously, a `Ge` row with
+//! `-PIVOT_TOL <= b < 0` and `options.primal_tol < |b|` could enter the old
+//! priced loop (where its sign-inverted cold `x_b = b` caused false
+//! `Infeasible` or cycling), and `0 < b <= PIVOT_TOL` with
+//! `options.primal_tol < b` skipped Phase I and stalled at mint. With
+//! `standard_form` now negating all `Ge` rows with `b < 0.0` and gating
+//! near-zero RHS on `primal_tol.min(PIVOT_TOL)`, `num_artificial == 0`
+//! genuinely guarantees `B^{-1} b >= -primal_tol` for every `primal_tol > 0`,
+//! while `dispatch.rs` rejects lb-violating warm bases (see issue 123 for
+//! `at_upper`-aware bounded reoptimization). Measured
 //! `lpw_pivot_commits = 0` / `lpw_price_cols_scanned = 0` across netlib
 //! 9x2 methods, 7 generated LP classes and MIP 5 problems (600k+ nodes).
 //!
@@ -294,11 +298,18 @@ fn mint_bounded_optimal_after_fresh_reverify(
     // per bounded-dispatch LP solve. The fresh FTRAN below still recomputes
     // `x_b` from scratch on the clean factorization — verification strength
     // is unchanged whenever any eta was ever applied.
-    if basis_mgr.eta_count() > 0 {
-        basis_mgr.force_refactor_timed(a, &state.basis, options.deadline);
+    if options
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
+    }
+    if !basis_mgr.is_fresh_factor_for(&state.basis) {
+        let refactor_res = basis_mgr.force_refactor_timed(a, &state.basis, options.deadline);
         REVERIFY_REFACTORS.set(REVERIFY_REFACTORS.get() + 1);
-        if basis_mgr.refactor_failed {
-            if basis_mgr.singular_basis {
+        if let Err(reason) = refactor_res {
+            if reason.is_singular_or_numerical() {
                 return BoundedOutcome::SingularBasis;
             }
             return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
