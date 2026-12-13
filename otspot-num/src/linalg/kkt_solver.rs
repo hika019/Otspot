@@ -191,6 +191,68 @@ impl KktSolver for DirectLdl {
     }
 }
 
+/// [`PreconditionedMinres::solve_with_workspace`] 用の再利用可能な O(n) ワークスペース。
+///
+/// 内部に [`crate::linalg::minres::MinresWorkspace`]（Lanczos / Givens 用 6 バッファ）と
+/// iterative refinement 用の `residual` / `delta` バッファを保持し、同次元以下の連続求解
+/// （predictor / corrector / IR ラウンド）でヒープ割当をゼロにする。
+/// 各スレッド / worker が独立に所有すれば lock-free で再利用できる。
+#[derive(Debug, Default, Clone)]
+pub struct PreconditionedMinresWorkspace {
+    minres: crate::linalg::minres::MinresWorkspace,
+    residual: Vec<f64>,
+    delta: Vec<f64>,
+}
+
+impl PreconditionedMinresWorkspace {
+    /// 空のワークスペースを作成する。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 次元 `n` の MINRES 反復および IR ラウンドを再割当なしで扱える容量を確保して作成する。
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            minres: crate::linalg::minres::MinresWorkspace::with_capacity(n),
+            residual: Vec::with_capacity(n),
+            delta: Vec::with_capacity(n),
+        }
+    }
+
+    /// MINRES 反復バッファのみ容量 `n` を確保する (IR 無効時の不要な確保を避ける内部用)。
+    fn with_minres_capacity(n: usize) -> Self {
+        Self {
+            minres: crate::linalg::minres::MinresWorkspace::with_capacity(n),
+            residual: Vec::new(),
+            delta: Vec::new(),
+        }
+    }
+
+    /// MINRES および IR バッファ共通の確保済み最小容量。
+    pub fn capacity(&self) -> usize {
+        self.minres
+            .capacity()
+            .min(self.residual.capacity())
+            .min(self.delta.capacity())
+    }
+
+    /// 内部の MINRES バッファの確保済み最小容量。
+    pub fn minres_capacity(&self) -> usize {
+        self.minres.capacity()
+    }
+
+    /// 全バッファ（MINRES + IR）の長さを `n` に揃える (`n <= capacity()` なら再割当しない)。
+    pub fn ensure_size(&mut self, n: usize) {
+        self.minres.ensure_size(n);
+        self.ensure_ir_size(n);
+    }
+
+    fn ensure_ir_size(&mut self, n: usize) {
+        self.residual.resize(n, 0.0);
+        self.delta.resize(n, 0.0);
+    }
+}
+
 /// Diagonally-preconditioned MINRES, used as an iterative alternative when an LDL
 /// factorisation would exceed the memory budget. `BlockDiag` exploits the saddle-point
 /// block structure and is typically much more effective than plain `Jacobi`.
@@ -203,6 +265,10 @@ pub struct PreconditionedMinres {
     /// Iterative-refinement rounds: each round reapplies MINRES to the residual,
     /// driving the effective relative tolerance toward `tol^(ir_steps + 1)`. Default 0.
     ir_steps: usize,
+    /// Internal reusable workspace for `&self` `KktSolver::solve` calls.
+    /// Uses `try_lock` so sequential predictor/corrector solves reuse buffers with
+    /// zero allocation while concurrent `&self` callers never block or deadlock.
+    workspace: Box<std::sync::Mutex<PreconditionedMinresWorkspace>>,
 }
 
 /// Clamp preconditioner diagonal entries below this to avoid blowing up M^{-1}.
@@ -261,6 +327,9 @@ impl PreconditionedMinres {
             max_iter: MINRES_MAX_ITER_MULTIPLIER * n,
             tol: MINRES_DEFAULT_TOL,
             ir_steps: 0,
+            workspace: Box::new(std::sync::Mutex::new(
+                PreconditionedMinresWorkspace::with_minres_capacity(n),
+            )),
         }
     }
 
@@ -270,6 +339,11 @@ impl PreconditionedMinres {
         let kind = PreconditionerKind::BlockDiag { n_top };
         let m_inv_diag = compute_inv_diag(&k, kind);
         let n = k.nrows;
+        let ws = if ir > 0 {
+            PreconditionedMinresWorkspace::with_capacity(n)
+        } else {
+            PreconditionedMinresWorkspace::with_minres_capacity(n)
+        };
         Self {
             k,
             m_inv_diag,
@@ -277,6 +351,7 @@ impl PreconditionedMinres {
             max_iter: 2 * n,
             tol: eta,
             ir_steps: ir,
+            workspace: Box::new(std::sync::Mutex::new(ws)),
         }
     }
 
@@ -286,6 +361,11 @@ impl PreconditionedMinres {
         let kind = PreconditionerKind::Jacobi;
         let m_inv_diag = compute_inv_diag(&k, kind);
         let n = k.nrows;
+        let ws = if ir > 0 {
+            PreconditionedMinresWorkspace::with_capacity(n)
+        } else {
+            PreconditionedMinresWorkspace::with_minres_capacity(n)
+        };
         Self {
             k,
             m_inv_diag,
@@ -293,133 +373,74 @@ impl PreconditionedMinres {
             max_iter: 2 * n,
             tol: eta,
             ir_steps: ir,
-        }
-    }
-}
-
-fn compute_inv_diag(k: &CscMatrix, kind: PreconditionerKind) -> Vec<f64> {
-    match kind {
-        PreconditionerKind::Jacobi => compute_jacobi_inv_diag(k),
-        PreconditionerKind::BlockDiag { n_top } => compute_block_diag_inv(k, n_top),
-    }
-}
-
-fn compute_jacobi_inv_diag(k: &CscMatrix) -> Vec<f64> {
-    let n = k.nrows;
-    let mut diag_abs = vec![MIN_DIAG; n];
-    for j in 0..n {
-        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
-            if k.row_ind[k_idx] == j {
-                let v = k.values[k_idx].abs();
-                diag_abs[j] = v.max(MIN_DIAG);
-                break;
-            }
-        }
-    }
-    diag_abs.iter().map(|&d| 1.0 / d).collect()
-}
-
-/// Block-diagonal preconditioner for a saddle-point K stored as symmetric upper CSC:
-///   M_top[j]    = max(|K[j,j]|, MIN_DIAG)                       for j < n_top
-///   M_bottom[i] = Σ_r A[i,r]² / M_top[r] + |K[n_top+i, n_top+i]| for i < n - n_top
-/// where A^T entries appear at (row r, col n_top+i) with r < n_top.
-fn compute_block_diag_inv(k: &CscMatrix, n_top: usize) -> Vec<f64> {
-    let n_total = k.nrows;
-    debug_assert!(n_top <= n_total);
-    let m_bot = n_total - n_top;
-
-    let mut top_diag = vec![MIN_DIAG; n_top];
-    for j in 0..n_top {
-        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
-            if k.row_ind[k_idx] == j {
-                top_diag[j] = k.values[k_idx].abs().max(MIN_DIAG);
-                break;
-            }
+            workspace: Box::new(std::sync::Mutex::new(ws)),
         }
     }
 
-    let mut bot_diag = vec![MIN_DIAG; m_bot];
-    for i in 0..m_bot {
-        let col = n_top + i;
-        let mut accum = 0.0_f64;
-        for k_idx in k.col_ptr[col]..k.col_ptr[col + 1] {
-            let r = k.row_ind[k_idx];
-            let val = k.values[k_idx];
-            if r < n_top {
-                accum += (val * val) / top_diag[r];
-            } else if r == col {
-                accum += val.abs();
-            }
-        }
-        bot_diag[i] = accum.max(MIN_DIAG);
-    }
-
-    let mut m_inv = Vec::with_capacity(n_total);
-    m_inv.extend(top_diag.iter().map(|&d| 1.0 / d));
-    m_inv.extend(bot_diag.iter().map(|&d| 1.0 / d));
-    m_inv
-}
-
-impl KktSolver for PreconditionedMinres {
-    fn solve(
+    /// 呼び出し元所有の [`PreconditionedMinresWorkspace`] を再利用して `K · sol = rhs` を解く。
+    ///
+    /// `ws` が十分な容量を持つ場合（IR 有効時は `ws.capacity() >= self.dim()`、
+    /// IR 無効時は `ws.minres_capacity() >= self.dim()`）、MINRES 反復および IR ラウンドを
+    /// 含め求解全体でヒープ割当を行わない。
+    pub fn solve_with_workspace(
         &self,
         rhs: &[f64],
         sol: &mut [f64],
         deadline: Option<Instant>,
+        ws: &mut PreconditionedMinresWorkspace,
     ) -> Result<(), KktError> {
-        for s in sol.iter_mut() {
-            *s = 0.0;
-        }
+        sol.fill(0.0);
         let k = &self.k;
         let m_inv = &self.m_inv_diag;
         let n = k.nrows;
-        let do_minres = |sol: &mut [f64], rhs: &[f64]| {
-            crate::linalg::minres::pminres(
-                |v, y| crate::linalg::minres::matvec_sym_upper(k, v, y),
-                |r, z| {
-                    for i in 0..r.len() {
-                        z[i] = r[i] * m_inv[i];
-                    }
-                },
-                rhs,
-                sol,
-                self.tol,
-                self.max_iter,
-                || deadline.is_some_and(|d| Instant::now() >= d),
-            )
-        };
-        let stats = do_minres(sol, rhs);
+        let run_minres =
+            |sol: &mut [f64],
+             rhs: &[f64],
+             minres_ws: &mut crate::linalg::minres::MinresWorkspace| {
+                crate::linalg::minres::pminres_with_workspace(
+                    |v, y| crate::linalg::minres::matvec_sym_upper(k, v, y),
+                    |r, z| {
+                        for i in 0..r.len() {
+                            z[i] = r[i] * m_inv[i];
+                        }
+                    },
+                    rhs,
+                    sol,
+                    self.tol,
+                    self.max_iter,
+                    || deadline.is_some_and(|d| Instant::now() >= d),
+                    minres_ws,
+                )
+            };
+        let stats = run_minres(sol, rhs, &mut ws.minres);
 
         // Iterative refinement: each round reapplies MINRES to `r = rhs − K·sol` so the
         // effective relative residual is driven toward `tol^(ir_steps + 1)`. Bailing on
         // the deadline is safe — IR only adds to `sol`, never replaces the initial solve.
         if self.ir_steps > 0 {
-            let mut residual = vec![0.0_f64; n];
-            let mut delta = vec![0.0_f64; n];
+            ws.ensure_ir_size(n);
+            let rhs_norm = rhs.iter().fold(0.0_f64, |a, &v| a + v * v).sqrt();
             for _ in 0..self.ir_steps {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
                 // residual = rhs - K·sol
-                crate::linalg::minres::matvec_sym_upper(k, sol, &mut residual);
+                crate::linalg::minres::matvec_sym_upper(k, sol, &mut ws.residual);
                 let mut r_norm_sq = 0.0_f64;
                 for i in 0..n {
-                    residual[i] = rhs[i] - residual[i];
-                    r_norm_sq += residual[i] * residual[i];
+                    ws.residual[i] = rhs[i] - ws.residual[i];
+                    r_norm_sq += ws.residual[i] * ws.residual[i];
                 }
                 let r_norm = r_norm_sq.sqrt();
                 // Saddle-point conditioning amplifies the relative residual, so only
                 // bail at the f64 norm floor (1e-14), not at `tol²`.
-                let rhs_norm = rhs.iter().fold(0.0_f64, |a, &v| a + v * v).sqrt();
                 if rhs_norm > 0.0 && r_norm <= 1e-14 * rhs_norm {
                     break;
                 }
-                for d in delta.iter_mut() {
-                    *d = 0.0;
-                }
-                do_minres(&mut delta, &residual);
+                ws.delta.fill(0.0);
+                run_minres(&mut ws.delta, &ws.residual, &mut ws.minres);
                 for i in 0..n {
-                    sol[i] += delta[i];
+                    sol[i] += ws.delta[i];
                 }
             }
         }
@@ -432,13 +453,109 @@ impl KktSolver for PreconditionedMinres {
             Err(KktError::DidNotConverge)
         }
     }
+}
+
+fn compute_inv_diag(k: &CscMatrix, kind: PreconditionerKind) -> Vec<f64> {
+    let mut out = Vec::with_capacity(k.nrows);
+    compute_inv_diag_into(k, kind, &mut out);
+    out
+}
+
+fn compute_inv_diag_into(k: &CscMatrix, kind: PreconditionerKind, out: &mut Vec<f64>) {
+    match kind {
+        PreconditionerKind::Jacobi => compute_jacobi_inv_diag_into(k, out),
+        PreconditionerKind::BlockDiag { n_top } => compute_block_diag_inv_into(k, n_top, out),
+    }
+}
+
+fn compute_jacobi_inv_diag_into(k: &CscMatrix, out: &mut Vec<f64>) {
+    let n = k.nrows;
+    out.resize(n, 0.0);
+    out.fill(MIN_DIAG);
+    for j in 0..n {
+        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
+            if k.row_ind[k_idx] == j {
+                let v = k.values[k_idx].abs();
+                out[j] = v.max(MIN_DIAG);
+                break;
+            }
+        }
+    }
+    for d in out.iter_mut() {
+        *d = 1.0 / *d;
+    }
+}
+
+/// Block-diagonal preconditioner for a saddle-point K stored as symmetric upper CSC:
+///   M_top[j]    = max(|K[j,j]|, MIN_DIAG)                       for j < n_top
+///   M_bottom[i] = Σ_r A[i,r]² / M_top[r] + |K[n_top+i, n_top+i]| for i < n - n_top
+/// where A^T entries appear at (row r, col n_top+i) with r < n_top.
+fn compute_block_diag_inv_into(k: &CscMatrix, n_top: usize, out: &mut Vec<f64>) {
+    let n_total = k.nrows;
+    debug_assert!(n_top <= n_total);
+    let m_bot = n_total - n_top;
+
+    out.resize(n_total, 0.0);
+    out[..n_top].fill(MIN_DIAG);
+    for j in 0..n_top {
+        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
+            if k.row_ind[k_idx] == j {
+                out[j] = k.values[k_idx].abs().max(MIN_DIAG);
+                break;
+            }
+        }
+    }
+
+    for i in 0..m_bot {
+        let col = n_top + i;
+        let mut accum = 0.0_f64;
+        for k_idx in k.col_ptr[col]..k.col_ptr[col + 1] {
+            let r = k.row_ind[k_idx];
+            let val = k.values[k_idx];
+            if r < n_top {
+                accum += (val * val) / out[r];
+            } else if r == col {
+                accum += val.abs();
+            }
+        }
+        out[col] = 1.0 / accum.max(MIN_DIAG);
+    }
+
+    for d in &mut out[..n_top] {
+        *d = 1.0 / *d;
+    }
+}
+
+impl KktSolver for PreconditionedMinres {
+    fn solve(
+        &self,
+        rhs: &[f64],
+        sol: &mut [f64],
+        deadline: Option<Instant>,
+    ) -> Result<(), KktError> {
+        if let Ok(mut ws) = self.workspace.try_lock() {
+            self.solve_with_workspace(rhs, sol, deadline, &mut ws)
+        } else {
+            let mut ws = if self.ir_steps > 0 {
+                PreconditionedMinresWorkspace::with_capacity(self.k.nrows)
+            } else {
+                PreconditionedMinresWorkspace::with_minres_capacity(self.k.nrows)
+            };
+            self.solve_with_workspace(rhs, sol, deadline, &mut ws)
+        }
+    }
 
     fn refactor(&mut self, k: &CscMatrix, _deadline: Option<Instant>) -> Result<(), KktError> {
         if k.nrows != self.dim() || k.ncols != self.dim() {
             return Err(KktError::SingularOrIndefinite);
         }
-        self.m_inv_diag = compute_inv_diag(k, self.kind);
-        self.k = k.clone();
+        compute_inv_diag_into(k, self.kind, &mut self.m_inv_diag);
+        self.k.col_ptr.clear();
+        self.k.col_ptr.extend_from_slice(&k.col_ptr);
+        self.k.row_ind.clear();
+        self.k.row_ind.extend_from_slice(&k.row_ind);
+        self.k.values.clear();
+        self.k.values.extend_from_slice(&k.values);
         Ok(())
     }
 
@@ -496,6 +613,31 @@ impl KktFactor {
                 Ok(())
             }
             KktFactor::Iterative(minres) => minres.solve(rhs, sol, deadline),
+        }
+    }
+
+    /// `solve_with_deadline` using a caller-owned [`PreconditionedMinresWorkspace`]
+    /// for the iterative backend (ignored by direct backends).
+    pub fn solve_with_deadline_and_workspace(
+        &self,
+        rhs: &[f64],
+        sol: &mut [f64],
+        deadline: Option<Instant>,
+        ws: &mut PreconditionedMinresWorkspace,
+    ) -> Result<(), KktError> {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(KktError::DeadlineExceeded);
+        }
+        match self {
+            KktFactor::Direct(ldl) => {
+                ldl.solve(rhs, sol);
+                Ok(())
+            }
+            KktFactor::DirectDd(ldl_dd) => {
+                ldl_dd.solve(rhs, sol);
+                Ok(())
+            }
+            KktFactor::Iterative(minres) => minres.solve_with_workspace(rhs, sol, deadline, ws),
         }
     }
 
@@ -1278,5 +1420,101 @@ mod tests {
             factor.solve(&rhs, &mut sol).is_err(),
             "non-converged MINRES solve must not expose a partial iterate as success"
         );
+    }
+
+    /// PreconditionedMinresWorkspace 再利用: solve_with_workspace が solve と bit-for-bit 一致し、
+    /// BlockDiag + IR や複数 RHS で容量を維持したまま再利用できる。
+    #[test]
+    fn minres_kkt_solve_with_workspace_matches_solve() {
+        let entries = [
+            (0, 0, 4.0),
+            (0, 1, 0.5),
+            (1, 1, 4.0),
+            (1, 2, 0.5),
+            (2, 2, 4.0),
+            (0, 3, 0.3),
+            (3, 3, -2.0),
+            (3, 4, 0.4),
+            (4, 4, -2.0),
+        ];
+        let rows: Vec<usize> = entries.iter().map(|(r, _, _)| *r).collect();
+        let cols: Vec<usize> = entries.iter().map(|(_, c, _)| *c).collect();
+        let vals: Vec<f64> = entries.iter().map(|(_, _, v)| *v).collect();
+        let k = CscMatrix::from_triplets(&rows, &cols, &vals, 5, 5).unwrap();
+
+        let solver = PreconditionedMinres::with_block_diag_inexact(k, 3, 1e-4, 2);
+        let mut ws = PreconditionedMinresWorkspace::with_capacity(5);
+        let cap_before = ws.capacity();
+        assert!(cap_before >= 5);
+
+        for rhs in [
+            [1.0, 2.0, -1.0, 0.5, -0.5],
+            [-0.7, 0.3, 1.5, -2.0, 0.25],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        ] {
+            let mut sol_default = vec![0.0; 5];
+            let mut sol_ws = vec![0.0; 5];
+            solver.solve(&rhs, &mut sol_default, None).unwrap();
+            solver
+                .solve_with_workspace(&rhs, &mut sol_ws, None, &mut ws)
+                .unwrap();
+            for i in 0..5 {
+                assert_eq!(
+                    sol_default[i].to_bits(),
+                    sol_ws[i].to_bits(),
+                    "bit mismatch at i={i}: default={} ws={}",
+                    sol_default[i],
+                    sol_ws[i]
+                );
+            }
+        }
+        assert_eq!(ws.capacity(), cap_before);
+    }
+
+    /// PreconditionedMinres::refactor が Jacobi / BlockDiag 両方で m_inv_diag と K の
+    /// バッファを再利用し、新規構築した solver と bit-for-bit 一致する。
+    #[test]
+    fn minres_kkt_refactor_reuses_buffers() {
+        let k1 = CscMatrix::from_triplets(
+            &[0, 0, 1, 1, 2],
+            &[0, 1, 1, 2, 2],
+            &[4.0, 0.5, 3.0, 0.4, -2.0],
+            3,
+            3,
+        )
+        .unwrap();
+        let k2 = CscMatrix::from_triplets(
+            &[0, 0, 1, 1, 2],
+            &[0, 1, 1, 2, 2],
+            &[6.0, 0.25, 5.0, 0.8, -3.5],
+            3,
+            3,
+        )
+        .unwrap();
+
+        let mut solver = PreconditionedMinres::with_block_diag_inexact(k1, 2, 1e-10, 1);
+        let diag_ptr = solver.m_inv_diag.as_ptr();
+        let val_ptr = solver.k.values.as_ptr();
+        solver.refactor(&k2, None).expect("refactor should succeed");
+        assert_eq!(
+            solver.m_inv_diag.as_ptr(),
+            diag_ptr,
+            "m_inv_diag buffer should be reused in-place"
+        );
+        assert_eq!(
+            solver.k.values.as_ptr(),
+            val_ptr,
+            "k.values buffer should be reused in-place"
+        );
+
+        let fresh = PreconditionedMinres::with_block_diag_inexact(k2, 2, 1e-10, 1);
+        let rhs = [1.0, -0.5, 2.0];
+        let mut sol_refactored = vec![0.0; 3];
+        let mut sol_fresh = vec![0.0; 3];
+        solver.solve(&rhs, &mut sol_refactored, None).unwrap();
+        fresh.solve(&rhs, &mut sol_fresh, None).unwrap();
+        for i in 0..3 {
+            assert_eq!(sol_refactored[i].to_bits(), sol_fresh[i].to_bits());
+        }
     }
 }
