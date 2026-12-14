@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3677 testcases, 45 ignored
+# totals: 3689 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2922,6 +2922,8 @@ otspot-num	linalg::kkt_solver::tests::minres_kkt_factor_solve_err_propagates	act
 otspot-num	linalg::kkt_solver::tests::minres_kkt_factor_solve_with_deadline_err_propagates	active
 otspot-num	linalg::kkt_solver::tests::minres_kkt_past_deadline	active
 otspot-num	linalg::kkt_solver::tests::minres_kkt_refactor	active
+otspot-num	linalg::kkt_solver::tests::minres_kkt_refactor_reuses_buffers	active
+otspot-num	linalg::kkt_solver::tests::minres_kkt_solve_with_workspace_matches_solve	active
 otspot-num	linalg::kkt_solver::tests::minres_kkt_works_as_trait_object	active
 otspot-num	linalg::ldl::tests::diag_banded_supernode_vs_simplicial	active
 otspot-num	linalg::ldl::tests::factorize_budget_accepts_within_budget	active
@@ -2959,8 +2961,12 @@ otspot-num	linalg::ldl_psd::tests::is_q_certified_psd_rejects_sub_drop_tol_indef
 otspot-num	linalg::minres::tests::minres_2x2_indefinite	active
 otspot-num	linalg::minres::tests::minres_2x2_spd	active
 otspot-num	linalg::minres::tests::minres_5x5_matches_ldl	active
+otspot-num	linalg::minres::tests::minres_buffer_rotation_sentinel_matches_reference	active
 otspot-num	linalg::minres::tests::minres_can_be_stopped_early	active
+otspot-num	linalg::minres::tests::minres_near_singular_and_stateful_operator	active
 otspot-num	linalg::minres::tests::minres_nonzero_initial_guess	active
+otspot-num	linalg::minres::tests::minres_workspace_isolation_after_cancel_and_precond_failure	active
+otspot-num	linalg::minres::tests::minres_workspace_reuse_across_varying_sizes	active
 otspot-num	linalg::minres::tests::minres_zero_rhs	active
 otspot-num	linalg::parallelism::tests::budget_of_one_runs_inline_and_sequential	active
 otspot-num	linalg::parallelism::tests::changing_budget_retires_the_previous_cached_pool	active
@@ -3029,6 +3035,12 @@ otspot-num	sparse::vec::tests::test_sparse_vec_from_dense_to_dense	active
 otspot-num	sparse::view::tests::rejects_unsorted_or_duplicate_rows	active
 otspot-num	sparse::view::tests::validates_canonical_csc	active
 otspot-num::gershgorin_determinism	psd_shift_accumulation_order_is_deterministic	active
+otspot-num::minres_zero_alloc	pminres_large_scale_n10000_zero_alloc	active
+otspot-num::minres_zero_alloc	pminres_with_workspace_zero_alloc_edge_cases	active
+otspot-num::minres_zero_alloc	pminres_with_workspace_zero_alloc_spd_and_indefinite	active
+otspot-num::minres_zero_alloc	pminres_worker_local_workspaces_zero_alloc_in_parallel	active
+otspot-num::minres_zero_alloc	pminres_zero_alloc_inside_lanczos_iterations_without_prealloc	active
+otspot-num::minres_zero_alloc	preconditioned_minres_kkt_solve_ir_and_refactor_zero_alloc	active
 otspot::api_correctness	dual_lp_ge_constraint	active
 otspot::api_correctness	dual_lp_two_constraints	active
 otspot::api_correctness	dual_qp_eq_constrained	active
