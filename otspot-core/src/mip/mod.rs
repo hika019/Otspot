@@ -258,11 +258,7 @@ pub fn solve_milp_with_stats(
     // reaches simplex's first-iteration cancel check — so the entry point is
     // the earliest gate that is reliably on the route regardless of how easy
     // the problem turned out to be.
-    if options
-        .cancel_flag
-        .as_deref()
-        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-    {
+    if options.cancel_requested() {
         return (
             SolverResult {
                 status: SolveStatus::Timeout,

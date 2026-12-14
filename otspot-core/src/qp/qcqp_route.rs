@@ -137,6 +137,7 @@ fn conic_options(options: &SolverOptions, deadline: Option<Instant>) -> ConicOpt
         // Same cancellation object as the LP/QP routes: the conic IPM loop
         // checks it alongside `deadline` (`ConicOptions::stop_requested`).
         cancel_flag: options.cancel_flag.clone(),
+        extra_cancel_flags: options.extra_cancel_flags.clone(),
         ..default
     }
 }

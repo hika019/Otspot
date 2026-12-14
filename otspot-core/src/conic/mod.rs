@@ -226,6 +226,9 @@ pub struct ConicOptions {
     /// solve already in flight, not only one that starts after the flag is
     /// already set. `None` disables it (default).
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Additional live cancellation sources inherited from [`otspot_num::SolveContext`].
+    #[doc(hidden)]
+    pub extra_cancel_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for ConicOptions {
@@ -236,6 +239,7 @@ impl Default for ConicOptions {
             step_frac: 0.99,
             deadline: None,
             cancel_flag: None,
+            extra_cancel_flags: Vec::new(),
         }
     }
 }
@@ -269,7 +273,81 @@ impl ConicOptions {
             || self
                 .cancel_flag
                 .as_ref()
-                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+            || self
+                .extra_cancel_flags
+                .iter()
+                .any(|f| f.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Build a [`otspot_num::ScopeBudget`] reflecting this option set's
+    /// deadline and iteration (`max_iter`) budget.
+    pub fn to_scope_budget(&self) -> otspot_num::ScopeBudget {
+        let mut budget = otspot_num::ScopeBudget::new().with_work_limit(self.max_iter as u64);
+        if let Some(deadline) = self.deadline {
+            budget = budget.with_deadline(deadline);
+        }
+        budget
+    }
+
+    /// Create a root [`otspot_num::SolveContext`] backed by [`otspot_num::SystemClock`]
+    /// from these conic options (issue 125).
+    pub fn to_solve_context(&self) -> otspot_num::SolveContext {
+        self.to_solve_context_with_clock(std::sync::Arc::new(otspot_num::SystemClock))
+    }
+
+    /// Create a root [`otspot_num::SolveContext`] with an explicit clock.
+    pub fn to_solve_context_with_clock(
+        &self,
+        clock: std::sync::Arc<dyn otspot_num::Clock>,
+    ) -> otspot_num::SolveContext {
+        otspot_num::SolveContext::root_with_clock(
+            self.to_scope_budget(),
+            clock,
+            self.cancel_flag.clone(),
+        )
+    }
+
+    /// Derive a child [`otspot_num::SolveContext`] under `parent`, strictly
+    /// bounded by both `parent` and `self` (issue 125).
+    pub fn child_context(&self, parent: &otspot_num::SolveContext) -> otspot_num::SolveContext {
+        parent.child_with_cancel(self.to_scope_budget(), self.cancel_flag.clone())
+    }
+
+    /// Project a [`otspot_num::SolveContext`] onto a cloned [`ConicOptions`]
+    /// without ever widening or resetting parent budgets (issue 125).
+    pub fn with_context(&self, ctx: &otspot_num::SolveContext) -> Self {
+        let mut out = self.clone();
+
+        out.deadline = match (self.deadline, ctx.deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+
+        if let Some(rem) = ctx.remaining_work() {
+            let rem_usize = usize::try_from(rem).unwrap_or(usize::MAX);
+            out.max_iter = self.max_iter.min(rem_usize);
+        }
+
+        if out.cancel_flag.is_none() {
+            out.cancel_flag = Some(ctx.local_cancel_flag());
+        }
+        for flag in ctx.all_cancel_flags() {
+            let dup_primary = out
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|f| std::sync::Arc::ptr_eq(f, &flag));
+            let dup_extra = out
+                .extra_cancel_flags
+                .iter()
+                .any(|f| std::sync::Arc::ptr_eq(f, &flag));
+            if !dup_primary && !dup_extra {
+                out.extra_cancel_flags.push(flag);
+            }
+        }
+
+        out
     }
 }
 
@@ -344,5 +422,75 @@ fn invalid_result(problem: &ConicProblem, status: SolveStatus) -> ConicResult {
         residuals: (0.0, 0.0, 0.0),
         primal_ray: None,
         infeas_cert: None,
+    }
+}
+
+#[cfg(test)]
+mod context_bridge_tests {
+    use super::*;
+    use otspot_num::{MockClock, ScopeBudget, SolveContext, StopReason};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn conic_options_context_bridge_narrows_deadline_work_and_cancel() {
+        let clock = Arc::new(MockClock::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        let root = SolveContext::root_with_clock(
+            ScopeBudget::new()
+                .with_timeout(Duration::from_secs(15))
+                .with_work_limit(50),
+            clock.clone(),
+            Some(flag.clone()),
+        );
+        let root_dl = root.deadline().unwrap();
+        assert_eq!(root.charge_work(20), Ok(20));
+
+        // ConicOptions with later deadline and larger max_iter must be strictly clamped.
+        let conic_opts = ConicOptions {
+            max_iter: 500,
+            deadline: Some(root_dl + Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let child = conic_opts.child_context(&root);
+        assert_eq!(child.deadline(), Some(root_dl));
+        assert_eq!(child.work_limit(), Some(30));
+
+        let projected = conic_opts.with_context(&child);
+        assert_eq!(projected.deadline, Some(root_dl));
+        assert_eq!(projected.max_iter, 30);
+        assert!(!projected.stop_requested());
+
+        // External cancel propagates to projected ConicOptions.
+        flag.store(true, Ordering::Release);
+        assert_eq!(child.check(), Err(StopReason::Cancelled));
+        assert!(projected.stop_requested());
+
+        // Local child cancel (both pre- and post-projection) sets stop_requested on projected ConicOptions.
+        let clean = SolveContext::root(ScopeBudget::new().with_work_limit(10));
+        let sub = clean.child(ScopeBudget::new());
+        let proj_local = ConicOptions::default().with_context(&sub);
+        assert!(!proj_local.stop_requested());
+        sub.cancel();
+        assert!(proj_local.stop_requested());
+        assert_eq!(clean.check(), Ok(()));
+
+        // Late-fired options cancel_flag propagates into child_context, and distinct
+        // options/context external flags remain independently live after with_context.
+        let ctx_ext = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opt_ext = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root_live = SolveContext::root_with_cancel(ScopeBudget::new(), Some(ctx_ext.clone()));
+        let opts_live = ConicOptions {
+            cancel_flag: Some(opt_ext.clone()),
+            ..Default::default()
+        };
+        let child_live = opts_live.child_context(&root_live);
+        let proj_live = opts_live.with_context(&root_live);
+        assert!(!child_live.is_cancelled());
+        assert!(!proj_live.stop_requested());
+        opt_ext.store(true, Ordering::Release);
+        assert!(child_live.is_cancelled());
+        assert!(proj_live.stop_requested());
     }
 }

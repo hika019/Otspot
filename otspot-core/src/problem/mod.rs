@@ -225,6 +225,29 @@ pub enum SolveStatus {
     NotSupported(String),
 }
 
+impl SolveStatus {
+    /// Map a hierarchical [`otspot_num::StopReason`] to the canonical
+    /// caller-facing [`SolveStatus`] (issue 125).
+    ///
+    /// - `Cancelled` / `DeadlineExceeded` -> [`SolveStatus::Timeout`]
+    /// - `MemoryBudgetExceeded` / `WorkerBudgetExceeded` -> [`SolveStatus::ResourceExhausted`]
+    /// - `WorkBudgetExceeded` -> [`SolveStatus::MaxIterations`]
+    /// - `NumericalError` -> [`SolveStatus::NumericalError`]
+    #[cfg(test)]
+    pub(crate) fn from_stop_reason(reason: otspot_num::StopReason) -> Self {
+        match reason {
+            otspot_num::StopReason::Cancelled | otspot_num::StopReason::DeadlineExceeded => {
+                Self::Timeout
+            }
+            otspot_num::StopReason::MemoryBudgetExceeded
+            | otspot_num::StopReason::WorkerBudgetExceeded => Self::ResourceExhausted,
+            otspot_num::StopReason::WorkBudgetExceeded => Self::MaxIterations,
+            otspot_num::StopReason::NumericalError => Self::NumericalError,
+            _ => Self::NumericalError,
+        }
+    }
+}
+
 impl fmt::Display for SolveStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -971,5 +994,34 @@ mod tests {
                 "expected InvalidBounds for ({lb},{ub})"
             );
         }
+    }
+
+    #[test]
+    fn solve_status_from_stop_reason_maps_every_variant() {
+        use otspot_num::StopReason;
+        assert_eq!(
+            SolveStatus::from_stop_reason(StopReason::Cancelled),
+            SolveStatus::Timeout
+        );
+        assert_eq!(
+            SolveStatus::from_stop_reason(StopReason::DeadlineExceeded),
+            SolveStatus::Timeout
+        );
+        assert_eq!(
+            SolveStatus::from_stop_reason(StopReason::MemoryBudgetExceeded),
+            SolveStatus::ResourceExhausted
+        );
+        assert_eq!(
+            SolveStatus::from_stop_reason(StopReason::WorkerBudgetExceeded),
+            SolveStatus::ResourceExhausted
+        );
+        assert_eq!(
+            SolveStatus::from_stop_reason(StopReason::WorkBudgetExceeded),
+            SolveStatus::MaxIterations
+        );
+        assert_eq!(
+            SolveStatus::from_stop_reason(StopReason::NumericalError),
+            SolveStatus::NumericalError
+        );
     }
 }

@@ -9,15 +9,22 @@
 // where iterator rewrites hurt readability; mirrors otspot-core's policy.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+pub mod context;
 pub mod error;
 pub mod kkt;
 pub mod linalg;
 pub mod pipeline;
 pub mod sparse;
 
+pub use context::{
+    Clock, ContextSnapshot, MemoryLease, MockClock, ScopeBudget, SolveContext, StopReason,
+    SystemClock, WorkerLease,
+};
 pub use error::{NumericError, SolverError};
 pub use kkt::{KktBackend, LinearSolveFactor, SolveControl};
-pub use pipeline::{run_fixpoint, run_step, PipelineStop};
+pub use pipeline::{
+    run_fixpoint, run_fixpoint_with_context, run_step, run_step_with_context, PipelineStop,
+};
 pub use sparse::{validate_csc, CscMatrixView};
 
 /// Structural-zero tolerance shared by sparse vector construction.

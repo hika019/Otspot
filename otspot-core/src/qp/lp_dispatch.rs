@@ -111,11 +111,12 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
 
     if options.presolve {
         let t_presolve = Instant::now();
-        match presolve::run_presolve_with_flags(
+        match presolve::run_presolve_with_extra_cancel(
             &lp,
             options.deadline,
             options.presolve_max_pass,
             options.cancel_flag.as_deref(),
+            &options.extra_cancel_flags,
             presolve::PresolveFlags::default(),
         ) {
             Err(presolve::PresolveStatus::Infeasible) => {
@@ -311,7 +312,7 @@ fn solve_reduced_lp_from_qp(
             &presolve_result,
             original_lp,
             options.deadline,
-            options.cancel_flag.clone(),
+            options.effective_single_cancel_flag(),
         );
         crate::simplex::apply_recovered_warm_start_basis(&mut lifted, original_lp, options);
         lifted.stats = raw.stats.clone();
@@ -468,7 +469,7 @@ fn solve_lp_with_ipm_backend(lp: &LpProblem, options: &SolverOptions) -> SolverR
             result,
             lp,
             options.deadline,
-            options.cancel_flag.clone(),
+            options.effective_single_cancel_flag(),
         );
         let crossover_us = t_crossover.elapsed().as_micros() as u64;
         let timing = result.timing_breakdown.get_or_insert_with(Default::default);
