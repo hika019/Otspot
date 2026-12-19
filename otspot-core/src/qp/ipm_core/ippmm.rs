@@ -28,7 +28,8 @@ pub(crate) fn probe_schur_decision(
         options.deadline,
         options.timeout_secs,
         options.cancel_flag.clone(),
-    );
+    )
+    .with_extra_cancel_flags(options.extra_cancel_flags.clone());
     let (a_ext, _, m_ext, _, _, _) = build_extended_constraints(problem);
     // Same confinement as `solve_ippmm_inner`: this probe factorizes the KKT
     // system too, so it must respect the same thread budget. The `par` comes

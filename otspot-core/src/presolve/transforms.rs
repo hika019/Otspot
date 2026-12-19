@@ -31,6 +31,7 @@ mod tests;
 #[cfg(test)]
 mod tests_per_step;
 
+pub(crate) use driver::run_presolve_with_extra_cancel;
 pub use driver::{run_presolve, run_presolve_with_flags};
 #[cfg(test)]
 pub(crate) use state::count_rebuild_scratch_entry;

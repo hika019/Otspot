@@ -76,6 +76,7 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
         deadline,
         cancel: opts.cancel_flag.as_deref(),
     };
+    let extra_cancelled = || opts.cancel_requested();
     let mut interrupted = false;
     let result = run_fixpoint(max_iter_pass, control, |_| {
         let before = ws.removed_cols.iter().filter(|&&b| b).count()
@@ -83,7 +84,7 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
 
         macro_rules! run_or_stop {
             ($step:expr) => {{
-                if !run_step(control, || $step)? {
+                if extra_cancelled() || !run_step(control, || $step)? {
                     interrupted = true;
                     return Ok(false);
                 }

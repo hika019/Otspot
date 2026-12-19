@@ -124,11 +124,7 @@ fn solve_ippmm_inner_confined(
     let n = problem.num_vars;
     // 診断: init bucket の開始点 (loop 直前までを init とみなす)。
     let dbg_t0 = std::time::Instant::now();
-    let timeout_ctx = TimeoutCtx::new(
-        options.deadline,
-        options.timeout_secs,
-        options.cancel_flag.clone(),
-    );
+    let timeout_ctx = options.timeout_ctx();
 
     if timeout_ctx.should_stop() {
         return timeout_result(n);

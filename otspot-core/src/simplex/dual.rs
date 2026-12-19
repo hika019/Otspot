@@ -14,7 +14,7 @@ use crate::options::SolverOptions;
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
 use crate::tolerances::*;
 use otspot_num::sparse::{CscMatrix, SparseVec};
-use std::sync::atomic::Ordering;
+// Cancellation checked via SolverOptions::cancel_requested.
 
 #[cfg(test)]
 thread_local! {
@@ -295,10 +295,7 @@ pub(super) fn dual_simplex_core(
         let timed_out = options
             .deadline
             .is_some_and(|d| std::time::Instant::now() >= d);
-        let cancelled = options
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed));
+        let cancelled = options.cancel_requested();
         if timed_out || cancelled {
             let obj: f64 = basic_obj(c, basis, x_b);
             return SimplexOutcome::Timeout(obj);

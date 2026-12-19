@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3689 testcases, 45 ignored
+# totals: 3710 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -17,6 +17,9 @@ otspot-core	basis::lu::tests::test_lu_20x20_sparse	active
 otspot-core	basis::lu::tests::test_lu_3x3	active
 otspot-core	basis::lu::tests::test_lu_4x4_sparse	active
 otspot-core	basis::lu::tests::test_lu_btran	active
+otspot-core	basis::lu::tests::test_lu_factorize_with_context_cancel_and_mock_clock_deadline	active
+otspot-core	basis::lu::tests::test_lu_factorize_with_context_memory_budget_and_no_lease_leak	active
+otspot-core	basis::lu::tests::test_lu_factorize_with_context_work_budget_stops_mid_numeric_and_respects_parent	active
 otspot-core	basis::lu::tests::test_lu_fill_in	active
 otspot-core	basis::lu::tests::test_lu_ftran_btran_consistency	active
 otspot-core	basis::lu::tests::test_lu_identity	active
@@ -35,6 +38,7 @@ otspot-core	basis::tests::test_lu_basis_ftran_btran	active
 otspot-core	basis::tests::test_lu_basis_refactor_after_50_etas_returns_ok	active
 otspot-core	basis::tests::test_lu_basis_refactor_returns_ok	active
 otspot-core	basis::tests::test_lu_basis_update	active
+otspot-core	conic::context_bridge_tests::conic_options_context_bridge_narrows_deadline_work_and_cancel	active
 otspot-core	conic::equil::tests::equil_matches_unscaled_solve_on_well_conditioned_problem	active
 otspot-core	conic::equil::tests::equil_preserves_cone_spec	active
 otspot-core	conic::equil::tests::equil_recovers_optimum_under_extreme_column_scaling	active
@@ -760,6 +764,7 @@ otspot-core	mip::tests_parallel::threads_eq_1_runs_everything_on_the_calling_thr
 otspot-core	mip::tests_parallel::worker_statistics_reduce_to_one_coherent_search	active
 otspot-core	options::tests::default_mip_max_nodes_is_ten_million	active
 otspot-core	options::tests::dual_pricing_default_is_steepest_edge	active
+otspot-core	options::tests::solver_options_context_bridge_strict_narrowing_and_cancel	active
 otspot-core	options::tests::test_ipm_builder_with_eps	active
 otspot-core	options::tests::test_ipm_builder_with_max_correctors	active
 otspot-core	options::tests::test_ipm_effective_max_l_nnz_default_and_override	active
@@ -786,6 +791,8 @@ otspot-core	options::tests::test_solver_validate_tolerance_custom	active
 otspot-core	options::tests::test_tolerance_fast_is_looser_than_medium	active
 otspot-core	options::tests::test_tolerance_translation	active
 otspot-core	options::tests::threads_is_accepted_only_within_max_threads	active
+otspot-core	options::tests::with_context_does_not_hang_on_cancelled_or_expired_context	active
+otspot-core	options::tests::with_context_external_cancel_stops_legacy_checks_and_timeout_ctx	active
 otspot-core	presolve::activity::tests::both_directions_infinite	active
 otspot-core	presolve::activity::tests::empty_row_yields_zero_finite	active
 otspot-core	presolve::activity::tests::exclude_col_skips_target_entry	active
@@ -1072,6 +1079,7 @@ otspot-core	problem::tests::lp_nan_in_c_rejected	active
 otspot-core	problem::tests::lp_plus_inf_lb_minus_inf_ub_rejected	active
 otspot-core	problem::tests::lp_valid_accepted	active
 otspot-core	problem::tests::lp_valid_bound_variants_accepted	active
+otspot-core	problem::tests::solve_status_from_stop_reason_maps_every_variant	active
 otspot-core	problem::tests::solver_result_default_is_not_success	active
 otspot-core	problem::tests::test_lp_problem_display	active
 otspot-core	problem::tests::test_lp_problem_new_invalid_b_dimension	active
@@ -2870,6 +2878,14 @@ otspot-model::qcqp_dsl_validation	soc_nan_term_constant_rejected	active
 otspot-model::qcqp_dsl_validation	soc_path_rejects_unproven_convexity	active
 otspot-model::qcqp_dsl_validation	unachievable_tolerance_reaches_conic_ipm_and_is_clean_error_not_optimal	active
 otspot-model::qcqp_dsl_validation	unproven_convexity_routes_to_global_fallback	active
+otspot-num	context::tests::child_deadline_never_exceeds_parent_with_mock_clock	active
+otspot-num	context::tests::concurrent_memory_and_worker_leases_never_overshoot_or_leak	active
+otspot-num	context::tests::cooperative_cancellation_propagates_downward_only	active
+otspot-num	context::tests::external_cancel_flag_propagates_to_entire_tree	active
+otspot-num	context::tests::memory_lease_hierarchy_strict_narrowing_and_rollback	active
+otspot-num	context::tests::stop_reason_priority_under_multi_resource_contention	active
+otspot-num	context::tests::work_budget_hierarchy_no_reset_and_rollback	active
+otspot-num	context::tests::worker_lease_hierarchy_and_spawn_failure_rollback	active
 otspot-num	linalg::amd::tests::test_amd_empty	active
 otspot-num	linalg::amd::tests::test_amd_expired_deadline_identity_fallback	active
 otspot-num	linalg::amd::tests::test_amd_n1	active
@@ -2982,10 +2998,15 @@ otspot-num	linalg::ruiz::tests::structurally_empty_columns_multiple_and_leading_
 otspot-num	linalg::ruiz::tests::structurally_empty_row_keeps_unit_scaling	active
 otspot-num	linalg::ruiz::tests::test_ruiz_scaler_identity	active
 otspot-num	linalg::ruiz::tests::zero_objective_keeps_finite_cost_and_no_nan_propagation	active
+otspot-num	pipeline::tests::fixpoint_with_context_runs_final_admitted_pass_substeps	active
+otspot-num	pipeline::tests::fixpoint_with_context_stops_mid_admitted_pass_on_cancel	active
+otspot-num	pipeline::tests::fixpoint_with_context_stops_on_mock_clock_deadline	active
+otspot-num	pipeline::tests::fixpoint_with_context_stops_on_work_budget_and_records_reason	active
 otspot-num	pipeline::tests::honors_pass_limit	active
 otspot-num	pipeline::tests::run_step_executes_when_not_interrupted	active
 otspot-num	pipeline::tests::run_step_propagates_step_error	active
 otspot-num	pipeline::tests::run_step_skips_without_executing_when_interrupted	active
+otspot-num	pipeline::tests::run_step_with_context_skips_when_parent_cancelled	active
 otspot-num	pipeline::tests::stops_at_fixpoint	active
 otspot-num	sparse::compress::tests::test_duplicates_accumulated	active
 otspot-num	sparse::compress::tests::test_duplicates_cancel_to_zero_dropped	active

@@ -31,7 +31,6 @@ use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
 use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
-use std::sync::atomic::Ordering;
 
 use super::super::super::dual_common::basic_obj;
 use super::super::super::standard_form::BoundedStandardForm;
@@ -54,10 +53,7 @@ fn loop_stop_timeout(
     ubs: &[f64],
 ) -> Option<BoundedOutcome> {
     let timed_out = deadline_reached(options.deadline);
-    let cancelled = options
-        .cancel_flag
-        .as_ref()
-        .is_some_and(|f| f.load(Ordering::Relaxed));
+    let cancelled = options.cancel_requested();
     let capped = options
         .max_iters
         .is_some_and(|limit| state.iterations as u64 >= limit);
@@ -121,12 +117,7 @@ pub(crate) fn iterate(
 
     // Early-exit before the verification pass; prevents budget overrun on
     // large warm-start solves.
-    if deadline_reached(options.deadline)
-        || options
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed))
-    {
+    if deadline_reached(options.deadline) || options.cancel_requested() {
         let obj = bounded_obj(
             c,
             &state.basis,
@@ -298,11 +289,7 @@ fn mint_bounded_optimal_after_fresh_reverify(
     // per bounded-dispatch LP solve. The fresh FTRAN below still recomputes
     // `x_b` from scratch on the clean factorization — verification strength
     // is unchanged whenever any eta was ever applied.
-    if options
-        .cancel_flag
-        .as_ref()
-        .is_some_and(|f| f.load(Ordering::Relaxed))
-    {
+    if options.cancel_requested() {
         return BoundedOutcome::Timeout(basic_obj(c, &state.basis, &state.x_b));
     }
     if !basis_mgr.is_fresh_factor_for(&state.basis) {

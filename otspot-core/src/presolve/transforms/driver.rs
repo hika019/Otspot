@@ -86,7 +86,23 @@ pub fn run_presolve_with_flags(
     cancel: Option<&AtomicBool>,
     flags: PresolveFlags,
 ) -> Result<PresolveResult, PresolveStatus> {
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    run_presolve_with_extra_cancel(problem, deadline, max_pass, cancel, &[], flags)
+}
+
+pub(crate) fn run_presolve_with_extra_cancel(
+    problem: &LpProblem,
+    deadline: Option<std::time::Instant>,
+    max_pass: usize,
+    cancel: Option<&AtomicBool>,
+    extra_cancel: &[std::sync::Arc<AtomicBool>],
+    flags: PresolveFlags,
+) -> Result<PresolveResult, PresolveStatus> {
+    let extra_cancelled = || {
+        extra_cancel
+            .iter()
+            .any(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) || extra_cancelled() {
         return Ok(PresolveResult::no_reduction(problem));
     }
 
@@ -108,7 +124,7 @@ pub fn run_presolve_with_flags(
 
         macro_rules! run_or_stop {
             ($step:expr) => {{
-                if !run_step(control, || $step)? {
+                if extra_cancelled() || !run_step(control, || $step)? {
                     interrupted = true;
                     return Ok(false);
                 }

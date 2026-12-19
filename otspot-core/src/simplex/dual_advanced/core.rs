@@ -23,7 +23,7 @@ use crate::tolerances::PIVOT_TOL;
 use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+// Cancellation checked via SolverOptions::cancel_requested.
 
 #[cfg(test)]
 thread_local! {
@@ -411,10 +411,7 @@ pub(crate) fn dual_simplex_core_advanced(
         *iter_count_out = iter_count_out.saturating_add(1);
         // 3a: タイムアウト/キャンセルチェック
         let timed_out = deadline_reached(options.deadline);
-        let cancelled = options
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed));
+        let cancelled = options.cancel_requested();
         if timed_out || cancelled {
             let obj: f64 = basic_obj(c, basis, x_b);
             return SimplexOutcome::Timeout(obj);
