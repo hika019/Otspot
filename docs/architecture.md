@@ -25,6 +25,9 @@ solver algorithms (`otspot-core`) ──→ numerics (`otspot-num`)
 撤去済み。presolve orchestration専用crateだった `otspot-presolve` も解体し、
 共有制御ロジックのみ `otspot-num` へ移設した。
 
+比例行・列の削除条件、作業領域と索引の所有権、等式のランク判定と復元については
+[Presolve の契約レビュー](presolve-contracts.md) を参照。
+
 ## 機械ゲート
 
 `Architecture` workflowで以下を検査する。
