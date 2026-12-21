@@ -1,15 +1,40 @@
-//! True residual checks in the original equation, independent of preconditioning.
+//! Symmetric matrix products and true residuals in the original equation.
 use super::{CscMatrix, KktError};
-use crate::linalg::minres::matvec_sym_upper;
+
+/// Sparse symmetric K (上三角 CSC で格納) と x の積 `y = K x`。
+///
+/// 上三角格納 (i ≤ j のみ非ゼロ) からフルの対称積を計算する。
+pub fn matvec_sym_upper(k: &CscMatrix, x: &[f64], y: &mut [f64]) {
+    let n = k.nrows;
+    debug_assert_eq!(x.len(), n);
+    debug_assert_eq!(y.len(), n);
+    for yi in y.iter_mut() {
+        *yi = 0.0;
+    }
+    for j in 0..n {
+        let xj = x[j];
+        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
+            let i = k.row_ind[k_idx];
+            let v = k.values[k_idx];
+            if i == j {
+                y[j] += v * xj;
+            } else {
+                // i < j (上三角): K[i, j] = K[j, i] = v なので両方寄与
+                y[i] += v * xj;
+                y[j] += v * x[i];
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
-pub(crate) struct Norm {
+struct Norm {
     scale: f64,
     unit: f64,
 }
 
 impl Norm {
-    pub(crate) fn of(v: &[f64]) -> Option<Self> {
+    fn of(v: &[f64]) -> Option<Self> {
         let mut scale = 0.0_f64;
         for &x in v {
             if !x.is_finite() {
@@ -25,11 +50,7 @@ impl Norm {
         Some(Self { scale, unit })
     }
 
-    pub(crate) fn value(self) -> f64 {
-        self.scale * self.unit
-    }
-
-    pub(crate) fn within(self, rhs: Self, tol: f64) -> bool {
+    fn within(self, rhs: Self, tol: f64) -> bool {
         if !tol.is_finite() || tol < 0. {
             return false;
         }
@@ -42,22 +63,6 @@ impl Norm {
         let scale = self.scale.max(rhs.scale);
         (self.scale / scale) * self.unit <= tol * ((rhs.scale / scale) * rhs.unit)
     }
-}
-
-pub(crate) fn measure(
-    mut matvec: impl FnMut(&[f64], &mut [f64]),
-    rhs: &[f64],
-    sol: &[f64],
-    work: &mut [f64],
-) -> Option<Norm> {
-    if !sol.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    matvec(sol, work);
-    for (r, b) in work.iter_mut().zip(rhs) {
-        *r = b - *r;
-    }
-    Norm::of(work)
 }
 
 /// Compute `rhs - K sol` into caller-owned scratch and check its 2-norm
@@ -74,8 +79,14 @@ pub fn verify(
         return Err(KktError::DidNotConverge);
     }
     let b = Norm::of(rhs).ok_or(KktError::DidNotConverge)?;
-    let r = measure(|x, y| matvec_sym_upper(k, x, y), rhs, sol, work)
-        .ok_or(KktError::DidNotConverge)?;
+    if !sol.iter().all(|v| v.is_finite()) {
+        return Err(KktError::DidNotConverge);
+    }
+    matvec_sym_upper(k, sol, work);
+    for (r, b) in work.iter_mut().zip(rhs) {
+        *r = b - *r;
+    }
+    let r = Norm::of(work).ok_or(KktError::DidNotConverge)?;
     if r.within(b, tol) {
         Ok(())
     } else {
@@ -86,7 +97,6 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linalg::kkt_solver::{KktSolver, PreconditionedMinres};
 
     #[test]
     fn original_equation_rejects_regularized_solution() {
@@ -113,15 +123,10 @@ mod tests {
     }
 
     #[test]
-    fn last_refinement_can_recover_from_iteration_limit() {
-        // b = e0, K = [[1, 1/2], [1/2, 1]]. One step gives x=(.8,0),
-        // r=(.2,-.4). A second one-step solve gives final r=(.2,0).
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[1., 0.5, 1.], 2, 2).unwrap();
-        let mut solver = PreconditionedMinres::new_inexact(k, 0.25, 1);
-        solver.max_iter = 1;
-        let mut x = [0.; 2];
-        solver.solve(&[1., 0.], &mut x, None).unwrap();
-        assert!((1. - x[0] - 0.5 * x[1]).abs() <= 0.25);
-        assert!((0.5 * x[0] + x[1]).abs() < 1e-14);
+    fn symmetric_product_reflects_off_diagonal_entries_and_resets_output() {
+        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2., 1., -1.], 2, 2).unwrap();
+        let mut out = [99.; 2];
+        matvec_sym_upper(&k, &[1., 2.], &mut out);
+        assert_eq!(out, [4., -1.]);
     }
 }

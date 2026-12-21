@@ -21,7 +21,6 @@ fn factor(
         &[0, 1],
         None,
         &KktConfig::default(),
-        Some(1),
         cached.and_then(KktFactor::symbolic_arc),
         faer::Par::Seq,
         ctx,
@@ -43,33 +42,35 @@ fn expected(k: &CscMatrix) -> (usize, usize) {
 
 // Two columns, three upper entries, two-vector solve.
 const CSC_TWO: usize = size_of::<[usize; 6]>() + size_of::<[f64; 3]>();
-const ITER_TWO: usize = CSC_TWO + 7 * size_of::<[f64; 2]>();
 
 #[test]
-fn checked_factor_exact_peak_and_charged_fallback() {
+fn checked_ldl_exact_peak_and_one_byte_short_rollback() {
     let k = matrix();
     let (peak, numeric) = expected(&k);
     let retained = numeric + CSC_TWO + size_of::<[f64; 2]>();
     let peak = peak.max(retained);
-    for (limit, bytes, direct) in [(peak - 1, ITER_TWO, false), (peak, retained, true)] {
-        let ctx = budget(limit);
-        let f = factor(&k, &ctx, None).unwrap();
-        assert_eq!(matches!(f, KktFactor::Direct(_)), direct);
-        assert_eq!(ctx.memory_used_bytes(), bytes);
-        if direct {
-            assert_eq!(ctx.memory_peak_bytes(), peak);
-        }
-        let mut x = [0.; 2];
-        f.solve(&[3., 0.], &mut x).unwrap();
-        assert!(x.iter().all(|v| (v - 1.).abs() < 1e-10));
-        assert_eq!(ctx.stop_reason(), None);
-        drop(f);
-        assert_eq!(ctx.memory_used_bytes(), 0);
-    }
+    let short = budget(peak - 1);
+    assert!(matches!(
+        factor(&k, &short, None),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(short.memory_used_bytes(), 0);
+    assert_eq!(short.stop_reason(), None);
+    let ctx = budget(peak);
+    let f = factor(&k, &ctx, None).unwrap();
+    assert!(matches!(f, KktFactor::Direct(_)));
+    assert_eq!(ctx.memory_used_bytes(), retained);
+    assert_eq!(ctx.memory_peak_bytes(), peak);
+    let mut x = [0.; 2];
+    f.solve(&[3., 0.], &mut x).unwrap();
+    assert!(x.iter().all(|v| (v - 1.).abs() < 1e-10));
+    drop(f);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    assert_eq!(ctx.stop_reason(), None);
 }
 
 #[test]
-fn checked_sibling_releases_minres_and_retries_with_cached_plan() {
+fn cached_ldl_retry_succeeds_after_busy_sibling_releases_storage() {
     let k = matrix();
     let (peak, numeric) = expected(&k);
     let held = numeric + CSC_TWO + size_of::<[f64; 2]>();
@@ -79,10 +80,12 @@ fn checked_sibling_releases_minres_and_retries_with_cached_plan() {
     let plan = first.symbolic_arc().unwrap();
     std::thread::scope(|s| {
         s.spawn(|| {
-            let it = factor(&k, &child, Some(&first)).unwrap();
-            assert!(it.is_iterative());
-            assert_eq!(child.memory_used_bytes(), ITER_TWO);
-            assert_eq!(root.memory_used_bytes(), held + ITER_TWO);
+            assert!(matches!(
+                factor(&k, &child, Some(&first)),
+                Err(KktError::WouldExceedMemory)
+            ));
+            assert_eq!(child.memory_used_bytes(), 0);
+            assert_eq!(root.memory_used_bytes(), held);
             assert_eq!(child.stop_reason(), None);
         });
     });
@@ -95,7 +98,6 @@ fn checked_sibling_releases_minres_and_retries_with_cached_plan() {
         &[0, 1],
         None,
         &KktConfig::default(),
-        Some(1),
         Some(plan),
         faer::Par::Seq,
         &child,
@@ -111,7 +113,7 @@ fn checked_sibling_releases_minres_and_retries_with_cached_plan() {
 }
 
 #[test]
-fn stop_precedes_memory_fallback() {
+fn stop_precedes_factor_budget_denial() {
     let k = matrix();
     let root = budget(0);
     let child = root.child(ScopeBudget::new());
@@ -211,17 +213,15 @@ fn star_factor(
             max_l_nnz,
             ..Default::default()
         },
-        Some(1),
         cached.and_then(KktFactor::symbolic_arc),
         faer::Par::Seq,
         ctx,
     )
 }
 
-fn check_star_solution(factor: &mut KktFactor) {
+fn check_star_solution(factor: &KktFactor) {
     // K e_0 = 1. Recompute every component of Kx in original order.
     let mut x = [0.; STAR_N];
-    factor.set_iterative_tol(1e-12);
     factor.solve(&[1.; STAR_N], &mut x).unwrap();
     assert!((x.iter().sum::<f64>() - 1.).abs() < 1e-10);
     for &leaf in &x[1..] {
@@ -231,28 +231,20 @@ fn check_star_solution(factor: &mut KktFactor) {
 
 const STAR_CSC: usize =
     (STAR_N + 1 + STAR_ENTRIES) * size_of::<usize>() + STAR_ENTRIES * size_of::<f64>();
-const STAR_ITER: usize = STAR_CSC + 7 * STAR_N * size_of::<f64>();
+
 #[test]
-fn star_order_selects_charged_backend() {
-    for hub_first in [true, false] {
-        let parent = SolveContext::default();
-        let mut f = star_factor(&parent, hub_first, STAR_ENTRIES, None).unwrap();
-        if hub_first {
-            assert!(f.is_iterative());
-            assert_eq!(parent.memory_peak_bytes(), STAR_ITER);
-            assert_eq!(parent.memory_used_bytes(), STAR_ITER);
-        } else {
-            assert!(matches!(f, KktFactor::Direct(_)));
-        }
-        check_star_solution(&mut f);
-        drop(f);
-        assert_eq!(parent.memory_used_bytes(), 0);
-        assert_eq!(parent.stop_reason(), None);
-    }
+fn sparse_order_solves_star_at_exact_structural_cap() {
+    let ctx = SolveContext::default();
+    let f = star_factor(&ctx, false, STAR_ENTRIES, None).unwrap();
+    assert!(matches!(f, KktFactor::Direct(_)));
+    check_star_solution(&f);
+    drop(f);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    assert_eq!(ctx.stop_reason(), None);
 }
 
 #[test]
-fn star_cached_and_uncached_charge_fallback_and_release_before_retry() {
+fn star_releases_symbolic_and_numeric_reservations_on_denial_and_retry() {
     let reference = SolveContext::default();
     let direct = star_factor(&reference, true, DENSE_ENTRIES, None).unwrap();
     assert!(matches!(direct, KktFactor::Direct(_)));
@@ -273,31 +265,28 @@ fn star_cached_and_uncached_charge_fallback_and_release_before_retry() {
         .factorize_numeric_ldlt_scratch::<f64>(faer::Par::Seq, Default::default());
     let numeric_peak =
         DENSE_ENTRIES * size_of::<f64>() + STAR_N * size_of::<i8>() + scratch.size_bytes();
-    for (plan, child_peak) in [
-        (None, STAR_ITER),
-        (Some(&direct), numeric_peak.max(STAR_ITER)),
-    ] {
-        let mut it = star_factor(&child, true, DENSE_ENTRIES, plan).unwrap();
-        assert!(it.is_iterative());
+    for (plan, child_peak) in [(None, COUNT_BYTES), (Some(&direct), numeric_peak)] {
+        assert!(matches!(
+            star_factor(&child, true, DENSE_ENTRIES, plan),
+            Err(KktError::WouldExceedMemory)
+        ));
         assert_eq!(child.memory_peak_bytes(), child_peak);
-        assert_eq!(parent.memory_peak_bytes(), busy.bytes() + STAR_ITER);
-        assert_eq!(parent.memory_used_bytes(), busy.bytes() + STAR_ITER);
-        check_star_solution(&mut it);
-        drop(it);
+        assert_eq!(parent.memory_peak_bytes(), busy.bytes() + COUNT_BYTES);
+        assert_eq!(parent.memory_used_bytes(), busy.bytes());
         assert_eq!(child.memory_used_bytes(), 0);
         assert_eq!(child.stop_reason(), None);
     }
-    let capped = parent.child(ScopeBudget::new().with_memory_limit_bytes(STAR_ITER - 1));
+    let capped = parent.child(ScopeBudget::new().with_memory_limit_bytes(numeric_peak - 1));
     assert!(matches!(
         star_factor(&capped, true, DENSE_ENTRIES, Some(&direct)),
         Err(KktError::WouldExceedMemory)
     ));
     assert_eq!(capped.memory_peak_bytes(), 0);
     drop(busy);
-    let mut retry = star_factor(&child, true, DENSE_ENTRIES, None).unwrap();
+    let retry = star_factor(&child, true, DENSE_ENTRIES, None).unwrap();
     assert!(matches!(retry, KktFactor::Direct(_)));
     assert_eq!(parent.memory_used_bytes(), retained);
-    check_star_solution(&mut retry);
+    check_star_solution(&retry);
     drop(retry);
     assert_eq!(parent.stop_reason(), None);
     assert_eq!(parent.memory_used_bytes(), 0);
@@ -305,7 +294,7 @@ fn star_cached_and_uncached_charge_fallback_and_release_before_retry() {
 }
 
 #[test]
-fn symbolic_preflight_deadline_releases_count_workspace_before_fallback() {
+fn symbolic_preflight_deadline_releases_count_workspace() {
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -355,17 +344,22 @@ fn solve_bytes(f: &KktFactor) -> usize {
 }
 
 #[test]
-fn solve_ledger_exact_boundary_and_atomic_denial_all_entry_points() {
+fn direct_solve_exact_budget_and_atomic_denial_with_and_without_deadline() {
     let ctx = budget(1 << 20);
     let f = factor(&matrix(), &ctx, None).unwrap();
     let held = ctx.memory_used_bytes();
     let work = solve_bytes(&f);
-    let mut ws = PreconditionedMinresWorkspace::new();
-    for route in 0..3 {
-        let mut solve = |out: &mut [f64]| match route {
-            0 => f.solve(&[4., -1.], out),
-            1 => f.solve_with_deadline(&[4., -1.], out, None),
-            _ => f.solve_with_deadline_and_workspace(&[4., -1.], out, None, &mut ws),
+    for use_deadline in [false, true] {
+        let solve = |out: &mut [f64]| {
+            if use_deadline {
+                f.solve_with_deadline(
+                    &[4., -1.],
+                    out,
+                    Some(Instant::now() + std::time::Duration::from_secs(1)),
+                )
+            } else {
+                f.solve(&[4., -1.], out)
+            }
         };
         let mut out = [-7., -8.];
         let mut busy = ctx
@@ -530,242 +524,91 @@ fn verified_solve_cannot_reuse_busy_reservation() {
 }
 
 #[test]
-fn solve_ledger_busy_parent_denies_both_backends_without_leaks() {
+fn busy_parent_denies_reserved_solve_in_both_precisions_without_leaks() {
     let k = matrix();
     let root = budget(1 << 20);
     let busy = root
         .try_reserve_memory(root.remaining_memory_bytes().unwrap())
         .unwrap();
-    assert!(matches!(
-        factorize_kkt_with_reserved_solve(
-            &k,
-            &k,
-            &[0, 1],
-            None,
-            &KktConfig::default(),
-            Some(1),
-            None,
-            faer::Par::Seq,
-            &root
-        ),
-        Err(KktError::WouldExceedMemory)
-    ));
-    assert_eq!(root.memory_used_bytes(), busy.bytes());
-    assert_eq!(root.stop_reason(), None);
+    for dd_ldl in [false, true] {
+        let cfg = KktConfig {
+            dd_ldl,
+            ..Default::default()
+        };
+        assert!(matches!(
+            factorize_kkt_with_reserved_solve(
+                &k,
+                &k,
+                &[0, 1],
+                None,
+                &cfg,
+                None,
+                faer::Par::Seq,
+                &root
+            ),
+            Err(KktError::WouldExceedMemory)
+        ));
+        assert_eq!(root.memory_used_bytes(), busy.bytes());
+        assert_eq!(root.stop_reason(), None);
+    }
     drop(busy);
     assert_eq!(root.memory_used_bytes(), 0);
 }
 
-fn force_minres(ctx: &SolveContext, ir: usize) -> Result<KktFactor, KktError> {
+#[test]
+fn cached_permutation_honors_shared_byte_and_structural_limits_in_both_precisions() {
     let k = matrix();
-    factorize_kkt_pre_permuted_cached_par_with_context(
-        &k,
-        &k,
-        &[0, 1],
-        None,
-        &KktConfig {
-            max_l_nnz: 1,
-            minres_ir: ir,
-            ..Default::default()
-        },
-        Some(1),
-        None,
-        faer::Par::Seq,
-        ctx,
-    )
-}
-
-#[test]
-fn minres_ledger_zero_limit_never_bypasses_budget() {
-    let ctx = budget(0);
-    assert!(matches!(
-        force_minres(&ctx, 0),
-        Err(KktError::WouldExceedMemory)
-    ));
-    assert_eq!(ctx.memory_used_bytes(), 0);
-    assert_eq!(ctx.stop_reason(), None);
-}
-
-#[test]
-fn minres_ledger_exact_peak_and_concurrent_workspace() {
-    for ir in [0, 1] {
-        let workspace = (6 + 2 * ir) * size_of::<[f64; 2]>();
-        let held = size_of::<[usize; 6]>() + size_of::<[f64; 5]>() + workspace;
-        let root = budget(held + workspace);
-        let mut busy = root.try_reserve_memory(workspace + 1).unwrap();
-        assert!(matches!(
-            force_minres(&root, ir),
-            Err(KktError::WouldExceedMemory)
-        ));
-        busy.shrink(workspace);
-        let KktFactor::Iterative(f) = force_minres(&root, ir).unwrap() else {
-            panic!()
+    for dd_ldl in [false, true] {
+        let attempt = |ctx: &SolveContext, max_l_nnz| {
+            factorize_kkt_with_cached_perm_par_with_context(
+                &k,
+                &[1, 0],
+                None,
+                &KktConfig { dd_ldl, max_l_nnz },
+                faer::Par::Seq,
+                ctx,
+            )
         };
-        assert_eq!(root.memory_used_bytes(), held + workspace);
-        let guard = f.workspace.lock().unwrap();
-        let mut out = [7., 8.];
-        assert!(matches!(
-            f.solve(&[3., 0.], &mut out, None),
-            Err(KktError::WouldExceedMemory)
-        ));
-        assert_eq!(out, [7., 8.]);
-        drop(busy);
-        f.solve(&[3., 0.], &mut out, None).unwrap();
-        assert!(out.iter().all(|x| (x - 1.).abs() < 1e-9));
-        assert_eq!(root.memory_used_bytes(), held);
-        drop(guard);
+        let baseline = budget(1 << 20);
+        let f = attempt(&baseline, 3).unwrap();
+        let peak = baseline.memory_peak_bytes();
+        let mut out = [0.; 2];
+        f.solve(&[4., -1.], &mut out).unwrap();
+        assert_eq!(baseline.memory_peak_bytes(), peak);
+        assert!((out[0] - 1.).abs() < 1e-10 && (out[1] - 2.).abs() < 1e-10);
         drop(f);
-        assert_eq!(root.memory_used_bytes(), 0);
-        assert_eq!(root.stop_reason(), None);
-    }
-}
-
-#[test]
-fn minres_ledger_refactor_is_atomic_and_honors_stop() {
-    let ctx = budget(1 << 20);
-    let KktFactor::Iterative(mut f) = force_minres(&ctx, 0).unwrap() else {
-        panic!()
-    };
-    let k = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[3., -2.], 2, 2).unwrap();
-    let busy = ctx
-        .try_reserve_memory(ctx.remaining_memory_bytes().unwrap())
-        .unwrap();
-    assert!(matches!(
-        f.refactor(&k, None),
-        Err(KktError::WouldExceedMemory)
-    ));
-    let mut out = [0.; 2];
-    f.solve(&[3., 0.], &mut out, None).unwrap();
-    assert!(out.iter().all(|x| (x - 1.).abs() < 1e-9));
-    drop(busy);
-    f.refactor(&k, None).unwrap();
-    f.solve(&[3., -2.], &mut out, None).unwrap();
-    assert!(out.iter().all(|x| (x - 1.).abs() < 1e-9));
-    ctx.cancel();
-    assert!(matches!(
-        f.refactor(&matrix(), None),
-        Err(KktError::DeadlineExceeded)
-    ));
-    assert!(matches!(
-        f.solve(&[3., -2.], &mut out, None),
-        Err(KktError::DeadlineExceeded)
-    ));
-    drop(f);
-    assert_eq!(ctx.memory_used_bytes(), 0);
-}
-
-#[test]
-fn common_selection_charges_cached_perm_and_auto_fallback() {
-    let k = matrix();
-    for limit in [0, ITER_TWO - 1, ITER_TWO] {
-        let ctx = budget(limit);
-        let cfg = KktConfig {
-            max_l_nnz: 1,
-            ..Default::default()
-        };
-        let solved = factorize_kkt_with_cached_perm_par_with_context(
-            &k,
-            &[1, 0],
-            None,
-            &cfg,
-            Some(1),
-            faer::Par::Seq,
-            &ctx,
-        );
-        if limit < ITER_TWO {
-            assert!(matches!(solved, Err(KktError::WouldExceedMemory)));
-        } else {
-            let f = solved.unwrap();
-            assert!(f.is_iterative());
-            assert_eq!(ctx.memory_used_bytes(), ITER_TWO);
-            let mut out = [0.; 2];
-            f.solve(&[4., -1.], &mut out).unwrap();
-            assert!((out[0] - 1.).abs() < 1e-10 && (out[1] - 2.).abs() < 1e-10);
+        assert_eq!(baseline.memory_used_bytes(), 0);
+        for (limit, entries) in [(0, 3), (peak - 1, 3), (peak, 1)] {
+            let ctx = budget(limit);
+            assert!(matches!(
+                attempt(&ctx, entries),
+                Err(KktError::WouldExceedMemory)
+            ));
+            assert_eq!(ctx.memory_used_bytes(), 0);
+            assert_eq!(ctx.stop_reason(), None);
         }
-        assert_eq!(ctx.memory_used_bytes(), 0);
-        let mut auto = AutoKktSolver::with_context(2, 1, &ctx);
-        let status = auto.refactor(&k, None);
-        if limit < ITER_TWO {
-            assert!(matches!(status, Err(KktError::WouldExceedMemory)));
-            assert_eq!(auto.last_backend(), None);
-        } else {
-            status.unwrap();
-            assert_eq!(auto.last_backend(), Some(KktBackend::Iterative));
-            assert_eq!(ctx.memory_used_bytes(), ITER_TWO);
-            let mut out = [0.; 2];
-            auto.solve(&[3., 0.], &mut out, None).unwrap();
-            assert!(out.iter().all(|v| (v - 1.).abs() < 1e-10));
-        }
-        assert_eq!(ctx.stop_reason(), None);
-        drop(auto);
-        assert_eq!(ctx.memory_used_bytes(), 0);
     }
 }
 
 #[test]
-fn minres_ledger_deadline_and_external_workspace_do_not_expand_storage() {
-    let ctx = budget(ITER_TWO);
-    let f = force_minres(&ctx, 0).unwrap();
-    let mut ws = PreconditionedMinresWorkspace::new();
-    let mut out = [5., 6.];
-    assert!(matches!(
-        f.solve_with_deadline_and_workspace(&[3., 0.], &mut out, Some(Instant::now()), &mut ws),
-        Err(KktError::DeadlineExceeded)
-    ));
-    assert_eq!(out, [5., 6.]);
-    f.solve_with_deadline_and_workspace(&[3., 0.], &mut out, None, &mut ws)
-        .unwrap();
-    assert_eq!(ws.minres_capacity(), 0);
-    assert!(out.iter().all(|v| (v - 1.).abs() < 1e-10));
-    assert_eq!(ctx.memory_peak_bytes(), ITER_TWO);
-    drop(f);
-    assert_eq!(ctx.memory_used_bytes(), 0);
-}
-
-#[test]
-fn minres_ledger_independent_factor_overwrite_needs_both_matrix_copies() {
-    let replacement = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[3., -2.], 2, 2).unwrap();
-    let new_matrix_and_diag = size_of::<[usize; 5]>() + size_of::<[f64; 4]>();
-    let ctx = budget(ITER_TWO + new_matrix_and_diag);
-    let KktFactor::Iterative(mut f) = force_minres(&ctx, 0).unwrap() else {
-        panic!()
-    };
-    f.refactor(&replacement, None).unwrap();
-    assert_eq!(ctx.memory_peak_bytes(), ITER_TWO + new_matrix_and_diag);
-    let held = new_matrix_and_diag + size_of::<[f64; 12]>();
-    assert_eq!(ctx.memory_used_bytes(), held);
-    for _ in 0..2 {
-        f.refactor(&matrix(), None).unwrap();
-        assert_eq!(ctx.memory_used_bytes(), ITER_TWO);
-        f.refactor(&replacement, None).unwrap();
-        assert_eq!(ctx.memory_used_bytes(), held);
-    }
-    drop(f);
-    assert_eq!(ctx.memory_used_bytes(), 0);
-}
-
-#[test]
-fn all_backends_solve_the_same_permuted_saddle_point_and_stop_after_cancel() {
+fn direct_precisions_solve_the_same_permuted_saddle_point_and_stop_after_cancel() {
     // K = [[2,1],[1,-1]]. Hand-computed RHS for [1,2] and [-2,3].
     let k = matrix();
-    for (dd_ldl, max_l_nnz) in [(false, 3), (true, 3), (false, 0)] {
+    for dd_ldl in [false, true] {
         let ctx = budget(1 << 20);
         let cfg = KktConfig {
             dd_ldl,
-            max_l_nnz,
-            ..Default::default()
+            max_l_nnz: 3,
         };
         let factor = factorize_kkt_with_cached_perm_par_with_context(
             &k,
             &[1, 0],
             None,
             &cfg,
-            Some(1),
             faer::Par::Seq,
             &ctx,
         )
         .unwrap();
-        assert_eq!(factor.is_iterative(), max_l_nnz == 0);
         assert_eq!(matches!(factor, KktFactor::DirectDd(_)), dd_ldl);
         for (rhs, answer) in [([4., -1.], [1., 2.]), ([-1., -5.], [-2., 3.])] {
             let mut x = [0.; 2];
@@ -816,17 +659,13 @@ fn manually_wrapped_factors_reject_a_clamped_pivot() {
 }
 
 #[test]
-fn checked_solve_rejects_wrong_dimensions_before_growing_workspace() {
+fn direct_precisions_reject_wrong_dimensions_before_reserving_workspace() {
     let k = matrix();
     let ctx = budget(1 << 20);
     for cfg in [
         KktConfig::default(),
         KktConfig {
             dd_ldl: true,
-            ..Default::default()
-        },
-        KktConfig {
-            max_l_nnz: 0,
             ..Default::default()
         },
     ] {
@@ -836,7 +675,6 @@ fn checked_solve_rejects_wrong_dimensions_before_growing_workspace() {
             &[0, 1],
             None,
             &cfg,
-            None,
             None,
             faer::Par::Seq,
             &ctx,
@@ -848,10 +686,17 @@ fn checked_solve_rejects_wrong_dimensions_before_growing_workspace() {
         assert_eq!(out, [7.; 3]);
         assert_eq!(peak, ctx.memory_peak_bytes());
     }
-    assert!(
-        PreconditionedMinres::with_context(&CscMatrix::new(2, 1), None, 1e-6, 0, None, &ctx)
-            .is_err()
-    );
+    assert!(matches!(
+        factorize_kkt_with_cached_perm_par_with_context(
+            &CscMatrix::new(2, 1),
+            &[0, 1],
+            None,
+            &KktConfig::default(),
+            faer::Par::Seq,
+            &ctx
+        ),
+        Err(KktError::SingularOrIndefinite)
+    ));
     assert_eq!(ctx.memory_used_bytes(), 0);
 }
 
@@ -899,4 +744,16 @@ fn direction_verification_respects_live_cancel_and_expiry_after_matvec() {
         ));
         assert_eq!(work, if cancel { [7.; 2] } else { [0.; 2] });
     }
+}
+
+#[test]
+fn symbolic_cap_rejects_dense_order_without_retaining_any_storage() {
+    let ctx = SolveContext::default();
+    assert!(matches!(
+        star_factor(&ctx, true, STAR_ENTRIES, None),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(ctx.memory_peak_bytes(), COUNT_BYTES);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    assert_eq!(ctx.stop_reason(), None);
 }

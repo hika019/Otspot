@@ -26,16 +26,14 @@ mod tests {
     }
 
     #[test]
-    fn kkt_config_default_matches_ipm_options_default() {
+    fn ldl_defaults_match_ipm_precision_and_factor_limit() {
         let options = IpmOptions::default();
         let config = KktConfig {
             dd_ldl: options.dd_ldl,
-            minres_ir: options.effective_minres_ir(),
             max_l_nnz: options.effective_max_l_nnz(),
         };
         let defaults = KktConfig::default();
         assert_eq!(config.dd_ldl, defaults.dd_ldl);
-        assert_eq!(config.minres_ir, defaults.minres_ir);
         assert_eq!(config.max_l_nnz, defaults.max_l_nnz);
     }
 }

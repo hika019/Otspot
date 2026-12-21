@@ -1,7 +1,4 @@
-use super::{
-    CscMatrix, Instant, KktConfig, KktError, KktFactor, PreconditionedMinres,
-    MINRES_INEXACT_NEWTON_ETA,
-};
+use super::{CscMatrix, Instant, KktConfig, KktError, KktFactor};
 use crate::linalg::ldl::{self, LdlError};
 use crate::linalg::verification::{check, csc_bytes, reserve};
 use crate::{MemoryLease, SolveContext};
@@ -16,7 +13,6 @@ pub fn factorize_kkt_with_reserved_solve(
     perm: &[usize],
     deadline: Option<Instant>,
     cfg: &KktConfig,
-    n_top: Option<usize>,
     cached_symbolic: Option<Plan>,
     par: faer::Par,
     ctx: &SolveContext,
@@ -27,7 +23,6 @@ pub fn factorize_kkt_with_reserved_solve(
         perm,
         deadline,
         cfg,
-        n_top,
         cached_symbolic,
         par,
         Some(ctx),
@@ -80,7 +75,6 @@ pub(super) fn select(
     perm: &[usize],
     deadline: Option<Instant>,
     cfg: &KktConfig,
-    n_top: Option<usize>,
     plan: Option<Plan>,
     par: faer::Par,
     ctx: Option<&SolveContext>,
@@ -127,7 +121,6 @@ pub(super) fn select(
         match &mut factor {
             KktFactor::Direct(f) => f.attach_verification(k, ctx)?,
             KktFactor::DirectDd(f) => f.attach_verification(k, ctx)?,
-            KktFactor::Iterative(_) => unreachable!(),
         }
         if prepay {
             factor.reserve_solve_workspace()?;
@@ -135,65 +128,5 @@ pub(super) fn select(
         Ok(factor)
     })();
     check(deadline, ctx)?;
-    match direct {
-        Err(KktError::WouldExceedMemory) => fallback(
-            k,
-            n_top,
-            deadline,
-            ctx,
-            Fallback::Budget { ir: cfg.minres_ir },
-        ),
-        other => other,
-    }
-}
-
-/// After pivot clamping defeats both direct precisions, target three more
-/// decimal digits than the inexact Newton solve on the original conic matrix.
-const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
-
-/// Permit a second residual correction if the first loses accuracy to
-/// cancellation, bounding the recovery cost at three Krylov solves per RHS.
-const MINRES_LAST_RESORT_IR: usize = 2;
-
-enum Fallback {
-    Budget { ir: usize },
-    DirectRetriesExhausted,
-}
-
-/// Final conic attempt after regularization, scaling and both direct precisions
-/// have failed the health probe. Elimination may clamp a small nonzero pivot.
-pub fn after_direct_retries(
-    k: &CscMatrix,
-    n_top: usize,
-    deadline: Option<Instant>,
-    ctx: &SolveContext,
-) -> Result<KktFactor, KktError> {
-    fallback(
-        k,
-        Some(n_top),
-        deadline,
-        Some(ctx),
-        Fallback::DirectRetriesExhausted,
-    )
-}
-
-fn fallback(
-    k: &CscMatrix,
-    n_top: Option<usize>,
-    deadline: Option<Instant>,
-    ctx: Option<&SolveContext>,
-    reason: Fallback,
-) -> Result<KktFactor, KktError> {
-    check(deadline, ctx)?;
-    let (eta, ir) = match reason {
-        Fallback::Budget { ir } => (MINRES_INEXACT_NEWTON_ETA, ir),
-        Fallback::DirectRetriesExhausted => (MINRES_LAST_RESORT_TOL, MINRES_LAST_RESORT_IR),
-    };
-    let solver = if let Some(ctx) = ctx {
-        PreconditionedMinres::with_context(k, n_top, eta, ir, deadline, ctx)?
-    } else {
-        PreconditionedMinres::from_owned(k.clone(), n_top, eta, ir)
-    };
-    check(deadline, ctx)?;
-    Ok(KktFactor::Iterative(solver))
+    direct
 }

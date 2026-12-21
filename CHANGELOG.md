@@ -4,6 +4,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+- BREAKING: KKT 求解を LDL に統一し、MINRES と専用の設定・診断項目、因子化 API の `n_top` 引数を削除。予算不足時は `ResourceExhausted` を返す。
+
 - 円錐 IPM が錐境界近傍の小次元 SOC で `NumericalError` になる問題を修正 (#153)
 - 内点の SOC で NT スケーリングが非有限化する問題を修正
 - 錐境界にほぼ沿うステップで、ステップ長が錐外へ出る長さになる問題を修正

@@ -132,7 +132,6 @@ pub fn probe(
     let matrix = match f {
         KktFactor::Direct(ldl) => ldl.verification.as_ref().map(|v| &v.matrix),
         KktFactor::DirectDd(ldl) => ldl.verification.as_ref().map(|v| &v.matrix),
-        KktFactor::Iterative(it) => Some(&it.k),
     };
     let Some(input) = matrix else { return false };
     if input.nrows() != k.nrows()

@@ -95,11 +95,6 @@ pub(super) fn build_initial_point(
     };
 
     if warm_mu.is_none() {
-        let kkt_cfg = KktConfig {
-            dd_ldl: options.ipm.dd_ldl,
-            minres_ir: options.ipm.effective_minres_ir(),
-            max_l_nnz: options.ipm.effective_max_l_nnz(),
-        };
         mehrotra_cold_init(
             problem,
             a_ext,
@@ -109,8 +104,7 @@ pub(super) fn build_initial_point(
             &ax0,
             timeout_ctx,
             par,
-            &kkt_cfg,
-            &options.kkt_context(),
+            options,
             &mut x,
             &mut s,
             &mut y,
@@ -118,6 +112,68 @@ pub(super) fn build_initial_point(
     }
 
     Ok(InitialPoint { x, s, y, warm_mu })
+}
+
+fn cold_projection(
+    problem: &QpProblem,
+    x: &mut [f64],
+    a_ext: &CscMatrix,
+    r_p: &[f64],
+    timeout_ctx: &TimeoutCtx,
+    par: Par,
+    options: &SolverOptions,
+    memory: &otspot_num::SolveContext,
+) -> Result<(), KktError> {
+    let n = a_ext.ncols();
+    let m_ext = r_p.len();
+    let kkt_cfg = KktConfig {
+        dd_ldl: options.ipm.dd_ldl,
+        max_l_nnz: options.ipm.effective_max_l_nnz(),
+    };
+    let q_zero = CscMatrix::new(n, n);
+    let sigma_zero = vec![0.0_f64; m_ext];
+    let k_init = build_augmented_system(&q_zero, a_ext, &sigma_zero, 1.0, 1.0);
+    let perm_init = amd_with_deadline(
+        k_init.nrows(),
+        k_init.col_ptr(),
+        k_init.row_ind(),
+        timeout_ctx.deadline,
+    );
+    let fac_init = factorize_kkt_with_cached_perm_par_with_context(
+        &k_init,
+        &perm_init,
+        timeout_ctx.deadline,
+        &kkt_cfg,
+        par,
+        memory,
+    )?;
+    let mut rhs_init = vec![0.0_f64; n + m_ext];
+    rhs_init[n..].copy_from_slice(r_p);
+    let mut sol_init = vec![0.0_f64; n + m_ext];
+    fac_init.solve_with_deadline(&rhs_init, &mut sol_init, timeout_ctx.deadline)?;
+    let dx_inf = sol_init[..n].iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
+    if dx_inf.is_finite() && dx_inf < 1e15 {
+        for j in 0..n {
+            let x_new = x[j] + sol_init[j];
+            let (lb, ub) = problem.bounds[j];
+            x[j] = match (lb.is_finite(), ub.is_finite()) {
+                (true, true) => {
+                    let range = ub - lb;
+                    let margin = range * WARM_BOUND_REL_MARGIN;
+                    if range > 2.0 * margin {
+                        x_new.clamp(lb + margin, ub - margin)
+                    } else {
+                        0.5 * (lb + ub)
+                    }
+                }
+                (true, false) => x_new.max(lb + warm_bound_margin(lb)),
+                (false, true) => x_new.min(ub - warm_bound_margin(ub)),
+                (false, false) => x_new,
+            };
+        }
+    }
+
+    Ok(())
 }
 
 /// Mehrotra 1992 標準初期点 (Wright §5.1): 全制約射影 + δ_s/δ_y 正補正 + Σ 均一化補正。
@@ -131,8 +187,7 @@ fn mehrotra_cold_init(
     ax0: &[f64],
     timeout_ctx: &TimeoutCtx,
     par: Par,
-    kkt_cfg: &KktConfig,
-    memory: &otspot_num::SolveContext,
+    options: &SolverOptions,
     x: &mut [f64],
     s: &mut [f64],
     y: &mut [f64],
@@ -145,49 +200,25 @@ fn mehrotra_cold_init(
         .map(|(&bi, &axi)| bi - axi)
         .collect();
     let r_p_inf = r_p.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-    if r_p_inf > 1e-6 && !timeout_ctx.should_stop() {
-        let q_zero = CscMatrix::new(n, n);
-        let sigma_zero = vec![0.0_f64; m_ext];
-        let k_init = build_augmented_system(&q_zero, a_ext, &sigma_zero, 1.0, 1.0);
-        let perm_init = amd_with_deadline(
-            k_init.nrows(),
-            k_init.col_ptr(),
-            k_init.row_ind(),
-            timeout_ctx.deadline,
-        );
-        let fac_init = factorize_kkt_with_cached_perm_par_with_context(
-            &k_init,
-            &perm_init,
-            timeout_ctx.deadline,
-            kkt_cfg,
-            Some(n),
-            par,
-            memory,
-        )?;
-        let mut rhs_init = vec![0.0_f64; n + m_ext];
-        rhs_init[n..(m_ext + n)].copy_from_slice(&r_p[..m_ext]);
-        let mut sol_init = vec![0.0_f64; n + m_ext];
-        fac_init.solve_with_deadline(&rhs_init, &mut sol_init, timeout_ctx.deadline)?;
-        let dx_inf = sol_init[..n].iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-        if dx_inf.is_finite() && dx_inf < 1e15 {
-            for j in 0..n {
-                let x_new = x[j] + sol_init[j];
-                let (lb, ub) = problem.bounds[j];
-                x[j] = match (lb.is_finite(), ub.is_finite()) {
-                    (true, true) => {
-                        let range = ub - lb;
-                        let margin = range * WARM_BOUND_REL_MARGIN;
-                        if range > 2.0 * margin {
-                            x_new.clamp(lb + margin, ub - margin)
-                        } else {
-                            0.5 * (lb + ub)
-                        }
-                    }
-                    (true, false) => x_new.max(lb + warm_bound_margin(lb)),
-                    (false, true) => x_new.min(ub - warm_bound_margin(ub)),
-                    (false, false) => x_new,
-                };
-            }
+    if r_p_inf > 1e-6 {
+        let memory = options.kkt_context();
+        if timeout_ctx.should_stop() || memory.check_cancel_and_deadline().is_err() {
+            return Err(KktError::DeadlineExceeded);
+        }
+        let projection =
+            cold_projection(problem, x, a_ext, &r_p, timeout_ctx, par, options, &memory);
+        if timeout_ctx.should_stop() || memory.check_cancel_and_deadline().is_err() {
+            return Err(KktError::DeadlineExceeded);
+        }
+        match projection {
+            Ok(()) => {}
+            // The projection is optional. Keep the bounded x0 and apply the
+            // positivity shifts below; Newton can use a smaller Schur system.
+            Err(KktError::WouldExceedMemory)
+                if options.schur_hint != Some(false)
+                    && options.ipm.effective_max_l_nnz() >= n
+                    && memory.remaining_memory_bytes() != Some(0) => {}
+            Err(err) => return Err(err),
         }
     }
 
@@ -262,4 +293,46 @@ fn mehrotra_cold_init(
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::{ConstraintType, SolveStatus};
+    use crate::qp::ipm_core::ippmm::solve_ippmm_inner;
+    use otspot_num::{ScopeBudget, SolveContext};
+
+    #[test]
+    fn cold_projection_budget_keeps_schur_reachable_for_tall_qp() {
+        // min x² subject to 1000 copies of x >= 1. x0=0 needs a projection.
+        // A 1001-column CSC with 2001 entries exceeds 16 KiB even for values alone
+        // plus column pointers, while the Schur system is a scalar.
+        let m = 1000;
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&(0..m).collect::<Vec<_>>(), &vec![0; m], &vec![1.; m], m, 1)
+                .unwrap(),
+            vec![1.; m],
+            vec![(f64::NEG_INFINITY, f64::INFINITY)],
+            vec![ConstraintType::Ge; m],
+        )
+        .unwrap();
+        let root = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(16 << 10));
+        let mut options = SolverOptions::default().with_context(&root).unwrap();
+        for hint in [Some(false), None, Some(true)] {
+            options.schur_hint = hint;
+            let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+            assert_eq!(root.memory_used_bytes(), 0);
+            if hint == Some(false) {
+                assert_eq!(result.status, SolveStatus::ResourceExhausted);
+                continue;
+            }
+            assert_eq!(result.status, SolveStatus::Optimal, "Schur hint {hint:?}");
+            assert!((result.solution[0] - 1.).abs() <= options.ipm_eps());
+            assert!((result.objective - 1.).abs() <= options.ipm_eps());
+            assert!(result.iterations > 0);
+        }
+        assert!((1..=16 << 10).contains(&root.memory_peak_bytes()));
+    }
 }

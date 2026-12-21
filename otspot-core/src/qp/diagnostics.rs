@@ -47,7 +47,7 @@ pub struct IpmPhaseTimes {
     /// 数値因子化 wrapper の呼出窓 (全正則化 retry・identity fallback 含む)。
     /// pre-permuted 経路では対角符号抽出・CSC→faer 変換・初回のみ symbolic
     /// 解析 (以降は `symbolic_cholesky` キャッシュ再利用)・数値 LDL・budget
-    /// 超過時の MINRES 構築を含むが置換コピーは含まない。Schur / DD /
+    /// 検査を含むが置換コピーは含まない。Schur / DD /
     /// identity-fallback の `factorize_kkt_with_cached_perm_par` は wrapper 内
     /// で `permute_sym_upper` するためこの経路の factor 窓は置換コピーを
     /// 含む (otspot-num の API 変更なしには窓分割は不可、境界差はここに明記)。

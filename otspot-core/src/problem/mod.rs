@@ -421,8 +421,6 @@ pub struct TimingBreakdown {
     pub ipm_solve_us: u64,
     /// LDL regularization retry の累計回数 (健全性プローブ失敗含む)
     pub ipm_reg_retries: u32,
-    /// MINRES (iterative) backend が 1 回以上使われたか
-    pub ipm_used_iterative: bool,
 
     // ── QP IPM 経路: 全 attempt の postsolve 段階別 ────────────────────────────
     /// postsolve_qp_with_dual_recovery (reduced → orig 空間写像)

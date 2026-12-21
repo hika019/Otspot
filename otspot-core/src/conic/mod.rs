@@ -402,7 +402,7 @@ impl ConicOptions {
 }
 
 /// Solve with the parent's live cancellation, deadline and iteration limits.
-/// LDL and MINRES share the parent memory budget, including their verification storage.
+/// LDL charges the parent memory budget for factorization, solves and verification.
 pub fn solve_socp_with_context(
     problem: &ConicProblem,
     opts: &ConicOptions,

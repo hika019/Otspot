@@ -112,11 +112,7 @@ fn phase_timing_note(result: &SolverResult) -> String {
         format!("core={:.3}s", seconds_from_us(tb.solve_us)),
         format!("postsolve={:.3}s", seconds_from_us(tb.postsolve_us)),
     ];
-    if tb.ipm_factorize_us > 0
-        || tb.ipm_solve_us > 0
-        || tb.ipm_reg_retries > 0
-        || tb.ipm_used_iterative
-    {
+    if tb.ipm_factorize_us > 0 || tb.ipm_solve_us > 0 || tb.ipm_reg_retries > 0 {
         fields.push(format!(
             "ipm_factor={:.3}s",
             seconds_from_us(tb.ipm_factorize_us)
@@ -126,7 +122,6 @@ fn phase_timing_note(result: &SolverResult) -> String {
             seconds_from_us(tb.ipm_solve_us)
         ));
         fields.push(format!("ipm_reg_retries={}", tb.ipm_reg_retries));
-        fields.push(format!("ipm_iterative={}", tb.ipm_used_iterative));
     }
     if tb.postsolve_map_us > 0
         || tb.postsolve_lsq_us > 0
@@ -379,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn test_phase_timing_note_includes_lp_and_ipm_fields() {
+    fn phase_timing_includes_ldl_retries_and_postsolve_stages() {
         let mut td = TimingBreakdown::default();
         td.presolve_us = 1_000;
         td.solve_us = 2_000;
@@ -387,7 +382,6 @@ mod tests {
         td.ipm_factorize_us = 4_000;
         td.ipm_solve_us = 5_000;
         td.ipm_reg_retries = 2;
-        td.ipm_used_iterative = true;
         td.postsolve_map_us = 6_000;
         td.postsolve_lsq_us = 7_000;
         td.postsolve_recovery_us = 8_000;
@@ -405,7 +399,6 @@ mod tests {
         assert!(note.contains("ipm_factor=0.004s"));
         assert!(note.contains("ipm_solve=0.005s"));
         assert!(note.contains("ipm_reg_retries=2"));
-        assert!(note.contains("ipm_iterative=true"));
         assert!(note.contains("post_map=0.006s"));
         assert!(note.contains("post_lsq=0.007s"));
         assert!(note.contains("post_recovery=0.008s"));

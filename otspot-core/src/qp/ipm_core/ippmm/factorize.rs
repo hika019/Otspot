@@ -83,8 +83,6 @@ pub(super) enum FactorizeOutcome {
         d_inv: Option<SchurRecovery>,
         /// この 1 iteration で発生した regularization retry 回数 (健全性プローブ失敗含む)。
         retry_count: u32,
-        /// 採用された KktFactor が iterative (MINRES) backend か。
-        used_iterative: bool,
         /// 数値 LDL 因子化の所要時間 (全 retry 合計、ナノ秒)。
         factorize_ns: u128,
     },
@@ -110,7 +108,7 @@ pub(super) struct FactorizeContext<'a> {
     pub timeout_ctx: &'a TimeoutCtx,
     pub par: Par,
     pub n: usize,
-    /// KKT factorization/MINRES configuration from IpmOptions.
+    /// KKT factorization configuration from IpmOptions.
     pub kkt_cfg: KktConfig,
 }
 
@@ -142,7 +140,6 @@ pub(super) fn factorize_kkt_with_retry(
     // 計測変数 (常時収集、prof flag 不要)。
     let mut retry_count: u32 = 0;
     let mut total_factorize_ns: u128 = 0;
-    let mut used_iterative = false;
 
     for _retry in 0..LDL_REG_RETRY_MAX {
         if stopped(&caches.memory) {
@@ -162,7 +159,6 @@ pub(super) fn factorize_kkt_with_retry(
                 perm,
                 ctx.timeout_ctx.deadline,
                 &ctx.kkt_cfg,
-                Some(ctx.n),
                 caches.symbolic_cholesky.clone(),
                 ctx.par,
                 &caches.memory,
@@ -176,7 +172,6 @@ pub(super) fn factorize_kkt_with_retry(
                 perm,
                 ctx.timeout_ctx.deadline,
                 &ctx.kkt_cfg,
-                Some(ctx.n),
                 ctx.par,
                 &caches.memory,
             )
@@ -216,7 +211,6 @@ pub(super) fn factorize_kkt_with_retry(
                     delta_retry = (delta_retry * LDL_REG_GROWTH).min(ldl_reg_ceiling);
                     continue;
                 }
-                used_iterative = f.is_iterative();
                 fac_opt = Some(f);
                 d_inv_opt = schur.map(|system| SchurRecovery {
                     inverse: system.d_inv,
@@ -264,7 +258,6 @@ pub(super) fn factorize_kkt_with_retry(
             &identity_perm,
             ctx.timeout_ctx.deadline,
             &ctx.kkt_cfg,
-            Some(ctx.n),
             ctx.par,
             &caches.memory,
         );
@@ -283,7 +276,6 @@ pub(super) fn factorize_kkt_with_retry(
         }
         match fb_result {
             Ok(f) => {
-                used_iterative = f.is_iterative();
                 fac_opt = Some(f);
             }
             Err(KktError::WouldExceedMemory) => return FactorizeOutcome::ResourceExhausted,
@@ -300,7 +292,6 @@ pub(super) fn factorize_kkt_with_retry(
             factor,
             d_inv: d_inv_opt,
             retry_count,
-            used_iterative,
             factorize_ns: total_factorize_ns,
         },
         _ => FactorizeOutcome::Failure,
@@ -380,7 +371,7 @@ fn prepare_factorization(
 /// ではないため assembly の排他的計時へ入れ、構築回数を
 /// `materialize_permuted_calls` に積む。呼び出し側はこれが返ってから factor
 /// タイマーを開始する — これで factor_us 窓は wrapper 内部 (対角符号抽出・
-/// CSC→faer 変換・初回のみ symbolic 解析・数値 LDL・MINRES fallback 構築。
+/// CSC→faer 変換・初回のみ symbolic 解析・数値 LDL。
 /// 境界の詳細は `crate::qp::diagnostics::IpmPhaseTimes::factor_us` doc) と
 /// 一致する。
 fn materialize_permuted_in_assembly(
@@ -455,20 +446,18 @@ pub(crate) fn auto_schur_enabled(
     let cfg = KktConfig {
         max_l_nnz: options.ipm.effective_max_l_nnz(),
         dd_ldl: options.ipm.dd_ldl,
-        minres_ir: options.ipm.effective_minres_ir(),
     };
-    match factorize_kkt_with_cached_perm_par_with_context(
-        &probe_aug,
-        &probe_perm,
-        timeout_ctx.deadline,
-        &cfg,
-        Some(problem.num_vars),
-        par,
-        &options.kkt_context(),
-    ) {
-        Ok(factor) => factor.is_iterative(),
-        Err(err) => matches!(err, KktError::WouldExceedMemory),
-    }
+    matches!(
+        factorize_kkt_with_cached_perm_par_with_context(
+            &probe_aug,
+            &probe_perm,
+            timeout_ctx.deadline,
+            &cfg,
+            par,
+            &options.kkt_context(),
+        ),
+        Err(KktError::WouldExceedMemory)
+    )
 }
 
 #[cfg(test)]
@@ -797,7 +786,7 @@ mod r1_materialize_accounting_tests {
     }
 
     #[test]
-    fn qp_probes_minres_before_newton_steps() {
+    fn qp_rejects_ldl_fill_over_budget_before_newton_probe() {
         let fx = fixture(true);
         let live = TimeoutCtx::new(None, None, None);
         let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
@@ -835,18 +824,38 @@ mod r1_materialize_accounting_tests {
             );
             (out, rec)
         });
-        assert!(matches!(
-            out,
-            FactorizeOutcome::Ok {
-                used_iterative: true,
-                ..
-            }
-        ));
-        assert_eq!(rec.counts.kkt_health_probes, 1);
+        assert!(matches!(out, FactorizeOutcome::ResourceExhausted));
+        assert_eq!(rec.counts.kkt_factorize_attempts, 1);
+        assert_eq!(rec.counts.kkt_health_probes, 0);
+        assert_eq!(caches.memory.memory_used_bytes(), 0);
     }
 
     #[test]
-    fn retained_factors_survive_cancel_and_diagonal_refresh() {
+    fn schur_selection_distinguishes_exhausted_ldl_budget_and_cancellation() {
+        let fx = fixture(true);
+        let options = crate::options::SolverOptions::default();
+        let probe = |options: &crate::options::SolverOptions| {
+            auto_schur_enabled(
+                &fx.problem,
+                &fx.a_ext,
+                fx.sigma_vec.len(),
+                options,
+                &options.timeout_ctx(),
+                Par::Seq,
+            )
+        };
+        assert!(!probe(&options));
+        let mut limited = options;
+        limited.ipm.kkt_memory_budget_bytes = Some(0);
+        assert!(probe(&limited));
+        limited.cancel_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        assert!(!probe(&limited));
+    }
+
+    #[test]
+    fn retained_ldl_factors_survive_cancel_fill_rejection_and_diagonal_refresh() {
         use std::sync::{atomic::AtomicBool, Arc};
         let fx = fixture(true);
         let live = TimeoutCtx::new(None, None, None);
@@ -870,7 +879,6 @@ mod r1_materialize_accounting_tests {
             kkt_cfg: KktConfig::default(),
         };
         let mut factors = Vec::new();
-        // Force the iterative backend by allowing only one entry of L.
         for (rho, dd_ldl, max_l_nnz) in [
             (1., false, 100),
             (2., true, 100),
@@ -886,16 +894,14 @@ mod r1_materialize_accounting_tests {
                 FactorizeOutcome::Timeout
             ));
             ctx.timeout_ctx = &live;
-            let FactorizeOutcome::Ok {
-                mut factor,
-                used_iterative,
-                ..
-            } = factorize_kkt_with_retry(&ctx, &mut caches)
-            else {
+            let out = factorize_kkt_with_retry(&ctx, &mut caches);
+            if max_l_nnz == 1 {
+                assert!(matches!(out, FactorizeOutcome::ResourceExhausted));
+                continue;
+            }
+            let FactorizeOutcome::Ok { factor, .. } = out else {
                 panic!("failed to factor regular fixture");
             };
-            assert_eq!(used_iterative, max_l_nnz == 1);
-            factor.set_iterative_tol(1e-12);
             factors.push((rho, factor));
         }
         // Independently formed K e_0 with A_ext = [1 0; -I; I].

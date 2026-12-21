@@ -29,7 +29,7 @@ use crate::qp::ipm_core::solver_loop::{
 use crate::qp::problem::QpProblem;
 use crate::tolerances::any_nonfinite;
 use faer::Par;
-use otspot_num::linalg::kkt_solver::{inexact_eta_for_eps, KktConfig, KktError, KktFactor};
+use otspot_num::linalg::kkt_solver::{KktConfig, KktError, KktFactor};
 use otspot_num::linalg::parallelism::with_solver_pool;
 use otspot_num::linalg::timeout::TimeoutCtx;
 
@@ -231,8 +231,6 @@ fn solve_ippmm_inner_confined(
     // 反復間で sparsity 不変な構造はキャッシュ。
     let mut factor_caches = FactorizeCaches::in_context(&problem.q, &a_ext, options.kkt_context());
 
-    let inexact_eta = inexact_eta_for_eps(eps_orig);
-
     // augmented LDL が memory budget 超過なら Schur (n×n SPD) に切替。
     let use_schur = options
         .schur_hint
@@ -267,7 +265,6 @@ fn solve_ippmm_inner_confined(
     let mut total_factorize_ns: u128 = 0;
     let mut total_solve_ns: u128 = 0;
     let mut total_reg_retries: u32 = 0;
-    let mut any_iterative = false;
     for iter in 0..options.ipm.max_iter {
         // 診断: フェーズ境界カーソル (residual_update はループ先頭〜sigma 算出まで)。
         let dbg_cursor = std::time::Instant::now();
@@ -427,22 +424,19 @@ fn solve_ippmm_inner_confined(
             n,
             kkt_cfg: KktConfig {
                 dd_ldl: options.ipm.dd_ldl,
-                minres_ir: options.ipm.effective_minres_ir(),
                 max_l_nnz: options.ipm.effective_max_l_nnz(),
             },
         };
         let factorize_outcome = factorize_kkt_with_retry(&fact_ctx, &mut factor_caches);
-        let (mut fac, d_inv_opt) = match factorize_outcome {
+        let (fac, d_inv_opt) = match factorize_outcome {
             FactorizeOutcome::Ok {
                 factor,
                 d_inv,
                 retry_count,
-                used_iterative,
                 factorize_ns,
             } => {
                 total_factorize_ns += factorize_ns;
                 total_reg_retries += retry_count;
-                any_iterative |= used_iterative;
                 (factor, d_inv)
             }
             FactorizeOutcome::Timeout => {
@@ -459,8 +453,6 @@ fn solve_ippmm_inner_confined(
                 return kkt_failure(n, KktError::DidNotConverge, iterations_consumed);
             }
         };
-        // MINRES (iterative) backend のみ user eps 由来 η を反映、Direct/DirectDd では no-op。
-        fac.set_iterative_tol(inexact_eta);
 
         // Recover the original operator with the accepted retry's regularization.
         // Identity fallback already materialized it with its own delta.
@@ -749,7 +741,6 @@ fn solve_ippmm_inner_confined(
         total_factorize_ns,
         total_solve_ns,
         total_reg_retries,
-        any_iterative,
         certified,
     )
 }
@@ -1232,7 +1223,6 @@ fn finalize_ippmm_result(
     total_factorize_ns: u128,
     total_solve_ns: u128,
     total_reg_retries: u32,
-    any_iterative: bool,
     certified: Option<AcceptedCert>,
 ) -> SolverResult {
     // `build_extended_constraints` の 4 番目の返り値は `problem.num_constraints`
@@ -1294,7 +1284,6 @@ fn finalize_ippmm_result(
         ipm_factorize_us: (total_factorize_ns / 1_000) as u64,
         ipm_solve_us: (total_solve_ns / 1_000) as u64,
         ipm_reg_retries: total_reg_retries,
-        ipm_used_iterative: any_iterative,
         ..Default::default()
     };
 
@@ -1445,7 +1434,7 @@ mod gate_ordering_tests {
     }
 
     #[test]
-    fn qp_rejects_insufficient_memory_for_both_backends() {
+    fn qp_reports_memory_exhaustion_in_cold_init_and_newton_factorizations() {
         // min x² with x >= 1 has unique optimizer x = 1.
         let mut problem = QpProblem::new(
             CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
@@ -1758,7 +1747,7 @@ mod gate_ordering_tests {
     /// stats.unbounded_ray_certified は維持される。finalize のゲート条件
     /// (`base_feasible: true` パターン) を外すと None 期待 assert が FAIL。
     #[test]
-    fn finalize_publishes_ray_payload_only_with_feasible_base() {
+    fn finalize_requires_feasible_base_to_publish_certified_ray() {
         let f = fixture(1e-9, false);
         let x = vec![1.0, 0.0];
         let y = vec![0.0; f.m_ext];
@@ -1785,7 +1774,6 @@ mod gate_ordering_tests {
                 0u128,
                 0u128,
                 0u32,
-                false,
                 Some(AcceptedCert::Ray {
                     base_feasible: base_ok,
                 }),

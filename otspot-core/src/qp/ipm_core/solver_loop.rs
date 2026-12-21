@@ -32,9 +32,9 @@ pub(crate) fn solve_with_iterative_refinement(
     debug_assert_eq!(aug_mat.ncols(), aug_dim);
 
     fac.solve_with_deadline(rhs, sol, deadline)?;
-    // The primary solve already verified its final residual. MINRES handles its own IR.
+    // The primary solve already verified its final residual.
     const IR_SKIP_LARGE_THRESHOLD: usize = 100_000;
-    if max_iters == 0 || fac.is_iterative() || aug_dim > IR_SKIP_LARGE_THRESHOLD {
+    if max_iters == 0 || aug_dim > IR_SKIP_LARGE_THRESHOLD {
         return Ok(());
     }
 
@@ -811,7 +811,7 @@ mod tests {
     use crate::qp::ipm_core::kkt::{build_augmented_system, build_schur_system};
     use crate::qp::ipm_core::ALPHA_IMPROVE_THRESHOLD;
     use otspot_num::linalg::amd::amd_with_deadline;
-    use otspot_num::linalg::kkt_solver::{KktError, KktFactor, PreconditionedMinres};
+    use otspot_num::linalg::kkt_solver::{KktError, KktFactor};
     use otspot_num::sparse::CscMatrix;
 
     fn optional_step(
@@ -875,18 +875,19 @@ mod tests {
         }
     }
 
-    fn check_rejected_gondzio_step(schur: bool) {
+    fn check_rejected_gondzio_step(schur: bool) -> ([f64; 3], [f64; 3]) {
         // K=[-1 1;1 -1]. The first RHS (-2,2) is consistent. Changing
         // complementarity in the next round moves it outside range(K).
         let q = CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap();
         let a = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
         let aug = build_augmented_system(&q, &a, &[1.], 0., 0.);
-        let matrix = if schur {
-            CscMatrix::new(1, 1)
+        let factor = if schur {
+            // Keep the structural diagonal of the zero Schur complement.
+            let zero = CscMatrix::from_raw_parts(1, 1, vec![0, 1], vec![0], vec![0.]);
+            checked_factor(&zero, &[0])
         } else {
-            aug.clone()
+            checked_factor(&aug, &[0, 1])
         };
-        let factor = KktFactor::Iterative(PreconditionedMinres::new(matrix));
         let initial = [0., -2., -2.];
         let mut accepted = initial;
         let alpha = optional_step(schur, &factor, &aug, &a, 1, &mut accepted, None).unwrap();
@@ -896,21 +897,23 @@ mod tests {
         let mut result = initial;
         let final_alpha = optional_step(schur, &factor, &aug, &a, 2, &mut result, None).unwrap();
         assert_eq!(final_alpha, alpha);
+        (result, accepted)
+    }
+
+    #[test]
+    fn augmented_ldl_gondzio_preserves_last_accepted_direction() {
+        let (result, accepted) = check_rejected_gondzio_step(false);
         assert_eq!(result, accepted);
     }
 
     #[test]
-    fn augmented_gondzio_preserves_last_accepted_direction() {
-        check_rejected_gondzio_step(false);
+    fn schur_ldl_gondzio_preserves_last_accepted_direction() {
+        let (result, accepted) = check_rejected_gondzio_step(true);
+        assert_eq!(result, accepted);
     }
 
     #[test]
-    fn schur_gondzio_preserves_last_accepted_direction() {
-        check_rejected_gondzio_step(true);
-    }
-
-    #[test]
-    fn gondzio_propagates_budget_and_deadline_failures_without_publishing_trials() {
+    fn ldl_gondzio_propagates_budget_and_deadline_failures_without_publishing_trials() {
         use otspot_num::linalg::kkt_solver::{
             factorize_kkt_pre_permuted_cached_par_with_context, KktConfig,
         };
@@ -928,7 +931,6 @@ mod tests {
                 &perm,
                 None,
                 &KktConfig::default(),
-                Some(1),
                 None,
                 faer::Par::Seq,
                 &ctx,
@@ -1011,20 +1013,9 @@ mod tests {
     }
 
     #[test]
-    fn refinement_rejects_nonconverged_last_correction_and_expired_primary() {
-        use otspot_num::linalg::kkt_solver::{
-            factorize_kkt_with_cached_perm_par, KktConfig, KktError,
-        };
+    fn ldl_refinement_rejects_nonconverged_last_correction_and_expired_primary() {
         let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
-        let fac = factorize_kkt_with_cached_perm_par(
-            &unit,
-            &[0],
-            None,
-            &KktConfig::default(),
-            Some(1),
-            faer::Par::Seq,
-        )
-        .unwrap();
+        let fac = checked_factor(&unit, &[0]);
         // Simulate a stale factor: x0=1, dx=1-1.5=-0.5, so x1=0.5 has residual 0.25.
         let changed = CscMatrix::from_triplets(&[0], &[0], &[1.5], 1, 1).unwrap();
         let mut x = [0.];
@@ -1043,25 +1034,14 @@ mod tests {
     }
 
     #[test]
-    fn schur_rejects_exact_reduced_solve_with_wrong_recovered_direction() {
-        use otspot_num::linalg::kkt_solver::{
-            factorize_kkt_with_cached_perm_par, KktConfig, KktError,
-        };
+    fn schur_ldl_rejects_exact_reduced_solve_with_wrong_recovered_direction() {
         // S = 1 + 2^54 rounds to 2^54. The reduced solution is exactly 1,
         // but dy = 0 leaves the first augmented equation off by 1.
         let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
         let delta = 2_f64.powi(-54);
         let aug = build_augmented_system(&unit, &unit, &[0.], 0., delta);
         let (schur, inverse) = build_schur_system(&unit, &unit, &[0.], 0., delta);
-        let fac = factorize_kkt_with_cached_perm_par(
-            &schur,
-            &[0],
-            None,
-            &KktConfig::default(),
-            Some(1),
-            faer::Par::Seq,
-        )
-        .unwrap();
+        let fac = checked_factor(&schur, &[0]);
         let (mut dx, mut dy) = ([0.], [0.]);
         let result = solve_kkt_via_schur(
             &fac,
@@ -1080,15 +1060,8 @@ mod tests {
 
     fn checked_factor(k: &CscMatrix, perm: &[usize]) -> KktFactor {
         use otspot_num::linalg::kkt_solver::{factorize_kkt_with_cached_perm_par, KktConfig};
-        factorize_kkt_with_cached_perm_par(
-            k,
-            perm,
-            None,
-            &KktConfig::default(),
-            None,
-            faer::Par::Seq,
-        )
-        .unwrap()
+        factorize_kkt_with_cached_perm_par(k, perm, None, &KktConfig::default(), faer::Par::Seq)
+            .unwrap()
     }
 
     fn checked_schur_and_augmented(
@@ -1193,9 +1166,9 @@ mod tests {
     }
 
     #[test]
-    fn checked_schur_minres_solves_live_and_clears_buffers_on_deadline_error() {
+    fn checked_schur_ldl_solves_live_and_clears_buffers_on_deadline_error() {
         let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
-        let factor = KktFactor::Iterative(PreconditionedMinres::new(unit.clone()));
+        let factor = checked_factor(&unit, &[0]);
         let aug = build_augmented_system(&CscMatrix::new(1, 1), &unit, &[0.], 0., 1.);
         let (mut dx, mut dy) = ([3.], [-2.]);
         let now = std::time::Instant::now();

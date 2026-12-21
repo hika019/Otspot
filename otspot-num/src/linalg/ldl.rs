@@ -41,7 +41,6 @@ pub enum LdlError {
     /// deadline を超過した
     DeadlineExceeded,
     /// symbolic 段階で L_nnz が事前許可量を超えた (numeric 因子化は試みていない)。
-    /// 上位層は反復法フォールバックの判断材料として用いる。
     WouldExceedBudget {
         /// symbolic 段階で実測した L の非ゼロ数
         l_nnz: usize,
@@ -185,7 +184,7 @@ pub(super) fn build_symbolic_hl(
 ///             symbolic は O(nnz) で速いが numeric は O(L_nnz) で BOYD2 級では分単位。
 ///             このチェックがないと numeric 中に deadline を尊重できない。
 /// `max_l_nnz`: 指定時、symbolic 完了直後の L_nnz と比較し超過なら numeric を
-///             試みず `WouldExceedBudget` を返す。上位は反復法フォールバックに使う。
+///             試みず `WouldExceedBudget` を返す。
 fn do_numeric_factorize(
     mat: &CscMatrix,
     signs: Option<&[i8]>,

@@ -686,7 +686,6 @@ fn combine_timing(
             ipm_factorize_us: a.ipm_factorize_us.saturating_add(b.ipm_factorize_us),
             ipm_solve_us: a.ipm_solve_us.saturating_add(b.ipm_solve_us),
             ipm_reg_retries: a.ipm_reg_retries.saturating_add(b.ipm_reg_retries),
-            ipm_used_iterative: a.ipm_used_iterative || b.ipm_used_iterative,
             postsolve_map_us: a.postsolve_map_us.saturating_add(b.postsolve_map_us),
             postsolve_lsq_us: a.postsolve_lsq_us.saturating_add(b.postsolve_lsq_us),
             postsolve_recovery_us: a

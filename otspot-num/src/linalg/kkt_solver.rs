@@ -1,15 +1,13 @@
-//! Common KKT-solver trait abstracting `K · u = rhs` for IPM/IPPMM Newton steps.
-//! Implementations expose `factorize` + `solve` (with deadline awareness) and report
-//! failures in distinct categories so the dispatcher can fall back from direct to
-//! iterative methods on memory pressure according to the caller’s budget.
+//! Verified f64 and double-double LDL solves for IPM/IPPMM Newton steps.
+//! If a direct factor or its workspace cannot fit, return `KktError::WouldExceedMemory`.
 
-mod minres_ledger;
 mod reserved_solve;
-use crate::linalg::verification::check;
-use reserved_solve::select;
 pub mod residual;
-pub use reserved_solve::{after_direct_retries, factorize_kkt_with_reserved_solve};
 
+pub use reserved_solve::factorize_kkt_with_reserved_solve;
+use reserved_solve::select;
+
+use crate::linalg::verification::check;
 use crate::sparse::CscMatrix;
 use std::time::Instant;
 
@@ -31,7 +29,7 @@ pub fn max_l_nnz_from_budget() -> usize {
     DEFAULT_MEMORY_BUDGET_BYTES / BYTES_PER_L_ENTRY
 }
 
-/// KKT factorization/MINRES configuration derived from caller-owned options.
+/// KKT factorization configuration derived from caller-owned options.
 ///
 /// Callers in the IPM path build this from options and pass it down, avoiding
 /// env-var reads in production code.
@@ -39,8 +37,6 @@ pub fn max_l_nnz_from_budget() -> usize {
 pub struct KktConfig {
     /// Use TwoFloat DD-LDL (default: `false`).
     pub dd_ldl: bool,
-    /// MINRES iterative-refinement rounds (default: 0).
-    pub minres_ir: usize,
     /// Max L-factor entries derived from memory budget (default: 4 GiB / 16 B).
     pub max_l_nnz: usize,
 }
@@ -49,7 +45,6 @@ impl Default for KktConfig {
     fn default() -> Self {
         Self {
             dd_ldl: false,
-            minres_ir: MINRES_INEXACT_NEWTON_IR_STEPS,
             max_l_nnz: DEFAULT_MEMORY_BUDGET_BYTES / BYTES_PER_L_ENTRY,
         }
     }
@@ -86,9 +81,7 @@ impl std::error::Error for KktError {}
 pub trait KktSolver: Send {
     /// 1 つの右辺に対して `K · u = rhs` を解いて `sol` に書き込む。
     ///
-    /// 直接法・反復法とも期限を尊重する。
-    /// 実装は反復中に `Instant::now() >= deadline` を確認して
-    /// 早期終了することを推奨。
+    /// 期限切れの場合は `DeadlineExceeded` を返す。
     fn solve(
         &self,
         rhs: &[f64],
@@ -97,9 +90,6 @@ pub trait KktSolver: Send {
     ) -> Result<(), KktError>;
 
     /// 行列 K を更新して再因子化する (Newton step ごとに K の値が変わる前提)。
-    ///
-    /// 直接法: AMD + symbolic + numeric を実行。
-    /// 反復法: K の参照を更新し、必要なら前処理を再構築。
     fn refactor(&mut self, k: &CscMatrix, deadline: Option<Instant>) -> Result<(), KktError>;
 
     /// 行列の次元 (= n + m for KKT 鞍点系)。
@@ -185,328 +175,11 @@ impl KktSolver for DirectLdl {
     }
 }
 
-/// [`PreconditionedMinres::solve_with_workspace`] 用の再利用可能な O(n) ワークスペース。
-///
-/// 内部に [`crate::linalg::minres::MinresWorkspace`]（Lanczos / Givens 用 6 バッファ）と
-/// iterative refinement 用の `residual` / `delta` バッファを保持し、同次元以下の連続求解
-/// （predictor / corrector / IR ラウンド）でヒープ割当をゼロにする。
-/// 各スレッド / worker が独立に所有すれば lock-free で再利用できる。
-#[derive(Debug, Default, Clone)]
-pub struct PreconditionedMinresWorkspace {
-    minres: crate::linalg::minres::MinresWorkspace,
-    residual: Vec<f64>,
-    delta: Vec<f64>,
-}
-
-impl PreconditionedMinresWorkspace {
-    /// 空のワークスペースを作成する。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 次元 `n` の MINRES 反復および IR ラウンドを再割当なしで扱える容量を確保して作成する。
-    pub fn with_capacity(n: usize) -> Self {
-        Self {
-            minres: crate::linalg::minres::MinresWorkspace::with_capacity(n),
-            residual: Vec::with_capacity(n),
-            delta: Vec::with_capacity(n),
-        }
-    }
-
-    /// MINRES 反復バッファのみ容量 `n` を確保する (IR 無効時の不要な確保を避ける内部用)。
-    fn with_minres_capacity(n: usize) -> Self {
-        Self {
-            minres: crate::linalg::minres::MinresWorkspace::with_capacity(n),
-            residual: Vec::new(),
-            delta: Vec::new(),
-        }
-    }
-
-    /// MINRES および IR バッファ共通の確保済み最小容量。
-    pub fn capacity(&self) -> usize {
-        self.minres
-            .capacity()
-            .min(self.residual.capacity())
-            .min(self.delta.capacity())
-    }
-
-    /// 内部の MINRES バッファの確保済み最小容量。
-    pub fn minres_capacity(&self) -> usize {
-        self.minres.capacity()
-    }
-
-    /// 全バッファ（MINRES + IR）の長さを `n` に揃える (`n <= capacity()` なら再割当しない)。
-    pub fn ensure_size(&mut self, n: usize) {
-        self.minres.ensure_size(n);
-        self.ensure_ir_size(n);
-    }
-
-    fn ensure_ir_size(&mut self, n: usize) {
-        self.residual.resize(n, 0.0);
-        self.delta.resize(n, 0.0);
-    }
-}
-
-/// Diagonally-preconditioned MINRES, used as an iterative alternative when an LDL
-/// factorisation would exceed the memory budget. `BlockDiag` exploits the saddle-point
-/// block structure and is typically much more effective than plain `Jacobi`.
-pub struct PreconditionedMinres {
-    pub(super) k: CscMatrix,
-    m_inv_diag: Vec<f64>,
-    kind: PreconditionerKind,
-    max_iter: usize,
-    tol: f64,
-    /// Iterative-refinement rounds: each round reapplies MINRES to the residual,
-    /// driving the effective relative tolerance toward `tol^(ir_steps + 1)`. Default 0.
-    ir_steps: usize,
-    /// Internal reusable workspace for `&self` `KktSolver::solve` calls.
-    /// Uses `try_lock` so sequential predictor/corrector solves reuse buffers with
-    /// zero allocation while concurrent `&self` callers never block or deadlock.
-    workspace: Box<std::sync::Mutex<PreconditionedMinresWorkspace>>,
-    ledger: Option<minres_ledger::MinresLedger>,
-}
-
-/// Clamp preconditioner diagonal entries below this to avoid blowing up M^{-1}.
-const MIN_DIAG: f64 = 1e-12;
-
-#[derive(Debug, Clone, Copy)]
-pub enum PreconditionerKind {
-    Jacobi,
-    /// Block-diagonal preconditioner for a saddle-point K = [top × top; bottom × bottom].
-    BlockDiag {
-        n_top: usize,
-    },
-}
-
-/// Tie the inexact-Newton forcing term η to the user-specified eps so the
-/// inner-solve precision tracks the outer tolerance.
-pub(crate) const IPM_OUTER_VS_INNER_RATIO: f64 = 0.1;
-/// Floor on η — below f64 working precision the MINRES tolerance is meaningless.
-pub(crate) const IPM_INEXACT_ETA_FLOOR: f64 = 1e-13;
-
-pub fn inexact_eta_for_eps(eps: f64) -> f64 {
-    (eps * IPM_OUTER_VS_INNER_RATIO).max(IPM_INEXACT_ETA_FLOOR)
-}
-
-/// Backward-compatible default η (equivalent to `inexact_eta_for_eps(1e-6)`),
-/// used by callers (mostly tests) that don't have an eps in hand.
-pub(crate) const MINRES_INEXACT_NEWTON_ETA: f64 = 1e-7;
-
-/// Default IR rounds for inexact MINRES. 0 because the auto-Schur path
-/// makes the saddle-point conditioning manageable in practice.
-pub(crate) const MINRES_INEXACT_NEWTON_IR_STEPS: usize = 0;
-
-/// Default convergence tolerance for non-inexact MINRES constructors.
-/// Tighter than `MINRES_INEXACT_NEWTON_ETA` because there is no outer IPM
-/// relaxation — the system must be solved accurately each call.
-const MINRES_DEFAULT_TOL: f64 = 1e-9;
-
-/// Max iterations = `MINRES_MAX_ITER_MULTIPLIER × n`, giving O(n) budget that
-/// scales with problem size.
-const MINRES_MAX_ITER_MULTIPLIER: usize = 2;
-
-impl PreconditionedMinres {
-    /// Tighten η between outer IPM iterations (Eisenstat-Walker forcing).
-    pub fn set_inexact_tol(&mut self, tol: f64) {
-        self.tol = tol;
-    }
-
-    pub fn new(k: CscMatrix) -> Self {
-        Self::new_inexact(k, MINRES_DEFAULT_TOL, 0)
-    }
-    pub fn with_block_diag_inexact(k: CscMatrix, n_top: usize, eta: f64, ir: usize) -> Self {
-        Self::from_owned(k, Some(n_top), eta, ir)
-    }
-    pub fn new_inexact(k: CscMatrix, eta: f64, ir: usize) -> Self {
-        Self::from_owned(k, None, eta, ir)
-    }
-
-    fn workspace(n: usize, ir: usize) -> PreconditionedMinresWorkspace {
-        if ir > 0 {
-            PreconditionedMinresWorkspace::with_capacity(n)
-        } else {
-            PreconditionedMinresWorkspace::with_minres_capacity(n)
-        }
-    }
-
-    fn from_owned(k: CscMatrix, n_top: Option<usize>, tol: f64, ir_steps: usize) -> Self {
-        let n = k.nrows;
-        let kind = match n_top {
-            Some(n_top) if n_top <= n => PreconditionerKind::BlockDiag { n_top },
-            _ => PreconditionerKind::Jacobi,
-        };
-        let m_inv_diag = compute_inv_diag(&k, kind);
-        Self {
-            k,
-            m_inv_diag,
-            kind,
-            max_iter: n.saturating_mul(MINRES_MAX_ITER_MULTIPLIER),
-            tol,
-            ir_steps,
-            workspace: Box::new(std::sync::Mutex::new(Self::workspace(n, ir_steps))),
-            ledger: None,
-        }
-    }
-
-    fn solve_inner(
-        &self,
-        rhs: &[f64],
-        sol: &mut [f64],
-        deadline: Option<Instant>,
-        ws: &mut PreconditionedMinresWorkspace,
-    ) -> Result<(), KktError> {
-        super::verification::check_dimensions(&self.k, rhs, sol)?;
-        sol.fill(0.0);
-        let k = &self.k;
-        let m_inv = &self.m_inv_diag;
-        let n = k.nrows;
-        let run_minres =
-            |sol: &mut [f64],
-             rhs: &[f64],
-             minres_ws: &mut crate::linalg::minres::MinresWorkspace| {
-                crate::linalg::minres::pminres_with_workspace(
-                    |v, y| crate::linalg::minres::matvec_sym_upper(k, v, y),
-                    |r, z| {
-                        for i in 0..r.len() {
-                            z[i] = r[i] * m_inv[i];
-                        }
-                    },
-                    rhs,
-                    sol,
-                    self.tol,
-                    self.max_iter,
-                    || self.stopped(deadline),
-                    minres_ws,
-                )
-            };
-        let stats = run_minres(sol, rhs, &mut ws.minres);
-        if self.stopped(deadline) {
-            return Err(KktError::DeadlineExceeded);
-        }
-        if self.ir_steps == 0 {
-            return if stats.converged {
-                Ok(())
-            } else {
-                Err(KktError::DidNotConverge)
-            };
-        }
-
-        /// Allow for accumulated f64 rounding in the sparse products before stopping IR.
-        const IR_FLOOR: f64 = 1e-14;
-        ws.ensure_ir_size(n);
-        let b = residual::Norm::of(rhs).ok_or(KktError::DidNotConverge)?;
-        for step in 0..=self.ir_steps {
-            if self.stopped(deadline) {
-                return Err(KktError::DeadlineExceeded);
-            }
-            let r = residual::measure(
-                |x, y| crate::linalg::minres::matvec_sym_upper(k, x, y),
-                rhs,
-                sol,
-                &mut ws.residual,
-            );
-            if self.stopped(deadline) {
-                return Err(KktError::DeadlineExceeded);
-            }
-            let r = r.ok_or(KktError::DidNotConverge)?;
-            if step == self.ir_steps || r.within(b, IR_FLOOR.min(self.tol)) {
-                return if r.within(b, self.tol) {
-                    Ok(())
-                } else {
-                    Err(KktError::DidNotConverge)
-                };
-            }
-            ws.delta.fill(0.0);
-            run_minres(&mut ws.delta, &ws.residual, &mut ws.minres);
-            if self.stopped(deadline) {
-                return Err(KktError::DeadlineExceeded);
-            }
-            for (xi, dx) in sol.iter_mut().zip(&ws.delta) {
-                *xi += dx;
-            }
-        }
-        unreachable!("the final refinement step returns its verified residual")
-    }
-}
-
-fn compute_inv_diag(k: &CscMatrix, kind: PreconditionerKind) -> Vec<f64> {
-    let mut out = Vec::with_capacity(k.nrows);
-    compute_inv_diag_into(k, kind, &mut out);
-    out
-}
-
-fn compute_inv_diag_into(k: &CscMatrix, kind: PreconditionerKind, out: &mut Vec<f64>) {
-    match kind {
-        PreconditionerKind::Jacobi => compute_jacobi_inv_diag_into(k, out),
-        PreconditionerKind::BlockDiag { n_top } => compute_block_diag_inv_into(k, n_top, out),
-    }
-}
-
-fn compute_jacobi_inv_diag_into(k: &CscMatrix, out: &mut Vec<f64>) {
-    let n = k.nrows;
-    out.resize(n, 0.0);
-    out.fill(MIN_DIAG);
-    for j in 0..n {
-        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
-            if k.row_ind[k_idx] == j {
-                let v = k.values[k_idx].abs();
-                out[j] = v.max(MIN_DIAG);
-                break;
-            }
-        }
-    }
-    for d in out.iter_mut() {
-        *d = 1.0 / *d;
-    }
-}
-
-/// Block-diagonal preconditioner for a saddle-point K stored as symmetric upper CSC:
-///   M_top[j]    = max(|K[j,j]|, MIN_DIAG)                       for j < n_top
-///   M_bottom[i] = Σ_r A[i,r]² / M_top[r] + |K[n_top+i, n_top+i]| for i < n - n_top
-/// where A^T entries appear at (row r, col n_top+i) with r < n_top.
-fn compute_block_diag_inv_into(k: &CscMatrix, n_top: usize, out: &mut Vec<f64>) {
-    let n_total = k.nrows;
-    debug_assert!(n_top <= n_total);
-    let m_bot = n_total - n_top;
-
-    out.resize(n_total, 0.0);
-    out[..n_top].fill(MIN_DIAG);
-    for j in 0..n_top {
-        for k_idx in k.col_ptr[j]..k.col_ptr[j + 1] {
-            if k.row_ind[k_idx] == j {
-                out[j] = k.values[k_idx].abs().max(MIN_DIAG);
-                break;
-            }
-        }
-    }
-
-    for i in 0..m_bot {
-        let col = n_top + i;
-        let mut accum = 0.0_f64;
-        for k_idx in k.col_ptr[col]..k.col_ptr[col + 1] {
-            let r = k.row_ind[k_idx];
-            let val = k.values[k_idx];
-            if r < n_top {
-                accum += (val * val) / out[r];
-            } else if r == col {
-                accum += val.abs();
-            }
-        }
-        out[col] = 1.0 / accum.max(MIN_DIAG);
-    }
-
-    for d in &mut out[..n_top] {
-        *d = 1.0 / *d;
-    }
-}
-
-/// LDL-compatible factor type with enum-dispatched backends. `Direct` and `DirectDd`
-/// hold factorisations (f64 / TwoFloat); `Iterative` keeps K for MINRES.
+/// LDL factors retaining the original operator for residual verification.
 pub enum KktFactor {
     Direct(crate::linalg::ldl::LdlFactorizationAmd),
     /// TwoFloat (~106-bit) LDL used when f64's `cond × ε` exceeds the requested eps.
     DirectDd(crate::linalg::ldl_dd::LdlFactorizationDdAmd),
-    Iterative(PreconditionedMinres),
 }
 
 impl KktFactor {
@@ -520,20 +193,11 @@ impl KktFactor {
         work: &mut [f64],
         deadline: Option<Instant>,
     ) -> Result<(), KktError> {
-        let check_stop = || {
-            let verification = match self {
-                Self::Direct(f) => &f.verification,
-                Self::DirectDd(f) => &f.verification,
-                Self::Iterative(it) => {
-                    return if it.stopped(deadline) {
-                        Err(KktError::DeadlineExceeded)
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
-            check(deadline, verification.as_ref().and_then(|v| v.ctx.as_ref()))
+        let verification = match self {
+            Self::Direct(f) => &f.verification,
+            Self::DirectDd(f) => &f.verification,
         };
+        let check_stop = || check(deadline, verification.as_ref().and_then(|v| v.ctx.as_ref()));
         check_stop()?;
         let result = residual::verify(
             k,
@@ -555,26 +219,12 @@ impl KktFactor {
         Ok(())
     }
 
-    /// Override the MINRES tolerance (no-op for the direct backends).
-    pub fn set_iterative_tol(&mut self, tol: f64) {
-        if let KktFactor::Iterative(minres) = self {
-            minres.set_inexact_tol(tol);
-        }
-    }
-
-    /// `K · sol = rhs` solve. Iterative failures are returned instead of
-    /// exposing a best-effort MINRES iterate as a valid solution.
+    /// Solve `K · sol = rhs` and verify the result against the original K.
     pub fn solve(&self, rhs: &[f64], sol: &mut [f64]) -> Result<(), KktError> {
         self.solve_with_deadline(rhs, sol, None)
     }
 
-    /// `solve` with a deadline that the iterative backend honours.
-    ///
-    /// Returns [`KktError::DeadlineExceeded`] before dispatch when `deadline`
-    /// has already expired, including for Direct/DirectDd backends. Once
-    /// dispatched, Direct/DirectDd complete synchronously. Direct checks for a stop
-    /// before writing the solution. MINRES checks during iteration and returns an error on timeout or
-    /// non-convergence. On a MINRES error, `sol` may contain a partial iterate.
+    /// Solve with deadline checks before and after the synchronous LDL solve.
     pub fn solve_with_deadline(
         &self,
         rhs: &[f64],
@@ -587,47 +237,20 @@ impl KktFactor {
         match self {
             KktFactor::Direct(ldl) => ldl.try_solve(rhs, sol, deadline),
             KktFactor::DirectDd(ldl_dd) => ldl_dd.try_solve(rhs, sol, deadline),
-            KktFactor::Iterative(minres) => minres.solve(rhs, sol, deadline),
         }
-    }
-
-    /// `solve_with_deadline` using a caller-owned [`PreconditionedMinresWorkspace`]
-    /// for the iterative backend (ignored by direct backends).
-    pub fn solve_with_deadline_and_workspace(
-        &self,
-        rhs: &[f64],
-        sol: &mut [f64],
-        deadline: Option<Instant>,
-        ws: &mut PreconditionedMinresWorkspace,
-    ) -> Result<(), KktError> {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(KktError::DeadlineExceeded);
-        }
-        match self {
-            KktFactor::Direct(ldl) => ldl.try_solve(rhs, sol, deadline),
-            KktFactor::DirectDd(ldl_dd) => ldl_dd.try_solve(rhs, sol, deadline),
-            KktFactor::Iterative(minres) => minres.solve_with_workspace(rhs, sol, deadline, ws),
-        }
-    }
-
-    pub fn is_iterative(&self) -> bool {
-        matches!(self, KktFactor::Iterative(_))
     }
 }
 
-/// LDL-compatible factorisation that falls back to MINRES when the LDL factor would
-/// exceed the memory budget. Pass `n_top = Some(n)` to enable the saddle-point
-/// block-diagonal MINRES preconditioner; `None` selects plain Jacobi.
-/// Per-call parallelism is controlled via `par`.
+/// Factor using a cached permutation. Exceeding the L-entry limit returns
+/// [`KktError::WouldExceedMemory`] for either precision.
 pub fn factorize_kkt_with_cached_perm_par(
     k: &CscMatrix,
     perm: &[usize],
     deadline: Option<Instant>,
     cfg: &KktConfig,
-    n_top: Option<usize>,
     par: faer::Par,
 ) -> Result<KktFactor, KktError> {
-    select(k, None, perm, deadline, cfg, n_top, None, par, None, false)
+    select(k, None, perm, deadline, cfg, None, par, None, false)
 }
 
 /// The shared-budget counterpart, reserving one direct solve for IPM.
@@ -636,33 +259,20 @@ pub fn factorize_kkt_with_cached_perm_par_with_context(
     perm: &[usize],
     deadline: Option<Instant>,
     cfg: &KktConfig,
-    n_top: Option<usize>,
     par: faer::Par,
     ctx: &crate::SolveContext,
 ) -> Result<KktFactor, KktError> {
-    select(
-        k,
-        None,
-        perm,
-        deadline,
-        cfg,
-        n_top,
-        None,
-        par,
-        Some(ctx),
-        true,
-    )
+    select(k, None, perm, deadline, cfg, None, par, Some(ctx), true)
 }
 
 /// Pre-permuted fast path with full control (par + cached symbolic).
-/// MINRES fallback uses `unpermuted_k` since MINRES operates on the original ordering.
+/// `unpermuted_k` is the operator used for residual verification.
 pub fn factorize_kkt_pre_permuted_cached_par(
     pre_permuted_k: &CscMatrix,
     unpermuted_k: &CscMatrix,
     perm: &[usize],
     deadline: Option<Instant>,
     cfg: &KktConfig,
-    n_top: Option<usize>,
     cached_symbolic: Option<
         std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>,
     >,
@@ -674,7 +284,6 @@ pub fn factorize_kkt_pre_permuted_cached_par(
         perm,
         deadline,
         cfg,
-        n_top,
         cached_symbolic,
         par,
         None,
@@ -683,10 +292,10 @@ pub fn factorize_kkt_pre_permuted_cached_par(
 }
 
 /// Reserve f64 numeric LDL values, signs, factor scratch and the retained permutation
-/// against the shared context. A denied attempt falls back to MINRES.
+/// against the shared context. Denial returns [`KktError::WouldExceedMemory`].
 /// Each f64 direct KKT solve reserves its own temporary workspace on demand.
 /// Use [`factorize_kkt_with_reserved_solve`] to guarantee space for one solve.
-/// MINRES storage uses the same ledger. The faer symbolic plan and scratch are excluded.
+/// The faer symbolic plan and scratch are excluded.
 /// Cancellation and deadline expiry both return [`KktError::DeadlineExceeded`].
 pub fn factorize_kkt_pre_permuted_cached_par_with_context(
     pre_permuted_k: &CscMatrix,
@@ -694,7 +303,6 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
     perm: &[usize],
     deadline: Option<Instant>,
     cfg: &KktConfig,
-    n_top: Option<usize>,
     cached_symbolic: Option<
         std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>,
     >,
@@ -707,7 +315,6 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
         perm,
         deadline,
         cfg,
-        n_top,
         cached_symbolic,
         par,
         Some(ctx),
@@ -716,7 +323,7 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
 }
 
 impl KktFactor {
-    /// Shared SymbolicCholesky for the Direct backend (None for Iterative / DirectDd).
+    /// Shared SymbolicCholesky for the Direct backend (None for DirectDd).
     pub fn symbolic_arc(
         &self,
     ) -> Option<std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>> {
@@ -727,101 +334,7 @@ impl KktFactor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KktBackend {
-    Direct,
-    Iterative,
-}
-
-/// Try LDL first and retain MINRES once a memory fallback succeeds.
-/// Both backends share the context budget when supplied. Numerical and
-/// deadline failures propagate to the caller.
-pub struct AutoKktSolver {
-    n: usize,
-    factor: Option<KktFactor>,
-    cfg: KktConfig,
-    context: Option<crate::SolveContext>,
-}
-
-impl AutoKktSolver {
-    pub fn new(n: usize) -> Self {
-        Self::with_budget(n, max_l_nnz_from_budget())
-    }
-    pub fn with_budget(n: usize, max_l_nnz: usize) -> Self {
-        Self {
-            n,
-            factor: None,
-            cfg: KktConfig {
-                max_l_nnz,
-                ..Default::default()
-            },
-            context: None,
-        }
-    }
-    pub fn with_context(n: usize, max_l_nnz: usize, context: &crate::SolveContext) -> Self {
-        Self {
-            context: Some(context.clone()),
-            ..Self::with_budget(n, max_l_nnz)
-        }
-    }
-    pub fn last_backend(&self) -> Option<KktBackend> {
-        self.factor.as_ref().map(|f| {
-            if f.is_iterative() {
-                KktBackend::Iterative
-            } else {
-                KktBackend::Direct
-            }
-        })
-    }
-}
-
-impl KktSolver for AutoKktSolver {
-    fn solve(
-        &self,
-        rhs: &[f64],
-        sol: &mut [f64],
-        deadline: Option<Instant>,
-    ) -> Result<(), KktError> {
-        check(deadline, self.context.as_ref())?;
-        self.factor
-            .as_ref()
-            .ok_or(KktError::SingularOrIndefinite)?
-            .solve_with_deadline(rhs, sol, deadline)
-    }
-    fn refactor(&mut self, k: &CscMatrix, deadline: Option<Instant>) -> Result<(), KktError> {
-        let ctx = self.context.as_ref();
-        check(deadline, ctx)?;
-        if k.nrows != self.n || k.ncols != self.n {
-            return Err(KktError::SingularOrIndefinite);
-        }
-        if let Some(KktFactor::Iterative(it)) = &mut self.factor {
-            return it.refactor(k, deadline);
-        }
-        let perm =
-            crate::linalg::amd::amd_with_deadline(self.n, k.col_ptr(), k.row_ind(), deadline);
-        let mut factor = select(
-            k,
-            None,
-            &perm,
-            deadline,
-            &self.cfg,
-            None,
-            None,
-            faer::Par::Seq,
-            ctx,
-            true,
-        )?;
-        factor.set_iterative_tol(MINRES_DEFAULT_TOL);
-        self.factor = Some(factor);
-        Ok(())
-    }
-    fn dim(&self) -> usize {
-        self.n
-    }
-}
-
 #[cfg(test)]
-#[allow(clippy::print_stdout, clippy::print_stderr)]
 mod tests {
     use super::*;
     use crate::sparse::CscMatrix;
@@ -939,7 +452,6 @@ mod tests {
     }
 
     /// trait object として `Box<dyn KktSolver>` 経由で動くこと
-    /// (将来 dispatcher が DirectLdl と MINRES を同じ Box に詰めるため)
     #[test]
     fn kkt_solver_works_as_trait_object() {
         let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
@@ -953,499 +465,27 @@ mod tests {
         assert!((sol[1] - 1.0).abs() < 1e-10);
     }
 
-    /// PreconditionedMinres: 対称不定値 2x2 で正解を返す
     #[test]
-    fn minres_kkt_2x2_indefinite() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let solver = PreconditionedMinres::new(k);
-        let mut sol = vec![0.0; 2];
-        solver
-            .solve(&[3.0, 0.0], &mut sol, None)
-            .expect("MINRES solve");
-        assert!((sol[0] - 1.0).abs() < 1e-7);
-        assert!((sol[1] - 1.0).abs() < 1e-7);
-        assert_eq!(solver.dim(), 2);
-    }
-
-    /// PreconditionedMinres: 5x5 quasidef、DirectLdl と数値一致
-    #[test]
-    fn minres_kkt_5x5_matches_direct_ldl() {
-        let entries = [
-            (0, 0, 4.0),
-            (0, 1, 0.5),
-            (1, 1, 4.0),
-            (1, 2, 0.5),
-            (2, 2, 4.0),
-            (0, 3, 0.3),
-            (3, 3, -2.0),
-            (3, 4, 0.4),
-            (4, 4, -2.0),
-        ];
-        let rows: Vec<usize> = entries.iter().map(|(r, _, _)| *r).collect();
-        let cols: Vec<usize> = entries.iter().map(|(_, c, _)| *c).collect();
-        let vals: Vec<f64> = entries.iter().map(|(_, _, v)| *v).collect();
-        let k = CscMatrix::from_triplets(&rows, &cols, &vals, 5, 5).unwrap();
-        let b = vec![1.0, 2.0, -1.0, 0.5, -0.5];
-
-        let mut x_ldl = vec![0.0; 5];
-        let ldl_solver = DirectLdl::from_matrix(&k, None).unwrap();
-        ldl_solver.solve(&b, &mut x_ldl, None).unwrap();
-
-        let mut x_minres = vec![0.0; 5];
-        let minres_solver = PreconditionedMinres::new(k);
-        minres_solver
-            .solve(&b, &mut x_minres, None)
-            .expect("MINRES solve");
-
-        for i in 0..5 {
-            assert!(
-                (x_ldl[i] - x_minres[i]).abs() < 1e-6,
-                "x[{}]: LDL={}, MINRES={}",
-                i,
-                x_ldl[i],
-                x_minres[i]
-            );
-        }
-    }
-
-    /// PreconditionedMinres: refactor で K を更新できる
-    #[test]
-    fn minres_kkt_refactor() {
-        let k1 = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2.0, -1.0], 2, 2).unwrap();
-        let k2 = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[4.0, -2.0], 2, 2).unwrap();
-        let mut solver = PreconditionedMinres::new(k1);
-        let mut sol = vec![0.0; 2];
-
-        solver.solve(&[2.0, -1.0], &mut sol, None).unwrap();
-        assert!((sol[0] - 1.0).abs() < 1e-7);
-        assert!((sol[1] - 1.0).abs() < 1e-7);
-
-        solver.refactor(&k2, None).expect("refactor");
-        solver.solve(&[4.0, -2.0], &mut sol, None).unwrap();
-        assert!((sol[0] - 1.0).abs() < 1e-7);
-        assert!((sol[1] - 1.0).abs() < 1e-7);
-    }
-
-    /// PreconditionedMinres: 過去 deadline で DeadlineExceeded
-    #[test]
-    fn minres_kkt_past_deadline() {
-        let k = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2.0, -1.0], 2, 2).unwrap();
-        let solver = PreconditionedMinres::new(k);
-        let mut sol = vec![0.0; 2];
-        let past = Instant::now() - std::time::Duration::from_secs(1);
-        let result = solver.solve(&[1.0, 1.0], &mut sol, Some(past));
-        assert!(
-            matches!(result, Err(KktError::DeadlineExceeded)),
-            "past deadline should yield DeadlineExceeded, got {:?}",
-            result.err()
-        );
-    }
-
-    /// PreconditionedMinres: trait object として動く (DirectLdl と同じ box に詰められる)
-    #[test]
-    fn minres_kkt_works_as_trait_object() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let solver: Box<dyn KktSolver> = Box::new(PreconditionedMinres::new(k));
-        let mut sol = vec![0.0; 2];
-        solver
-            .solve(&[3.0, 0.0], &mut sol, None)
-            .expect("solve via trait");
-        assert!((sol[0] - 1.0).abs() < 1e-7);
-        assert!((sol[1] - 1.0).abs() < 1e-7);
-    }
-
-    /// AutoKktSolver: budget 十分なら direct を選ぶ
-    #[test]
-    fn auto_uses_direct_when_budget_sufficient() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        // budget 10000 entries (2x2 では絶対に超過しない)
-        let mut solver = AutoKktSolver::with_budget(2, 10000);
-        solver.refactor(&k, None).expect("refactor");
-        assert_eq!(solver.last_backend(), Some(KktBackend::Direct));
-
-        let mut sol = vec![0.0; 2];
-        solver.solve(&[3.0, 0.0], &mut sol, None).expect("solve");
-        assert!((sol[0] - 1.0).abs() < 1e-9);
-        assert!((sol[1] - 1.0).abs() < 1e-9);
-    }
-
-    /// AutoKktSolver: budget 不足なら iterative にフォールバック
-    #[test]
-    fn auto_falls_back_to_iterative_when_budget_exceeded() {
-        let k = CscMatrix::from_triplets(
-            &[0, 0, 1, 1, 2, 2, 3, 3, 4],
-            &[0, 1, 1, 2, 2, 3, 3, 4, 4],
-            &[4.0, 0.5, 4.0, 0.5, 4.0, 0.3, -2.0, 0.4, -2.0],
-            5,
-            5,
-        )
-        .unwrap();
-        // budget 1 entry → 必ず超過 → iterative にフォールバック
-        let mut solver = AutoKktSolver::with_budget(5, 1);
-        solver.refactor(&k, None).expect("refactor (iterative)");
-        assert_eq!(solver.last_backend(), Some(KktBackend::Iterative));
-
-        let b = vec![1.0, 2.0, -1.0, 0.5, -0.5];
-        let mut sol = vec![0.0; 5];
-        solver.solve(&b, &mut sol, None).expect("solve");
-        // LDL 解と比較
-        let factor = crate::linalg::ldl::factorize_quasidefinite_with_amd(&k, None).unwrap();
-        let mut sol_ldl = vec![0.0; 5];
-        factor.solve(&b, &mut sol_ldl);
-        for i in 0..5 {
-            assert!(
-                (sol[i] - sol_ldl[i]).abs() < 1e-6,
-                "auto[{}]={} vs ldl[{}]={}",
-                i,
-                sol[i],
-                i,
-                sol_ldl[i]
-            );
-        }
-    }
-
-    /// AutoKktSolver: 一度 budget 超過したら以降の refactor も iterative を維持
-    #[test]
-    fn auto_remembers_iterative_after_first_overflow() {
-        let k1 = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2.0, -1.0], 2, 2).unwrap();
-        let k2 = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[4.0, -2.0], 2, 2).unwrap();
-        let mut solver = AutoKktSolver::with_budget(2, 1); // 必ず超過
-        solver.refactor(&k1, None).unwrap();
-        assert_eq!(solver.last_backend(), Some(KktBackend::Iterative));
-        solver.refactor(&k2, None).unwrap();
-        assert_eq!(
-            solver.last_backend(),
-            Some(KktBackend::Iterative),
-            "should stay iterative after first overflow"
-        );
-    }
-
-    /// factorize_kkt_with_cached_perm_par: budget 十分なら Direct を返す
-    #[test]
-    fn factorize_kkt_chooses_direct_when_budget_sufficient() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let perm = crate::linalg::amd::amd_with_deadline(2, &k.col_ptr, &k.row_ind, None);
-        let cfg = KktConfig {
-            max_l_nnz: 1000,
-            ..Default::default()
-        };
-        let factor =
-            factorize_kkt_with_cached_perm_par(&k, &perm, None, &cfg, None, faer::Par::Seq)
-                .expect("factor should succeed");
-        assert!(matches!(factor, KktFactor::Direct(_)));
-        assert!(!factor.is_iterative());
-
-        let mut sol = vec![0.0; 2];
-        factor.solve(&[3.0, 0.0], &mut sol).unwrap();
-        assert!((sol[0] - 1.0).abs() < 1e-9);
-        assert!((sol[1] - 1.0).abs() < 1e-9);
-    }
-
-    /// factorize_kkt_with_cached_perm_par: budget 不足なら Iterative を返す
-    #[test]
-    fn factorize_kkt_chooses_iterative_when_budget_exceeded() {
-        let k = CscMatrix::from_triplets(
-            &[0, 0, 1, 1, 2],
-            &[0, 1, 1, 2, 2],
-            &[4.0, 0.5, 4.0, 0.5, -2.0],
-            3,
-            3,
-        )
-        .unwrap();
-        let perm = crate::linalg::amd::amd_with_deadline(3, &k.col_ptr, &k.row_ind, None);
-        let cfg = KktConfig {
-            max_l_nnz: 1,
-            ..Default::default()
-        };
-        let factor =
-            factorize_kkt_with_cached_perm_par(&k, &perm, None, &cfg, None, faer::Par::Seq)
-                .expect("factor should succeed (fallback)");
-        assert!(matches!(factor, KktFactor::Iterative(_)));
-        assert!(factor.is_iterative());
-
-        let b = vec![1.0, 2.0, -1.0];
-        let mut sol = vec![0.0; 3];
-        factor.solve(&b, &mut sol).unwrap();
-        // LDL 直接で解いた解と比較。dispatcher は inexact Newton tol η=0.1 を使うため
-        // 厳密一致はしない。η * ||b|| の許容で確認。
-        let factor_ldl = crate::linalg::ldl::factorize_quasidefinite_with_amd(&k, None).unwrap();
-        let mut sol_ldl = vec![0.0; 3];
-        factor_ldl.solve(&b, &mut sol_ldl);
-        let b_inf = b.iter().map(|v: &f64| v.abs()).fold(0.0_f64, f64::max);
-        let tol = MINRES_INEXACT_NEWTON_ETA * b_inf;
-        for i in 0..3 {
-            assert!(
-                (sol[i] - sol_ldl[i]).abs() < tol.max(1e-6),
-                "MINRES[{}]={} vs LDL[{}]={} (tol={})",
-                i,
-                sol[i],
-                i,
-                sol_ldl[i],
-                tol
-            );
-        }
-    }
-
-    /// MINRES IR が機能しているか単体で検証する。
-    ///
-    /// η = 0.1 (relative tol) で 1 回 solve した時の relative residual が
-    /// 1 IR ラウンドあたり η 倍 (= 10x reduction) するか測定する。
-    /// 理論: ||r_k+1|| ≤ η × ||r_k|| (Wilkinson 1965)。
-    /// もし IR で reduction が出ていなければバグ。
-    #[test]
-    fn minres_ir_actually_reduces_residual() {
-        // 中サイズ ill-conditioned saddle (n=20 + m=10)。Q diagonal、A 密。
-        let n = 20usize;
-        let m = 10usize;
-        let dim = n + m;
-        let mut rows = Vec::new();
-        let mut cols = Vec::new();
-        let mut vals = Vec::new();
-        // Upper triangle of K = [diag(Q+ρ),  A^T;  A, -diag(σ+δ)]
-        // Q diag values vary (ill-cond):
-        for i in 0..n {
-            rows.push(i);
-            cols.push(i);
-            vals.push(1.0 + 1e-3 * (i as f64).sqrt());
-        }
-        // A^T entries (col = n..n+m, row < n)
-        for k in 0..m {
-            for j in 0..n {
-                let v = ((k * 7 + j * 13) % 17) as f64 / 17.0 - 0.5;
-                if v.abs() > 0.1 {
-                    rows.push(j);
-                    cols.push(n + k);
-                    vals.push(v);
-                }
-            }
-        }
-        // -S diag
-        for i in 0..m {
-            rows.push(n + i);
-            cols.push(n + i);
-            vals.push(-1e-6 * (1.0 + i as f64));
-        }
-        let k = CscMatrix::from_triplets(&rows, &cols, &vals, dim, dim).unwrap();
-
-        let rhs: Vec<f64> = (0..dim).map(|i| ((i * 11) % 7) as f64 - 3.0).collect();
-        let rhs_norm = rhs.iter().fold(0.0_f64, |a, &v| a + v * v).sqrt();
-
-        // η = 0.1 で IR=0 (基準)
-        let solver_no_ir = PreconditionedMinres::with_block_diag_inexact(k.clone(), n, 0.1, 0);
-        let mut sol_no_ir = vec![0.0_f64; dim];
-        let _ = solver_no_ir.solve(&rhs, &mut sol_no_ir, None);
-        let mut residual_no_ir = vec![0.0_f64; dim];
-        crate::linalg::minres::matvec_sym_upper(&k, &sol_no_ir, &mut residual_no_ir);
-        let r_no_ir: f64 = (0..dim)
-            .map(|i| (rhs[i] - residual_no_ir[i]).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let rel_no_ir = r_no_ir / rhs_norm;
-
-        // η = 0.1 で IR=2 (理論上 η^3 = 1e-3 まで)
-        let solver_ir2 = PreconditionedMinres::with_block_diag_inexact(k.clone(), n, 0.1, 2);
-        let mut sol_ir2 = vec![0.0_f64; dim];
-        let _ = solver_ir2.solve(&rhs, &mut sol_ir2, None);
-        let mut residual_ir2 = vec![0.0_f64; dim];
-        crate::linalg::minres::matvec_sym_upper(&k, &sol_ir2, &mut residual_ir2);
-        let r_ir2: f64 = (0..dim)
-            .map(|i| (rhs[i] - residual_ir2[i]).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let rel_ir2 = r_ir2 / rhs_norm;
-
-        eprintln!(
-            "MINRES IR check: n={} dim={} ||rhs||={:.3e} no_ir_rel={:.3e} ir2_rel={:.3e} ratio={:.3e}",
-            n, dim, rhs_norm, rel_no_ir, rel_ir2, rel_ir2 / rel_no_ir.max(1e-300)
-        );
-
-        // IR=2 は IR=0 より少なくとも 5x reduce すべき (理論 η^2 = 100x、控えめ)
-        assert!(
-            rel_ir2 < rel_no_ir / 5.0,
-            "MINRES IR is not reducing residual: no_ir={:.3e} ir2={:.3e} (ratio {:.2e}, expected < 0.2)",
-            rel_no_ir, rel_ir2, rel_ir2 / rel_no_ir.max(1e-300)
-        );
-    }
-
-    /// AutoKktSolver: trait object として動く (IPM 配線で使う形)
-    #[test]
-    fn auto_works_as_trait_object() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let mut solver: Box<dyn KktSolver> = Box::new(AutoKktSolver::new(2));
-        solver.refactor(&k, None).unwrap();
-        let mut sol = vec![0.0; 2];
-        solver.solve(&[3.0, 0.0], &mut sol, None).unwrap();
-        assert!((sol[0] - 1.0).abs() < 1e-9);
-        assert!((sol[1] - 1.0).abs() < 1e-9);
-    }
-
-    /// dd_ldl=true returns DirectDd on a well-conditioned system.
-    #[test]
-    fn factorize_kkt_dd_ldl_true_returns_direct_dd() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let perm = crate::linalg::amd::amd_with_deadline(2, &k.col_ptr, &k.row_ind, None);
-        let cfg = KktConfig {
-            dd_ldl: true,
-            max_l_nnz: 1_000_000,
-            ..Default::default()
-        };
-        let factor =
-            factorize_kkt_with_cached_perm_par(&k, &perm, None, &cfg, None, faer::Par::Seq)
-                .expect("DD-LDL factor should succeed");
-        assert!(
-            matches!(factor, KktFactor::DirectDd(_)),
-            "expected DirectDd with dd_ldl=true"
-        );
-        let mut sol = vec![0.0; 2];
-        factor.solve(&[3.0, 0.0], &mut sol).unwrap();
-        assert!((sol[0] - 1.0).abs() < 1e-9, "sol[0]={}", sol[0]);
-        assert!((sol[1] - 1.0).abs() < 1e-9, "sol[1]={}", sol[1]);
-    }
-
-    /// dd_ldl=false (default) returns Direct on a well-conditioned system.
-    #[test]
-    fn factorize_kkt_dd_ldl_false_returns_direct() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let perm = crate::linalg::amd::amd_with_deadline(2, &k.col_ptr, &k.row_ind, None);
-        let cfg = KktConfig::default();
-        assert!(!cfg.dd_ldl);
-        let factor =
-            factorize_kkt_with_cached_perm_par(&k, &perm, None, &cfg, None, faer::Par::Seq)
-                .expect("f64 LDL factor should succeed");
-        assert!(
-            matches!(factor, KktFactor::Direct(_)),
-            "expected Direct with dd_ldl=false"
-        );
-    }
-
-    /// Sentinel (P2-A): KktFactor::Iterative::solve_with_deadline propagates Err on MINRES failure.
-    ///
-    /// A past deadline forces MINRES to check stop immediately → DidNotConverge/DeadlineExceeded.
-    ///
-    /// No-op proof: reverting `solve_with_deadline` to return `()` (the old `let _ = ...` form)
-    /// makes this assert fail because the function always returns Ok(()) regardless of MINRES outcome.
-    #[test]
-    fn minres_kkt_factor_solve_with_deadline_err_propagates() {
-        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2.0, 1.0, -1.0], 2, 2).unwrap();
-        let factor = KktFactor::Iterative(PreconditionedMinres::new(k));
-        let rhs = vec![1.0, 0.0];
-        let mut sol = vec![0.0; 2];
-        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let result = factor.solve_with_deadline(&rhs, &mut sol, Some(past));
-        assert!(
-            result.is_err(),
-            "MINRES failure must surface as Err; no-op `let _ =` would hide it and return Ok(())"
-        );
-    }
-
-    /// Sentinel: the convenience solve API must not hide an iterative failure.
-    #[test]
-    fn minres_kkt_factor_solve_err_propagates() {
-        let k = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1.0, 1.0], 2, 2).unwrap();
-        let mut minres = PreconditionedMinres::new(k);
-        minres.max_iter = 0;
-        let factor = KktFactor::Iterative(minres);
-        let rhs = vec![1.0, 0.0];
-        let mut sol = vec![0.0; 2];
-        assert!(
-            factor.solve(&rhs, &mut sol).is_err(),
-            "non-converged MINRES solve must not expose a partial iterate as success"
-        );
-    }
-
-    /// PreconditionedMinresWorkspace 再利用: solve_with_workspace が solve と bit-for-bit 一致し、
-    /// BlockDiag + IR や複数 RHS で容量を維持したまま再利用できる。
-    #[test]
-    fn minres_kkt_solve_with_workspace_matches_solve() {
-        let entries = [
-            (0, 0, 4.0),
-            (0, 1, 0.5),
-            (1, 1, 4.0),
-            (1, 2, 0.5),
-            (2, 2, 4.0),
-            (0, 3, 0.3),
-            (3, 3, -2.0),
-            (3, 4, 0.4),
-            (4, 4, -2.0),
-        ];
-        let rows: Vec<usize> = entries.iter().map(|(r, _, _)| *r).collect();
-        let cols: Vec<usize> = entries.iter().map(|(_, c, _)| *c).collect();
-        let vals: Vec<f64> = entries.iter().map(|(_, _, v)| *v).collect();
-        let k = CscMatrix::from_triplets(&rows, &cols, &vals, 5, 5).unwrap();
-
-        let solver = PreconditionedMinres::with_block_diag_inexact(k, 3, 1e-4, 2);
-        let mut ws = PreconditionedMinresWorkspace::with_capacity(5);
-        let cap_before = ws.capacity();
-        assert!(cap_before >= 5);
-
-        for rhs in [
-            [1.0, 2.0, -1.0, 0.5, -0.5],
-            [-0.7, 0.3, 1.5, -2.0, 0.25],
-            [0.0, 0.0, 0.0, 0.0, 0.0],
-        ] {
-            let mut sol_default = vec![0.0; 5];
-            let mut sol_ws = vec![0.0; 5];
-            solver.solve(&rhs, &mut sol_default, None).unwrap();
-            solver
-                .solve_with_workspace(&rhs, &mut sol_ws, None, &mut ws)
-                .unwrap();
-            for i in 0..5 {
-                assert_eq!(
-                    sol_default[i].to_bits(),
-                    sol_ws[i].to_bits(),
-                    "bit mismatch at i={i}: default={} ws={}",
-                    sol_default[i],
-                    sol_ws[i]
-                );
-            }
-        }
-        assert_eq!(ws.capacity(), cap_before);
-    }
-
-    /// PreconditionedMinres::refactor が Jacobi / BlockDiag 両方で m_inv_diag と K の
-    /// バッファを再利用し、新規構築した solver と bit-for-bit 一致する。
-    #[test]
-    fn minres_kkt_refactor_reuses_buffers() {
-        let k1 = CscMatrix::from_triplets(
-            &[0, 0, 1, 1, 2],
-            &[0, 1, 1, 2, 2],
-            &[4.0, 0.5, 3.0, 0.4, -2.0],
-            3,
-            3,
-        )
-        .unwrap();
-        let k2 = CscMatrix::from_triplets(
-            &[0, 0, 1, 1, 2],
-            &[0, 1, 1, 2, 2],
-            &[6.0, 0.25, 5.0, 0.8, -3.5],
-            3,
-            3,
-        )
-        .unwrap();
-
-        let mut solver = PreconditionedMinres::with_block_diag_inexact(k1, 2, 1e-10, 1);
-        let diag_ptr = solver.m_inv_diag.as_ptr();
-        let val_ptr = solver.k.values.as_ptr();
-        solver.refactor(&k2, None).expect("refactor should succeed");
-        assert_eq!(
-            solver.m_inv_diag.as_ptr(),
-            diag_ptr,
-            "m_inv_diag buffer should be reused in-place"
-        );
-        assert_eq!(
-            solver.k.values.as_ptr(),
-            val_ptr,
-            "k.values buffer should be reused in-place"
-        );
-
-        let fresh = PreconditionedMinres::with_block_diag_inexact(k2, 2, 1e-10, 1);
-        let rhs = [1.0, -0.5, 2.0];
-        let mut sol_refactored = vec![0.0; 3];
-        let mut sol_fresh = vec![0.0; 3];
-        solver.solve(&rhs, &mut sol_refactored, None).unwrap();
-        fresh.solve(&rhs, &mut sol_fresh, None).unwrap();
-        for i in 0..3 {
-            assert_eq!(sol_refactored[i].to_bits(), sol_fresh[i].to_bits());
+    fn both_ldl_precisions_respect_entry_cap_and_solve_hand_computed_system() {
+        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2., 1., -1.], 2, 2).unwrap();
+        let perm = crate::linalg::amd::amd_with_deadline(2, k.col_ptr(), k.row_ind(), None);
+        assert!(!KktConfig::default().dd_ldl);
+        for dd_ldl in [false, true] {
+            let factor = |max_l_nnz| {
+                factorize_kkt_with_cached_perm_par(
+                    &k,
+                    &perm,
+                    None,
+                    &KktConfig { dd_ldl, max_l_nnz },
+                    faer::Par::Seq,
+                )
+            };
+            assert!(matches!(factor(2), Err(KktError::WouldExceedMemory)));
+            let f = factor(3).unwrap();
+            assert_eq!(matches!(f, KktFactor::DirectDd(_)), dd_ldl);
+            let mut sol = [0.; 2];
+            f.solve(&[3., 0.], &mut sol).unwrap();
+            assert!(sol.iter().all(|v| (v - 1.).abs() < 1e-10));
         }
     }
 }
