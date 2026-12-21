@@ -11,8 +11,6 @@ use crate::options::SolverOptions;
 use crate::problem::LpProblem;
 use crate::tolerances::{COMP_SLACK_REL_TOL, PIVOT_TOL};
 use otspot_num::sparse::{CscMatrix, SparseVec};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 /// Relative tolerance below which a standard-form column value is treated as
 /// at-bound (zero) when seeding the crossover basis from `x_star`.
@@ -135,9 +133,9 @@ fn crossover_dual_infeasibility_detail(
 pub(crate) fn crossover_dual_from_primal(
     problem: &LpProblem,
     x_star: &[f64],
-    deadline: Option<std::time::Instant>,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    caller: &SolverOptions,
 ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let deadline = caller.deadline;
     let t_total = std::time::Instant::now();
     let sf = build_standard_form(problem);
     let m = sf.m;
@@ -158,7 +156,8 @@ pub(crate) fn crossover_dual_from_primal(
     let options = SolverOptions {
         deadline,
         warm_start: None,
-        cancel_flag,
+        cancel_flag: caller.cancel_flag.clone(),
+        extra_cancel_flags: caller.extra_cancel_flags.clone(),
         ..Default::default()
     };
 
@@ -268,11 +267,7 @@ pub(crate) fn crossover_dual_from_primal(
         let active_len = active.len();
         let mut seat_pivots = 0usize;
         for (_xj, j) in active {
-            let cancelled = options
-                .cancel_flag
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Relaxed));
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) || cancelled {
+            if options.external_stop_requested() {
                 break;
             }
             let (col_rows, col_vals) = a_ext.column(j);
@@ -569,9 +564,11 @@ pub(crate) fn crossover_dual_from_primal_with_dual_warm_start(
     problem: &LpProblem,
     x_star: &[f64],
     ipm_dual_prove: Option<&[f64]>,
-    deadline: Option<std::time::Instant>,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    caller: &SolverOptions,
 ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    if caller.external_stop_requested() {
+        return None;
+    }
     let warm = ipm_dual_prove.and_then(|y_prove| {
         if y_prove.len() != problem.num_constraints || x_star.len() != problem.num_vars {
             return None;
@@ -596,7 +593,7 @@ pub(crate) fn crossover_dual_from_primal_with_dual_warm_start(
         }
     }
 
-    let cold = crossover_dual_from_primal(problem, x_star, deadline, cancel_flag);
+    let cold = crossover_dual_from_primal(problem, x_star, caller);
     match (warm, cold) {
         (
             Some((warm_df, warm_vertex, warm_dual, warm_rc)),
@@ -627,7 +624,7 @@ mod crossover_tests {
     //! dual is KKT dual-feasible AND complementary with `x*`
     //! (`crossover_dual_infeasibility ≈ 0`), across constraint senses, free
     //! variables, finite upper bounds, and non-binding Ge rows.
-    use super::{crossover_dual_from_primal, crossover_dual_infeasibility};
+    use super::{crossover_dual_from_primal, crossover_dual_infeasibility, SolverOptions};
     use crate::problem::{ConstraintType, LpProblem};
     use otspot_num::sparse::CscMatrix;
 
@@ -635,8 +632,9 @@ mod crossover_tests {
     const DF_TOL: f64 = 1e-7;
 
     fn assert_crossover_complementary(problem: &LpProblem, x_star: &[f64], label: &str) {
-        let (_vertex, y, rc) = crossover_dual_from_primal(problem, x_star, None, None)
-            .unwrap_or_else(|| panic!("{label}: crossover returned None"));
+        let (_vertex, y, rc) =
+            crossover_dual_from_primal(problem, x_star, &SolverOptions::default())
+                .unwrap_or_else(|| panic!("{label}: crossover returned None"));
         assert_eq!(y.len(), problem.num_constraints, "{label}: dual length");
         assert_eq!(rc.len(), problem.num_vars, "{label}: rc length");
         let df = crossover_dual_infeasibility(problem, x_star, &y);
@@ -746,6 +744,32 @@ mod crossover_tests {
         assert_crossover_complementary(&p, &[1.0, 1.0], "degenerate");
     }
 
+    #[test]
+    fn crossover_phase_one_polls_additional_cancel_source() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let p = lp(
+            vec![1.0, 0.0],
+            &[0, 0],
+            &[0, 1],
+            &[1.0, -1.0],
+            vec![0.0],
+            vec![ConstraintType::Eq],
+            vec![(0.0, f64::INFINITY); 2],
+        );
+        let signal = Arc::new(AtomicBool::new(false));
+        let opts = SolverOptions {
+            cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+            extra_cancel_flags: vec![signal.clone()],
+            ..Default::default()
+        };
+        assert!(crossover_dual_from_primal(&p, &[0.0; 2], &opts).is_some());
+        signal.store(true, Ordering::Release);
+        assert!(crossover_dual_from_primal(&p, &[0.0; 2], &opts).is_none());
+    }
+
     /// Sentinel (cancel propagation, reviewer-reported): `crossover_dual_from_primal`
     /// used to build its internal `SolverOptions` with `cancel_flag: None`
     /// unconditionally — the parameter did not even exist — so a caller-supplied
@@ -774,7 +798,14 @@ mod crossover_tests {
             vec![(0.0, f64::INFINITY), (0.0, f64::INFINITY)],
         );
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let result = crossover_dual_from_primal(&p, &[0.0, 0.0], None, Some(cancel));
+        let result = crossover_dual_from_primal(
+            &p,
+            &[0.0, 0.0],
+            &SolverOptions {
+                cancel_flag: Some(cancel),
+                ..Default::default()
+            },
+        );
         assert!(
             result.is_none(),
             "BUG: cancel_flag=true must abort crossover's Phase I before it \

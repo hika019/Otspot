@@ -20,6 +20,7 @@ use crate::problem::{LpProblem, SolveStatus, SolverResult};
 use otspot_num::linalg::parallelism::solver_thread_pool;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use rayon::prelude::*;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Minimum priced-column nnz for one full reduced-cost sweep before the
@@ -585,11 +586,7 @@ pub(super) fn mint_optimal_after_fresh_reverify(
     // the current basis, so `eta_count() == 0` means the live LU is already
     // the exact factorization of `basis` — a second refactorization there
     // recomputes the identical LU. The fresh FTRAN below is the verification.
-    if options
-        .cancel_flag
-        .as_ref()
-        .is_some_and(|f| f.load(Ordering::Relaxed))
-    {
+    if options.cancel_requested() {
         return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
     }
     if !basis_mgr.is_fresh_factor_for(basis) {
@@ -658,7 +655,7 @@ pub(super) fn recompute_gamma_truth(
     basis_mgr: &mut LuBasis,
     m: usize,
     deadline: Option<std::time::Instant>,
-    cancel_flag: Option<&AtomicBool>,
+    cancel_flag: Option<&dyn otspot_num::kkt::Cancellation>,
 ) -> Option<Vec<f64>> {
     let mut gamma_truth = vec![0.0f64; m];
     let mut e_i = vec![0.0f64; m];
@@ -668,7 +665,7 @@ pub(super) fn recompute_gamma_truth(
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return None;
             }
-            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            if cancel_flag.is_some_and(|f| f.is_cancelled()) {
                 return None;
             }
         }

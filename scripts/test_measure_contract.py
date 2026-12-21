@@ -441,6 +441,43 @@ def test_classify_exit_table() -> None:
 
 # ---------------------------------------------------------- scope / OOM ----
 
+def test_invalid_poll_interval(td: Path) -> None:
+    # poll(-1) は無期限待機になるので、測定開始前に拒否する。
+    for value in ("-1", "0", "nan", "inf", "2147483.6471", "1e308"):
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "measure_solve.py"),
+             "--run-dir", str(td / "invalid_poll"), "--unit-name", "t156-invalid",
+             "--no-scope", "--poll-interval", value, "--", "true"],
+            capture_output=True, text=True)
+        assert proc.returncode == 2 and "--poll-interval" in proc.stderr, proc
+    print("[ok] test_invalid_poll_interval")
+
+
+def test_poll_interval_resolution(td: Path) -> None:
+    for value, expected in (("0.0001", "1"), ("0.0201", "21"),
+                            ("2147483.647", "2147483647")):
+        rc, env = run_measure(td / "poll_resolution", ["true"], unit="t156-poll",
+                              no_scope=True, extra=["--poll-interval", value])
+        assert rc == 0 and env["POLL_INTERVAL_MS"] == expected, (value, env)
+    print("[ok] test_poll_interval_resolution")
+
+
+def test_oom_between_samples(td: Path) -> None:
+    """既知の上限を読み取った後、次の定期観測までに scope が消える場合。"""
+    # 起動後の最初の周期に scope を観測させ、直後に短い OOM を起こす。
+    interval = 0.4
+    code = (f"import time; time.sleep({interval} + 0.05); "
+            "x = bytearray(512 * 1024 * 1024)")
+    _, env = run_measure(td / "oom_between_samples",
+                         [sys.executable, "-c", code], unit="t156-between",
+                         extra=["--mem-max", "256M", "--ext-timeout", "60",
+                                "--poll-interval", str(interval)])
+    assert env["RUN_CLASS"] in ("MEMCG_OOM", "MEMCG_OOM_SUSPECTED"), env
+    assert any((_i(env[key]) or 0) > 0
+               for key in ("OOM_KILL", "OOM_ATTEMPTS", "LIMIT_EVENTS")), env
+    print("[ok] test_oom_between_samples")
+
+
 def test_scope_metadata_and_oom(td: Path) -> None:
     """scope 適用時: limit read-back / 確認済み oom_kill=0 / real OOM 確定。"""
     # sampler の読み窗 (poll 量子) に確実に載せるため生存時間 0.3s。
@@ -701,6 +738,8 @@ def main() -> int:
               "(時間・分類・スキーマの核心アサートは実行される)")
     with tempfile.TemporaryDirectory(prefix="t156-") as td:
         td = Path(td)
+        test_invalid_poll_interval(td)
+        test_poll_interval_resolution(td)
         test_timing_separation(td, reps)
         test_timeout_and_kill_classification(td)
         test_classify_exit_table()
@@ -712,9 +751,11 @@ def main() -> int:
         if scope:
             test_file_cache_separation(td)
             test_scope_metadata_and_oom(td)
+            test_oom_between_samples(td)
         else:
             print("[skip] test_file_cache_separation (scope 不在)")
             print("[skip] test_scope_metadata_and_oom (scope 不在)")
+            print("[skip] test_oom_between_samples (scope 不在)")
     print("ALL GREEN")
     return 0
 

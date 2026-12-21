@@ -253,6 +253,20 @@ pub fn run_postsolve(
     deadline: Option<Instant>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> SolverResult {
+    let options = crate::options::SolverOptions {
+        deadline,
+        cancel_flag,
+        ..Default::default()
+    };
+    run_postsolve_for_options(result, presolve_result, orig_problem, &options)
+}
+
+pub(crate) fn run_postsolve_for_options(
+    result: &SolverResult,
+    presolve_result: &PresolveResult,
+    orig_problem: &LpProblem,
+    options: &crate::options::SolverOptions,
+) -> SolverResult {
     let n = presolve_result.orig_num_vars;
     let m = presolve_result.orig_num_constraints;
 
@@ -432,15 +446,14 @@ pub fn run_postsolve(
     // optimum; this is what reconciles presolve rows serving multiple roles
     // (forcing + pivot) that no local recovery can fix, e.g. pilot-ja.
     let gate = PIVOT_TOL;
-    let crossover: Option<Vec<f64>> = if matches!(result.status, SolveStatus::Optimal)
-        && df_loop > gate
-    {
-        trace_pass("crossover");
-        crate::simplex::crossover_dual_from_primal(orig_problem, &solution, deadline, cancel_flag)
-            .map(|(_vertex, y, _rc)| y)
-    } else {
-        None
-    };
+    let crossover: Option<Vec<f64>> =
+        if matches!(result.status, SolveStatus::Optimal) && df_loop > gate {
+            trace_pass("crossover");
+            crate::simplex::crossover_dual_from_primal(orig_problem, &solution, options)
+                .map(|(_vertex, y, _rc)| y)
+        } else {
+            None
+        };
     let df_xover = crossover
         .as_ref()
         .map_or(f64::INFINITY, |y| dfeas_bound(orig_problem, &solution, y));

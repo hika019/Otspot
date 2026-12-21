@@ -11,7 +11,7 @@
 //! 更新層で、本 module の変更とは独立に動作する。
 
 use otspot_num::sparse::CscMatrix;
-use otspot_num::SolverError;
+use otspot_num::{ScopeBudget, SolveContext, SolverError, StopReason};
 
 /// (col_ptr, row_ind, values) triple for a reconstructed basis CSC matrix.
 type BasisCscParts = (Vec<usize>, Vec<usize>, Vec<f64>);
@@ -50,8 +50,116 @@ impl LuFactorization {
             // 無制限経路: 修正前からある faer の既存 API (fork 内で常時
             // false closure への委譲) を通る。数値挙動は bit 同一。
             None => Self::factorize_inner(a, basis, None, None),
-            Some(d) => Self::factorize_inner(a, basis, Some(d), Some(&move || Instant::now() >= d)),
+            Some(d) => {
+                let ctx = SolveContext::root(ScopeBudget::new().with_deadline(d));
+                Self::factorize_with_context(a, basis, &ctx)
+            }
         }
+    }
+
+    /// Hierarchical [`SolveContext`] 付き LU 分解 (issue 125)。
+    ///
+    /// 従来の `factorize_timed` は `Instant::now() >= deadline` のみで
+    /// `cancel_flag`・メモリ予算・work budget と非連動だった。本関数は入口・
+    /// CSC 再構築後・symbolic LU 後・scratch 確保前 (RAII [`otspot_num::MemoryLease`])・
+    /// simplicial numeric LU の各列頭 (`ctx.charge_work(1)`)・probe 確保前で
+    /// `ctx` を照会する。
+    ///
+    /// 非協調境界: `factorize_symbolic_lu` 内部および単一列演算の途中は
+    /// 外部ライブラリ (`faer`) の非協調区間であり途中中断できない。中断時の
+    /// 優先順位付き停止理由は `ctx.stop_reason()` に保持される。
+    pub(crate) fn factorize_with_context(
+        a: &CscMatrix,
+        basis: &[usize],
+        ctx: &SolveContext,
+    ) -> Result<Self, SolverError> {
+        let m = basis.len();
+        if m == 0 {
+            return Err(SolverError::EmptyInput { context: "basis" });
+        }
+        if ctx.check().is_err() {
+            return Err(SolverError::DeadlineExceeded);
+        }
+
+        let (col_ptr, row_ind, values) = build_basis_csc(a, basis, m)?;
+        if !values.iter().all(|v| v.is_finite()) {
+            ctx.record_stop(StopReason::NumericalError);
+            return Err(SolverError::SingularBasis { step: 0 });
+        }
+        if ctx.check().is_err() {
+            return Err(SolverError::DeadlineExceeded);
+        }
+
+        let a_sym = unsafe {
+            SymbolicSparseColMatRef::<usize>::new_unchecked(m, m, &col_ptr, None, &row_ind)
+        };
+        let symbolic_params = LuSymbolicParams {
+            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
+            ..Default::default()
+        };
+        let symbolic = factorize_symbolic_lu(a_sym, symbolic_params).map_err(|_| {
+            ctx.record_stop(StopReason::NumericalError);
+            SolverError::SingularBasis { step: 0 }
+        })?;
+
+        if ctx.check().is_err() {
+            return Err(SolverError::DeadlineExceeded);
+        }
+
+        let a_num = SparseColMatRef::<'_, usize, f64>::new(a_sym, &values);
+        let mut numeric = NumericLu::<usize, f64>::new();
+        let req = symbolic.factorize_numeric_lu_scratch::<f64>(Par::Seq, Default::default());
+        let _scratch_lease = ctx
+            .try_reserve_memory(req.size_bytes())
+            .map_err(|_| SolverError::DeadlineExceeded)?;
+        let mut mem = MemBuffer::new(req);
+        let stack = MemStack::new(&mut mem);
+
+        let numeric_result = symbolic.factorize_numeric_lu_cancel(
+            &mut numeric,
+            a_num,
+            Par::Seq,
+            stack,
+            Default::default(),
+            &|| ctx.charge_work(1).is_err(),
+        );
+        numeric_result.map_err(|e| match e {
+            LuError::Cancelled => SolverError::DeadlineExceeded,
+            LuError::SymbolicSingular { index } => {
+                ctx.record_stop(StopReason::NumericalError);
+                SolverError::SingularBasis { step: index }
+            }
+            _ => {
+                ctx.record_stop(StopReason::NumericalError);
+                SolverError::SingularBasis { step: 0 }
+            }
+        })?;
+
+        if ctx.check_cancel_and_deadline().is_err() {
+            return Err(SolverError::DeadlineExceeded);
+        }
+
+        let mut probe = vec![0.0_f64; m];
+        probe[0] = 1.0;
+        let probe_req = symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
+        let _probe_lease = ctx
+            .try_reserve_memory(probe_req.size_bytes())
+            .map_err(|_| SolverError::DeadlineExceeded)?;
+        let mut probe_mem = MemBuffer::new(probe_req);
+        let probe_stack = MemStack::new(&mut probe_mem);
+        let probe_lu = LuRef::new_unchecked(&symbolic, &numeric);
+        let probe_mat = MatMut::from_column_major_slice_mut(&mut probe, m, 1);
+        probe_lu.solve_in_place_with_conj(Conj::No, probe_mat, Par::Seq, probe_stack);
+        if !probe.iter().all(|v| v.is_finite()) {
+            ctx.record_stop(StopReason::NumericalError);
+            return Err(SolverError::SingularBasis { step: 0 });
+        }
+
+        Ok(LuFactorization {
+            symbolic,
+            numeric,
+            n: m,
+        })
     }
 
     /// 分解本体。`stop` が Some のとき faer が simplicial numeric LU の
@@ -725,5 +833,102 @@ mod tests {
                 "plain and never-stop paths must be bitwise identical (k={k})"
             );
         }
+    }
+
+    #[test]
+    fn test_lu_factorize_with_context_cancel_and_mock_clock_deadline() {
+        use crate::problem::SolveStatus;
+        use otspot_num::MockClock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let n = 60usize;
+        let a = banded_csc(n);
+        let basis: Vec<usize> = (0..n).collect();
+
+        // 1. External cancel flag stops factorization immediately and records Cancelled.
+        let flag = Arc::new(AtomicBool::new(true));
+        let ctx_cancel = SolveContext::root_with_cancel(ScopeBudget::new(), Some(flag));
+        let err = LuFactorization::factorize_with_context(&a, &basis, &ctx_cancel).unwrap_err();
+        assert!(matches!(err, SolverError::DeadlineExceeded));
+        assert_eq!(ctx_cancel.stop_reason(), Some(StopReason::Cancelled));
+        assert_eq!(
+            SolveStatus::from_stop_reason(ctx_cancel.stop_reason().unwrap()),
+            SolveStatus::Timeout
+        );
+
+        // 2. MockClock deadline expiry stops factorization deterministically.
+        let clock = Arc::new(MockClock::new());
+        let ctx_dl = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(Duration::from_secs(5)),
+            clock.clone(),
+            None,
+        );
+        clock.advance(Duration::from_secs(5));
+        let err = LuFactorization::factorize_with_context(&a, &basis, &ctx_dl).unwrap_err();
+        assert!(matches!(err, SolverError::DeadlineExceeded));
+        assert_eq!(ctx_dl.stop_reason(), Some(StopReason::DeadlineExceeded));
+        assert_eq!(ctx_dl.memory_used_bytes(), 0);
+    }
+
+    #[test]
+    fn test_lu_factorize_with_context_memory_budget_and_no_lease_leak() {
+        use crate::problem::SolveStatus;
+
+        let n = 60usize;
+        let a = banded_csc(n);
+        let basis: Vec<usize> = (0..n).collect();
+
+        // Tight memory limit rejects scratch allocation cleanly with zero lease leak.
+        let tight = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(16));
+        let err = LuFactorization::factorize_with_context(&a, &basis, &tight).unwrap_err();
+        assert!(matches!(err, SolverError::DeadlineExceeded));
+        assert_eq!(tight.stop_reason(), Some(StopReason::MemoryBudgetExceeded));
+        assert_eq!(
+            SolveStatus::from_stop_reason(tight.stop_reason().unwrap()),
+            SolveStatus::ResourceExhausted
+        );
+        assert_eq!(tight.memory_used_bytes(), 0);
+
+        // Generous memory limit succeeds, records peak > 0, and releases all leases on return.
+        let ample =
+            SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(64 * 1024 * 1024));
+        let lu = LuFactorization::factorize_with_context(&a, &basis, &ample).unwrap();
+        assert_eq!(lu.n, n);
+        assert_eq!(ample.stop_reason(), None);
+        assert_eq!(ample.memory_used_bytes(), 0);
+        assert!(ample.memory_peak_bytes() > 0);
+        assert_eq!(ample.work_used(), n as u64);
+    }
+
+    #[test]
+    fn test_lu_factorize_with_context_work_budget_stops_mid_numeric_and_respects_parent() {
+        use crate::problem::SolveStatus;
+
+        let n = 120usize;
+        let a = banded_csc(n);
+        let basis: Vec<usize> = (0..n).collect();
+
+        // Parent has work_limit = 5; child asks for 1000 -> clamped to 5.
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(5));
+        let child = parent.child(ScopeBudget::new().with_work_limit(1000));
+        let err = LuFactorization::factorize_with_context(&a, &basis, &child).unwrap_err();
+        assert!(matches!(err, SolverError::DeadlineExceeded));
+        assert_eq!(child.stop_reason(), Some(StopReason::WorkBudgetExceeded));
+        assert_eq!(
+            SolveStatus::from_stop_reason(child.stop_reason().unwrap()),
+            SolveStatus::MaxIterations
+        );
+        assert_eq!(child.work_used(), 5);
+        assert_eq!(parent.work_used(), 5);
+        assert_eq!(parent.memory_used_bytes(), 0);
+
+        // Exact work_limit == n must allow the completed factorization to succeed.
+        let exact = SolveContext::root(ScopeBudget::new().with_work_limit(n as u64));
+        let lu = LuFactorization::factorize_with_context(&a, &basis, &exact).unwrap();
+        assert_eq!(lu.n, n);
+        assert_eq!(exact.work_used(), n as u64);
+        assert_eq!(exact.remaining_work(), Some(0));
     }
 }

@@ -13,6 +13,7 @@ use crate::options::SolverOptions;
 use crate::qp::certificate::LP_CERT_TOL;
 use crate::tolerances::{PIVOT_STABILITY_THRESHOLD, PIVOT_TOL};
 use otspot_num::sparse::{CscMatrix, SparseVec};
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 
 #[cfg(test)]
@@ -246,10 +247,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
         let timed_out = options
             .deadline
             .is_some_and(|d| std::time::Instant::now() >= d);
-        let cancelled = options
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed));
+        let cancelled = options.cancel_requested();
         if timed_out || cancelled {
             let obj: f64 = basic_obj(c, basis, x_b);
             return SimplexOutcome::Timeout(obj);
@@ -435,11 +433,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 // empty eta file the live LU already is the exact
                 // factorization of `basis`, so the FTRAN below runs on a
                 // clean factorization without the redundant re-factorization.
-                if options
-                    .cancel_flag
-                    .as_ref()
-                    .is_some_and(|f| f.load(Ordering::Relaxed))
-                {
+                if options.cancel_requested() {
                     return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
                 }
                 if !basis_mgr.is_fresh_factor_for(basis) {

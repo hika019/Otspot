@@ -107,11 +107,9 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
     let mut non_reduced_presolve_us: Option<u64> = None;
 
     if options.presolve {
-        match presolve::run_presolve_with_flags(
+        match presolve::run_presolve_for_options(
             problem,
-            options.deadline,
-            options.presolve_max_pass,
-            options.cancel_flag.as_deref(),
+            options,
             presolve::PresolveFlags::default(),
         ) {
             Err(presolve::PresolveStatus::Infeasible) => {
@@ -227,12 +225,11 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
                 {
                     return propagated;
                 }
-                let mut res = presolve::postsolve::run_postsolve(
+                let mut res = presolve::postsolve::run_postsolve_for_options(
                     &raw,
                     &presolve_result,
                     problem,
-                    eff_opts.deadline,
-                    eff_opts.cancel_flag.clone(),
+                    eff_opts,
                 );
                 crate::simplex::apply_recovered_warm_start_basis(&mut res, problem, options);
                 // Postsolve lifts the solution to original space but says nothing

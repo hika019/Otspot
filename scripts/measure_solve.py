@@ -69,6 +69,7 @@ import json
 import math
 import os
 import resource
+import select
 import signal
 import subprocess
 import sys
@@ -82,9 +83,10 @@ CGROOT_TMPL = ("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
 RUN_ENV_SCHEMA = 2
 
 # デフォルト cgroup サンプリング間隔 (秒)。run_head.sh 実証パターン継承。
-# 実行中の memory.peak / memory.events / memory.max はこの量子でしか見えず、
-# 値は lower bound になる (POLL_INTERVAL_MS として run.env に開示)。
+# 定期観測に加え、memory.events の変更通知でもサンプルを取る。
 DEFAULT_POLL_INTERVAL_S = 0.02
+# Linux poll(2) の timeout は符号付き 32 bit 整数のミリ秒。
+MAX_POLL_INTERVAL_MS = (1 << 31) - 1
 
 # timeout wrapper の TERM→KILL 猶予。v1 のハードコード `-k 10` を
 # 開示・可変named const 化 (既定値は従来動作と同一)。
@@ -169,6 +171,10 @@ def read_events(cgroot: Path) -> dict[str, int] | None:
         lines = (cgroot / "memory.events").read_text().splitlines()
     except (OSError, ValueError):
         return None
+    return _parse_events(lines)
+
+
+def _parse_events(lines: list[str]) -> dict[str, int] | None:
     out: dict[str, int] = {}
     for line in lines:
         parts = line.split()
@@ -381,7 +387,25 @@ def classify_exit(*, exit_code: int, oom_kill: int | None,
     return "KILLED_UNKNOWN", "none"
 
 
-def _sample_cgroup_once(cgroot: Path, st: dict) -> None:
+def _sample_cgroup(cgroot: Path, st: dict, poll_ms: int) -> None:
+    # --collect は次の定期観測より先に scope を消し得る。kernfs の変更通知は
+    # 同じ fd を読み直すと解除されるので、監視を張ったままカウンタを取得する。
+    while not st["stop"].is_set():
+        try:
+            with (cgroot / "memory.events").open() as events:
+                watcher = select.poll()
+                watcher.register(events, select.POLLPRI)
+                while not st["stop"].is_set():
+                    events.seek(0)
+                    _sample_cgroup_once(cgroot, st, _parse_events(events.readlines()))
+                    watcher.poll(poll_ms)
+        except OSError:
+            # scope 作成前・除去後・権限不足でも他の計器は独立に観測する。
+            _sample_cgroup_once(cgroot, st, None)
+            st["stop"].wait(poll_ms / 1000)
+
+
+def _sample_cgroup_once(cgroot: Path, st: dict, ev: dict[str, int] | None) -> None:
     """cgroup 計器 (charge peak / reclaim 不能 charge / memory.events /
     memory.max) を 1 回読む。
 
@@ -396,7 +420,6 @@ def _sample_cgroup_once(cgroot: Path, st: dict) -> None:
     a = read_unreclaimable(cgroot)
     if a is not None:
         st["unrec"] = max(st["unrec"], a)
-    ev = read_events(cgroot)
     if ev is not None:
         st["events_seen"] = True
         st["oom"] = max(st["oom"], ev.get("oom", 0))
@@ -409,7 +432,7 @@ def _sample_cgroup_once(cgroot: Path, st: dict) -> None:
 
 
 def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
-                    out_fd: int, err_fd: int, poll_s: float, report_w: int,
+                    out_fd: int, err_fd: int, poll_ms: int, report_w: int,
                     class_ctx: dict) -> None:
     """fork された測量子プロセス本体: spawn→reap を計り報告を pipe に書く。
 
@@ -430,14 +453,10 @@ def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
           "oom": 0, "oomkill": 0, "maxevt": 0, "events_seen": False,
           "limit": None, "limit_seen": False, "stop": threading.Event()}
 
-    def sampler() -> None:
-        while not st["stop"].is_set():
-            _sample_cgroup_once(cgroot, st)
-            time.sleep(poll_s)
-
     thr: threading.Thread | None = None
     if scope_applied:
-        thr = threading.Thread(target=sampler, daemon=True)
+        thr = threading.Thread(target=_sample_cgroup, args=(cgroot, st, poll_ms),
+                               daemon=True)
         thr.start()
 
     t_start = time.perf_counter()
@@ -530,7 +549,7 @@ def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
         "OOM_EVIDENCE": oom_evidence,
         "WALL_MS": wall_ms,
         "MEASUREMENT_OVERHEAD_MS": int(round((t_report - t_reap) * 1000)),
-        "POLL_INTERVAL_MS": int(round(poll_s * 1000)),
+        "POLL_INTERVAL_MS": poll_ms,
         "SCOPE_APPLIED": 1 if scope_applied else 0,
         "EFFECTIVE_LIMIT_BYTES": st["limit"] if st["limit_seen"] else None,
         "CGROUP_PEAK_BYTES": cgroup_peak,
@@ -589,6 +608,10 @@ def main() -> int:
     # 決定的に作る。既定の --help には出さない。
     ap.add_argument("--_cgroot", default=None, help="internal test seam")
     args, cmd = ap.parse_known_args()
+    interval_ms = args.poll_interval * 1000
+    if not 0 < interval_ms <= MAX_POLL_INTERVAL_MS:
+        ap.error(f"--poll-interval must be in (0, {MAX_POLL_INTERVAL_MS / 1000}] seconds")
+    poll_ms = math.ceil(interval_ms)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
@@ -655,7 +678,7 @@ def main() -> int:
         try:
             _measure_worker(full, cgroot, scope_applied,
                             stdout_f.fileno(), stderr_f.fileno(),
-                            args.poll_interval, report_w, class_ctx)
+                            poll_ms, report_w, class_ctx)
         except BaseException as exc:  # noqa: BLE001 - 子クラッシュは開示して散る
             try:
                 os.write(report_w, json.dumps(

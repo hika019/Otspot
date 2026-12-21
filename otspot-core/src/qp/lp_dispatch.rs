@@ -4,7 +4,9 @@
 //! simplex) に forward する。QP presolve は使わず、LP presolve を先に通した上で
 //! 縮約後の LP を simplex で解く。
 
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -111,13 +113,7 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
 
     if options.presolve {
         let t_presolve = Instant::now();
-        match presolve::run_presolve_with_flags(
-            &lp,
-            options.deadline,
-            options.presolve_max_pass,
-            options.cancel_flag.as_deref(),
-            presolve::PresolveFlags::default(),
-        ) {
+        match presolve::run_presolve_for_options(&lp, options, presolve::PresolveFlags::default()) {
             Err(presolve::PresolveStatus::Infeasible) => {
                 let mut result = SolverResult::infeasible();
                 result.timing_breakdown = Some(crate::problem::TimingBreakdown {
@@ -306,12 +302,11 @@ fn solve_reduced_lp_from_qp(
             return timeout;
         }
         let t_postsolve = Instant::now();
-        let mut lifted = presolve::postsolve::run_postsolve(
+        let mut lifted = presolve::postsolve::run_postsolve_for_options(
             &raw,
             &presolve_result,
             original_lp,
-            options.deadline,
-            options.cancel_flag.clone(),
+            options,
         );
         crate::simplex::apply_recovered_warm_start_basis(&mut lifted, original_lp, options);
         lifted.stats = raw.stats.clone();
@@ -464,12 +459,7 @@ fn solve_lp_with_ipm_backend(lp: &LpProblem, options: &SolverOptions) -> SolverR
             | SolveStatus::MaxIterations
     ) {
         let t_crossover = Instant::now();
-        result = certify_lp_ipm_with_crossover(
-            result,
-            lp,
-            options.deadline,
-            options.cancel_flag.clone(),
-        );
+        result = certify_lp_ipm_with_crossover(result, lp, options);
         let crossover_us = t_crossover.elapsed().as_micros() as u64;
         let timing = result.timing_breakdown.get_or_insert_with(Default::default);
         timing.postsolve_us = timing.postsolve_us.saturating_add(crossover_us);
@@ -503,8 +493,7 @@ fn lp_ipm_core_deadline(deadline: Option<Instant>, now: Instant) -> Option<Insta
 fn certify_lp_ipm_with_crossover(
     mut result: SolverResult,
     lp: &LpProblem,
-    deadline: Option<Instant>,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    options: &SolverOptions,
 ) -> SolverResult {
     if result.solution.len() != lp.num_vars {
         return result;
@@ -524,8 +513,7 @@ fn certify_lp_ipm_with_crossover(
         lp,
         &result.solution,
         Some(&ipm_dual_warm_start),
-        deadline,
-        cancel_flag,
+        options,
     ) else {
         return result;
     };

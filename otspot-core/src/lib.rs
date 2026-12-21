@@ -88,6 +88,10 @@ pub use mip::{
     solve_milp, solve_milp_with_stats, solve_miqp, solve_miqp_with_stats, MilpProblem,
     MipProblemError, MipStats, MiqpProblem,
 };
+pub use otspot_num::{
+    Clock, ContextSnapshot, MemoryLease, MockClock, ScopeBudget, SolveContext, StopReason,
+    SystemClock, WorkerLease,
+};
 pub use problem::certificate::{BoundGapCertificate, NotProven, OptimalCertificate};
 pub use problem::{RayCertificate, SolveRoute, SolveStats, SolveStatus, SolverResult};
 pub use qp::certificate::prove_optimal;

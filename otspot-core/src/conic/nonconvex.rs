@@ -468,8 +468,7 @@ const RELAX_LP_TOL_FLOOR: f64 = crate::tolerances::ZERO_TOL;
 /// fixed to avoid.
 fn solve_relax_lp(
     prob: &ConicProblem,
-    deadline: Option<std::time::Instant>,
-    cancel_flag: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    opts: &ConicOptions,
     parent: Option<(&crate::problem::LpProblem, &crate::options::WarmStartBasis)>,
     lift_res_tol: f64,
 ) -> RelaxSolve {
@@ -539,8 +538,9 @@ fn solve_relax_lp(
         // cold. With presolve off each solve exposes its native standard-form
         // basis and `extend_warm_for_appended_cuts` can chain it.
         let mut lp_opts = crate::options::SolverOptions {
-            deadline,
-            cancel_flag: cancel_flag.cloned(),
+            deadline: opts.deadline,
+            cancel_flag: opts.cancel_flag.clone(),
+            extra_cancel_flags: opts.extra_cancel_flags.clone(),
             presolve: false,
             // Cut rows carry lift coefficient -1, so simplex's primal
             // tolerance floors the lift gap the OA budget arms can resolve
@@ -868,13 +868,7 @@ fn oa_refine_node(
         let lift_res_tol = oa_lift_res_tol(static_, row_budget, obj_budget);
         let relax = build_relax_with_cuts(static_, lb, ub, oa_pool);
         let parent = prev.as_ref().map(|(lp, ws)| (lp, ws));
-        let solved = solve_relax_lp(
-            &relax,
-            opts.deadline,
-            opts.cancel_flag.as_ref(),
-            parent,
-            lift_res_tol,
-        );
+        let solved = solve_relax_lp(&relax, opts, parent, lift_res_tol);
         if oa_retry_cut(
             static_,
             &solved.result,
@@ -3238,7 +3232,7 @@ mod tests {
         let static_ = build_static(&qp);
         assert_eq!(static_.pairs, vec![(0, 0)]);
         let relax = build_relax(&static_, &qp.lb, &qp.ub);
-        let res = solve_relax_lp(&relax, None, None, None, f64::INFINITY).result;
+        let res = solve_relax_lp(&relax, &ConicOptions::default(), None, f64::INFINITY).result;
         assert_eq!(res.status, SolveStatus::Optimal, "{:?}", res.status);
         assert!(
             res.objective.abs() < 1e-7,
@@ -3379,7 +3373,7 @@ mod tests {
             "±inf must never reach h: {:?}",
             relax.h
         );
-        let res = solve_relax_lp(&relax, None, None, None, f64::INFINITY).result;
+        let res = solve_relax_lp(&relax, &ConicOptions::default(), None, f64::INFINITY).result;
         assert_eq!(res.status, SolveStatus::Optimal, "{:?}", res.status);
         assert!(
             res.objective.abs() <= 1e-7,
@@ -3551,12 +3545,44 @@ mod tests {
         let static_ = build_static(&qp);
         let relax = build_relax(&static_, &qp.lb, &qp.ub);
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let res = solve_relax_lp(&relax, Some(past), None, None, f64::INFINITY).result;
+        let res = solve_relax_lp(
+            &relax,
+            &ConicOptions {
+                deadline: Some(past),
+                ..Default::default()
+            },
+            None,
+            f64::INFINITY,
+        )
+        .result;
         assert_eq!(
             res.status,
             SolveStatus::Timeout,
             "expired deadline must abort the node LP, got {:?}",
             res.status
+        );
+    }
+
+    #[test]
+    fn relaxation_lp_polls_additional_cancel_source() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let qp = hyperbola();
+        let relax = build_relax(&build_static(&qp), &qp.lb, &qp.ub);
+        let signal = Arc::new(AtomicBool::new(false));
+        let opts = ConicOptions {
+            cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+            extra_cancel_flags: vec![signal.clone()],
+            ..Default::default()
+        };
+        signal.store(true, Ordering::Release);
+        assert_eq!(
+            solve_relax_lp(&relax, &opts, None, f64::INFINITY)
+                .result
+                .status,
+            SolveStatus::Timeout
         );
     }
 
@@ -3569,7 +3595,16 @@ mod tests {
         let static_ = build_static(&qp);
         let relax = build_relax(&static_, &qp.lb, &qp.ub);
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let res = solve_relax_lp(&relax, None, Some(&fired), None, f64::INFINITY).result;
+        let res = solve_relax_lp(
+            &relax,
+            &ConicOptions {
+                cancel_flag: Some(fired),
+                ..Default::default()
+            },
+            None,
+            f64::INFINITY,
+        )
+        .result;
         assert_eq!(
             res.status,
             SolveStatus::Timeout,
@@ -3597,7 +3632,7 @@ mod tests {
             h: vec![0.0],
             cone: ConeSpec { l: 1, soc: vec![] },
         };
-        let res = solve_relax_lp(&relax, None, None, None, f64::INFINITY).result;
+        let res = solve_relax_lp(&relax, &ConicOptions::default(), None, f64::INFINITY).result;
         assert_eq!(
             res.status,
             SolveStatus::Unbounded,

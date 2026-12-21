@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub struct TimeoutCtx {
     pub deadline: Option<Instant>,
     pub cancel: Arc<AtomicBool>,
+    pub extra_cancel_flags: Vec<Arc<AtomicBool>>,
 }
 
 impl TimeoutCtx {
@@ -25,12 +26,27 @@ impl TimeoutCtx {
             timeout_secs.map(|seconds| Instant::now() + Duration::from_secs_f64(seconds))
         });
         let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        Self { deadline, cancel }
+        Self {
+            deadline,
+            cancel,
+            extra_cancel_flags: Vec::new(),
+        }
+    }
+
+    /// Attach additional live cancellation flags to poll alongside `cancel`.
+    pub fn with_extra_cancel_flags(mut self, extra_cancel_flags: Vec<Arc<AtomicBool>>) -> Self {
+        self.extra_cancel_flags = extra_cancel_flags;
+        self
     }
 
     #[inline]
     pub fn should_stop(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed) || self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.cancel.load(Ordering::Relaxed)
+            || self
+                .extra_cancel_flags
+                .iter()
+                .any(|f| f.load(Ordering::Relaxed))
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 

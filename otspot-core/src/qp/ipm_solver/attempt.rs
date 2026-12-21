@@ -1109,10 +1109,7 @@ fn solve_ipm_with_runner(
         }
     }
 
-    let cancelled = options
-        .cancel_flag
-        .as_ref()
-        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+    let cancelled = options.cancel_requested();
     let mut r = finalize_outcome(outcome, user_eps, n_orig, total_deadline, cancelled, &view);
     with_solve_diag(|d| d.final_verification_us += t_final.elapsed().as_micros() as u64);
     // R3: QP 経路で未設定だった presolve/solve と受理 outcome 基準だった postsolve
