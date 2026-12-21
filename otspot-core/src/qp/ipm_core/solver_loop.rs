@@ -56,7 +56,11 @@ pub(crate) fn solve_with_iterative_refinement(
             return checked;
         }
         correction.fill(0.);
-        fac.solve_with_deadline(&residual, &mut correction, deadline)?;
+        // Reject a failed correction without discarding a verified primary direction.
+        match fac.solve_with_deadline(&residual, &mut correction, deadline) {
+            Err(KktError::DidNotConverge) => return checked,
+            other => other?,
+        }
         if any_nonfinite(&correction) {
             return Err(KktError::DidNotConverge);
         }
@@ -792,6 +796,37 @@ mod tests {
     use crate::qp::ipm_core::ALPHA_IMPROVE_THRESHOLD;
     use otspot_num::linalg::amd::amd_with_deadline;
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn rejected_correction_keeps_verified_direction() {
+        use otspot_num::linalg::kkt_solver::{
+            factorize_kkt_with_cached_perm_par, KktConfig, KktError,
+        };
+        // Clamping the second pivot only affects a tiny component of the original RHS.
+        // The correction RHS, however, lies entirely in that component.
+        let k = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1., 1e-20], 2, 2).unwrap();
+        let fac = factorize_kkt_with_cached_perm_par(
+            &k,
+            &[0, 1],
+            None,
+            &KktConfig::default(),
+            Some(2),
+            faer::Par::Seq,
+        )
+        .unwrap();
+        let b = [1., 1e-8];
+        let mut primary = [0.; 2];
+        fac.solve(&b, &mut primary).unwrap();
+        let residual = [1. - primary[0], 1e-8 - 1e-20 * primary[1]];
+        assert!(residual[0].hypot(residual[1]) <= 1e-8);
+        assert!(matches!(
+            fac.solve(&residual, &mut [0.; 2]),
+            Err(KktError::DidNotConverge)
+        ));
+        let mut x = [0.; 2];
+        super::solve_with_iterative_refinement(&fac, &k, &b, &mut x, 1, None).unwrap();
+        assert_eq!(x, primary);
+    }
 
     #[test]
     fn refinement_rejects_nonconverged_last_correction_and_expired_primary() {

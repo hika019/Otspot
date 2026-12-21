@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3790 testcases, 45 ignored
+# totals: 3791 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1382,6 +1382,7 @@ otspot-core	qp::ipm_core::scaling::tests::scaled_eps_no_upper_clamp_for_huge_fin
 otspot-core	qp::ipm_core::scaling::tests::unscale_is_pure_and_status_preserving	active
 otspot-core	qp::ipm_core::scaling::tests::unscale_passes_through_empty_solution	active
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_rejects_nonconverged_last_correction_and_expired_primary	active
+otspot-core	qp::ipm_core::solver_loop::tests::rejected_correction_keeps_verified_direction	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_rejects_exact_reduced_solve_with_wrong_recovered_direction	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_solve_honors_expired_deadline	active
 otspot-core	qp::ipm_core::solver_loop::tests::test_compute_sigma_vec_eq_row_is_zero	active
