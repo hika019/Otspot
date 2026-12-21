@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3754 testcases, 45 ignored
+# totals: 3762 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -72,6 +72,7 @@ otspot-core	conic::kkt::tests::candidates_factorize_without_escalation	active
 otspot-core	conic::kkt::tests::choose_ordering_picks_the_smaller_nnz_l	active
 otspot-core	conic::kkt::tests::choose_ordering_with_expired_deadline_returns_pinned	active
 otspot-core	conic::kkt::tests::conic_factor_forwards_deadline_to_minres	active
+otspot-core	conic::kkt::tests::conic_ldl_keeps_one_solve_available_under_parent_pressure	active
 otspot-core	conic::kkt::tests::equilibrate_guards_zero_and_subnormal_diagonals	active
 otspot-core	conic::kkt::tests::equilibrated_ldl_charges_retained_factor_until_drop	active
 otspot-core	conic::kkt::tests::factorize_with_retry_rejects_terminal_unhealthy_factor	active
@@ -1303,6 +1304,7 @@ otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::dd_
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::identity_fallback_drops_rejected_ordering	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::pre_permuted_call_sites_attribute_original_and_permuted_time	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::pre_permuted_path_counts_both_materializes	active
+otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::pre_permuted_qp_retains_workspace_for_newton_steps	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::retained_factors_survive_cancel_and_diagonal_refresh	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::retry_and_identity_fallback_count_builds_actually_run	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::schur_path_counts_no_materialize_builds	active
@@ -2946,6 +2948,12 @@ otspot-num	linalg::gershgorin::tests::three_layouts_agree_on_indefinite_q	active
 otspot-num	linalg::kkt_solver::numeric_ledger::concurrent_sibling_rolls_back_and_retries_after_drop	active
 otspot-num	linalg::kkt_solver::numeric_ledger::deadline_after_reservation_releases_work_and_factor	active
 otspot-num	linalg::kkt_solver::numeric_ledger::exact_peak_accepts_and_one_byte_less_falls_back	active
+otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_busy_parent_releases_direct_before_ipm_probe	active
+otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_cancel_beats_insufficient_remaining_memory	active
+otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_concurrent_call_cannot_reuse_busy_reservation	active
+otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_concurrent_calls_reserve_independently	active
+otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_exact_boundary_and_atomic_denial_all_entry_points	active
+otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_reusable_reservation_is_idempotent_and_released	active
 otspot-num	linalg::kkt_solver::numeric_ledger::stop_precedes_memory_fallback	active
 otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_preflight_counts_permutation_against_busy_parent_and_skips_cache_hits	active
 otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_preflight_deadline_releases_count_workspace_before_fallback	active

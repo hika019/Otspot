@@ -321,3 +321,197 @@ fn symbolic_preflight_deadline_releases_count_workspace_before_fallback() {
     assert_eq!(parent.memory_peak_bytes(), COUNT_BYTES);
     assert_eq!(parent.memory_used_bytes(), 0);
 }
+
+fn solve_bytes(f: &KktFactor) -> usize {
+    let plan = f.symbolic_arc().unwrap();
+    let scratch = plan.solve_in_place_scratch::<f64>(1, faer::Par::Seq);
+    size_of::<[f64; 2]>() + scratch.size_bytes()
+}
+
+#[test]
+fn solve_ledger_exact_boundary_and_atomic_denial_all_entry_points() {
+    let ctx = budget(1 << 20);
+    let f = factor(&matrix(), &ctx, None).unwrap();
+    let held = ctx.memory_used_bytes();
+    let work = solve_bytes(&f);
+    let mut ws = PreconditionedMinresWorkspace::new();
+    for route in 0..3 {
+        let mut solve = |out: &mut [f64]| match route {
+            0 => f.solve(&[4., -1.], out),
+            1 => f.solve_with_deadline(&[4., -1.], out, None),
+            _ => f.solve_with_deadline_and_workspace(&[4., -1.], out, None, &mut ws),
+        };
+        let mut out = [-7., -8.];
+        let mut busy = ctx
+            .try_reserve_memory(ctx.remaining_memory_bytes().unwrap() - work + 1)
+            .unwrap();
+        assert!(matches!(solve(&mut out), Err(KktError::WouldExceedMemory)));
+        assert_eq!(out, [-7., -8.]);
+        assert_eq!(ctx.stop_reason(), None);
+        assert_eq!(ctx.memory_used_bytes(), held + busy.bytes());
+        busy.shrink(busy.bytes() - 1);
+        solve(&mut out).unwrap();
+        assert_eq!(out, [1., 2.]);
+        assert_eq!(ctx.memory_used_bytes(), held + busy.bytes());
+    }
+    assert_eq!(ctx.memory_used_bytes(), held);
+    drop(f);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+}
+
+#[test]
+fn solve_ledger_cancel_beats_insufficient_remaining_memory() {
+    let parent = budget(1 << 20);
+    let ctx = parent.child(ScopeBudget::new());
+    let f = factor(&matrix(), &ctx, None).unwrap();
+    let busy = parent
+        .try_reserve_memory(parent.remaining_memory_bytes().unwrap())
+        .unwrap();
+    let mut out = [-7., -8.];
+    parent.cancel();
+    assert!(matches!(
+        f.solve(&[4., -1.], &mut out),
+        Err(KktError::DeadlineExceeded)
+    ));
+    assert_eq!(out, [-7., -8.]);
+    drop((busy, f));
+    assert_eq!(parent.memory_used_bytes(), 0);
+}
+
+#[test]
+fn solve_ledger_reusable_reservation_is_idempotent_and_released() {
+    let ctx = budget(1 << 20);
+    let mut f = factor(&matrix(), &ctx, None).unwrap();
+    let held = ctx.memory_used_bytes();
+    let work = solve_bytes(&f);
+    let mut busy = ctx
+        .try_reserve_memory(ctx.remaining_memory_bytes().unwrap() - work + 1)
+        .unwrap();
+    assert!(matches!(
+        f.reserve_solve_workspace(),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(ctx.stop_reason(), None);
+    busy.shrink(busy.bytes() - 1);
+    for _ in 0..2 {
+        f.reserve_solve_workspace().unwrap();
+        assert_eq!(ctx.memory_used_bytes(), held + busy.bytes() + work);
+        let mut out = [0.; 2];
+        f.solve(&[4., -1.], &mut out).unwrap();
+        assert_eq!(out, [1., 2.]);
+    }
+    drop(f);
+    assert_eq!(ctx.memory_used_bytes(), busy.bytes());
+}
+
+fn overlapping_solves(prepaid: bool) {
+    use std::sync::{Mutex, Weak};
+    use std::time::Duration;
+    // Launch the second solve during the first solve's stop check, after
+    // reserving its workspace. No sleeps or inter-thread timing assumptions.
+    #[derive(Debug)]
+    struct DuringSolve {
+        start: Instant,
+        root: Weak<SolveContext>,
+        trigger: Mutex<Option<(usize, Weak<KktFactor>)>>,
+    }
+    impl crate::Clock for DuringSolve {
+        fn now(&self) -> Instant {
+            if let Some(root) = self.root.upgrade() {
+                let fire = self
+                    .trigger
+                    .lock()
+                    .unwrap()
+                    .take_if(|(bytes, _)| *bytes == root.memory_used_bytes());
+                if let Some((_, f)) = fire {
+                    std::thread::spawn(move || {
+                        let mut out = [8., 9.];
+                        assert!(matches!(
+                            f.upgrade().unwrap().solve(&[4., -1.], &mut out),
+                            Err(KktError::WouldExceedMemory)
+                        ));
+                        assert_eq!(out, [8., 9.]);
+                    })
+                    .join()
+                    .unwrap();
+                }
+            }
+            self.start
+        }
+    }
+    let clock = std::sync::OnceLock::new();
+    let parent = Arc::new_cyclic(|weak| {
+        let c = Arc::new(DuringSolve {
+            start: Instant::now(),
+            root: weak.clone(),
+            trigger: Mutex::new(None),
+        });
+        clock.set(c.clone()).unwrap();
+        SolveContext::root_with_clock(
+            ScopeBudget::new()
+                .with_memory_limit_bytes(1 << 20)
+                .with_timeout(Duration::from_secs(1)),
+            c,
+            None,
+        )
+    });
+    let mut f = factor(&matrix(), &parent, None).unwrap();
+    let work = solve_bytes(&f);
+    let busy = parent
+        .try_reserve_memory(parent.remaining_memory_bytes().unwrap() - 2 * work + 1)
+        .unwrap();
+    let baseline = parent.memory_used_bytes();
+    if prepaid {
+        f.reserve_solve_workspace().unwrap();
+    }
+    let f = Arc::new(f);
+    *clock.get().unwrap().trigger.lock().unwrap() = Some((baseline + work, Arc::downgrade(&f)));
+    let mut out = [0.; 2];
+    f.solve(&[4., -1.], &mut out).unwrap();
+    assert!(clock.get().unwrap().trigger.lock().unwrap().is_none());
+    assert_eq!(out, [1., 2.]);
+    assert_eq!(
+        parent.memory_used_bytes(),
+        baseline + usize::from(prepaid) * work
+    );
+    assert_eq!(parent.stop_reason(), None);
+    drop((busy, f));
+    assert_eq!(parent.memory_used_bytes(), 0);
+}
+
+#[test]
+fn solve_ledger_concurrent_calls_reserve_independently() {
+    overlapping_solves(false);
+}
+
+#[test]
+fn solve_ledger_concurrent_call_cannot_reuse_busy_reservation() {
+    overlapping_solves(true);
+}
+
+#[test]
+fn solve_ledger_busy_parent_releases_direct_before_ipm_probe() {
+    let k = matrix();
+    let root = budget(expected(&k).0);
+    let direct = factor(&k, &root, None).unwrap();
+    let busy = root
+        .try_reserve_memory(root.remaining_memory_bytes().unwrap())
+        .unwrap();
+    let f = reserved_solve::reserve_or_fallback(
+        direct,
+        &k,
+        Some(1),
+        &KktConfig::default(),
+        None,
+        &root,
+    )
+    .unwrap();
+    assert!(f.is_iterative());
+    assert_eq!(root.memory_used_bytes(), busy.bytes());
+    assert_eq!(root.stop_reason(), None);
+    let mut out = [0.; 2];
+    f.solve(&[4., -1.], &mut out).unwrap();
+    assert!((out[0] - 1.).abs() < 1e-10 && (out[1] - 2.).abs() < 1e-10);
+    drop(busy);
+    assert_eq!(root.memory_used_bytes(), 0);
+}

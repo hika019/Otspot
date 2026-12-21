@@ -9,8 +9,8 @@ use crate::qp::problem::QpProblem;
 use faer::Par;
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_pre_permuted_cached_par_with_context, factorize_kkt_with_cached_perm_par,
-    KktConfig, KktError, KktFactor,
+    factorize_kkt_with_cached_perm_par, factorize_kkt_with_reserved_solve, KktConfig, KktError,
+    KktFactor,
 };
 use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
@@ -149,7 +149,7 @@ pub(super) fn factorize_kkt_with_retry(
         let perm = caches.amd_perm.as_ref().unwrap();
         let t_factor = start_factorize_timer();
         let factor_result = if use_pre_permuted {
-            factorize_kkt_pre_permuted_cached_par_with_context(
+            factorize_kkt_with_reserved_solve(
                 caches.aug_permuted.as_ref().unwrap().matrix(),
                 mat_for_factor,
                 perm,
@@ -814,6 +814,23 @@ mod r1_materialize_accounting_tests {
         assert!(rec.counts.kkt_schur_builds > 0);
         assert_eq!(rec.counts.materialize_original_calls, 1);
         assert!(matches!(out, FactorizeOutcome::Ok { d_inv: None, .. }));
+    }
+
+    #[test]
+    fn pre_permuted_qp_retains_workspace_for_newton_steps() {
+        let fx = fixture(true);
+        let (out, _, caches) = factorize_once(&fx, false, false, 1.);
+        let FactorizeOutcome::Ok { factor, .. } = out else {
+            panic!("regular QP fixture should factor");
+        };
+        let plan = factor.symbolic_arc().unwrap();
+        let n = fx.problem.num_vars + fx.sigma_vec.len();
+        let held = (plan.len_val() + n) * size_of::<f64>()
+            + n * size_of::<usize>()
+            + plan.solve_in_place_scratch::<f64>(1, Par::Seq).size_bytes();
+        assert_eq!(caches.memory.memory_used_bytes(), held);
+        drop(factor);
+        assert_eq!(caches.memory.memory_used_bytes(), 0);
     }
 
     #[test]

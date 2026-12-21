@@ -5,10 +5,11 @@
 //! Banded/sparse matrices (LISWET etc.) → simplicial; dense fill (AUG2D etc.) → supernodal.
 
 mod fill;
+mod solve;
 
-use crate::linalg::amd::{amd_with_deadline, inv_permute_vec, permute_sym_upper, permute_vec};
+use crate::linalg::amd::{amd_with_deadline, permute_sym_upper};
 use crate::sparse::CscMatrix;
-use crate::{MemoryLease, ScopeBudget, SolveContext, StopReason};
+use crate::{ScopeBudget, SolveContext, StopReason};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::ldlt::factor::{LdltError, LdltRegularization};
 use faer::reborrow::*;
@@ -113,33 +114,13 @@ pub struct LdlFactorizationAmd {
     /// factorize 時に指定された per-call parallelism。solve 時に再利用する。
     par: faer::Par,
     // Fields drop in declaration order. Release only after l_values and perm.
-    _numeric_lease: Option<MemoryLease>,
+    ledger: Option<solve::Ledger>,
 }
 
 impl LdlFactorizationAmd {
     /// L 因子の非ゼロ数を返す（デバッグ用）
     pub fn nnz_l(&self) -> usize {
         self.symbolic.len_val()
-    }
-
-    /// AMD 付き LDL^T x = b を解く。
-    ///
-    /// 1. 右辺を前方置換: `b_p[k] = rhs[perm[k]]`
-    /// 2. `(PAP^T) x_p = b_p` を faer で解く（simplicial/supernodal は AUTO 選択）
-    /// 3. 解を逆置換: `sol[perm[k]] = x_p[k]`
-    pub fn solve(&self, rhs: &[f64], sol: &mut [f64]) {
-        let n = self.n;
-        let b_p = permute_vec(rhs, &self.perm);
-        let mut x_p = b_p;
-
-        let mut mem = MemBuffer::new(self.symbolic.solve_in_place_scratch::<f64>(1, self.par));
-        let stack = MemStack::new(&mut mem);
-        let ldlt = LdltRef::<'_, usize, f64>::new(&self.symbolic, &self.l_values);
-        let mut sol_mat = faer::MatMut::from_column_major_slice_mut(&mut x_p, n, 1);
-        ldlt.solve_in_place_with_conj(faer::Conj::No, sol_mat.rb_mut(), self.par, stack);
-
-        let x = inv_permute_vec(&x_p, &self.perm);
-        sol.copy_from_slice(&x);
     }
 }
 
@@ -637,7 +618,7 @@ pub fn factorize_quasidefinite_with_cached_perm_budget_par(
         symbolic,
         l_values,
         perm: perm.to_vec(),
-        _numeric_lease: None,
+        ledger: None,
         n,
         par,
     })
@@ -713,7 +694,7 @@ pub(super) fn pre_permuted_attempt(
             return Ok(None);
         };
         match attempt.try_reserve_memory(peak) {
-            Ok(lease) => Some((lease, held)),
+            Ok(lease) => Some((lease, held, attempt)),
             Err(StopReason::MemoryBudgetExceeded) => return Ok(None),
             Err(_) => return Err(LdlError::DeadlineExceeded),
         }
@@ -731,7 +712,7 @@ pub(super) fn pre_permuted_attempt(
         ctx,
     )?;
     drop(signs);
-    if let Some((lease, held)) = &mut reservation {
+    if let Some((lease, held, _)) = &mut reservation {
         lease.shrink(*held);
     }
     Ok(Some(LdlFactorizationAmd {
@@ -740,7 +721,7 @@ pub(super) fn pre_permuted_attempt(
         perm: perm.to_vec(),
         n,
         par,
-        _numeric_lease: reservation.map(|(lease, _)| lease),
+        ledger: reservation.map(|(lease, _, attempt)| solve::Ledger::new(attempt, lease)),
     }))
 }
 
