@@ -89,13 +89,26 @@ impl LdlFactorizationAmd {
             .expect("LDL solve workspace allocation failed");
     }
 
+    pub(in crate::linalg) fn attach_verification(
+        &mut self,
+        k: &crate::sparse::CscMatrix,
+        ctx: Option<&SolveContext>,
+    ) -> Result<(), KktError> {
+        self.verification = Some(crate::linalg::verification::Verification::new(k, ctx, 0)?);
+        Ok(())
+    }
+
     pub(in crate::linalg) fn try_solve(
         &self,
         rhs: &[f64],
         sol: &mut [f64],
         deadline: Option<Instant>,
     ) -> Result<(), KktError> {
-        self.solve_inner(rhs, sol, deadline, self.ledger.as_ref())
+        let solve = |out: &mut [f64]| self.solve_inner(rhs, out, deadline, self.ledger.as_ref());
+        match &self.verification {
+            Some(v) => v.solve(rhs, sol, deadline, solve),
+            None => solve(sol),
+        }
     }
 
     fn solve_inner(

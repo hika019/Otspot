@@ -114,6 +114,7 @@ pub struct LdlFactorizationAmd {
     /// factorize 時に指定された per-call parallelism。solve 時に再利用する。
     par: faer::Par,
     // Fields drop in declaration order. Release only after l_values and perm.
+    pub(super) verification: Option<Box<super::verification::Verification>>,
     ledger: Option<solve::Ledger>,
 }
 
@@ -618,6 +619,7 @@ pub fn factorize_quasidefinite_with_cached_perm_budget_par(
         symbolic,
         l_values,
         perm: perm.to_vec(),
+        verification: Some(super::verification::Verification::unbudgeted(mat.clone())),
         ledger: None,
         n,
         par,
@@ -636,7 +638,7 @@ pub fn factorize_quasidefinite_pre_permuted_cached_par(
     cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
     par: faer::Par,
 ) -> Result<LdlFactorizationAmd, LdlError> {
-    Ok(pre_permuted_attempt(
+    let mut factor = pre_permuted_attempt(
         pre_permuted_mat,
         perm,
         deadline,
@@ -645,7 +647,20 @@ pub fn factorize_quasidefinite_pre_permuted_cached_par(
         par,
         None,
     )?
-    .expect("no ledger reservation without a context"))
+    .expect("no ledger reservation without a context");
+    let n = pre_permuted_mat.nrows();
+    let inv = super::amd::inverse_perm(perm);
+    let (cols, rows, values) = permute_sym_upper(
+        n,
+        pre_permuted_mat.col_ptr(),
+        pre_permuted_mat.row_ind(),
+        pre_permuted_mat.values(),
+        &inv,
+    );
+    factor.verification = Some(super::verification::Verification::unbudgeted(
+        CscMatrix::from_raw_parts(n, n, cols, rows, values),
+    ));
+    Ok(factor)
 }
 
 fn numeric_bytes(
@@ -721,6 +736,7 @@ pub(super) fn pre_permuted_attempt(
         perm: perm.to_vec(),
         n,
         par,
+        verification: None,
         ledger: reservation.map(|(lease, _, attempt)| solve::Ledger::new(attempt, lease)),
     }))
 }

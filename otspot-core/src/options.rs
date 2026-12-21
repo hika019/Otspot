@@ -379,9 +379,8 @@ pub struct IpmOptions {
     /// Must be `<= 10`.
     #[doc(hidden)]
     pub minres_ir: Option<usize>,
-    /// Memory budget for KKT LDL factorization in bytes.
-    /// `None` uses the 4 GiB default.  Factorizations predicted to exceed the budget
-    /// fall back to MINRES automatically.
+    /// Shared KKT memory budget in bytes (default 4 GiB). If LDL exceeds it,
+    /// MINRES is subject to the same remaining budget.
     #[doc(hidden)]
     pub kkt_memory_budget_bytes: Option<usize>,
     /// Extended-precision iterative refinement using TwoFloat accumulation.

@@ -369,6 +369,10 @@ fn run_attempt_ladder(
             },
         );
         record_attempt(attempt_rec);
+        if outcome.termination == IpmTermination::ResourceExhausted {
+            record_resource_stop(outcome, rec_id, iter_used, best, best_src);
+            break;
+        }
         let outcome_satisfies = outcome.satisfies_eps(user_eps);
         // 受理 = satisfies_eps + native prove_optimal + (zero-Q 経路なら) 最終
         // mint と同一 predicate の LP ゲート (`lp_mint_may_accept` の doc)。
@@ -587,6 +591,20 @@ fn infeasibility_is_final(outcome: &IpmOutcome) -> bool {
 /// 別 lane の検証済み Unbounded を KKT 残差 ≤ eps の打刻が打ち消した)。
 fn finite_mint_may_replace(best: &Option<IpmOutcome>) -> bool {
     !best.as_ref().is_some_and(infeasibility_is_final)
+}
+
+fn record_resource_stop(
+    outcome: IpmOutcome,
+    id: u64,
+    used: &mut usize,
+    best: &mut Option<IpmOutcome>,
+    src: &mut Option<u64>,
+) {
+    *used = used.saturating_add(outcome.iterations);
+    if finite_mint_may_replace(best) {
+        *best = Some(outcome);
+        *src = Some(id);
+    }
 }
 
 /// `candidate` が `incumbent` に取って代わる最良候補か。
@@ -1055,7 +1073,11 @@ fn solve_ipm_with_runner(
     // (comp≈5e-2) に勝ち best になるが、延長すべきなのは後者。
     // 延長は残り予算/deadline に有界で、受理は prove_optimal がゲートする。
     let ext_config = progress.as_ref().map(|p| p.config);
-    let needs_extension = !best_ok && ext_config.is_some();
+    let exhausted = |best: &Option<IpmOutcome>| {
+        best.as_ref()
+            .is_some_and(|o| o.termination == IpmTermination::ResourceExhausted)
+    };
+    let needs_extension = !best_ok && !exhausted(&best) && ext_config.is_some();
     if needs_extension {
         best_ok = extend_iteration_limit_attempt(
             problem,
@@ -1078,7 +1100,7 @@ fn solve_ipm_with_runner(
     // the inner IPM directly on the original problem. Size-gated to avoid overhead
     // on problems too large to re-solve without reduction. `best_ok` is preserved
     // correctly across the extension attempt above (stays false if still unproven).
-    if !best_ok && presolve_did_ruiz && n_orig <= NO_PRESOLVE_FALLBACK_LIMIT {
+    if !best_ok && !exhausted(&best) && presolve_did_ruiz && n_orig <= NO_PRESOLVE_FALLBACK_LIMIT {
         run_no_presolve_fallback(
             problem,
             runner,
@@ -1203,6 +1225,10 @@ fn extend_iteration_limit_attempt(
                 },
             );
             record_attempt(attempt_rec);
+            if ext_outcome.termination == IpmTermination::ResourceExhausted {
+                record_resource_stop(ext_outcome, rec_id, iter_used, best, best_src);
+                return false;
+            }
             let ext_satisfies = ext_outcome.satisfies_eps(user_eps);
             let ext_proven = ext_satisfies
                 && outcome_proves_optimal(&ext_outcome, view, user_eps)
@@ -1280,6 +1306,10 @@ fn run_no_presolve_fallback(
             },
         );
         record_attempt(attempt_rec);
+        if fb.termination == IpmTermination::ResourceExhausted {
+            record_resource_stop(fb, rec_id, iter_used, best, best_src);
+            break;
+        }
         let fb_satisfies = fb.satisfies_eps(user_eps);
         let fb_proven = fb_satisfies
             && outcome_proves_optimal(&fb, view, user_eps)
@@ -1337,6 +1367,18 @@ fn finalize_outcome(
     // SolveStatus は非 Copy (NonConvex がデータを持つ) ため、後続の iterate 分岐で
     // outcome をそのまま使う必要がある。infeasibility status は clone して扱い、
     // outcome の部分 move を発生させない。
+    if outcome.termination == IpmTermination::ResourceExhausted {
+        return SolverResult {
+            status: if timed_out {
+                SolveStatus::Timeout
+            } else {
+                SolveStatus::ResourceExhausted
+            },
+            objective: f64::INFINITY,
+            iterations: outcome.iterations,
+            ..Default::default()
+        };
+    }
     let infeas_final = infeasibility_is_final(&outcome);
     if let Some(infeas) = outcome.infeasibility_status.clone() {
         // API 境界 backstop: attempt ladder のどこかで観測された cancel/deadline
@@ -1462,6 +1504,7 @@ fn finalize_outcome(
         match outcome.termination {
             IpmTermination::IterationLimit => SolveStatus::MaxIterations,
             IpmTermination::Deadline => SolveStatus::Timeout,
+            IpmTermination::ResourceExhausted => SolveStatus::ResourceExhausted,
             IpmTermination::Stalled | IpmTermination::Converged => SolveStatus::Stalled,
         }
     };

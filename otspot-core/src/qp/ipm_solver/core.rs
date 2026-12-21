@@ -83,6 +83,13 @@ fn run_ipm_with(
     translate_warm_start_for_presolve(&mut opts_for_ipm, presolve_result, reduced);
 
     let mut result = inner_solver(reduced, &opts_for_ipm);
+    if result.status == SolveStatus::ResourceExhausted {
+        return IpmOutcome {
+            termination: IpmTermination::ResourceExhausted,
+            iterations: result.iterations,
+            ..IpmOutcome::empty()
+        };
+    }
 
     // 確定的 Infeasible/Unbounded/NonConvex は outcome に保持して Timeout 隠蔽を避ける。
     if structural_infeasibility(&result.status) {
@@ -118,24 +125,11 @@ fn run_ipm_with(
         || (n_reduced > 0 && (result.solution.is_empty() || any_nonfinite(&result.solution)));
     if invalid {
         return IpmOutcome {
-            solution: Vec::new(),
-            dual_solution: Vec::new(),
-            bound_duals: Vec::new(),
-            objective: f64::INFINITY,
-            iterations: result.iterations,
-            kkt_residual_rel: f64::INFINITY,
-            primal_residual_rel: f64::INFINITY,
-            bound_violation: f64::INFINITY,
-            complementarity_residual_rel: f64::INFINITY,
-            duality_gap_rel: f64::INFINITY,
             numerical_failure: true,
-            infeasibility_status: None,
-            infeasibility_proven: false,
-            ray_certificate: None,
-            is_locally_optimal: false,
-            postsolve_krylov_ir_skipped: false,
+            iterations: result.iterations,
             timing: result.timing_breakdown,
             termination,
+            ..IpmOutcome::empty()
         };
     }
 

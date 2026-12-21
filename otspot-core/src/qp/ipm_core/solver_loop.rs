@@ -3,7 +3,10 @@
 use super::common::fraction_to_boundary_masked;
 use super::{ALPHA_IMPROVE_THRESHOLD, BETA_GONDZIO, GAMMA_L, GAMMA_U, TAU};
 use crate::tolerances::any_nonfinite;
-use otspot_num::linalg::kkt_solver::KktFactor;
+use otspot_num::linalg::{
+    kkt_solver::{residual::verify, KktError, KktFactor},
+    verification::DIRECT_REL_TOL,
+};
 use otspot_num::sparse::CscMatrix;
 
 /// f64 IR の反復上限。3 を超えると LDL 精度限界で利得が出ないため。
@@ -23,7 +26,7 @@ pub(crate) fn solve_with_iterative_refinement(
     sol: &mut [f64],
     max_iters: usize,
     deadline: Option<std::time::Instant>,
-) {
+) -> Result<(), KktError> {
     // aug_dim = augmented KKT 次元 = n_vars + m_ext (呼び出し側で sol/rhs を
     // total = n + m_ext で確保するため sol.len() がそのまま拡大系の次元)。
     let aug_dim = sol.len();
@@ -31,96 +34,42 @@ pub(crate) fn solve_with_iterative_refinement(
     debug_assert_eq!(aug_mat.nrows(), aug_dim);
     debug_assert_eq!(aug_mat.ncols(), aug_dim);
 
-    // Primary solve: zero sol on MINRES error to prevent NaN; IPM continues with
-    // degraded steps until residual stall or max_iter.
-    if fac.solve_with_deadline(rhs, sol, deadline).is_err() {
-        for v in sol.iter_mut() {
-            *v = 0.0;
-        }
-        return;
-    }
-
-    if max_iters == 0 {
-        return;
-    }
-    // 反復 backend は自分で tol まで収束するため IR を被せると deadline 浪費。
-    if fac.is_iterative() {
-        return;
-    }
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return;
-    }
-
-    // 大型 (拡大系次元 aug_dim = n+m_ext > 100k) は IR overhead が deadline を
-    // 圧迫するため skip。aug_dim は既に m_ext を含むので別途加算不要。
+    fac.solve_with_deadline(rhs, sol, deadline)?;
+    // The primary solve already verified its final residual. MINRES handles its own IR.
     const IR_SKIP_LARGE_THRESHOLD: usize = 100_000;
-    if aug_dim > IR_SKIP_LARGE_THRESHOLD {
-        return;
+    if max_iters == 0 || fac.is_iterative() || aug_dim > IR_SKIP_LARGE_THRESHOLD {
+        return Ok(());
     }
 
     let rhs_inf = rhs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
     let resid_skip_threshold = rhs_inf * IR_RESID_SKIP_REL;
-
-    let mut kx = vec![0.0_f64; aug_dim];
     let mut residual = vec![0.0_f64; aug_dim];
     let mut correction = vec![0.0_f64; aug_dim];
-
-    for _ir_iter in 0..max_iters {
+    let mut remaining = max_iters;
+    loop {
+        let checked = verify(aug_mat, rhs, sol, DIRECT_REL_TOL, &mut residual);
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return;
+            return Err(KktError::DeadlineExceeded);
         }
-        for v in kx.iter_mut() {
-            *v = 0.0;
+        let resid_inf = residual.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if remaining == 0 || resid_inf <= resid_skip_threshold {
+            return checked;
         }
-        for col in 0..aug_mat.ncols() {
-            for ptr in aug_mat.col_ptr()[col]..aug_mat.col_ptr()[col + 1] {
-                let row = aug_mat.row_ind()[ptr];
-                let val = aug_mat.values()[ptr];
-                kx[row] += val * sol[col];
-                if row != col {
-                    kx[col] += val * sol[row];
-                }
-            }
+        correction.fill(0.);
+        fac.solve_with_deadline(&residual, &mut correction, deadline)?;
+        if any_nonfinite(&correction) {
+            return Err(KktError::DidNotConverge);
         }
-        for i in 0..aug_dim {
-            residual[i] = rhs[i] - kx[i];
-        }
-
-        let mut resid_inf = 0.0_f64;
-        for i in 0..aug_dim {
-            resid_inf = resid_inf.max(residual[i].abs());
-        }
-        if resid_inf <= resid_skip_threshold {
-            return;
-        }
-
-        for v in correction.iter_mut() {
-            *v = 0.0;
-        }
-        // IR solve error: correction stays zero; the partial correction would corrupt sol.
-        if fac
-            .solve_with_deadline(&residual, &mut correction, deadline)
-            .is_err()
-        {
-            break;
-        }
-
-        // Backtrack guard: NaN/Inf protection
-        let any_bad = any_nonfinite(&correction);
-        if any_bad {
-            return;
-        }
-
         // correction が sol を超える = LDL 精度限界の虚偽補正 → IR を打ち切る。
         let correction_inf = correction.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let sol_inf = sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
         if correction_inf > sol_inf {
-            return;
+            return checked;
         }
-
         for i in 0..aug_dim {
             sol[i] += correction[i];
         }
+        remaining -= 1;
     }
 }
 
@@ -161,39 +110,37 @@ pub(crate) fn compute_sigma_vec(
 pub(crate) fn solve_kkt_via_schur(
     s_fac: &KktFactor,
     d_inv: &[f64],
+    aug_mat: &CscMatrix,
     a_ext: &CscMatrix,
     r_d: &[f64],
     r_p_mod: &[f64],
     dx_out: &mut [f64],
     dy_out: &mut [f64],
     deadline: Option<std::time::Instant>,
-) {
+) -> Result<(), KktError> {
     use super::kkt::spmtv;
     use twofloat::TwoFloat;
 
     let n = r_d.len();
     let m_ext = r_p_mod.len();
 
-    let mut d_inv_rp = vec![0.0_f64; m_ext];
+    let mut work = vec![0.; n + m_ext];
+    let (rhs_s, d_inv_rp) = work.split_at_mut(n);
     for i in 0..m_ext {
         d_inv_rp[i] = d_inv[i] * r_p_mod[i];
     }
-    let mut at_d_inv_rp = vec![0.0_f64; n];
-    spmtv(a_ext, &d_inv_rp, &mut at_d_inv_rp);
-    let rhs_s: Vec<f64> = r_d
-        .iter()
-        .zip(at_d_inv_rp.iter())
-        .map(|(&r, &v)| r + v)
-        .collect();
-
-    if s_fac.solve_with_deadline(&rhs_s, dx_out, deadline).is_err() {
+    spmtv(a_ext, d_inv_rp, rhs_s);
+    for (v, r) in rhs_s.iter_mut().zip(r_d) {
+        *v += r;
+    }
+    if let Err(error) = s_fac.solve_with_deadline(rhs_s, dx_out, deadline) {
         for v in dx_out.iter_mut() {
             *v = 0.0;
         }
         for v in dy_out.iter_mut() {
             *v = 0.0;
         }
-        return;
+        return Err(error);
     }
 
     let zero_dd = TwoFloat::from(0.0);
@@ -213,6 +160,14 @@ pub(crate) fn solve_kkt_via_schur(
         let scaled = diff_dd * TwoFloat::from(d_inv[i]);
         dy_out[i] = f64::from(scaled);
     }
+    // A small Schur residual does not bound the recovered dual direction.
+    let rhs = [r_d, r_p_mod].concat();
+    let sol = [&*dx_out, &*dy_out].concat();
+    let checked = verify(aug_mat, &rhs, &sol, DIRECT_REL_TOL, &mut work);
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(KktError::DeadlineExceeded);
+    }
+    checked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,11 +181,12 @@ pub(crate) fn predictor_step_schur(
     sigma_vec: &[f64],
     s_fac: &KktFactor,
     d_inv: &[f64],
+    aug_mat: &CscMatrix,
     a_ext: &CscMatrix,
     m_ext: usize,
     mu: f64,
     deadline: Option<std::time::Instant>,
-) -> PredictorResult {
+) -> Result<PredictorResult, KktError> {
     let r_c_pred: Vec<f64> = s
         .iter()
         .zip(y.iter())
@@ -259,13 +215,14 @@ pub(crate) fn predictor_step_schur(
     solve_kkt_via_schur(
         s_fac,
         d_inv,
+        aug_mat,
         a_ext,
         r_dual,
         &r_p_mod_pred,
         &mut dx,
         &mut dy_pred,
         deadline,
-    );
+    )?;
 
     let mut ds_pred = vec![0.0_f64; m_ext];
     for i in 0..m_ext {
@@ -302,11 +259,11 @@ pub(crate) fn predictor_step_schur(
         0.0
     };
 
-    PredictorResult {
+    Ok(PredictorResult {
         dy_pred,
         ds_pred,
         sigma_center,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -321,13 +278,14 @@ pub(crate) fn corrector_step_schur(
     sigma_vec: &[f64],
     s_fac: &KktFactor,
     d_inv: &[f64],
+    aug_mat: &CscMatrix,
     a_ext: &CscMatrix,
     m_ext: usize,
     dx: &mut [f64],
     dy: &mut [f64],
     ds: &mut [f64],
     deadline: Option<std::time::Instant>,
-) -> (f64, Vec<f64>) {
+) -> Result<(f64, Vec<f64>), KktError> {
     let r_c_corr: Vec<f64> = s
         .iter()
         .zip(y.iter())
@@ -359,7 +317,17 @@ pub(crate) fn corrector_step_schur(
         )
         .collect();
 
-    solve_kkt_via_schur(s_fac, d_inv, a_ext, r_dual, &r_p_mod_corr, dx, dy, deadline);
+    solve_kkt_via_schur(
+        s_fac,
+        d_inv,
+        aug_mat,
+        a_ext,
+        r_dual,
+        &r_p_mod_corr,
+        dx,
+        dy,
+        deadline,
+    )?;
 
     for i in 0..m_ext {
         if is_eq_ext[i] {
@@ -373,7 +341,7 @@ pub(crate) fn corrector_step_schur(
     let alpha_y = fraction_to_boundary_masked(y, dy, TAU, is_eq_ext);
     let alpha = alpha_s.min(alpha_y);
 
-    (alpha, r_c_corr)
+    Ok((alpha, r_c_corr))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,6 +356,7 @@ pub(crate) fn gondzio_correctors_schur(
     sigma_vec: &[f64],
     s_fac: &KktFactor,
     d_inv: &[f64],
+    aug_mat: &CscMatrix,
     a_ext: &CscMatrix,
     m_ext: usize,
     max_correctors: usize,
@@ -396,11 +365,11 @@ pub(crate) fn gondzio_correctors_schur(
     dy: &mut [f64],
     ds: &mut [f64],
     deadline: Option<std::time::Instant>,
-) -> f64 {
+) -> Result<f64, KktError> {
     let mut alpha_prev = alpha_init;
     for _k in 0..max_correctors {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            break;
+            return Err(KktError::DeadlineExceeded);
         }
         let alpha_target = (alpha_prev + BETA_GONDZIO * (1.0 - alpha_prev)).min(1.0);
         let mu_target: f64 = if m_ineq > 0 {
@@ -462,13 +431,14 @@ pub(crate) fn gondzio_correctors_schur(
         solve_kkt_via_schur(
             s_fac,
             d_inv,
+            aug_mat,
             a_ext,
             r_dual,
             &r_p_mod_gondzio,
             &mut dx_new,
             &mut dy_new,
             deadline,
-        );
+        )?;
 
         let ds_new: Vec<f64> = (0..m_ext)
             .map(|i| {
@@ -492,7 +462,7 @@ pub(crate) fn gondzio_correctors_schur(
         ds.copy_from_slice(&ds_new);
         alpha_prev = alpha_new;
     }
-    alpha_prev
+    Ok(alpha_prev)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,7 +480,7 @@ pub(crate) fn predictor_step(
     m_ext: usize,
     mu: f64,
     deadline: Option<std::time::Instant>,
-) -> PredictorResult {
+) -> Result<PredictorResult, KktError> {
     let total = n + m_ext;
     let mut rhs = vec![0.0f64; total];
     let mut sol = vec![0.0f64; total];
@@ -540,7 +510,7 @@ pub(crate) fn predictor_step(
 
     rhs[..n].copy_from_slice(r_dual);
     rhs[n..].copy_from_slice(&r_p_mod_pred);
-    solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline);
+    solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline)?;
 
     let dy_pred = sol[n..].to_vec();
 
@@ -579,11 +549,11 @@ pub(crate) fn predictor_step(
         0.0
     };
 
-    PredictorResult {
+    Ok(PredictorResult {
         dy_pred,
         ds_pred,
         sigma_center,
-    }
+    })
 }
 
 /// 戻り値 r_c_corr は続く Gondzio correctors に渡す。
@@ -605,7 +575,7 @@ pub(crate) fn corrector_step(
     dy: &mut [f64],
     ds: &mut [f64],
     deadline: Option<std::time::Instant>,
-) -> (f64, Vec<f64>) {
+) -> Result<(f64, Vec<f64>), KktError> {
     let total = n + m_ext;
     let mut rhs = vec![0.0f64; total];
     let mut sol = vec![0.0f64; total];
@@ -643,7 +613,7 @@ pub(crate) fn corrector_step(
 
     rhs[..n].copy_from_slice(r_dual);
     rhs[n..].copy_from_slice(&r_p_mod_corr);
-    solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline);
+    solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline)?;
 
     dx.copy_from_slice(&sol[..n]);
     dy.copy_from_slice(&sol[n..]);
@@ -660,7 +630,7 @@ pub(crate) fn corrector_step(
     let alpha_y = fraction_to_boundary_masked(y, dy, TAU, is_eq_ext);
     let alpha = alpha_s.min(alpha_y);
 
-    (alpha, r_c_corr)
+    Ok((alpha, r_c_corr))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -683,7 +653,7 @@ pub(crate) fn gondzio_correctors(
     dy: &mut [f64],
     ds: &mut [f64],
     deadline: Option<std::time::Instant>,
-) -> f64 {
+) -> Result<f64, KktError> {
     let total = n + m_ext;
     let mut rhs = vec![0.0f64; total];
     let mut sol = vec![0.0f64; total];
@@ -691,7 +661,7 @@ pub(crate) fn gondzio_correctors(
     let mut alpha_prev = alpha_init;
     for _k in 0..max_correctors {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            break;
+            return Err(KktError::DeadlineExceeded);
         }
         let alpha_target = (alpha_prev + BETA_GONDZIO * (1.0 - alpha_prev)).min(1.0);
         let mu_target: f64 = if m_ineq > 0 {
@@ -750,7 +720,7 @@ pub(crate) fn gondzio_correctors(
 
         rhs[..n].copy_from_slice(r_dual);
         rhs[n..].copy_from_slice(&r_p_mod_gondzio);
-        solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline);
+        solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline)?;
 
         let dx_new = sol[..n].to_vec();
         let dy_new = sol[n..].to_vec();
@@ -777,7 +747,7 @@ pub(crate) fn gondzio_correctors(
         ds.copy_from_slice(&ds_new);
         alpha_prev = alpha_new;
     }
-    alpha_prev
+    Ok(alpha_prev)
 }
 
 /// 等式行は s=0 維持で y のみ更新、不等式行は s,y 両方を 1e-12 floor で更新。
@@ -822,6 +792,74 @@ mod tests {
     use crate::qp::ipm_core::ALPHA_IMPROVE_THRESHOLD;
     use otspot_num::linalg::amd::amd_with_deadline;
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn refinement_rejects_nonconverged_last_correction_and_expired_primary() {
+        use otspot_num::linalg::kkt_solver::{
+            factorize_kkt_with_cached_perm_par, KktConfig, KktError,
+        };
+        let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let fac = factorize_kkt_with_cached_perm_par(
+            &unit,
+            &[0],
+            None,
+            &KktConfig::default(),
+            Some(1),
+            faer::Par::Seq,
+        )
+        .unwrap();
+        // Simulate a stale factor: x0=1, dx=1-1.5=-0.5, so x1=0.5 has residual 0.25.
+        let changed = CscMatrix::from_triplets(&[0], &[0], &[1.5], 1, 1).unwrap();
+        let mut x = [0.];
+        let result = super::solve_with_iterative_refinement(&fac, &changed, &[1.], &mut x, 1, None);
+        assert!(matches!(result, Err(KktError::DidNotConverge)));
+        assert_eq!(x, [0.5]);
+        let expired = super::solve_with_iterative_refinement(
+            &fac,
+            &unit,
+            &[1.],
+            &mut x,
+            1,
+            Some(std::time::Instant::now()),
+        );
+        assert!(matches!(expired, Err(KktError::DeadlineExceeded)));
+    }
+
+    #[test]
+    fn schur_rejects_exact_reduced_solve_with_wrong_recovered_direction() {
+        use otspot_num::linalg::kkt_solver::{
+            factorize_kkt_with_cached_perm_par, KktConfig, KktError,
+        };
+        // S = 1 + 2^54 rounds to 2^54. The reduced solution is exactly 1,
+        // but dy = 0 leaves the first augmented equation off by 1.
+        let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let delta = 2_f64.powi(-54);
+        let aug = build_augmented_system(&unit, &unit, &[0.], 0., delta);
+        let (schur, inverse) = build_schur_system(&unit, &unit, &[0.], 0., delta);
+        let fac = factorize_kkt_with_cached_perm_par(
+            &schur,
+            &[0],
+            None,
+            &KktConfig::default(),
+            Some(1),
+            faer::Par::Seq,
+        )
+        .unwrap();
+        let (mut dx, mut dy) = ([0.], [0.]);
+        let result = solve_kkt_via_schur(
+            &fac,
+            &inverse,
+            &aug,
+            &unit,
+            &[0.],
+            &[1.],
+            &mut dx,
+            &mut dy,
+            None,
+        );
+        assert_eq!((dx, dy), ([1.], [0.]));
+        assert!(matches!(result, Err(KktError::DidNotConverge)));
+    }
 
     /// 多制約・等式・不等式混在で σ 幅広い range の下、Schur が augmented と数値一致すること。
     #[test]
@@ -892,13 +930,15 @@ mod tests {
         solve_kkt_via_schur(
             &s_fac,
             &d_inv,
+            &aug_mat,
             &a_ext,
             &r_d,
             &r_p_mod,
             &mut dx_schur,
             &mut dy_schur,
             None,
-        );
+        )
+        .unwrap();
 
         eprintln!("dx_aug   = {:?}", dx_aug);
         eprintln!("dx_schur = {:?}", dx_schur);
@@ -987,13 +1027,15 @@ mod tests {
         solve_kkt_via_schur(
             &s_fac,
             &d_inv,
+            &aug_mat,
             &a_ext,
             &r_d,
             &r_p_mod,
             &mut dx_schur,
             &mut dy_schur,
             None,
-        );
+        )
+        .unwrap();
 
         eprintln!("dx_aug = {:?}", dx_aug);
         eprintln!("dx_schur = {:?}", dx_schur);
@@ -1034,6 +1076,7 @@ mod tests {
         );
         let a_ext = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
         let d_inv = vec![1.0];
+        let aug_mat = build_augmented_system(&CscMatrix::new(1, 1), &a_ext, &[0.], 0., 1.);
         let r_d = vec![1.0];
         let r_p_mod = vec![0.0];
 
@@ -1043,13 +1086,15 @@ mod tests {
         solve_kkt_via_schur(
             &s_fac,
             &d_inv,
+            &aug_mat,
             &a_ext,
             &r_d,
             &r_p_mod,
             &mut dx_live,
             &mut dy_live,
             Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
-        );
+        )
+        .unwrap();
         assert!(
             dx_live[0].abs() > 1e-12,
             "live deadline should solve: dx={dx_live:?}"
@@ -1061,13 +1106,15 @@ mod tests {
         solve_kkt_via_schur(
             &s_fac,
             &d_inv,
+            &aug_mat,
             &a_ext,
             &r_d,
             &r_p_mod,
             &mut dx_expired,
             &mut dy_expired,
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
-        );
+        )
+        .unwrap_err();
         assert!(
             dx_expired.iter().all(|v| v.abs() < 1e-15)
                 && dy_expired.iter().all(|v| v.abs() < 1e-15),
@@ -1153,6 +1200,7 @@ mod tests {
         let mut dy = vec![0.0_f64; m_ext];
         let mut ds = vec![0.0_f64; m_ext];
 
+        let aug_mat = build_augmented_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
         let result = gondzio_correctors_schur(
             &s,
             &y,
@@ -1164,6 +1212,7 @@ mod tests {
             &sigma_vec_loop,
             &s_fac,
             &d_inv,
+            &aug_mat,
             &a_ext,
             m_ext,
             /*max_correctors=*/ 5,
@@ -1172,7 +1221,8 @@ mod tests {
             &mut dy,
             &mut ds,
             None,
-        );
+        )
+        .unwrap();
 
         // With the fix (additive): loop breaks on first iteration → returns alpha_init.
         // Under drift (multiplicative): 1.0 <= 0.9999 * 0.001 = false → loop continues

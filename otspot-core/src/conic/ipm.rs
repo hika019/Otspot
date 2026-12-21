@@ -226,6 +226,9 @@ pub(super) fn solve_in_context(
     )
     .unwrap_or_else(|| (vec![0.; n], vec![0.; p], e.clone(), e.clone()));
 
+    if kkt_caches.exhausted() {
+        return failed(problem, SolveStatus::ResourceExhausted);
+    }
     for it in 0..opts.max_iter {
         let stop_hit = kkt_caches.stopped(opts.deadline);
         // Test-only: force this iteration's deadline check regardless of the
@@ -369,11 +372,7 @@ pub(super) fn solve_in_context(
         ) {
             Some(f) => f,
             None => {
-                status = if kkt_caches.stopped(opts.deadline) {
-                    SolveStatus::Timeout
-                } else {
-                    SolveStatus::NumericalError
-                };
+                status = kkt_error_status(kkt_caches.failure(opts.deadline), opts);
                 break;
             }
         };
@@ -632,6 +631,8 @@ fn starting_point(
 fn kkt_error_status(err: KktError, opts: &ConicOptions) -> SolveStatus {
     if matches!(err, KktError::DeadlineExceeded) || opts.stop_requested() {
         SolveStatus::Timeout
+    } else if matches!(err, KktError::WouldExceedMemory) {
+        SolveStatus::ResourceExhausted
     } else {
         SolveStatus::NumericalError
     }

@@ -9,8 +9,8 @@ use crate::qp::problem::QpProblem;
 use faer::Par;
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_with_cached_perm_par, factorize_kkt_with_reserved_solve, KktConfig, KktError,
-    KktFactor,
+    factorize_kkt_with_cached_perm_par_with_context, factorize_kkt_with_reserved_solve, KktConfig,
+    KktError, KktFactor,
 };
 use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
@@ -80,7 +80,7 @@ impl FactorizeCaches {
 pub(super) enum FactorizeOutcome {
     Ok {
         factor: KktFactor,
-        d_inv: Option<Vec<f64>>,
+        d_inv: Option<SchurRecovery>,
         /// この 1 iteration で発生した regularization retry 回数 (健全性プローブ失敗含む)。
         retry_count: u32,
         /// 採用された KktFactor が iterative (MINRES) backend か。
@@ -89,6 +89,7 @@ pub(super) enum FactorizeOutcome {
         factorize_ns: u128,
     },
     Timeout,
+    ResourceExhausted,
     Failure,
 }
 
@@ -113,6 +114,12 @@ pub(super) struct FactorizeContext<'a> {
     pub kkt_cfg: KktConfig,
 }
 
+pub(super) struct SchurRecovery {
+    pub inverse: Vec<f64>,
+    pub rho: f64,
+    pub delta: f64,
+}
+
 struct SchurSystem {
     matrix: CscMatrix,
     d_inv: Vec<f64>,
@@ -130,7 +137,7 @@ pub(super) fn factorize_kkt_with_retry(
     let ldl_reg_ceiling = LDL_REG_CEILING.max(ctx.inertia_correction);
     let mut delta_retry = ctx.delta_matrix;
     let mut fac_opt: Option<KktFactor> = None;
-    let mut d_inv_opt: Option<Vec<f64>> = None;
+    let mut d_inv_opt: Option<SchurRecovery> = None;
 
     // 計測変数 (常時収集、prof flag 不要)。
     let mut retry_count: u32 = 0;
@@ -164,13 +171,14 @@ pub(super) fn factorize_kkt_with_retry(
             // Schur / DD / (DD からの) 通常経路の wrapper は内部で
             // `permute_sym_upper` を実行するため factor_us 窓に置換コピーを
             // 含む (pre-permuted 経路との境界差 — diagnostics.rs doc に明記)。
-            factorize_kkt_with_cached_perm_par(
+            factorize_kkt_with_cached_perm_par_with_context(
                 mat_for_factor,
                 perm,
                 ctx.timeout_ctx.deadline,
                 &ctx.kkt_cfg,
                 Some(ctx.n),
                 ctx.par,
+                &caches.memory,
             )
         };
         let iter_factorize = t_factor.elapsed();
@@ -195,40 +203,29 @@ pub(super) fn factorize_kkt_with_retry(
         match factor_result {
             Ok(f) => {
                 total_factorize_ns += iter_factorize_ns;
-                // Sanity probe: even factorize Ok can yield ill-conditioned K; reject via ||K·sol−rhs||/||rhs||.
-                // Iterative backend has no LDL precision concept, skip.
-                if !f.is_iterative() {
-                    // 診断: probe は factorize 呼び出し専有時間 (呼出回数は count 側)。
-                    let t_probe = std::time::Instant::now();
-                    let probe_ok = probe_ldl_health(
-                        &f,
-                        mat_for_factor,
-                        ctx.r_d_pmm,
-                        ctx.r_p_pmm,
-                        ctx.s,
-                        ctx.is_eq_ext,
-                        ctx.n,
-                    );
-                    let probe_us = t_probe.elapsed().as_micros() as u64;
-                    with_ippmm_sink(|s| {
-                        s.ipm.probe_us += probe_us;
-                        s.counts.kkt_health_probes += 1;
-                    });
-                    if !probe_ok {
-                        retry_count += 1;
-                        if rho_retry >= ldl_reg_ceiling {
-                            break;
-                        }
-                        rho_retry = (rho_retry * LDL_REG_GROWTH).min(ldl_reg_ceiling);
-                        delta_retry = (delta_retry * LDL_REG_GROWTH).min(ldl_reg_ceiling);
-                        continue;
+                let healthy = probe_ldl_health(&f, mat_for_factor, ctx);
+                if stopped(&caches.memory) {
+                    return FactorizeOutcome::Timeout;
+                }
+                if !healthy {
+                    retry_count += 1;
+                    if rho_retry >= ldl_reg_ceiling {
+                        break;
                     }
+                    rho_retry = (rho_retry * LDL_REG_GROWTH).min(ldl_reg_ceiling);
+                    delta_retry = (delta_retry * LDL_REG_GROWTH).min(ldl_reg_ceiling);
+                    continue;
                 }
                 used_iterative = f.is_iterative();
                 fac_opt = Some(f);
-                d_inv_opt = schur.map(|system| system.d_inv);
+                d_inv_opt = schur.map(|system| SchurRecovery {
+                    inverse: system.d_inv,
+                    rho: rho_retry,
+                    delta: delta_retry,
+                });
                 break;
             }
+            Err(KktError::WouldExceedMemory) => return FactorizeOutcome::ResourceExhausted,
             Err(KktError::DeadlineExceeded) => {
                 return FactorizeOutcome::Timeout;
             }
@@ -262,13 +259,14 @@ pub(super) fn factorize_kkt_with_retry(
         trace_assembly_timing(AssemblyTimingKind::OriginalMaterialize, asm_fb_us);
         let identity_perm: Vec<usize> = (0..aug_mat_fb.nrows()).collect();
         let t_fb = std::time::Instant::now();
-        let fb_result = factorize_kkt_with_cached_perm_par(
+        let fb_result = factorize_kkt_with_cached_perm_par_with_context(
             aug_mat_fb,
             &identity_perm,
             ctx.timeout_ctx.deadline,
             &ctx.kkt_cfg,
             Some(ctx.n),
             ctx.par,
+            &caches.memory,
         );
         let fb_elapsed = t_fb.elapsed();
         total_factorize_ns += fb_elapsed.as_nanos();
@@ -280,11 +278,15 @@ pub(super) fn factorize_kkt_with_retry(
             s.ipm.factor_us += fb_elapsed.as_micros() as u64;
             s.counts.kkt_factorize_attempts += 1;
         });
+        if stopped(&caches.memory) {
+            return FactorizeOutcome::Timeout;
+        }
         match fb_result {
             Ok(f) => {
                 used_iterative = f.is_iterative();
                 fac_opt = Some(f);
             }
+            Err(KktError::WouldExceedMemory) => return FactorizeOutcome::ResourceExhausted,
             Err(KktError::DeadlineExceeded) => return FactorizeOutcome::Timeout,
             Err(_) => {}
         }
@@ -399,67 +401,32 @@ fn materialize_permuted_in_assembly(
     with_ippmm_sink(|s| s.record_materialize_permuted(perm_mat_us));
 }
 
-/// (A) ||K·sol−rhs||/||rhs|| ≤ 1e-3 (LDL 大破綻 sanity, eps 独立)
-/// (B) sol_inf / rhs_inf ≤ 1/ε_machine (cond(K) が f64 域内)
-fn probe_ldl_health(
-    f: &KktFactor,
-    mat_for_factor: &CscMatrix,
-    r_d_pmm: &[f64],
-    r_p_pmm: &[f64],
-    s: &[f64],
-    is_eq_ext: &[bool],
-    n: usize,
-) -> bool {
+fn probe_ldl_health(f: &KktFactor, mat_for_factor: &CscMatrix, ctx: &FactorizeContext<'_>) -> bool {
+    let t_probe = std::time::Instant::now();
+    let n = ctx.n;
     let probe_dim = mat_for_factor.nrows();
     let mut probe_rhs = vec![0.0_f64; probe_dim];
-    probe_rhs[..n].copy_from_slice(r_d_pmm);
+    probe_rhs[..n].copy_from_slice(ctx.r_d_pmm);
     // 予測子 RHS 下半分: 不等式行は r_p + s、等式行は r_p。
     for (i, slot) in probe_rhs[n..].iter_mut().enumerate() {
-        *slot = if is_eq_ext[i] {
-            r_p_pmm[i]
+        *slot = if ctx.is_eq_ext[i] {
+            ctx.r_p_pmm[i]
         } else {
-            r_p_pmm[i] + s[i]
+            ctx.r_p_pmm[i] + ctx.s[i]
         };
     }
-    let rhs_inf = probe_rhs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if rhs_inf <= 0.0 || !rhs_inf.is_finite() {
-        return true;
-    }
-    let mut probe_sol = vec![0.0_f64; probe_dim];
-    if f.solve(&probe_rhs, &mut probe_sol).is_err() {
-        return false;
-    }
-
-    let mut kx = vec![0.0_f64; probe_dim];
-    for col in 0..mat_for_factor.ncols() {
-        let cs = mat_for_factor.col_ptr()[col];
-        let ce = mat_for_factor.col_ptr()[col + 1];
-        for ptr in cs..ce {
-            let row = mat_for_factor.row_ind()[ptr];
-            let val = mat_for_factor.values()[ptr];
-            kx[row] += val * probe_sol[col];
-            if row != col {
-                kx[col] += val * probe_sol[row];
-            }
-        }
-    }
-    let mut resid_inf = 0.0_f64;
-    for i in 0..probe_dim {
-        let r = (probe_rhs[i] - kx[i]).abs();
-        if r > resid_inf {
-            resid_inf = r;
-        }
-    }
-    let rel_resid = resid_inf / rhs_inf;
-    let sol_inf = probe_sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let f64_precision_ceiling = 1.0 / f64::EPSILON;
-    let amplification = sol_inf / rhs_inf;
-    const LDL_HEALTH_REL_TOL: f64 = 1e-3;
-    let unhealthy = !rel_resid.is_finite()
-        || rel_resid > LDL_HEALTH_REL_TOL
-        || !amplification.is_finite()
-        || amplification > f64_precision_ceiling;
-    !unhealthy
+    let healthy = otspot_num::linalg::verification::probe(
+        f,
+        mat_for_factor,
+        &probe_rhs,
+        ctx.timeout_ctx.deadline,
+    );
+    let probe_us = t_probe.elapsed().as_micros() as u64;
+    with_ippmm_sink(|s| {
+        s.ipm.probe_us += probe_us;
+        s.counts.kkt_health_probes += 1;
+    });
+    healthy
 }
 
 /// Schur auto-detect (probe).
@@ -485,17 +452,23 @@ pub(crate) fn auto_schur_enabled(
         probe_aug.row_ind(),
         timeout_ctx.deadline,
     );
-    let probe_result = otspot_num::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
+    let cfg = KktConfig {
+        max_l_nnz: options.ipm.effective_max_l_nnz(),
+        dd_ldl: options.ipm.dd_ldl,
+        minres_ir: options.ipm.effective_minres_ir(),
+    };
+    match factorize_kkt_with_cached_perm_par_with_context(
         &probe_aug,
         &probe_perm,
         timeout_ctx.deadline,
-        Some(options.ipm.effective_max_l_nnz()),
+        &cfg,
+        Some(problem.num_vars),
         par,
-    );
-    matches!(
-        probe_result,
-        Err(otspot_num::linalg::ldl::LdlError::WouldExceedBudget { .. })
-    )
+        &options.kkt_context(),
+    ) {
+        Ok(factor) => factor.is_iterative(),
+        Err(err) => matches!(err, KktError::WouldExceedMemory),
+    }
 }
 
 #[cfg(test)]
@@ -765,7 +738,9 @@ mod r1_materialize_accounting_tests {
         let (outcome, rec, _caches) = factorize_once(&fx, false, false, 0.0);
         let retry_count = match outcome {
             FactorizeOutcome::Ok { retry_count, .. } => retry_count,
-            FactorizeOutcome::Timeout | FactorizeOutcome::Failure => {
+            FactorizeOutcome::Timeout
+            | FactorizeOutcome::ResourceExhausted
+            | FactorizeOutcome::Failure => {
                 panic!("identity fallback で救済される想定 (Timeout/Failure は非期待)")
             }
         };
@@ -817,7 +792,7 @@ mod r1_materialize_accounting_tests {
     }
 
     #[test]
-    fn pre_permuted_qp_retains_workspace_for_newton_steps() {
+    fn qp_retains_operator_workspace_and_factor_until_drop() {
         let fx = fixture(true);
         let (out, _, caches) = factorize_once(&fx, false, false, 1.);
         let FactorizeOutcome::Ok { factor, .. } = out else {
@@ -825,12 +800,66 @@ mod r1_materialize_accounting_tests {
         };
         let plan = factor.symbolic_arc().unwrap();
         let n = fx.problem.num_vars + fx.sigma_vec.len();
-        let held = (plan.len_val() + n) * size_of::<f64>()
+        let k = caches.original.matrix();
+        let held = size_of_val(k.col_ptr())
+            + size_of_val(k.row_ind())
+            + size_of_val(k.values())
+            + n * size_of::<f64>()
+            + (plan.len_val() + n) * size_of::<f64>()
             + n * size_of::<usize>()
             + plan.solve_in_place_scratch::<f64>(1, Par::Seq).size_bytes();
         assert_eq!(caches.memory.memory_used_bytes(), held);
         drop(factor);
         assert_eq!(caches.memory.memory_used_bytes(), 0);
+    }
+
+    #[test]
+    fn qp_probes_minres_before_newton_steps() {
+        let fx = fixture(true);
+        let live = TimeoutCtx::new(None, None, None);
+        let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
+        let ctx = FactorizeContext {
+            problem: &fx.problem,
+            a_ext: &fx.a_ext,
+            sigma_vec: &fx.sigma_vec,
+            is_eq_ext: &fx.is_eq_ext,
+            s: &fx.s,
+            r_d_pmm: &fx.r_d_pmm,
+            r_p_pmm: &fx.r_p_pmm,
+            rho_matrix: 1.,
+            delta_matrix: 1.,
+            inertia_correction: 0.,
+            use_schur: false,
+            timeout_ctx: &live,
+            par: Par::Seq,
+            n: fx.problem.num_vars,
+            kkt_cfg: KktConfig {
+                max_l_nnz: 1,
+                ..KktConfig::default()
+            },
+        };
+        let ((out, rec), _) = capture_diagnostics(|| {
+            let start = begin_attempt(AttemptKind::Ladder, false, 1.0);
+            let out = factorize_kkt_with_retry(&ctx, &mut caches);
+            let rec = finish_attempt(
+                start,
+                AttemptOutcomeBits {
+                    termination: None,
+                    iterations: 0,
+                    numerical_failure: false,
+                    infeasibility_claim: false,
+                },
+            );
+            (out, rec)
+        });
+        assert!(matches!(
+            out,
+            FactorizeOutcome::Ok {
+                used_iterative: true,
+                ..
+            }
+        ));
+        assert_eq!(rec.counts.kkt_health_probes, 1);
     }
 
     #[test]

@@ -12,9 +12,14 @@
 //! Public API mirrors `crate::linalg::ldl::factorize_quasidefinite_with_cached_perm`
 //! so that `KktFactor::DirectDd` can be a drop-in replacement.
 
-use crate::linalg::amd::{inv_permute_vec, permute_sym_upper, permute_vec};
+use super::{
+    kkt_solver::KktError,
+    verification::{check, reserve, Verification},
+};
+use crate::linalg::amd::permute_sym_upper;
 use crate::linalg::ldl::LdlError;
 use crate::sparse::CscMatrix;
+use crate::{MemoryLease, SolveContext};
 use std::time::Instant;
 use twofloat::TwoFloat;
 
@@ -37,12 +42,42 @@ pub struct LdlFactorizationDdAmd {
     l_values: Vec<TwoFloat>,
     /// Diagonal D in TwoFloat
     d: Vec<TwoFloat>,
+    pub(super) verification: Option<Box<Verification>>,
+    _symbolic: Option<MemoryLease>,
+    _numeric: Option<MemoryLease>,
 }
 
 impl LdlFactorizationDdAmd {
     /// 因子の非ゼロ数 (L の非ゼロ数; D は対角なので除く)
     pub fn nnz_l(&self) -> usize {
         self.l_values.len()
+    }
+
+    pub(super) fn attach_verification(
+        &mut self,
+        k: &CscMatrix,
+        ctx: Option<&SolveContext>,
+    ) -> Result<(), KktError> {
+        self.verification = Some(Verification::new(k, ctx, size_of_val(self.d.as_slice()))?);
+        Ok(())
+    }
+
+    pub(super) fn try_solve(
+        &self,
+        rhs: &[f64],
+        sol: &mut [f64],
+        deadline: Option<Instant>,
+    ) -> Result<(), KktError> {
+        if let Some(v) = &self.verification {
+            v.solve(rhs, sol, deadline, |out| {
+                self.solve(rhs, out);
+                Ok(())
+            })
+        } else {
+            check(deadline, None)?;
+            self.solve(rhs, sol);
+            check(deadline, None)
+        }
     }
 
     /// AMD 付き LDL^T x = b を DD 精度で解く。
@@ -55,8 +90,7 @@ impl LdlFactorizationDdAmd {
     /// 6. TwoFloat → f64 に丸めて逆置換
     pub fn solve(&self, rhs: &[f64], sol: &mut [f64]) {
         let n = self.n;
-        let b_p = permute_vec(rhs, &self.perm);
-        let mut x: Vec<TwoFloat> = b_p.iter().map(|&v| TwoFloat::from(v)).collect();
+        let mut x: Vec<TwoFloat> = self.perm.iter().map(|&i| TwoFloat::from(rhs[i])).collect();
 
         // forward solve: L y = b_p
         // L は単位対角なので y[j] はそのまま。j が確定したら子ノード i (>j) に
@@ -85,9 +119,9 @@ impl LdlFactorizationDdAmd {
             x[j] -= sum;
         }
 
-        let x_f64: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
-        let out = inv_permute_vec(&x_f64, &self.perm);
-        sol.copy_from_slice(&out);
+        for (&i, &value) in self.perm.iter().zip(&x) {
+            sol[i] = f64::from(value);
+        }
     }
 }
 
@@ -263,32 +297,84 @@ pub fn factorize_quasidefinite_with_cached_perm_dd(
     let (col_ptr, row_ind, values) =
         permute_sym_upper(n, &mat.col_ptr, &mat.row_ind, &mat.values, perm);
 
-    let (parent, l_col_ptr) = ldl_symbolic(n, &col_ptr, &row_ind);
+    let upper = CscMatrix {
+        nrows: n,
+        ncols: n,
+        col_ptr,
+        row_ind,
+        values,
+    };
+    let mut factor =
+        factorize_pre_permuted_dd(&upper, perm, deadline, None).map_err(|err| match err {
+            KktError::DeadlineExceeded => LdlError::DeadlineExceeded,
+            _ => LdlError::SingularOrIndefinite,
+        })?;
+    factor.verification = Some(Verification::unbudgeted(mat.clone()));
+    Ok(factor)
+}
 
-    if let Some(d) = deadline {
-        if Instant::now() >= d {
-            return Err(LdlError::DeadlineExceeded);
-        }
+pub(super) fn factorize_pre_permuted_dd(
+    mat: &CscMatrix,
+    perm: &[usize],
+    deadline: Option<Instant>,
+    ctx: Option<&SolveContext>,
+) -> Result<LdlFactorizationDdAmd, KktError> {
+    check(deadline, ctx)?;
+    let n = mat.nrows();
+    if n != perm.len() {
+        return Err(KktError::SingularOrIndefinite);
     }
-
-    let signs = crate::linalg::ldl::extract_diagonal_signs(n, &col_ptr, &row_ind, &values);
-    let (l_row_ind, l_values, d_vec) = ldl_numeric_dd(
+    let overflow = || KktError::WouldExceedMemory;
+    // Parent, flags, column counts and column pointers coexist in symbolic.
+    let indices = |arrays: usize| {
+        n.checked_mul(arrays)?
+            .checked_add(1)?
+            .checked_mul(size_of::<usize>())
+    };
+    let mut symbolic = reserve(ctx, indices(4).ok_or_else(overflow)?)?;
+    let (parent, l_col_ptr) = ldl_symbolic(n, mat.col_ptr(), mat.row_ind());
+    check(deadline, ctx)?;
+    if let Some(lease) = &mut symbolic {
+        // The permutation takes the parent's place after numeric factorization.
+        lease.shrink(indices(2).ok_or_else(overflow)?);
+    }
+    // Keep L, D and one solve vector (replacing y). Release signs and index work.
+    let held = l_col_ptr[n]
+        .checked_mul(size_of::<usize>() + size_of::<TwoFloat>())
+        .and_then(|l| l.checked_add(n.checked_mul(size_of::<[TwoFloat; 2]>())?))
+        .ok_or_else(overflow)?;
+    let peak = n
+        .checked_mul(size_of::<[usize; 3]>() + size_of::<i8>())
+        .and_then(|w| held.checked_add(w))
+        .ok_or_else(overflow)?;
+    let mut numeric = reserve(ctx, peak)?;
+    let signs =
+        crate::linalg::ldl::extract_diagonal_signs(n, mat.col_ptr(), mat.row_ind(), mat.values());
+    let result = ldl_numeric_dd(
         n,
-        &col_ptr,
-        &row_ind,
-        &values,
+        mat.col_ptr(),
+        mat.row_ind(),
+        mat.values(),
         &parent,
         &l_col_ptr,
         Some(&signs),
-    )?;
-
+    );
+    drop((parent, signs));
+    check(deadline, ctx)?;
+    let (l_row_ind, l_values, d) = result.map_err(|_| KktError::SingularOrIndefinite)?;
+    if let Some(lease) = &mut numeric {
+        lease.shrink(held);
+    }
     Ok(LdlFactorizationDdAmd {
         n,
         perm: perm.to_vec(),
         l_col_ptr,
         l_row_ind,
         l_values,
-        d: d_vec,
+        d,
+        verification: None,
+        _symbolic: symbolic,
+        _numeric: numeric,
     })
 }
 

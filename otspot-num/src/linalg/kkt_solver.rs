@@ -1,10 +1,14 @@
 //! Common KKT-solver trait abstracting `K · u = rhs` for IPM/IPPMM Newton steps.
 //! Implementations expose `factorize` + `solve` (with deadline awareness) and report
 //! failures in distinct categories so the dispatcher can fall back from direct to
-//! iterative methods on memory pressure or singularity.
+//! iterative methods on memory pressure according to the caller’s budget.
 
+mod minres_ledger;
 mod reserved_solve;
-pub use reserved_solve::factorize_kkt_with_reserved_solve;
+use crate::linalg::verification::check;
+use reserved_solve::select;
+pub mod residual;
+pub use reserved_solve::{after_direct_retries, factorize_kkt_with_reserved_solve};
 
 use crate::sparse::CscMatrix;
 use std::time::Instant;
@@ -82,8 +86,8 @@ impl std::error::Error for KktError {}
 pub trait KktSolver: Send {
     /// 1 つの右辺に対して `K · u = rhs` を解いて `sol` に書き込む。
     ///
-    /// `deadline` は反復法のときだけ意味を持つ (直接法は事前因子化済みなので
-    /// solve は速い)。実装は反復中に `Instant::now() >= deadline` を確認して
+    /// 直接法・反復法とも期限を尊重する。
+    /// 実装は反復中に `Instant::now() >= deadline` を確認して
     /// 早期終了することを推奨。
     fn solve(
         &self,
@@ -153,40 +157,27 @@ impl KktSolver for DirectLdl {
         &self,
         rhs: &[f64],
         sol: &mut [f64],
-        _deadline: Option<Instant>,
+        deadline: Option<Instant>,
     ) -> Result<(), KktError> {
         let factor = self.factor.as_ref().ok_or(KktError::SingularOrIndefinite)?;
-        factor.solve(rhs, sol);
-        Ok(())
+        factor.try_solve(rhs, sol, deadline)
     }
 
     fn refactor(&mut self, k: &CscMatrix, deadline: Option<Instant>) -> Result<(), KktError> {
         if k.nrows != self.n || k.ncols != self.n {
             return Err(KktError::SingularOrIndefinite);
         }
-        match crate::linalg::ldl::factorize_quasidefinite_with_amd_budget_par(
+        check(deadline, None)?;
+        let f = crate::linalg::ldl::factorize_quasidefinite_with_amd_budget_par(
             k,
             deadline,
             self.max_l_nnz,
             self.par,
-        ) {
-            Ok(f) => {
-                self.factor = Some(f);
-                Ok(())
-            }
-            Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => {
-                self.factor = None;
-                Err(KktError::DeadlineExceeded)
-            }
-            Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {
-                self.factor = None;
-                Err(KktError::SingularOrIndefinite)
-            }
-            Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-                self.factor = None;
-                Err(KktError::WouldExceedMemory)
-            }
-        }
+        )
+        .map_err(reserved_solve::ldl_error)?;
+        check(deadline, None)?;
+        self.factor = Some(f);
+        Ok(())
     }
 
     fn dim(&self) -> usize {
@@ -260,7 +251,7 @@ impl PreconditionedMinresWorkspace {
 /// factorisation would exceed the memory budget. `BlockDiag` exploits the saddle-point
 /// block structure and is typically much more effective than plain `Jacobi`.
 pub struct PreconditionedMinres {
-    k: CscMatrix,
+    pub(super) k: CscMatrix,
     m_inv_diag: Vec<f64>,
     kind: PreconditionerKind,
     max_iter: usize,
@@ -272,6 +263,7 @@ pub struct PreconditionedMinres {
     /// Uses `try_lock` so sequential predictor/corrector solves reuse buffers with
     /// zero allocation while concurrent `&self` callers never block or deadlock.
     workspace: Box<std::sync::Mutex<PreconditionedMinresWorkspace>>,
+    ledger: Option<minres_ledger::MinresLedger>,
 }
 
 /// Clamp preconditioner diagonal entries below this to avoid blowing up M^{-1}.
@@ -320,78 +312,50 @@ impl PreconditionedMinres {
     }
 
     pub fn new(k: CscMatrix) -> Self {
-        let kind = PreconditionerKind::Jacobi;
-        let m_inv_diag = compute_inv_diag(&k, kind);
-        let n = k.nrows;
-        Self {
-            k,
-            m_inv_diag,
-            kind,
-            max_iter: MINRES_MAX_ITER_MULTIPLIER * n,
-            tol: MINRES_DEFAULT_TOL,
-            ir_steps: 0,
-            workspace: Box::new(std::sync::Mutex::new(
-                PreconditionedMinresWorkspace::with_minres_capacity(n),
-            )),
-        }
+        Self::new_inexact(k, MINRES_DEFAULT_TOL, 0)
     }
-
-    /// Inexact-Newton variant of the block-diagonal saddle-point preconditioner.
-    /// `eta` is the MINRES forcing term η ∈ (0, 1]; `ir` is iterative-refinement rounds.
     pub fn with_block_diag_inexact(k: CscMatrix, n_top: usize, eta: f64, ir: usize) -> Self {
-        let kind = PreconditionerKind::BlockDiag { n_top };
-        let m_inv_diag = compute_inv_diag(&k, kind);
-        let n = k.nrows;
-        let ws = if ir > 0 {
-            PreconditionedMinresWorkspace::with_capacity(n)
-        } else {
-            PreconditionedMinresWorkspace::with_minres_capacity(n)
-        };
-        Self {
-            k,
-            m_inv_diag,
-            kind,
-            max_iter: 2 * n,
-            tol: eta,
-            ir_steps: ir,
-            workspace: Box::new(std::sync::Mutex::new(ws)),
-        }
+        Self::from_owned(k, Some(n_top), eta, ir)
     }
-
-    /// Inexact-Newton variant of `new` (Jacobi preconditioner).
-    /// `eta` is the MINRES forcing term η ∈ (0, 1]; `ir` is iterative-refinement rounds.
     pub fn new_inexact(k: CscMatrix, eta: f64, ir: usize) -> Self {
-        let kind = PreconditionerKind::Jacobi;
-        let m_inv_diag = compute_inv_diag(&k, kind);
-        let n = k.nrows;
-        let ws = if ir > 0 {
+        Self::from_owned(k, None, eta, ir)
+    }
+
+    fn workspace(n: usize, ir: usize) -> PreconditionedMinresWorkspace {
+        if ir > 0 {
             PreconditionedMinresWorkspace::with_capacity(n)
         } else {
             PreconditionedMinresWorkspace::with_minres_capacity(n)
+        }
+    }
+
+    fn from_owned(k: CscMatrix, n_top: Option<usize>, tol: f64, ir_steps: usize) -> Self {
+        let n = k.nrows;
+        let kind = match n_top {
+            Some(n_top) if n_top <= n => PreconditionerKind::BlockDiag { n_top },
+            _ => PreconditionerKind::Jacobi,
         };
+        let m_inv_diag = compute_inv_diag(&k, kind);
         Self {
             k,
             m_inv_diag,
             kind,
-            max_iter: 2 * n,
-            tol: eta,
-            ir_steps: ir,
-            workspace: Box::new(std::sync::Mutex::new(ws)),
+            max_iter: n.saturating_mul(MINRES_MAX_ITER_MULTIPLIER),
+            tol,
+            ir_steps,
+            workspace: Box::new(std::sync::Mutex::new(Self::workspace(n, ir_steps))),
+            ledger: None,
         }
     }
 
-    /// 呼び出し元所有の [`PreconditionedMinresWorkspace`] を再利用して `K · sol = rhs` を解く。
-    ///
-    /// `ws` が十分な容量を持つ場合（IR 有効時は `ws.capacity() >= self.dim()`、
-    /// IR 無効時は `ws.minres_capacity() >= self.dim()`）、MINRES 反復および IR ラウンドを
-    /// 含め求解全体でヒープ割当を行わない。
-    pub fn solve_with_workspace(
+    fn solve_inner(
         &self,
         rhs: &[f64],
         sol: &mut [f64],
         deadline: Option<Instant>,
         ws: &mut PreconditionedMinresWorkspace,
     ) -> Result<(), KktError> {
+        super::verification::check_dimensions(&self.k, rhs, sol)?;
         sol.fill(0.0);
         let k = &self.k;
         let m_inv = &self.m_inv_diag;
@@ -411,50 +375,57 @@ impl PreconditionedMinres {
                     sol,
                     self.tol,
                     self.max_iter,
-                    || deadline.is_some_and(|d| Instant::now() >= d),
+                    || self.stopped(deadline),
                     minres_ws,
                 )
             };
         let stats = run_minres(sol, rhs, &mut ws.minres);
+        if self.stopped(deadline) {
+            return Err(KktError::DeadlineExceeded);
+        }
+        if self.ir_steps == 0 {
+            return if stats.converged {
+                Ok(())
+            } else {
+                Err(KktError::DidNotConverge)
+            };
+        }
 
-        // Iterative refinement: each round reapplies MINRES to `r = rhs − K·sol` so the
-        // effective relative residual is driven toward `tol^(ir_steps + 1)`. Bailing on
-        // the deadline is safe — IR only adds to `sol`, never replaces the initial solve.
-        if self.ir_steps > 0 {
-            ws.ensure_ir_size(n);
-            let rhs_norm = rhs.iter().fold(0.0_f64, |a, &v| a + v * v).sqrt();
-            for _ in 0..self.ir_steps {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    break;
-                }
-                // residual = rhs - K·sol
-                crate::linalg::minres::matvec_sym_upper(k, sol, &mut ws.residual);
-                let mut r_norm_sq = 0.0_f64;
-                for i in 0..n {
-                    ws.residual[i] = rhs[i] - ws.residual[i];
-                    r_norm_sq += ws.residual[i] * ws.residual[i];
-                }
-                let r_norm = r_norm_sq.sqrt();
-                // Saddle-point conditioning amplifies the relative residual, so only
-                // bail at the f64 norm floor (1e-14), not at `tol²`.
-                if rhs_norm > 0.0 && r_norm <= 1e-14 * rhs_norm {
-                    break;
-                }
-                ws.delta.fill(0.0);
-                run_minres(&mut ws.delta, &ws.residual, &mut ws.minres);
-                for i in 0..n {
-                    sol[i] += ws.delta[i];
-                }
+        // Continue refinement down to the existing relative roundoff floor.
+        const IR_FLOOR: f64 = 1e-14;
+        ws.ensure_ir_size(n);
+        let b = residual::Norm::of(rhs).ok_or(KktError::DidNotConverge)?;
+        for step in 0..=self.ir_steps {
+            if self.stopped(deadline) {
+                return Err(KktError::DeadlineExceeded);
+            }
+            let r = residual::measure(
+                |x, y| crate::linalg::minres::matvec_sym_upper(k, x, y),
+                rhs,
+                sol,
+                &mut ws.residual,
+            );
+            if self.stopped(deadline) {
+                return Err(KktError::DeadlineExceeded);
+            }
+            let r = r.ok_or(KktError::DidNotConverge)?;
+            if step == self.ir_steps || r.within(b, IR_FLOOR.min(self.tol)) {
+                return if r.within(b, self.tol) {
+                    Ok(())
+                } else {
+                    Err(KktError::DidNotConverge)
+                };
+            }
+            ws.delta.fill(0.0);
+            run_minres(&mut ws.delta, &ws.residual, &mut ws.minres);
+            if self.stopped(deadline) {
+                return Err(KktError::DeadlineExceeded);
+            }
+            for (xi, dx) in sol.iter_mut().zip(&ws.delta) {
+                *xi += dx;
             }
         }
-
-        if stats.converged {
-            Ok(())
-        } else if deadline.is_some_and(|d| Instant::now() >= d) {
-            Err(KktError::DeadlineExceeded)
-        } else {
-            Err(KktError::DidNotConverge)
-        }
+        unreachable!("the final refinement step returns its verified residual")
     }
 }
 
@@ -529,44 +500,6 @@ fn compute_block_diag_inv_into(k: &CscMatrix, n_top: usize, out: &mut Vec<f64>) 
     }
 }
 
-impl KktSolver for PreconditionedMinres {
-    fn solve(
-        &self,
-        rhs: &[f64],
-        sol: &mut [f64],
-        deadline: Option<Instant>,
-    ) -> Result<(), KktError> {
-        if let Ok(mut ws) = self.workspace.try_lock() {
-            self.solve_with_workspace(rhs, sol, deadline, &mut ws)
-        } else {
-            let mut ws = if self.ir_steps > 0 {
-                PreconditionedMinresWorkspace::with_capacity(self.k.nrows)
-            } else {
-                PreconditionedMinresWorkspace::with_minres_capacity(self.k.nrows)
-            };
-            self.solve_with_workspace(rhs, sol, deadline, &mut ws)
-        }
-    }
-
-    fn refactor(&mut self, k: &CscMatrix, _deadline: Option<Instant>) -> Result<(), KktError> {
-        if k.nrows != self.dim() || k.ncols != self.dim() {
-            return Err(KktError::SingularOrIndefinite);
-        }
-        compute_inv_diag_into(k, self.kind, &mut self.m_inv_diag);
-        self.k.col_ptr.clear();
-        self.k.col_ptr.extend_from_slice(&k.col_ptr);
-        self.k.row_ind.clear();
-        self.k.row_ind.extend_from_slice(&k.row_ind);
-        self.k.values.clear();
-        self.k.values.extend_from_slice(&k.values);
-        Ok(())
-    }
-
-    fn dim(&self) -> usize {
-        self.k.nrows
-    }
-}
-
 /// LDL-compatible factor type with enum-dispatched backends. `Direct` and `DirectDd`
 /// hold factorisations (f64 / TwoFloat); `Iterative` keeps K for MINRES.
 pub enum KktFactor {
@@ -617,10 +550,7 @@ impl KktFactor {
         }
         match self {
             KktFactor::Direct(ldl) => ldl.try_solve(rhs, sol, deadline),
-            KktFactor::DirectDd(ldl_dd) => {
-                ldl_dd.solve(rhs, sol);
-                Ok(())
-            }
+            KktFactor::DirectDd(ldl_dd) => ldl_dd.try_solve(rhs, sol, deadline),
             KktFactor::Iterative(minres) => minres.solve(rhs, sol, deadline),
         }
     }
@@ -639,10 +569,7 @@ impl KktFactor {
         }
         match self {
             KktFactor::Direct(ldl) => ldl.try_solve(rhs, sol, deadline),
-            KktFactor::DirectDd(ldl_dd) => {
-                ldl_dd.solve(rhs, sol);
-                Ok(())
-            }
+            KktFactor::DirectDd(ldl_dd) => ldl_dd.try_solve(rhs, sol, deadline),
             KktFactor::Iterative(minres) => minres.solve_with_workspace(rhs, sol, deadline, ws),
         }
     }
@@ -664,63 +591,31 @@ pub fn factorize_kkt_with_cached_perm_par(
     n_top: Option<usize>,
     par: faer::Par,
 ) -> Result<KktFactor, KktError> {
-    if cfg.dd_ldl {
-        // TwoFloat (~106-bit) LDL for ill-conditioned systems.
-        // Run f64 symbolic factorisation first to honour the same memory budget.
-        match crate::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
-            k,
-            perm,
-            deadline,
-            Some(cfg.max_l_nnz),
-            par,
-        ) {
-            Ok(_) => {
-                match crate::linalg::ldl_dd::factorize_quasidefinite_with_cached_perm_dd(
-                    k, perm, deadline,
-                ) {
-                    Ok(f) => {
-                        return Ok(KktFactor::DirectDd(f));
-                    }
-                    Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => {
-                        return Err(KktError::DeadlineExceeded);
-                    }
-                    Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {
-                        return Err(KktError::SingularOrIndefinite);
-                    }
-                    Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-                        // Unreachable for the DD path (no budget check); fall through to MINRES.
-                    }
-                }
-            }
-            Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-                // f64-budget exceeded → DD would exceed it too; fall back to MINRES (f64).
-            }
-            Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => {
-                return Err(KktError::DeadlineExceeded);
-            }
-            Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {
-                return Err(KktError::SingularOrIndefinite);
-            }
-        }
-        return Ok(iterative_fallback(k, n_top, cfg));
-    }
+    select(k, None, perm, deadline, cfg, n_top, None, par, None, false)
+}
 
-    match crate::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
+/// The shared-budget counterpart, reserving one direct solve for IPM.
+pub fn factorize_kkt_with_cached_perm_par_with_context(
+    k: &CscMatrix,
+    perm: &[usize],
+    deadline: Option<Instant>,
+    cfg: &KktConfig,
+    n_top: Option<usize>,
+    par: faer::Par,
+    ctx: &crate::SolveContext,
+) -> Result<KktFactor, KktError> {
+    select(
         k,
+        None,
         perm,
         deadline,
-        Some(cfg.max_l_nnz),
+        cfg,
+        n_top,
+        None,
         par,
-    ) {
-        Ok(f) => Ok(KktFactor::Direct(f)),
-        Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-            Ok(iterative_fallback(k, n_top, cfg))
-        }
-        Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => Err(KktError::DeadlineExceeded),
-        Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {
-            Err(KktError::SingularOrIndefinite)
-        }
-    }
+        Some(ctx),
+        true,
+    )
 }
 
 /// Pre-permuted fast path with full control (par + cached symbolic).
@@ -737,9 +632,9 @@ pub fn factorize_kkt_pre_permuted_cached_par(
     >,
     par: faer::Par,
 ) -> Result<KktFactor, KktError> {
-    pre_permuted_factor(
-        pre_permuted_k,
+    select(
         unpermuted_k,
+        Some(pre_permuted_k),
         perm,
         deadline,
         cfg,
@@ -747,6 +642,7 @@ pub fn factorize_kkt_pre_permuted_cached_par(
         cached_symbolic,
         par,
         None,
+        false,
     )
 }
 
@@ -754,7 +650,7 @@ pub fn factorize_kkt_pre_permuted_cached_par(
 /// against the shared context. A denied attempt falls back to MINRES.
 /// Each f64 direct KKT solve reserves its own temporary workspace on demand.
 /// Use [`factorize_kkt_with_reserved_solve`] to guarantee space for one solve.
-/// The faer symbolic plan and its scratch, DD and MINRES are outside this ledger.
+/// MINRES storage uses the same ledger. The faer symbolic plan and scratch are excluded.
 /// Cancellation and deadline expiry both return [`KktError::DeadlineExceeded`].
 pub fn factorize_kkt_pre_permuted_cached_par_with_context(
     pre_permuted_k: &CscMatrix,
@@ -769,9 +665,9 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
     par: faer::Par,
     ctx: &crate::SolveContext,
 ) -> Result<KktFactor, KktError> {
-    pre_permuted_factor(
-        pre_permuted_k,
+    select(
         unpermuted_k,
+        Some(pre_permuted_k),
         perm,
         deadline,
         cfg,
@@ -779,66 +675,8 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
         cached_symbolic,
         par,
         Some(ctx),
+        false,
     )
-}
-
-fn iterative_fallback(k: &CscMatrix, n_top: Option<usize>, cfg: &KktConfig) -> KktFactor {
-    let eta = MINRES_INEXACT_NEWTON_ETA;
-    let ir = cfg.minres_ir;
-    KktFactor::Iterative(match n_top {
-        Some(n) if n <= k.nrows => {
-            PreconditionedMinres::with_block_diag_inexact(k.clone(), n, eta, ir)
-        }
-        _ => PreconditionedMinres::new_inexact(k.clone(), eta, ir),
-    })
-}
-
-fn pre_permuted_factor(
-    pre_permuted_k: &CscMatrix,
-    unpermuted_k: &CscMatrix,
-    perm: &[usize],
-    deadline: Option<Instant>,
-    cfg: &KktConfig,
-    n_top: Option<usize>,
-    cached_symbolic: Option<
-        std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>,
-    >,
-    par: faer::Par,
-    ctx: Option<&crate::SolveContext>,
-) -> Result<KktFactor, KktError> {
-    let check = || {
-        crate::linalg::ldl::check_ldl_stop(deadline, ctx).map_err(|_| KktError::DeadlineExceeded)
-    };
-    check()?;
-    // The DD LDL path doesn't accept a pre-permuted matrix; fall back to the standard route.
-    if cfg.dd_ldl {
-        let result =
-            factorize_kkt_with_cached_perm_par(unpermuted_k, perm, deadline, cfg, n_top, par);
-        check()?;
-        return result;
-    }
-    let result = crate::linalg::ldl::pre_permuted_attempt(
-        pre_permuted_k,
-        perm,
-        deadline,
-        Some(cfg.max_l_nnz),
-        cached_symbolic,
-        par,
-        ctx,
-    );
-    check()?;
-    match result {
-        Ok(Some(f)) => Ok(KktFactor::Direct(f)),
-        Ok(None) | Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-            let fallback = iterative_fallback(unpermuted_k, n_top, cfg);
-            check()?;
-            Ok(fallback)
-        }
-        Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => Err(KktError::DeadlineExceeded),
-        Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {
-            Err(KktError::SingularOrIndefinite)
-        }
-    }
 }
 
 impl KktFactor {
@@ -859,43 +697,45 @@ pub enum KktBackend {
     Iterative,
 }
 
-/// Try the direct LDL backend first; once it reports `WouldExceedMemory`, switch
-/// permanently to MINRES. Numerical / deadline failures still propagate up. The decision
-/// is driven by measured `L_nnz` vs the configured memory budget rather than any
-/// problem-size heuristic.
+/// Try LDL first and retain MINRES once a memory fallback succeeds.
+/// Both backends share the context budget when supplied. Numerical and
+/// deadline failures propagate to the caller.
 pub struct AutoKktSolver {
     n: usize,
-    /// Cleared once `WouldExceedMemory` is observed so subsequent calls skip direct.
-    direct: Option<DirectLdl>,
-    /// Lazily constructed; only built once we need MINRES.
-    iterative: Option<PreconditionedMinres>,
-    last_used: Option<KktBackend>,
+    factor: Option<KktFactor>,
+    cfg: KktConfig,
+    context: Option<crate::SolveContext>,
 }
 
 impl AutoKktSolver {
     pub fn new(n: usize) -> Self {
-        Self {
-            n,
-            direct: Some(DirectLdl::with_budget(
-                n,
-                DEFAULT_MEMORY_BUDGET_BYTES / BYTES_PER_L_ENTRY,
-            )),
-            iterative: None,
-            last_used: None,
-        }
+        Self::with_budget(n, max_l_nnz_from_budget())
     }
-
     pub fn with_budget(n: usize, max_l_nnz: usize) -> Self {
         Self {
             n,
-            direct: Some(DirectLdl::with_budget(n, max_l_nnz)),
-            iterative: None,
-            last_used: None,
+            factor: None,
+            cfg: KktConfig {
+                max_l_nnz,
+                ..Default::default()
+            },
+            context: None,
         }
     }
-
+    pub fn with_context(n: usize, max_l_nnz: usize, context: &crate::SolveContext) -> Self {
+        Self {
+            context: Some(context.clone()),
+            ..Self::with_budget(n, max_l_nnz)
+        }
+    }
     pub fn last_backend(&self) -> Option<KktBackend> {
-        self.last_used
+        self.factor.as_ref().map(|f| {
+            if f.is_iterative() {
+                KktBackend::Iterative
+            } else {
+                KktBackend::Direct
+            }
+        })
     }
 }
 
@@ -906,49 +746,39 @@ impl KktSolver for AutoKktSolver {
         sol: &mut [f64],
         deadline: Option<Instant>,
     ) -> Result<(), KktError> {
-        match self.last_used {
-            Some(KktBackend::Direct) => self
-                .direct
-                .as_ref()
-                .ok_or(KktError::SingularOrIndefinite)?
-                .solve(rhs, sol, deadline),
-            Some(KktBackend::Iterative) => self
-                .iterative
-                .as_ref()
-                .ok_or(KktError::SingularOrIndefinite)?
-                .solve(rhs, sol, deadline),
-            None => Err(KktError::SingularOrIndefinite),
-        }
+        check(deadline, self.context.as_ref())?;
+        self.factor
+            .as_ref()
+            .ok_or(KktError::SingularOrIndefinite)?
+            .solve_with_deadline(rhs, sol, deadline)
     }
-
     fn refactor(&mut self, k: &CscMatrix, deadline: Option<Instant>) -> Result<(), KktError> {
+        let ctx = self.context.as_ref();
+        check(deadline, ctx)?;
         if k.nrows != self.n || k.ncols != self.n {
             return Err(KktError::SingularOrIndefinite);
         }
-
-        if let Some(direct) = self.direct.as_mut() {
-            match direct.refactor(k, deadline) {
-                Ok(()) => {
-                    self.last_used = Some(KktBackend::Direct);
-                    return Ok(());
-                }
-                Err(KktError::WouldExceedMemory) => {
-                    // Disable the direct backend permanently once budget is exceeded.
-                    self.direct = None;
-                }
-                Err(e) => return Err(e),
-            }
+        if let Some(KktFactor::Iterative(it)) = &mut self.factor {
+            return it.refactor(k, deadline);
         }
-
-        if let Some(it) = self.iterative.as_mut() {
-            it.refactor(k, deadline)?;
-        } else {
-            self.iterative = Some(PreconditionedMinres::new(k.clone()));
-        }
-        self.last_used = Some(KktBackend::Iterative);
+        let perm =
+            crate::linalg::amd::amd_with_deadline(self.n, k.col_ptr(), k.row_ind(), deadline);
+        let mut factor = select(
+            k,
+            None,
+            &perm,
+            deadline,
+            &self.cfg,
+            None,
+            None,
+            faer::Par::Seq,
+            ctx,
+            true,
+        )?;
+        factor.set_iterative_tol(MINRES_DEFAULT_TOL);
+        self.factor = Some(factor);
         Ok(())
     }
-
     fn dim(&self) -> usize {
         self.n
     }

@@ -1,8 +1,8 @@
 //! MINRES (Paige-Saunders 1975) for symmetric (possibly indefinite) `K · u = rhs`.
 //!
 //! IPM/IPPMM の鞍点 KKT 系 K = [Q+Σ_x, A^T; A, -Σ_y] は対称だが不定値で、CG
-//! (= 正定値専用) は使えない。MINRES は対称不定値で動き、各反復は 1 回の
-//! `K · v` 行列ベクトル積のみ。メモリは O(n) で fill-in を起こさない。
+//! (= 正定値専用) は使えない。MINRES は対称不定値で動き、各 Lanczos ステップのほか、収束検証にも
+//! `K · v` 行列ベクトル積を使う。メモリは O(n) で fill-in を起こさない。
 //!
 //! 実装は SciPy `scipy.sparse.linalg.minres` (= Stanford SOL minres.m) と同じ
 //! Givens-recurrence 構造を採用する。[`MinresWorkspace`] を介して 6 本の O(n)
@@ -17,7 +17,7 @@ pub struct MinresStats {
     pub iters: usize,
     /// Givens recurrence による残差ノルム ||r_k||_2 推定
     pub residual_estimate: f64,
-    /// 収束したか (`residual_estimate <= tol * ||b||_2`)
+    /// 元の方程式で `||b - Kx||₂ <= tol * ||b||₂` を確認済み。
     pub converged: bool,
 }
 
@@ -158,151 +158,166 @@ where
         };
     }
 
+    use super::kkt_solver::residual::{measure, Norm};
+    let mut stats = MinresStats {
+        iters: 0,
+        residual_estimate: f64::INFINITY,
+        converged: false,
+    };
     ws.ensure_size(n);
-    let b_norm = norm2(b).max(f64::MIN_POSITIVE);
-
-    // r1 = b - K x0 (y を K·x0 の一時バッファとして利用)
-    ws.y.fill(0.0);
-    matvec(x, &mut ws.y);
-    for ((r1i, &bi), &ki) in ws.r1.iter_mut().zip(b.iter()).zip(ws.y.iter()) {
-        *r1i = bi - ki;
+    if should_stop() || !tol.is_finite() || tol < 0.0 {
+        return stats;
     }
-    let r1_norm = norm2(&ws.r1);
-    if r1_norm <= tol * b_norm {
-        return MinresStats {
-            iters: 0,
-            residual_estimate: r1_norm,
-            converged: true,
+    let Some(rhs) = Norm::of(b) else { return stats };
+    // For a zero initial guess the exact residual is b, with no operator call.
+    let mut start = if rhs.value() > 0. && tol < 1. && x.iter().all(|&xi| xi == 0.) {
+        ws.r1.copy_from_slice(b);
+        rhs
+    } else {
+        let Some(r) = measure(&mut matvec, b, x, &mut ws.r1) else {
+            return stats;
         };
+        r
+    };
+    stats.residual_estimate = start.value();
+    if start.within(rhs, tol) || max_iter == 0 {
+        stats.converged = start.within(rhs, tol) && !should_stop();
+        return stats;
     }
 
-    // y = M^{-1} r1
-    precond(&ws.r1, &mut ws.y);
-    // beta1 = sqrt(<r1, y>)  (M^{-1}-norm)
-    let beta1_sq = dot(&ws.r1, &ws.y);
-    if !beta1_sq.is_finite() || beta1_sq <= 0.0 {
-        // 前処理が SPD でない / 数値ゼロ / NaN → 既に解けている扱いか即時破綻
-        return MinresStats {
-            iters: 0,
-            residual_estimate: r1_norm,
-            converged: r1_norm <= tol * b_norm,
-        };
-    }
-    let beta1 = beta1_sq.sqrt();
-
-    // 状態変数 (SciPy minres と同じ命名)
-    ws.r2.copy_from_slice(&ws.r1);
-    ws.w.fill(0.0);
-    ws.w2.fill(0.0);
-    let mut beta = beta1;
-    let mut oldb = 0.0_f64;
-    let mut dbar = 0.0_f64;
-    let mut epsln = 0.0_f64;
-    let mut phibar = beta1;
-    let mut cs = -1.0_f64;
-    let mut sn = 0.0_f64;
-
-    let mut residual_estimate = beta1;
-    let mut last_iter = 0usize;
-    let mut converged = false;
-
-    for itn in 1..=max_iter {
-        last_iter = itn;
+    'restart: loop {
         if should_stop() {
-            break;
+            return stats;
         }
-
-        // ── Lanczos step ──────────────────────────────
-        // v = y / beta
-        let s_inv = 1.0 / beta;
-        for (vi, &yi) in ws.v.iter_mut().zip(ws.y.iter()) {
-            *vi = yi * s_inv;
+        // y = M^{-1} r1
+        precond(&ws.r1, &mut ws.y);
+        // beta1 = sqrt(<r1, y>)  (M^{-1}-norm)
+        let beta1_sq = dot(&ws.r1, &ws.y);
+        if !beta1_sq.is_finite() || beta1_sq <= 0.0 {
+            return stats;
         }
+        let beta1 = beta1_sq.sqrt();
 
-        // y = K v
-        matvec(&ws.v, &mut ws.y);
+        // 状態変数 (SciPy minres と同じ命名)
+        ws.r2.copy_from_slice(&ws.r1);
+        ws.w.fill(0.0);
+        ws.w2.fill(0.0);
+        let mut beta = beta1;
+        let mut oldb = 0.0_f64;
+        let mut dbar = 0.0_f64;
+        let mut epsln = 0.0_f64;
+        let mut phibar = beta1;
+        let mut cs = -1.0_f64;
+        let mut sn = 0.0_f64;
 
-        // y = y - (beta / oldb) * r1   (itn >= 2 のみ)
-        if itn >= 2 {
-            let factor = beta / oldb;
-            for (yi, &r1i) in ws.y.iter_mut().zip(ws.r1.iter()) {
-                *yi -= factor * r1i;
+        let mut itn = 0;
+        loop {
+            if should_stop() {
+                return stats;
             }
+            itn += 1;
+            stats.iters += 1;
+
+            // ── Lanczos step ──────────────────────────────
+            // v = y / beta
+            let s_inv = 1.0 / beta;
+            for (vi, &yi) in ws.v.iter_mut().zip(ws.y.iter()) {
+                *vi = yi * s_inv;
+            }
+
+            // y = K v
+            matvec(&ws.v, &mut ws.y);
+
+            // y = y - (beta / oldb) * r1   (itn >= 2 のみ)
+            if itn >= 2 {
+                let factor = beta / oldb;
+                for (yi, &r1i) in ws.y.iter_mut().zip(ws.r1.iter()) {
+                    *yi -= factor * r1i;
+                }
+            }
+
+            // alfa = <v, y>
+            let alfa = dot(&ws.v, &ws.y);
+
+            // y = y - (alfa / beta) * r2
+            let factor = alfa / beta;
+            for (yi, &r2i) in ws.y.iter_mut().zip(ws.r2.iter()) {
+                *yi -= factor * r2i;
+            }
+
+            // 3-buffer rotation: r1 <- r2, r2 <- y, y <- old r1 (precond の出力先として再利用)
+            std::mem::swap(&mut ws.r1, &mut ws.r2);
+            std::mem::swap(&mut ws.r2, &mut ws.y);
+
+            // y = M^{-1} r2
+            precond(&ws.r2, &mut ws.y);
+            oldb = beta;
+            let beta_sq = dot(&ws.r2, &ws.y);
+            if !beta_sq.is_finite() || beta_sq < 0.0 {
+                return stats;
+            }
+            beta = beta_sq.sqrt();
+
+            // ── Apply previous Givens to [dbar; alfa] / [0; beta] ──
+            let oldeps = epsln;
+            let delta = cs * dbar + sn * alfa;
+            let gbar = sn * dbar - cs * alfa;
+            epsln = sn * beta;
+            dbar = -cs * beta;
+
+            // ── New Givens [gbar; beta] → [gamma; 0] ─────
+            let gamma = (gbar * gbar + beta * beta).sqrt().max(f64::MIN_POSITIVE);
+            cs = gbar / gamma;
+            sn = beta / gamma;
+            let phi = cs * phibar;
+            phibar *= sn;
+
+            // ── Update x (old w2 を in-place で w_new に上書きし x 更新と fuse) ──
+            let inv_gamma = 1.0 / gamma;
+            for (((xi, w2i), &wi_prev), &vi) in x
+                .iter_mut()
+                .zip(ws.w2.iter_mut())
+                .zip(ws.w.iter())
+                .zip(ws.v.iter())
+            {
+                let wi = (vi - oldeps * *w2i - delta * wi_prev) * inv_gamma;
+                *w2i = wi;
+                *xi += phi * wi;
+            }
+
+            stats.residual_estimate = phibar.abs();
+            let exhausted = beta < f64::MIN_POSITIVE || phibar == 0.;
+            if exhausted || stats.iters == max_iter || stats.residual_estimate <= tol * rhs.value()
+            {
+                if should_stop() {
+                    return stats;
+                }
+                // v is dead after the direction update. A false preconditioned
+                // estimate alone need not discard the remaining Krylov directions.
+                let Some(r) = measure(&mut matvec, b, x, &mut ws.v) else {
+                    return stats;
+                };
+                if should_stop() {
+                    return stats;
+                }
+                if r.within(rhs, tol) {
+                    stats.converged = true;
+                    return stats;
+                }
+                if stats.iters == max_iter {
+                    return stats;
+                }
+                if exhausted || stats.residual_estimate <= tol * beta1 {
+                    if start.within(r, 1.) {
+                        return stats;
+                    }
+                    ws.r1.copy_from_slice(&ws.v);
+                    start = r;
+                    continue 'restart;
+                }
+            }
+            std::mem::swap(&mut ws.w2, &mut ws.w);
         }
-
-        // alfa = <v, y>
-        let alfa = dot(&ws.v, &ws.y);
-
-        // y = y - (alfa / beta) * r2
-        let factor = alfa / beta;
-        for (yi, &r2i) in ws.y.iter_mut().zip(ws.r2.iter()) {
-            *yi -= factor * r2i;
-        }
-
-        // 3-buffer rotation: r1 <- r2, r2 <- y, y <- old r1 (precond の出力先として再利用)
-        std::mem::swap(&mut ws.r1, &mut ws.r2);
-        std::mem::swap(&mut ws.r2, &mut ws.y);
-
-        // y = M^{-1} r2
-        precond(&ws.r2, &mut ws.y);
-        oldb = beta;
-        let beta_sq = dot(&ws.r2, &ws.y);
-        if !beta_sq.is_finite() || beta_sq < 0.0 {
-            // 前処理が SPD でない / NaN (まれ) — 中断
-            break;
-        }
-        beta = beta_sq.sqrt();
-
-        // ── Apply previous Givens to [dbar; alfa] / [0; beta] ──
-        let oldeps = epsln;
-        let delta = cs * dbar + sn * alfa;
-        let gbar = sn * dbar - cs * alfa;
-        epsln = sn * beta;
-        dbar = -cs * beta;
-
-        // ── New Givens [gbar; beta] → [gamma; 0] ─────
-        let gamma = (gbar * gbar + beta * beta).sqrt().max(f64::MIN_POSITIVE);
-        cs = gbar / gamma;
-        sn = beta / gamma;
-        let phi = cs * phibar;
-        phibar *= sn;
-
-        // ── Update x (old w2 を in-place で w_new に上書きし x 更新と fuse) ──
-        let inv_gamma = 1.0 / gamma;
-        for (((xi, w2i), &wi_prev), &vi) in x
-            .iter_mut()
-            .zip(ws.w2.iter_mut())
-            .zip(ws.w.iter())
-            .zip(ws.v.iter())
-        {
-            let wi = (vi - oldeps * *w2i - delta * wi_prev) * inv_gamma;
-            *w2i = wi;
-            *xi += phi * wi;
-        }
-
-        // 残差推定: ||r_k||_2 ≈ |phibar| (Givens recurrence の不変量)
-        residual_estimate = phibar.abs();
-
-        // 収束判定
-        if residual_estimate <= tol * b_norm {
-            converged = true;
-            break;
-        }
-
-        // 状態回転: w2 <- old w, w <- w_new (上書き後の w2)
-        std::mem::swap(&mut ws.w2, &mut ws.w);
-
-        // beta が極小 → Krylov 部分空間枯渇 (理論上 exact solution 到達)
-        if beta < f64::MIN_POSITIVE {
-            converged = residual_estimate <= tol * b_norm;
-            break;
-        }
-    }
-
-    MinresStats {
-        iters: last_iter,
-        residual_estimate,
-        converged,
     }
 }
 
@@ -311,6 +326,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(&ai, &bi)| ai * bi).sum()
 }
 
+#[cfg(test)]
 #[inline]
 fn norm2(v: &[f64]) -> f64 {
     dot(v, v).sqrt()
@@ -924,5 +940,72 @@ mod tests {
             true_res <= 1e-10 * norm2(&b),
             "true residual {true_res:.3e} too large"
         );
+    }
+    #[test]
+    fn tiny_preconditioner_cannot_certify_a_large_original_residual() {
+        for limit in [1, 2] {
+            let mut x = [0.; 2];
+            let stats = pminres(
+                |v, y| {
+                    y[0] = v[0];
+                    y[1] = 2. * v[1];
+                },
+                |r, z| {
+                    z[0] = 1e-16 * r[0];
+                    z[1] = 1e-16 * r[1];
+                },
+                &[1., 1.],
+                &mut x,
+                1e-6,
+                limit,
+                || false,
+            );
+            assert_eq!(stats.iters, limit);
+            assert_eq!(stats.converged, limit == 2);
+            if limit == 1 {
+                assert!(stats.residual_estimate < 1e-6);
+                assert!(x.iter().all(|v| (v - 0.6).abs() < 1e-14));
+            } else {
+                assert!((x[0] - 1.).hypot(2. * x[1] - 1.) <= 1e-6 * 2_f64.sqrt());
+            }
+        }
+    }
+    #[test]
+    fn stop_before_verification_starts_no_additional_product() {
+        let calls = std::cell::Cell::new(0);
+        let stats = pminres(
+            |v, y| {
+                calls.set(calls.get() + 1);
+                y.copy_from_slice(v);
+            },
+            no_precond,
+            &[1.],
+            &mut [0.],
+            1e-6,
+            2,
+            || calls.get() > 0,
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(!stats.converged);
+    }
+    #[test]
+    fn exhausted_krylov_space_restarts_from_roundoff_residual() {
+        // (1/3)*7 rounds down, leaving 7 - 3x = 2^-50. One correction
+        // rounds to the adjacent float where 3x rounds to exactly seven.
+        for limit in [1, 2] {
+            let mut x = [0.];
+            let stats = pminres(
+                |v, y| y[0] = 3. * v[0],
+                no_precond,
+                &[7.],
+                &mut x,
+                0.,
+                limit,
+                || false,
+            );
+            assert_eq!(stats.iters, limit);
+            assert_eq!(stats.converged, limit == 2);
+            assert_eq!(7. - 3. * x[0], if limit == 1 { 2f64.powi(-50) } else { 0. });
+        }
     }
 }

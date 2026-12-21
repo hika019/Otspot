@@ -70,7 +70,7 @@ pub fn amd_with_deadline(
 /// 置換ベクトルの逆置換を計算する。
 ///
 /// `perm[k] = i` → `inv_perm[i] = k`
-fn inverse_perm(perm: &[usize]) -> Vec<usize> {
+pub(super) fn inverse_perm(perm: &[usize]) -> Vec<usize> {
     let n = perm.len();
     let mut inv = vec![0usize; n];
     for (k, &i) in perm.iter().enumerate() {
@@ -97,7 +97,7 @@ pub fn permute_sym_upper(
     let inv_perm = inverse_perm(perm);
 
     // 各エントリを (new_row, new_col, val) に変換し上三角に正規化
-    let mut entries: Vec<(usize, usize, f64)> = Vec::new();
+    let mut entries: Vec<(usize, usize, f64)> = Vec::with_capacity(values.len());
     for j in 0..n {
         let new_j = inv_perm[j];
         for idx in col_ptr[j]..col_ptr[j + 1] {

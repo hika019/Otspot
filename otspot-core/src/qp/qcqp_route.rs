@@ -38,7 +38,7 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
     // `convex` below without any extra handling here.
     let convex =
         conic::solve_qp_problem_as_qcqp_in_context(problem, &c_opts, options.kkt_context());
-    if is_clean_convex_outcome(&convex) {
+    if convex.status == SolveStatus::ResourceExhausted || is_clean_convex_outcome(&convex) {
         return qcqp_result_to_solver_result(convex, problem.obj_offset);
     }
 
@@ -833,6 +833,30 @@ mod tests {
     use crate::options::{GlobalOptimizationConfig, Tolerance};
     use crate::qp::{solve_qp_with, QcqpMatrix};
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn qcqp_zero_memory_neither_exposes_a_point_nor_retries_global() {
+        // min x subject to x² <= 1.
+        let mut problem = QpProblem::new(
+            CscMatrix::new(1, 1),
+            vec![1.],
+            CscMatrix::new(1, 1),
+            vec![1.],
+            vec![(f64::NEG_INFINITY, f64::INFINITY)],
+            vec![ConstraintType::Le],
+        )
+        .unwrap();
+        let mut qc = QcqpMatrix::new(1);
+        qc.triplets.push((0, 0, 2.));
+        problem.set_quadratic_constraints(vec![qc]).unwrap();
+        let mut options = SolverOptions::default();
+        options.ipm.kkt_memory_budget_bytes = Some(0);
+        let r = solve_qcqp_via_conic(&problem, &options);
+        assert_eq!(r.status, SolveStatus::ResourceExhausted);
+        assert_eq!(r.stats.route, SolveRoute::ConicQcqpConvex);
+        assert!(r.solution.is_empty());
+        assert_eq!(r.objective, f64::INFINITY);
+    }
 
     #[test]
     fn projected_convex_qcqp_charges_and_releases_parent_ldl_memory() {

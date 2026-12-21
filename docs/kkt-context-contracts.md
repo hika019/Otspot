@@ -13,9 +13,8 @@
 進行中だった変更は [PR #182 の実装差分](https://github.com/hika019/Otspot/compare/0d3deac0aa5645074eb3827588486a295a2d5593...dfa0ba717863fb0ac13db675f1dae503c8e1d810)
 を比較対象とした。旧版は各反復で v と新方向の配列を確保した。
 [現行 MINRES](../otspot-num/src/linalg/minres.rs) は次の回転を実装済み。
-初期点では真の残差、反復中は `|phibar|` で判定する。
-[KKT 側](../otspot-num/src/linalg/kkt_solver.rs) は反復改良の各補正前に残差を計算するが、
-返す成否は初回 MINRES の収束フラグに依存する。最終補正後の検査が以下の契約との差分となる。
+反復中の `|phibar|` は検査開始の目安とし、元の方程式で収束を判定する。
+[KKT 側](../otspot-num/src/linalg/kkt_solver.rs) でも反復改良の最終点を検査する。
 
 | 場面 | 許可条件と操作 |
 |---|---|
@@ -28,7 +27,7 @@
 **反例**　`K = diag(1,2), b = (1,1), x₀ = 0, M⁻¹ = 10⁻¹⁶ I, tol = 10⁻⁶`。
 初回の最小残差点は `x = (3/5,3/5)`。残差は `(2/5,−1/5)` なので
 真の 2 ノルムは約 0.4472。前処理後の推定値は約 4.47×10⁻⁹ で
-`tol ‖b‖₂ ≈ 1.41×10⁻⁶` を下回る。実際に `pminres` を反復上限 2、停止要求なしで呼ぶと、
+`tol ‖b‖₂ ≈ 1.41×10⁻⁶` を下回る。旧版で `pminres` を反復上限 2、停止要求なしで呼ぶと、
 1 反復で `converged = true` を返した。これは元系の収束条件を満たさない。
 
 **停止契約**　初期点、推定値が閾値以下になった時、Krylov 空間の枯渇時、反復上限、各補正後、
@@ -38,11 +37,11 @@
 進展不能・前処理の破綻・非有限値は失敗として返す。停止要求時は追加の積を開始せず、
 検証前の点を成功にしない。
 
-回帰検査は [参照再帰との一致](../otspot-num/src/linalg/minres.rs#L689)、
-[次元変更と中断後の再使用](../otspot-num/src/linalg/minres.rs#L747)、
+回帰検査は [参照再帰との一致](../otspot-num/src/linalg/minres.rs#L705)、
+[次元変更と中断後の再使用](../otspot-num/src/linalg/minres.rs#L763)、
 [割当・並列実行](../otspot-num/tests/minres_zero_alloc.rs#L190)、
-[反復改良](../otspot-num/src/linalg/kkt_solver.rs#L1330)。
-上の反例は最終判定を変更するときの追加検査とする。
+[反復改良](../otspot-num/src/linalg/kkt_solver.rs#L1160)、
+[上の反例](../otspot-num/src/linalg/minres.rs#L945)。
 
 ## 予算と停止理由
 
@@ -86,6 +85,21 @@ ResourceExhausted で返せる情報は次のとおり。資源不足だけで O
 回帰検査は [予約失敗の巻き戻し](../otspot-num/src/context.rs#L1288)、
 [競合時の順位](../otspot-num/src/context.rs#L1395) と
 [LU の中断・解放](../otspot-core/src/basis/lu.rs#L839)。記号解析中の中断とメモリ上限は #116 の残課題とする。
+
+### #116 の共通判定
+
+[選択処理](../otspot-num/src/linalg/kkt_solver/reserved_solve.rs) は LDL を優先する。
+予約または L 非零数の上限に達した場合と、円錐で直接法の数値的な再試行を尽くした場合に
+MINRES を試す。停止要求時には切り替えない。両方の予約が拒否された場合は
+`ResourceExhausted` を返す。MINRES も行列、前処理、反復・補正用配列を計上する。
+
+LDL（f64、DD）は検証用に元の CSC と残差配列を予約して保持する。
+元の右辺に対する相対残差の 2 ノルムを検査し、直接法の破綻判定には従来の健全性検査の
+閾値 10⁻³、MINRES には設定した収束許容値を使う。スケーリングや Schur 補完を
+戻した後も元の系を検査する。呼び出し側の配列、行列組立、外側の反復改良などは
+この予算に含まれず、プロセス全体のメモリ上限ではない。
+
+以下の各段階の計測値と対象範囲は共通化前の記録である。
 
 ### #116 の数値 LDL 予約
 

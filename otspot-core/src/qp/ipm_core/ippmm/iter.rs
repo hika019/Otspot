@@ -29,7 +29,7 @@ use crate::qp::ipm_core::solver_loop::{
 use crate::qp::problem::QpProblem;
 use crate::tolerances::any_nonfinite;
 use faer::Par;
-use otspot_num::linalg::kkt_solver::{inexact_eta_for_eps, KktConfig};
+use otspot_num::linalg::kkt_solver::{inexact_eta_for_eps, KktConfig, KktError, KktFactor};
 use otspot_num::linalg::parallelism::with_solver_pool;
 use otspot_num::linalg::timeout::TimeoutCtx;
 
@@ -106,7 +106,7 @@ pub(crate) fn solve_ippmm_inner(
     });
     crate::qp::diagnostics::merge_worker_attempt_sink(worker_sink);
     if result.status != SolveStatus::Timeout && options.projected_stop_requested() {
-        return timeout_result(problem.num_vars);
+        return stopped_result(problem.num_vars, result.iterations);
     }
     result
 }
@@ -157,7 +157,7 @@ fn solve_ippmm_inner_confined(
     let eq_count = is_eq_ext.iter().filter(|&&v| v).count();
     let m_ineq = m_ext - eq_count;
 
-    let init = build_initial_point(
+    let init = match build_initial_point(
         problem,
         options,
         &a_ext,
@@ -167,7 +167,10 @@ fn solve_ippmm_inner_confined(
         m_ext,
         &timeout_ctx,
         par,
-    );
+    ) {
+        Ok(init) => init,
+        Err(err) => return kkt_failure(n, err, 0),
+    };
     let (mut x, mut s, mut y, warm_mu) = (init.x, init.s, init.y, init.warm_mu);
 
     let (rho_init, delta_init) = match warm_mu {
@@ -446,133 +449,56 @@ fn solve_ippmm_inner_confined(
                 status = Some(SolveStatus::Timeout);
                 break;
             }
+            FactorizeOutcome::ResourceExhausted => {
+                dbg.flush(dbg_loop_start, total_reg_retries, iterations_consumed);
+                return kkt_failure(n, KktError::WouldExceedMemory, iterations_consumed);
+            }
             FactorizeOutcome::Failure => {
                 // 診断: 途中で return してもここまでの累計を sink へ戻す。
                 dbg.flush(dbg_loop_start, total_reg_retries, iterations_consumed);
-                return numerical_error_result(n);
+                return kkt_failure(n, KktError::DidNotConverge, iterations_consumed);
             }
         };
         // MINRES (iterative) backend のみ user eps 由来 η を反映、Direct/DirectDd では no-op。
         fac.set_iterative_tol(inexact_eta);
 
-        let t_solve = std::time::Instant::now();
-        // Identity fallback uses the augmented system even after a Schur attempt.
-        let aug_mat = factor_caches.original.matrix();
-        let (alpha, r_c_corr) = if let Some(d_inv) = &d_inv_opt {
-            let pred = predictor_step_schur(
-                &s,
-                &y,
-                &is_eq_ext,
-                m_ineq,
-                &r_d_pmm,
-                &r_p_pmm,
-                &sigma_vec,
-                &fac,
-                d_inv,
-                &a_ext,
-                m_ext,
-                mu,
-                timeout_ctx.deadline,
-            );
-            corrector_step_schur(
-                &s,
-                &y,
-                &is_eq_ext,
-                &pred,
-                mu,
-                &r_d_pmm,
-                &r_p_pmm,
-                &sigma_vec,
-                &fac,
-                d_inv,
-                &a_ext,
-                m_ext,
-                &mut dx,
-                &mut dy,
-                &mut ds,
-                timeout_ctx.deadline,
-            )
+        // Recover the original operator with the accepted retry's regularization.
+        // Identity fallback already materialized it with its own delta.
+        let aug_mat = if let Some(recovery) = &d_inv_opt {
+            let start = std::time::Instant::now();
+            let k = factor_caches
+                .original
+                .materialize(&sigma_vec, recovery.rho, recovery.delta);
+            let elapsed = start.elapsed().as_micros() as u64;
+            crate::qp::diagnostics::with_ippmm_sink(|s| s.record_materialize_original(elapsed));
+            k
         } else {
-            let pred = predictor_step(
-                &s,
-                &y,
-                &is_eq_ext,
-                m_ineq,
-                &r_d_pmm,
-                &r_p_pmm,
-                &sigma_vec,
-                &fac,
-                aug_mat,
-                n,
-                m_ext,
-                mu,
-                timeout_ctx.deadline,
-            );
-            corrector_step(
-                &s,
-                &y,
-                &is_eq_ext,
-                &pred,
-                mu,
-                &r_d_pmm,
-                &r_p_pmm,
-                &sigma_vec,
-                &fac,
-                aug_mat,
-                n,
-                m_ext,
-                &mut dx,
-                &mut dy,
-                &mut ds,
-                timeout_ctx.deadline,
-            )
+            factor_caches.original.matrix()
         };
-
-        let mut alpha = alpha;
-        if alpha < GONDZIO_ALPHA_TRIGGER {
-            alpha = if let Some(d_inv) = &d_inv_opt {
-                gondzio_correctors_schur(
-                    &s,
-                    &y,
-                    &is_eq_ext,
-                    m_ineq,
-                    &r_d_pmm,
-                    &r_p_pmm,
-                    &r_c_corr,
-                    &sigma_vec,
-                    &fac,
-                    d_inv,
-                    &a_ext,
-                    m_ext,
-                    options.ipm.max_correctors,
-                    alpha,
-                    &mut dx,
-                    &mut dy,
-                    &mut ds,
-                    timeout_ctx.deadline,
-                )
-            } else {
-                gondzio_correctors(
-                    &s,
-                    &y,
-                    &is_eq_ext,
-                    m_ineq,
-                    &r_d_pmm,
-                    &r_p_pmm,
-                    &r_c_corr,
-                    &sigma_vec,
-                    &fac,
-                    aug_mat,
-                    n,
-                    m_ext,
-                    options.ipm.max_correctors,
-                    alpha,
-                    &mut dx,
-                    &mut dy,
-                    &mut ds,
-                    timeout_ctx.deadline,
-                )
-            };
+        let t_solve = std::time::Instant::now();
+        let direction = match solve_direction(
+            &fact_ctx,
+            &fac,
+            aug_mat,
+            d_inv_opt.as_ref().map(|r| r.inverse.as_slice()),
+            &y,
+            m_ineq,
+            mu,
+            options.ipm.max_correctors,
+            &mut dx,
+            &mut dy,
+            &mut ds,
+        ) {
+            Ok(alpha) => Some(alpha),
+            Err(KktError::DidNotConverge) => None,
+            Err(err) => {
+                dbg.flush(dbg_loop_start, total_reg_retries, iterations_consumed);
+                return kkt_failure(n, err, iterations_consumed);
+            }
+        };
+        if timeout_ctx.should_stop() || options.projected_stop_requested() {
+            status = Some(SolveStatus::Timeout);
+            break;
         }
 
         // NaN/Inf または finite-but-huge は LDL blow-up とみなし best-so-far で復帰。
@@ -581,11 +507,11 @@ fn solve_ippmm_inner_confined(
             .chain(dy.iter())
             .chain(ds.iter())
             .any(|v| v.is_finite() && v.abs() > DIRECTION_BLOWUP_THRESHOLD);
-        if any_nonfinite(&dx)
+        let invalid = any_nonfinite(&dx)
             || any_nonfinite(&dy)
             || any_nonfinite(&ds)
-            || direction_finite_but_huge
-        {
+            || direction_finite_but_huge;
+        let Some(alpha) = direction.filter(|_| !invalid) else {
             // Optimal は収束判定 (nr_p_rel/nr_d_rel/mu/rel_gap) を通った iterate のみが
             // 名乗る。blow-up からの best-so-far 復帰は品質を主張せず Stalled で返し、
             // 実際の品質判定は finalize (prove_optimal) に委ねる。
@@ -605,8 +531,7 @@ fn solve_ippmm_inner_confined(
                 status = Some(SolveStatus::NumericalError);
             }
             break;
-        }
-
+        };
         // 受理ゲート (count 管理・distrust・独立 ray/Farkas 検証) は helper doc 参照。
         match check_infeas_verdict(
             &mut consecutive_infeas_triggers,
@@ -827,6 +752,176 @@ fn solve_ippmm_inner_confined(
         any_iterative,
         certified,
     )
+}
+
+fn stopped_result(n: usize, iterations: usize) -> SolverResult {
+    SolverResult {
+        iterations,
+        ..timeout_result(n)
+    }
+}
+
+fn kkt_failure(n: usize, err: KktError, iterations: usize) -> SolverResult {
+    let mut result = match err {
+        KktError::DeadlineExceeded => return stopped_result(n, iterations),
+        KktError::WouldExceedMemory => SolverResult {
+            status: SolveStatus::ResourceExhausted,
+            objective: f64::INFINITY,
+            ..SolverResult::default()
+        },
+        _ => numerical_error_result(n),
+    };
+    result.iterations = iterations;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_direction(
+    ctx: &FactorizeContext<'_>,
+    fac: &KktFactor,
+    aug_mat: &otspot_num::sparse::CscMatrix,
+    d_inv_opt: Option<&[f64]>,
+    y: &[f64],
+    m_ineq: usize,
+    mu: f64,
+    max_correctors: usize,
+    dx: &mut [f64],
+    dy: &mut [f64],
+    ds: &mut [f64],
+) -> Result<f64, KktError> {
+    let FactorizeContext {
+        s,
+        is_eq_ext,
+        r_d_pmm,
+        r_p_pmm,
+        sigma_vec,
+        a_ext,
+        n,
+        timeout_ctx,
+        ..
+    } = *ctx;
+    let m_ext = s.len();
+    let (alpha, r_c_corr) = if let Some(d_inv) = d_inv_opt {
+        let pred = predictor_step_schur(
+            s,
+            y,
+            is_eq_ext,
+            m_ineq,
+            r_d_pmm,
+            r_p_pmm,
+            sigma_vec,
+            fac,
+            d_inv,
+            aug_mat,
+            a_ext,
+            m_ext,
+            mu,
+            timeout_ctx.deadline,
+        )?;
+        corrector_step_schur(
+            s,
+            y,
+            is_eq_ext,
+            &pred,
+            mu,
+            r_d_pmm,
+            r_p_pmm,
+            sigma_vec,
+            fac,
+            d_inv,
+            aug_mat,
+            a_ext,
+            m_ext,
+            dx,
+            dy,
+            ds,
+            timeout_ctx.deadline,
+        )
+    } else {
+        let pred = predictor_step(
+            s,
+            y,
+            is_eq_ext,
+            m_ineq,
+            r_d_pmm,
+            r_p_pmm,
+            sigma_vec,
+            fac,
+            aug_mat,
+            n,
+            m_ext,
+            mu,
+            timeout_ctx.deadline,
+        )?;
+        corrector_step(
+            s,
+            y,
+            is_eq_ext,
+            &pred,
+            mu,
+            r_d_pmm,
+            r_p_pmm,
+            sigma_vec,
+            fac,
+            aug_mat,
+            n,
+            m_ext,
+            dx,
+            dy,
+            ds,
+            timeout_ctx.deadline,
+        )
+    }?;
+
+    let mut alpha = alpha;
+    if alpha < GONDZIO_ALPHA_TRIGGER {
+        alpha = if let Some(d_inv) = d_inv_opt {
+            gondzio_correctors_schur(
+                s,
+                y,
+                is_eq_ext,
+                m_ineq,
+                r_d_pmm,
+                r_p_pmm,
+                &r_c_corr,
+                sigma_vec,
+                fac,
+                d_inv,
+                aug_mat,
+                a_ext,
+                m_ext,
+                max_correctors,
+                alpha,
+                dx,
+                dy,
+                ds,
+                timeout_ctx.deadline,
+            )
+        } else {
+            gondzio_correctors(
+                s,
+                y,
+                is_eq_ext,
+                m_ineq,
+                r_d_pmm,
+                r_p_pmm,
+                &r_c_corr,
+                sigma_vec,
+                fac,
+                aug_mat,
+                n,
+                m_ext,
+                max_correctors,
+                alpha,
+                dx,
+                dy,
+                ds,
+                timeout_ctx.deadline,
+            )
+        }?;
+    }
+
+    Ok(alpha)
 }
 
 /// P0 診断: IPM 内部ループの排他的 bucket をローカルに累計し、ループ出口
@@ -1334,6 +1429,52 @@ mod gate_ordering_tests {
     #[test]
     fn projected_qp_clock_behind_system() {
         assert_eq!(solve_with_shifted_clock(false), SolveStatus::Optimal);
+    }
+
+    #[test]
+    fn kkt_errors_preserve_completed_iterations_for_attempt_budget() {
+        for (error, status) in [
+            (KktError::WouldExceedMemory, SolveStatus::ResourceExhausted),
+            (KktError::DeadlineExceeded, SolveStatus::Timeout),
+            (KktError::DidNotConverge, SolveStatus::NumericalError),
+        ] {
+            let result = kkt_failure(1, error, 7);
+            assert_eq!(result.status, status);
+            assert_eq!(result.iterations, 7);
+        }
+    }
+
+    #[test]
+    fn qp_rejects_insufficient_memory_for_both_backends() {
+        // min x² with x >= 1 has unique optimizer x = 1.
+        let mut problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap(),
+            vec![1.],
+            vec![(-inf(), inf())],
+            vec![ConstraintType::Ge],
+        )
+        .unwrap();
+        let parent = otspot_num::SolveContext::root(
+            otspot_num::ScopeBudget::new().with_memory_limit_bytes(0),
+        );
+        let mut options = SolverOptions::default().with_context(&parent).unwrap();
+        let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        assert_eq!(result.status, SolveStatus::ResourceExhausted);
+        assert_eq!(parent.memory_used_bytes(), 0);
+
+        // x0=0 already satisfies x>=0; skip the initial projection and exercise
+        // the Newton factorization itself. The minimizer of x²-2x is x=1.
+        problem.b[0] = 0.;
+        problem.c[0] = -2.;
+        for (schur, dd) in [(false, false), (false, true), (true, false)] {
+            options.schur_hint = Some(schur);
+            options.ipm.dd_ldl = dd;
+            let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+            assert_eq!(result.status, SolveStatus::ResourceExhausted);
+            assert_eq!(parent.memory_used_bytes(), 0);
+        }
     }
 
     #[test]

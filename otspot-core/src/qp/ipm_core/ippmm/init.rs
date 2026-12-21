@@ -8,7 +8,9 @@ use crate::qp::problem::QpProblem;
 use crate::tolerances::UNDERFLOW_GUARD;
 use faer::Par;
 use otspot_num::linalg::amd::amd_with_deadline;
-use otspot_num::linalg::kkt_solver::{factorize_kkt_with_cached_perm_par, KktConfig};
+use otspot_num::linalg::kkt_solver::{
+    factorize_kkt_with_cached_perm_par_with_context, KktConfig, KktError,
+};
 use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
 
@@ -30,7 +32,7 @@ pub(super) fn build_initial_point(
     m_ext: usize,
     timeout_ctx: &TimeoutCtx,
     par: Par,
-) -> InitialPoint {
+) -> Result<InitialPoint, KktError> {
     let n = problem.num_vars;
 
     // 巨大 |ub|=1e11 で midpoint 起点だと pf が抜けないため、0 が bounds 内なら 0 を優先。
@@ -108,13 +110,14 @@ pub(super) fn build_initial_point(
             timeout_ctx,
             par,
             &kkt_cfg,
+            &options.kkt_context(),
             &mut x,
             &mut s,
             &mut y,
-        );
+        )?;
     }
 
-    InitialPoint { x, s, y, warm_mu }
+    Ok(InitialPoint { x, s, y, warm_mu })
 }
 
 /// Mehrotra 1992 標準初期点 (Wright §5.1): 全制約射影 + δ_s/δ_y 正補正 + Σ 均一化補正。
@@ -129,10 +132,11 @@ fn mehrotra_cold_init(
     timeout_ctx: &TimeoutCtx,
     par: Par,
     kkt_cfg: &KktConfig,
+    memory: &otspot_num::SolveContext,
     x: &mut [f64],
     s: &mut [f64],
     y: &mut [f64],
-) {
+) -> Result<(), KktError> {
     let n = problem.num_vars;
 
     let r_p: Vec<f64> = b_ext
@@ -151,42 +155,38 @@ fn mehrotra_cold_init(
             k_init.row_ind(),
             timeout_ctx.deadline,
         );
-        if let Ok(fac_init) = factorize_kkt_with_cached_perm_par(
+        let fac_init = factorize_kkt_with_cached_perm_par_with_context(
             &k_init,
             &perm_init,
             timeout_ctx.deadline,
             kkt_cfg,
             Some(n),
             par,
-        ) {
-            let mut rhs_init = vec![0.0_f64; n + m_ext];
-            rhs_init[n..(m_ext + n)].copy_from_slice(&r_p[..m_ext]);
-            let mut sol_init = vec![0.0_f64; n + m_ext];
-            if fac_init
-                .solve_with_deadline(&rhs_init, &mut sol_init, timeout_ctx.deadline)
-                .is_ok()
-            {
-                let dx_inf = sol_init[..n].iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-                if dx_inf.is_finite() && dx_inf < 1e15 {
-                    for j in 0..n {
-                        let x_new = x[j] + sol_init[j];
-                        let (lb, ub) = problem.bounds[j];
-                        x[j] = match (lb.is_finite(), ub.is_finite()) {
-                            (true, true) => {
-                                let range = ub - lb;
-                                let margin = range * WARM_BOUND_REL_MARGIN;
-                                if range > 2.0 * margin {
-                                    x_new.clamp(lb + margin, ub - margin)
-                                } else {
-                                    0.5 * (lb + ub)
-                                }
-                            }
-                            (true, false) => x_new.max(lb + warm_bound_margin(lb)),
-                            (false, true) => x_new.min(ub - warm_bound_margin(ub)),
-                            (false, false) => x_new,
-                        };
+            memory,
+        )?;
+        let mut rhs_init = vec![0.0_f64; n + m_ext];
+        rhs_init[n..(m_ext + n)].copy_from_slice(&r_p[..m_ext]);
+        let mut sol_init = vec![0.0_f64; n + m_ext];
+        fac_init.solve_with_deadline(&rhs_init, &mut sol_init, timeout_ctx.deadline)?;
+        let dx_inf = sol_init[..n].iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
+        if dx_inf.is_finite() && dx_inf < 1e15 {
+            for j in 0..n {
+                let x_new = x[j] + sol_init[j];
+                let (lb, ub) = problem.bounds[j];
+                x[j] = match (lb.is_finite(), ub.is_finite()) {
+                    (true, true) => {
+                        let range = ub - lb;
+                        let margin = range * WARM_BOUND_REL_MARGIN;
+                        if range > 2.0 * margin {
+                            x_new.clamp(lb + margin, ub - margin)
+                        } else {
+                            0.5 * (lb + ub)
+                        }
                     }
-                }
+                    (true, false) => x_new.max(lb + warm_bound_margin(lb)),
+                    (false, true) => x_new.min(ub - warm_bound_margin(ub)),
+                    (false, false) => x_new,
+                };
             }
         }
     }
@@ -261,4 +261,5 @@ fn mehrotra_cold_init(
             y_pos[i] + delta_y_corr
         };
     }
+    Ok(())
 }

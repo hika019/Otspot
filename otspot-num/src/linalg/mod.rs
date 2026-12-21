@@ -8,3 +8,4 @@ pub mod minres;
 pub mod parallelism;
 pub mod ruiz;
 pub mod timeout;
+pub mod verification;

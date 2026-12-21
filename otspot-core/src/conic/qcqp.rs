@@ -549,13 +549,26 @@ pub fn solve_qcqp(qp: &QcqpProblem, opts: &ConicOptions) -> QcqpResult {
         }
     };
     let res: ConicResult = solve_socp(&conic, opts);
-    let x = res.x[..qp.n].to_vec();
-    // Recompute the true QCQP objective from x.
-    let objective = qcqp_objective(qp, &x);
+    project_result(res, qp.n, convexity_unproven, |x| qcqp_objective(qp, x))
+}
+
+fn project_result(
+    res: ConicResult,
+    n: usize,
+    convexity_unproven: bool,
+    objective: impl FnOnce(&[f64]) -> f64,
+) -> QcqpResult {
+    let (x, objective) = if res.status == SolveStatus::ResourceExhausted {
+        (Vec::new(), f64::INFINITY)
+    } else {
+        let x = res.x[..n].to_vec();
+        let value = objective(&x);
+        (x, value)
+    };
     QcqpResult {
         status: res.status,
-        objective,
         x,
+        objective,
         iterations: res.iterations,
         convexity_unproven,
     }
@@ -1136,15 +1149,9 @@ pub(crate) fn solve_qp_problem_as_qcqp_in_context(
         }
     };
     let res: ConicResult = super::solve_socp_in_context(&conic, opts, memory);
-    let x = res.x[..src.num_vars].to_vec();
-    let objective = qp_problem_objective(src, &x);
-    QcqpResult {
-        status: res.status,
-        objective,
-        x,
-        iterations: res.iterations,
-        convexity_unproven,
-    }
+    project_result(res, src.num_vars, convexity_unproven, |x| {
+        qp_problem_objective(src, x)
+    })
 }
 
 #[cfg(test)]

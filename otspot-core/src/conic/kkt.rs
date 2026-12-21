@@ -20,9 +20,10 @@
 use super::cone::{self, Blocks, Scaling};
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_with_cached_perm_par, factorize_kkt_with_reserved_solve, KktConfig, KktError,
-    KktFactor, KktSolver, PreconditionedMinres,
+    after_direct_retries, factorize_kkt_with_cached_perm_par_with_context,
+    factorize_kkt_with_reserved_solve, KktConfig, KktError, KktFactor,
 };
+use otspot_num::linalg::verification::{probe, Verification};
 use otspot_num::sparse::CscMatrix;
 use std::sync::Arc;
 use std::time::Instant;
@@ -103,9 +104,6 @@ const REG_CEILING: f64 = 1.0;
 /// Retries before falling back to an identity permutation. Matches
 /// `qp::ipm_core::ippmm::state::LDL_REG_RETRY_MAX`.
 const REG_RETRY_MAX: u32 = 10;
-/// Sanity-probe relative-residual tolerance. Matches
-/// `qp::ipm_core::ippmm::factorize`'s `LDL_HEALTH_REL_TOL`.
-const LDL_HEALTH_REL_TOL: f64 = 1e-3;
 
 // ---------------------------------------------------------------------------
 // Static structure + per-iteration value cache.
@@ -861,9 +859,22 @@ fn aux_behind_last_dz(base: &KktSkeleton, blk: &Blocks, perm: &[usize]) -> Vec<u
 }
 
 impl KktCaches {
+    pub(super) fn exhausted(&self) -> bool {
+        self.memory.stop_reason() == Some(otspot_num::StopReason::MemoryBudgetExceeded)
+    }
+
+    pub(super) fn failure(&self, deadline: Option<Instant>) -> KktError {
+        if self.stopped(deadline) {
+            KktError::DeadlineExceeded
+        } else if self.exhausted() {
+            KktError::WouldExceedMemory
+        } else {
+            KktError::DidNotConverge
+        }
+    }
+
     pub(super) fn stopped(&self, deadline: Option<Instant>) -> bool {
-        deadline.is_some_and(|d| Instant::now() >= d)
-            || self.memory.check_cancel_and_deadline().is_err()
+        deadline.is_some_and(|d| Instant::now() >= d) || super::timed_out(&self.memory)
     }
 }
 
@@ -931,13 +942,19 @@ pub(super) fn factorize_with_retry(
                 if caches.symbolic.is_none() {
                     caches.symbolic = f.symbolic_arc();
                 }
-                let healthy = probe_kkt_health(&f, unpermuted, probe_rhs);
+                let healthy = probe(&f, unpermuted, probe_rhs, deadline);
                 if healthy && !caches.stopped(deadline) {
                     caches.hint = EscalationHint::Ladder(delta);
                     return Some(ConicFactor::direct(f));
                 }
             }
-            Err(otspot_num::linalg::kkt_solver::KktError::DeadlineExceeded) => return None,
+            Err(KktError::DeadlineExceeded) => return None,
+            Err(KktError::WouldExceedMemory) => {
+                caches
+                    .memory
+                    .record_stop(otspot_num::StopReason::MemoryBudgetExceeded);
+                return None;
+            }
             Err(_) => {}
         }
         let next = (delta * REG_GROWTH).min(REG_CEILING);
@@ -982,50 +999,32 @@ pub(super) fn factorize_with_retry(
             dd_ldl: true,
             ..*kkt_cfg
         };
-        if let Ok(f) = factorize_kkt_with_cached_perm_par(
+        if let Ok(f) = factorize_kkt_with_cached_perm_par_with_context(
             unpermuted,
             &caches.perm,
             deadline,
             &dd_cfg,
             Some(caches.n_top),
             faer::Par::Seq,
+            &caches.memory,
         ) {
-            if !caches.stopped(deadline) && probe_kkt_health(&f, unpermuted, probe_rhs) {
+            if !caches.stopped(deadline) && probe(&f, unpermuted, probe_rhs, deadline) {
                 return Some(ConicFactor::direct(f));
             }
         }
     }
 
-    // MINRES-on-the-raw-matrix escalation. Both LDL backends factor the
-    // matrix by elimination, and both clamp any pivot below a fixed
-    // magnitude threshold regardless of precision (see above) -- a
-    // structural limitation of no-pivot elimination, not of `f64` precision.
-    // MINRES instead works directly with the exact stored matrix entries via
-    // mat-vec products, so it is not subject to that clamp; the
-    // block-diagonal preconditioner (`n_top = caches.n_top`, the `[dx, aux_u]`
-    // PD group) keeps it effective on this saddle-point structure. Tight
-    // tolerance + iterative refinement since this is a last-resort accurate
-    // solve, not the loose inexact-Newton search direction used elsewhere.
-    const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
-    const MINRES_LAST_RESORT_IR: usize = 2;
-    if caches.stopped(deadline) {
-        return None;
-    }
-    let minres = PreconditionedMinres::with_block_diag_inexact(
-        unpermuted.clone(),
-        caches.n_top,
-        MINRES_LAST_RESORT_TOL,
-        MINRES_LAST_RESORT_IR,
-    );
-    let mut probe_sol = vec![0.0; unpermuted.nrows()];
-    let minres_result = minres.solve(probe_rhs, &mut probe_sol, deadline);
-    if minres_result.is_ok() && !caches.stopped(deadline) {
-        let factor = KktFactor::Iterative(minres);
-        if probe_kkt_health(&factor, unpermuted, probe_rhs) {
-            return Some(ConicFactor::direct(factor));
-        }
-    }
-    None
+    let factor = after_direct_retries(unpermuted, caches.n_top, deadline, &caches.memory)
+        .inspect_err(|err| {
+            if matches!(err, KktError::WouldExceedMemory) {
+                caches
+                    .memory
+                    .record_stop(otspot_num::StopReason::MemoryBudgetExceeded);
+            }
+        })
+        .ok()?;
+    (probe(&factor, unpermuted, probe_rhs, deadline) && !caches.stopped(deadline))
+        .then(|| ConicFactor::direct(factor))
 }
 
 /// Jacobi (symmetric diagonal) equilibration escalation rung. `faer`'s LDL
@@ -1070,9 +1069,10 @@ fn try_equilibrated(
         &caches.memory,
     ) {
         let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
-        let healthy = probe_kkt_health(&f, scaled, &scaled_rhs);
+        let healthy = probe(&f, scaled, &scaled_rhs, deadline);
         if healthy && !caches.stopped(deadline) {
-            return Some(ConicFactor::equilibrated(f, d));
+            let original = Verification::original(&caches.base.matrix, &caches.memory).ok()?;
+            return Some(ConicFactor::equilibrated(f, d, original));
         }
     }
     None
@@ -1136,7 +1136,7 @@ fn equilibrate(mat: &CscMatrix) -> (CscMatrix, Vec<f64>) {
 /// solve; callers never need to know whether equilibration was used.
 pub(super) struct ConicFactor {
     factor: KktFactor,
-    scale: Option<Vec<f64>>,
+    scale: Option<(Vec<f64>, Box<Verification>)>,
 }
 
 impl ConicFactor {
@@ -1158,10 +1158,10 @@ impl ConicFactor {
         }
     }
 
-    fn equilibrated(factor: KktFactor, d: Vec<f64>) -> Self {
+    fn equilibrated(factor: KktFactor, d: Vec<f64>, original: Box<Verification>) -> Self {
         Self {
             factor,
-            scale: Some(d),
+            scale: Some((d, original)),
         }
     }
 
@@ -1173,7 +1173,7 @@ impl ConicFactor {
     ) -> Result<(), KktError> {
         match &self.scale {
             None => self.factor.solve_with_deadline(rhs, sol, deadline),
-            Some(d) => {
+            Some((d, original)) => original.solve(rhs, sol, deadline, |sol| {
                 let scaled_rhs: Vec<f64> = rhs.iter().zip(d).map(|(&r, &di)| r * di).collect();
                 let mut scaled_sol = vec![0.0; rhs.len()];
                 self.factor
@@ -1182,59 +1182,14 @@ impl ConicFactor {
                     *o = s * di;
                 }
                 Ok(())
-            }
+            }),
         }
     }
 }
 
-/// (A) `||K*sol-rhs|| / ||rhs|| <= LDL_HEALTH_REL_TOL` (LDL breakdown sanity,
-/// eps-independent) (B) `||sol||_inf / ||rhs||_inf <= 1/eps_machine` (cond(K)
-/// stays within f64 range). Mirrors
-/// `qp::ipm_core::ippmm::factorize::probe_ldl_health`.
-fn probe_kkt_health(f: &KktFactor, mat: &CscMatrix, rhs: &[f64]) -> bool {
-    let dim = mat.nrows();
-    if rhs.iter().any(|v| !v.is_finite()) || mat.values().iter().any(|v| !v.is_finite()) {
-        return false;
-    }
-    let rhs_inf = rhs.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-    if rhs_inf <= 0.0 || !rhs_inf.is_finite() {
-        return true;
-    }
-    let mut sol = vec![0.0_f64; dim];
-    if f.solve(rhs, &mut sol).is_err() {
-        return false;
-    }
-    if sol.iter().any(|v| !v.is_finite()) {
-        return false;
-    }
-
-    let mut kx = vec![0.0_f64; dim];
-    for col in 0..mat.ncols() {
-        for k in mat.col_ptr()[col]..mat.col_ptr()[col + 1] {
-            let row = mat.row_ind()[k];
-            let val = mat.values()[k];
-            kx[row] += val * sol[col];
-            if row != col {
-                kx[col] += val * sol[row];
-            }
-        }
-    }
-    let resid_inf = (0..dim)
-        .map(|i| (rhs[i] - kx[i]).abs())
-        .try_fold(0.0_f64, |acc, residual| {
-            residual.is_finite().then(|| acc.max(residual))
-        });
-    let Some(resid_inf) = resid_inf else {
-        return false;
-    };
-    let rel_resid = resid_inf / rhs_inf;
-    let sol_inf = sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let amplification = sol_inf / rhs_inf;
-    let f64_precision_ceiling = 1.0 / f64::EPSILON;
-    rel_resid.is_finite()
-        && rel_resid <= LDL_HEALTH_REL_TOL
-        && amplification.is_finite()
-        && amplification <= f64_precision_ceiling
+#[cfg(test)]
+fn probe_kkt_health(f: &KktFactor, k: &CscMatrix, rhs: &[f64]) -> bool {
+    probe(f, k, rhs, None)
 }
 
 /// Builds the augmented-system RHS `(-rx, 0, -ry, -rz - W*rc, 0)` (column
@@ -1345,6 +1300,7 @@ mod tests {
     use super::*;
     use crate::conic::cone::{self, Blocks};
     use crate::conic::ConeSpec;
+    use otspot_num::linalg::kkt_solver::PreconditionedMinres;
 
     #[test]
     fn conic_factor_forwards_deadline_to_minres() {
@@ -1451,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn projected_kkt_limit_or_busy_parent_forces_minres() {
+    fn neither_kkt_backend_may_bypass_a_full_parent_or_zero_child() {
         // K = [-1] has the exact solution x = -1 for rhs = 1.
         let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
@@ -1478,20 +1434,26 @@ mod tests {
                 None,
                 options.kkt_context(),
             );
-            let factor =
-                factorize_with_retry(&mut caches, &sc, &blk, &[1.], None, &KktConfig::default())
-                    .unwrap();
-            assert!(factor.factor.is_iterative());
-            let mut solution = [0.];
-            factor.solve(&[1.], &mut solution, None).unwrap();
-            assert_eq!(solution, [-1.]);
+            assert!(factorize_with_retry(
+                &mut caches,
+                &sc,
+                &blk,
+                &[1.],
+                None,
+                &KktConfig::default()
+            )
+            .is_none());
+            assert_eq!(
+                caches.memory.stop_reason(),
+                Some(otspot_num::StopReason::MemoryBudgetExceeded)
+            );
             assert_eq!(parent.memory_used_bytes(), held.bytes());
             assert_eq!(parent.stop_reason(), None);
         }
     }
 
     #[test]
-    fn conic_ldl_keeps_one_solve_available_under_parent_pressure() {
+    fn conic_ldl_keeps_one_verified_solve_available_under_parent_pressure() {
         use otspot_num::{ScopeBudget, SolveContext};
         let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
@@ -1518,7 +1480,10 @@ mod tests {
             let solve = plan.solve_in_place_scratch::<f64>(1, faer::Par::Seq);
             let expected =
                 size_of::<usize>() + (plan.len_val() + 1) * size_of::<f64>() + solve.size_bytes();
-            assert_eq!(parent.memory_used_bytes(), expected);
+            // K = [-1] needs two column pointers, one index, one value and one residual.
+            let check = size_of::<[usize; 3]>() + size_of::<[f64; 2]>();
+            let copies = if equilibrate { 2 } else { 1 };
+            assert_eq!(parent.memory_used_bytes(), expected + copies * check);
             let busy = parent
                 .try_reserve_memory(parent.remaining_memory_bytes().unwrap())
                 .unwrap();

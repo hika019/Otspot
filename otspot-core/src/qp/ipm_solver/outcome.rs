@@ -18,6 +18,8 @@ pub enum IpmTermination {
     IterationLimit,
     /// deadline / cancel を検知して停止した。
     Deadline,
+    /// Neither KKT backend fits the shared budget.
+    ResourceExhausted,
 }
 
 /// 残差ベース収束判定を `satisfies_eps` に集約。Infeasible / Unbounded のみ

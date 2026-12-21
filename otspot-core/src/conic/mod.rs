@@ -402,7 +402,7 @@ impl ConicOptions {
 }
 
 /// Solve with the parent's live cancellation, deadline and iteration limits.
-/// Direct pre-permuted LDL reservations also count against the parent memory budget.
+/// LDL and MINRES share the parent memory budget, including their verification storage.
 pub fn solve_socp_with_context(
     problem: &ConicProblem,
     opts: &ConicOptions,
@@ -412,6 +412,13 @@ pub fn solve_socp_with_context(
         problem,
         &opts.with_context(parent),
         opts.kkt_context(Some(parent)),
+    )
+}
+
+fn timed_out(memory: &otspot_num::SolveContext) -> bool {
+    matches!(
+        memory.check_cancel_and_deadline(),
+        Err(otspot_num::StopReason::Cancelled | otspot_num::StopReason::DeadlineExceeded)
     )
 }
 
@@ -435,7 +442,7 @@ fn solve_socp_in_context(
     // immediately, not after that up-front work runs on data nobody will use
     // (PR #25 review: on a 2M-variable orthant problem this up-front work
     // alone measured multi-second wall time before this check existed).
-    if opts.stop_requested() || memory.check_cancel_and_deadline().is_err() {
+    if opts.stop_requested() || timed_out(&memory) {
         return invalid_result(problem, SolveStatus::Timeout);
     }
     let eq = equil::Equilibrator::compute(problem);
@@ -450,9 +457,7 @@ fn solve_socp_in_context(
     // original-space 再検証を通っていても Timeout を優先する (正直化: 検証済み
     // 証明を捨てる保守的選択)。親の時計も結果確定まで監視する。
     // A committed optimum remains valid when cancellation arrives during unscaling.
-    if res.status != SolveStatus::Optimal
-        && (opts.stop_requested() || memory.check_cancel_and_deadline().is_err())
-    {
+    if res.status != SolveStatus::Optimal && (opts.stop_requested() || timed_out(&memory)) {
         res.status = SolveStatus::Timeout;
         res.primal_ray = None;
         res.infeas_cert = None;
@@ -462,6 +467,15 @@ fn solve_socp_in_context(
     // Inconclusive statuses keep `dot(c, x)` of the real iterate in `res.x`;
     // `NotSupported` keeps its `NaN`.
     res.objective = match res.status {
+        SolveStatus::ResourceExhausted => {
+            res.x.clear();
+            res.y.clear();
+            res.z.clear();
+            res.s.clear();
+            res.primal_ray = None;
+            res.infeas_cert = None;
+            f64::INFINITY
+        }
         SolveStatus::Infeasible => f64::INFINITY,
         SolveStatus::Unbounded => f64::NEG_INFINITY,
         _ => res.objective,
@@ -620,6 +634,24 @@ mod context_bridge_tests {
         assert!((result.objective - 1.).abs() <= options.tol * (1. + result.objective.abs()));
         assert!(parent.memory_peak_bytes() > 0);
         assert_eq!(parent.memory_used_bytes(), 0);
+    }
+
+    #[test]
+    fn conic_exhausted_kkt_budget_is_not_numerical_failure() {
+        let problem = ConicProblem {
+            c: vec![1.],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
+            h: vec![-1.],
+            cone: ConeSpec { l: 1, soc: vec![] },
+        };
+        let parent = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(0));
+        let result = solve_socp_with_context(&problem, &ConicOptions::default(), &parent);
+        assert_eq!(result.status, SolveStatus::ResourceExhausted);
+        assert!(result.primal_ray.is_none() && result.infeas_cert.is_none());
+        assert_eq!(parent.memory_peak_bytes(), 0);
+        assert_eq!(parent.stop_reason(), None);
     }
 
     #[test]
