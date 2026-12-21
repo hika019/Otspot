@@ -432,7 +432,8 @@ pub(crate) fn gondzio_correctors_schur(
 
         let mut dx_new = vec![0.0_f64; r_dual.len()];
         let mut dy_new = vec![0.0_f64; m_ext];
-        solve_kkt_via_schur(
+        // A failed trial leaves the last verified direction intact.
+        match solve_kkt_via_schur(
             s_fac,
             d_inv,
             aug_mat,
@@ -442,7 +443,10 @@ pub(crate) fn gondzio_correctors_schur(
             &mut dx_new,
             &mut dy_new,
             deadline,
-        )?;
+        ) {
+            Err(KktError::DidNotConverge) => break,
+            other => other?,
+        }
 
         let ds_new: Vec<f64> = (0..m_ext)
             .map(|i| {
@@ -724,7 +728,12 @@ pub(crate) fn gondzio_correctors(
 
         rhs[..n].copy_from_slice(r_dual);
         rhs[n..].copy_from_slice(&r_p_mod_gondzio);
-        solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline)?;
+        // A failed trial leaves the last verified direction intact.
+        match solve_with_iterative_refinement(fac, aug_mat, &rhs, &mut sol, IR_MAX_ITERS, deadline)
+        {
+            Err(KktError::DidNotConverge) => break,
+            other => other?,
+        }
 
         let dx_new = sol[..n].to_vec();
         let dy_new = sol[n..].to_vec();
@@ -795,7 +804,144 @@ mod tests {
     use crate::qp::ipm_core::kkt::{build_augmented_system, build_schur_system};
     use crate::qp::ipm_core::ALPHA_IMPROVE_THRESHOLD;
     use otspot_num::linalg::amd::amd_with_deadline;
+    use otspot_num::linalg::kkt_solver::{KktError, KktFactor, PreconditionedMinres};
     use otspot_num::sparse::CscMatrix;
+
+    fn optional_step(
+        schur: bool,
+        factor: &KktFactor,
+        aug: &CscMatrix,
+        a: &CscMatrix,
+        steps: usize,
+        direction: &mut [f64; 3],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<f64, KktError> {
+        let [dx, dy, ds] = direction;
+        let (dx, dy, ds) = (
+            std::slice::from_mut(dx),
+            std::slice::from_mut(dy),
+            std::slice::from_mut(ds),
+        );
+        if schur {
+            gondzio_correctors_schur(
+                &[1.],
+                &[1.],
+                &[false],
+                1,
+                &[-2.],
+                &[-2.],
+                &[-4.],
+                &[1.],
+                factor,
+                &[1.],
+                aug,
+                a,
+                1,
+                steps,
+                0.1,
+                dx,
+                dy,
+                ds,
+                deadline,
+            )
+        } else {
+            super::gondzio_correctors(
+                &[1.],
+                &[1.],
+                &[false],
+                1,
+                &[-2.],
+                &[-2.],
+                &[-4.],
+                &[1.],
+                factor,
+                aug,
+                1,
+                1,
+                steps,
+                0.1,
+                dx,
+                dy,
+                ds,
+                deadline,
+            )
+        }
+    }
+
+    fn check_rejected_gondzio_step(schur: bool) {
+        // K=[-1 1;1 -1]. The first RHS (-2,2) is consistent. Changing
+        // complementarity in the next round moves it outside range(K).
+        let q = CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap();
+        let a = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let aug = build_augmented_system(&q, &a, &[1.], 0., 0.);
+        let matrix = if schur {
+            CscMatrix::new(1, 1)
+        } else {
+            aug.clone()
+        };
+        let factor = KktFactor::Iterative(PreconditionedMinres::new(matrix));
+        let initial = [0., -2., -2.];
+        let mut accepted = initial;
+        let alpha = optional_step(schur, &factor, &aug, &a, 1, &mut accepted, None).unwrap();
+        let [dx, dy, ds] = accepted;
+        assert!(alpha > 0.1);
+        assert!((-dx + dy + 2.).abs() < 1e-12 && (ds + dy + 4.).abs() < 1e-12);
+        let mut result = initial;
+        let final_alpha = optional_step(schur, &factor, &aug, &a, 2, &mut result, None).unwrap();
+        assert_eq!(final_alpha, alpha);
+        assert_eq!(result, accepted);
+    }
+
+    #[test]
+    fn augmented_gondzio_preserves_last_accepted_direction() {
+        check_rejected_gondzio_step(false);
+    }
+
+    #[test]
+    fn schur_gondzio_preserves_last_accepted_direction() {
+        check_rejected_gondzio_step(true);
+    }
+
+    #[test]
+    fn gondzio_propagates_budget_and_deadline_failures_without_publishing_trials() {
+        use otspot_num::linalg::kkt_solver::{
+            factorize_kkt_pre_permuted_cached_par_with_context, KktConfig,
+        };
+        use otspot_num::{ScopeBudget, SolveContext};
+        let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let aug = build_augmented_system(&unit, &unit, &[1.], 0., 0.);
+        let reduced = build_schur_system(&unit, &unit, &[1.], 0., 0.).0;
+        for schur in [false, true] {
+            let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(1 << 20));
+            let k = if schur { &reduced } else { &aug };
+            let perm: Vec<_> = (0..k.nrows()).collect();
+            let factor = factorize_kkt_pre_permuted_cached_par_with_context(
+                k,
+                k,
+                &perm,
+                None,
+                &KktConfig::default(),
+                Some(1),
+                None,
+                faer::Par::Seq,
+                &ctx,
+            )
+            .unwrap();
+            let _busy = ctx
+                .try_reserve_memory(ctx.remaining_memory_bytes().unwrap())
+                .unwrap();
+            let mut direction = [0., -2., -2.];
+            let mut run =
+                |deadline| optional_step(schur, &factor, &aug, &unit, 1, &mut direction, deadline);
+            assert!(matches!(run(None), Err(KktError::WouldExceedMemory)));
+            assert!(matches!(
+                run(Some(std::time::Instant::now())),
+                Err(KktError::DeadlineExceeded)
+            ));
+            assert_eq!(direction, [0., -2., -2.]);
+            assert_eq!(ctx.stop_reason(), None);
+        }
+    }
 
     #[test]
     fn rejected_correction_keeps_verified_direction() {
@@ -896,265 +1042,147 @@ mod tests {
         assert!(matches!(result, Err(KktError::DidNotConverge)));
     }
 
-    /// 多制約・等式・不等式混在で σ 幅広い range の下、Schur が augmented と数値一致すること。
-    #[test]
-    fn test_schur_matches_augmented_realistic() {
-        let n = 4;
-        let m_ext = 6;
+    fn checked_factor(k: &CscMatrix, perm: &[usize]) -> KktFactor {
+        use otspot_num::linalg::kkt_solver::{factorize_kkt_with_cached_perm_par, KktConfig};
+        factorize_kkt_with_cached_perm_par(
+            k,
+            perm,
+            None,
+            &KktConfig::default(),
+            None,
+            faer::Par::Seq,
+        )
+        .unwrap()
+    }
 
-        let q = CscMatrix::from_triplets(&[0, 1, 2, 3], &[0, 1, 2, 3], &[2.0, 4.0, 0.5, 1.0], n, n)
+    fn checked_schur_and_augmented(
+        q: &CscMatrix,
+        a: &CscMatrix,
+        sigma: &[f64],
+        rho: f64,
+        delta: f64,
+        rd: &[f64],
+        rp: &[f64],
+        natural_order: bool,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let aug = build_augmented_system(q, a, sigma, rho, delta);
+        let perm = if natural_order {
+            (0..aug.nrows()).collect()
+        } else {
+            amd_with_deadline(aug.nrows(), aug.col_ptr(), aug.row_ind(), None)
+        };
+        let mut direct = vec![0.; aug.nrows()];
+        checked_factor(&aug, &perm)
+            .solve(&[rd, rp].concat(), &mut direct)
             .unwrap();
 
-        // A_ext: 6×4 にいくつかの非ゼロ
-        // 行 0: x0 + x1 (eq)
-        // 行 1: x2 + x3 (eq)
-        // 行 2: x0 (lb)
-        // 行 3: x1 (lb)
-        // 行 4: -x2 (ub)
-        // 行 5: x0 + x3 (mixed)
-        let rows = vec![0, 0, 1, 1, 2, 3, 4, 5, 5];
-        let cols = vec![0, 1, 2, 3, 0, 1, 2, 0, 3];
-        let vals = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0];
-        let a_ext = CscMatrix::from_triplets(&rows, &cols, &vals, m_ext, n).unwrap();
-
-        // sigma: equality は 0、inequality は様々な値 (LISWET 風 dynamic range)
-        let sigma_vec = vec![0.0, 0.0, 1e-3, 1e1, 1e3, 5e-2];
-        let rho_p = 0.05_f64;
-        let delta_d = 0.02_f64;
-
-        let aug_mat = build_augmented_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
-        let aug_perm =
-            amd_with_deadline(aug_mat.nrows(), aug_mat.col_ptr(), aug_mat.row_ind(), None);
-        let aug_fac = otspot_num::linalg::kkt_solver::KktFactor::Direct(
-            otspot_num::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
-                &aug_mat,
-                &aug_perm,
-                None,
-                None,
-                faer::Par::Seq,
-            )
-            .unwrap(),
-        );
-
-        let (s_mat, d_inv) = build_schur_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
-        let s_perm = amd_with_deadline(s_mat.nrows(), s_mat.col_ptr(), s_mat.row_ind(), None);
-        let s_fac = otspot_num::linalg::kkt_solver::KktFactor::Direct(
-            otspot_num::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
-                &s_mat,
-                &s_perm,
-                None,
-                None,
-                faer::Par::Seq,
-            )
-            .unwrap(),
-        );
-
-        let r_d = vec![0.5, -1.0, 0.2, 0.8];
-        let r_p_mod = vec![0.1, 0.2, -0.3, 0.4, -0.5, 0.6];
-
-        let mut rhs_aug = vec![0.0_f64; n + m_ext];
-        let mut sol_aug = vec![0.0_f64; n + m_ext];
-        rhs_aug[..n].copy_from_slice(&r_d);
-        rhs_aug[n..].copy_from_slice(&r_p_mod);
-        aug_fac.solve(&rhs_aug, &mut sol_aug).unwrap();
-        let dx_aug = sol_aug[..n].to_vec();
-        let dy_aug = sol_aug[n..].to_vec();
-
-        let mut dx_schur = vec![0.0_f64; n];
-        let mut dy_schur = vec![0.0_f64; m_ext];
+        let (reduced, inverse) = build_schur_system(q, a, sigma, rho, delta);
+        let order = amd_with_deadline(reduced.nrows(), reduced.col_ptr(), reduced.row_ind(), None);
+        let mut recovered = vec![0.; aug.nrows()];
+        let (dx, dy) = recovered.split_at_mut(rd.len());
         solve_kkt_via_schur(
-            &s_fac,
-            &d_inv,
-            &aug_mat,
-            &a_ext,
-            &r_d,
-            &r_p_mod,
-            &mut dx_schur,
-            &mut dy_schur,
+            &checked_factor(&reduced, &order),
+            &inverse,
+            &aug,
+            a,
+            rd,
+            rp,
+            dx,
+            dy,
             None,
         )
         .unwrap();
+        (direct, recovered)
+    }
 
-        eprintln!("dx_aug   = {:?}", dx_aug);
-        eprintln!("dx_schur = {:?}", dx_schur);
-        eprintln!("dy_aug   = {:?}", dy_aug);
-        eprintln!("dy_schur = {:?}", dy_schur);
-        for i in 0..n {
-            let diff = (dx_aug[i] - dx_schur[i]).abs();
-            let scale = dx_aug[i].abs().max(dx_schur[i].abs()).max(1e-12);
-            assert!(
-                diff / scale < 1e-6,
-                "dx[{}]: aug={}, schur={}, rel_diff={}",
-                i,
-                dx_aug[i],
-                dx_schur[i],
-                diff / scale
-            );
+    #[test]
+    fn checked_schur_and_augmented_satisfy_mixed_rows_at_multiple_scales() {
+        let q = CscMatrix::from_triplets(&[0, 1, 2, 3], &[0, 1, 2, 3], &[2., 4., 0.5, 1.], 4, 4)
+            .unwrap();
+        let a = CscMatrix::from_triplets(
+            &[0, 0, 1, 1, 2, 3, 4, 5, 5],
+            &[0, 1, 2, 3, 0, 1, 2, 0, 3],
+            &[1., 1., 1., 1., 1., 1., -1., 1., 1.],
+            6,
+            4,
+        )
+        .unwrap();
+        let rd = [0.5, -1., 0.2, 0.8];
+        let rp = [0.1, 0.2, -0.3, 0.4, -0.5, 0.6];
+        let (direct, recovered) = checked_schur_and_augmented(
+            &q,
+            &a,
+            &[0., 0., 1e-3, 10., 1e3, 0.05],
+            0.05,
+            0.02,
+            &rd,
+            &rp,
+            false,
+        );
+        for (&d, &r) in direct.iter().zip(&recovered) {
+            assert!((d - r).abs() < 1e-6 * d.abs().max(r.abs()).max(1e-12));
         }
-        for i in 0..m_ext {
-            let diff = (dy_aug[i] - dy_schur[i]).abs();
-            let scale = dy_aug[i].abs().max(dy_schur[i].abs()).max(1e-12);
-            assert!(
-                diff / scale < 1e-6,
-                "dy[{}]: aug={}, schur={}, rel_diff={}",
-                i,
-                dy_aug[i],
-                dy_schur[i],
-                diff / scale
-            );
+        // Evaluate the two regularized blocks independently of CSC assembly.
+        for sol in [&direct, &recovered] {
+            let (x, y) = sol.split_at(4);
+            let lhs = [
+                2.05 * x[0] + y[0] + y[2] + y[5],
+                4.05 * x[1] + y[0] + y[3],
+                0.55 * x[2] + y[1] - y[4],
+                1.05 * x[3] + y[1] + y[5],
+                x[0] + x[1] - 0.02 * y[0],
+                x[2] + x[3] - 0.02 * y[1],
+                x[0] - 0.021 * y[2],
+                x[1] - 10.02 * y[3],
+                -x[2] - 1000.02 * y[4],
+                x[0] + x[3] - 0.07 * y[5],
+            ];
+            for (v, b) in lhs.into_iter().zip(rd.into_iter().chain(rp)) {
+                assert!((v - b).abs() < 1e-10);
+            }
         }
     }
 
-    /// 2 変数 1 制約で Schur と augmented LDL が同じ (dx, dy) を出すこと。
     #[test]
-    fn test_schur_matches_augmented() {
-        let n = 2;
-        let m_ext = 1;
-
-        let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2.0, 4.0], n, n).unwrap();
-
-        let a_ext = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], m_ext, n).unwrap();
-
-        let sigma_vec = vec![0.5_f64];
-        let rho_p = 0.1_f64;
-        let delta_d = 0.05_f64;
-
-        let aug_mat = build_augmented_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
-        let perm: Vec<usize> = (0..aug_mat.nrows()).collect();
-        let aug_fac = otspot_num::linalg::kkt_solver::KktFactor::Direct(
-            otspot_num::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
-                &aug_mat,
-                &perm,
-                None,
-                None,
-                faer::Par::Seq,
-            )
-            .unwrap(),
-        );
-
-        let (s_mat, d_inv) = build_schur_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
-        let s_perm: Vec<usize> =
-            amd_with_deadline(s_mat.nrows(), s_mat.col_ptr(), s_mat.row_ind(), None);
-        let s_fac = otspot_num::linalg::kkt_solver::KktFactor::Direct(
-            otspot_num::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
-                &s_mat,
-                &s_perm,
-                None,
-                None,
-                faer::Par::Seq,
-            )
-            .unwrap(),
-        );
-
-        let r_d = vec![1.0, 2.0];
-        let r_p_mod = vec![3.0];
-
-        let mut rhs_aug = vec![0.0_f64; n + m_ext];
-        let mut sol_aug = vec![0.0_f64; n + m_ext];
-        rhs_aug[..n].copy_from_slice(&r_d);
-        rhs_aug[n..].copy_from_slice(&r_p_mod);
-        aug_fac.solve(&rhs_aug, &mut sol_aug).unwrap();
-        let dx_aug = sol_aug[..n].to_vec();
-        let dy_aug = sol_aug[n..].to_vec();
-
-        let mut dx_schur = vec![0.0_f64; n];
-        let mut dy_schur = vec![0.0_f64; m_ext];
-        solve_kkt_via_schur(
-            &s_fac,
-            &d_inv,
-            &aug_mat,
-            &a_ext,
-            &r_d,
-            &r_p_mod,
-            &mut dx_schur,
-            &mut dy_schur,
-            None,
-        )
-        .unwrap();
-
-        eprintln!("dx_aug = {:?}", dx_aug);
-        eprintln!("dx_schur = {:?}", dx_schur);
-        eprintln!("dy_aug = {:?}", dy_aug);
-        eprintln!("dy_schur = {:?}", dy_schur);
-        for i in 0..n {
-            assert!(
-                (dx_aug[i] - dx_schur[i]).abs() < 1e-9,
-                "dx[{}]: aug={}, schur={}",
-                i,
-                dx_aug[i],
-                dx_schur[i]
-            );
-        }
-        for i in 0..m_ext {
-            assert!(
-                (dy_aug[i] - dy_schur[i]).abs() < 1e-9,
-                "dy[{}]: aug={}, schur={}",
-                i,
-                dy_aug[i],
-                dy_schur[i]
-            );
+    fn checked_schur_recovers_exact_two_variable_kkt_solution() {
+        let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2., 4.], 2, 2).unwrap();
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1., 1.], 1, 2).unwrap();
+        let (direct, recovered) =
+            checked_schur_and_augmented(&q, &a, &[0.5], 0.1, 0.05, &[1., 2.], &[3.], true);
+        // Eliminate x from 2.1 x0+y=1, 4.1 x1+y=2, x0+x1-0.55 y=3.
+        for ((&d, &r), num) in direct.iter().zip(&recovered).zip([27110., 19220., -35060.]) {
+            assert!((r - d).abs() < 1e-9);
+            assert!((r - num / 21871.).abs() < 1e-12);
         }
     }
 
-    /// Schur path must forward deadline into `solve_with_deadline`.
-    ///
-    /// Load-bearing for timeout propagation on iteration-0 / Schur paths:
-    /// with an iterative backend and an already-expired deadline, the inner solve
-    /// must fail immediately and this helper must zero the direction buffers.
-    /// If deadline were dropped (`None`), the same call would return non-zero
-    /// directions on this tiny 1x1 system.
     #[test]
-    fn schur_solve_honors_expired_deadline() {
-        let s_mat = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
-        let s_fac = otspot_num::linalg::kkt_solver::KktFactor::Iterative(
-            otspot_num::linalg::kkt_solver::PreconditionedMinres::new(s_mat),
-        );
-        let a_ext = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
-        let d_inv = vec![1.0];
-        let aug_mat = build_augmented_system(&CscMatrix::new(1, 1), &a_ext, &[0.], 0., 1.);
-        let r_d = vec![1.0];
-        let r_p_mod = vec![0.0];
-
-        // no-op proof: live deadline yields non-zero direction on this system.
-        let mut dx_live = vec![0.0];
-        let mut dy_live = vec![0.0];
-        solve_kkt_via_schur(
-            &s_fac,
-            &d_inv,
-            &aug_mat,
-            &a_ext,
-            &r_d,
-            &r_p_mod,
-            &mut dx_live,
-            &mut dy_live,
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
-        )
-        .unwrap();
-        assert!(
-            dx_live[0].abs() > 1e-12,
-            "live deadline should solve: dx={dx_live:?}"
-        );
-
-        // sentinel: expired deadline must force zeroed directions.
-        let mut dx_expired = vec![3.0];
-        let mut dy_expired = vec![-2.0];
-        solve_kkt_via_schur(
-            &s_fac,
-            &d_inv,
-            &aug_mat,
-            &a_ext,
-            &r_d,
-            &r_p_mod,
-            &mut dx_expired,
-            &mut dy_expired,
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
-        )
-        .unwrap_err();
-        assert!(
-            dx_expired.iter().all(|v| v.abs() < 1e-15)
-                && dy_expired.iter().all(|v| v.abs() < 1e-15),
-            "expired deadline must short-circuit Schur solve: dx={dx_expired:?} dy={dy_expired:?}",
-        );
+    fn checked_schur_minres_solves_live_and_clears_buffers_on_deadline_error() {
+        let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let factor = KktFactor::Iterative(PreconditionedMinres::new(unit.clone()));
+        let aug = build_augmented_system(&CscMatrix::new(1, 1), &unit, &[0.], 0., 1.);
+        let (mut dx, mut dy) = ([3.], [-2.]);
+        let now = std::time::Instant::now();
+        let run = |deadline, x: &mut [f64], y: &mut [f64]| {
+            solve_kkt_via_schur(
+                &factor,
+                &[1.],
+                &aug,
+                &unit,
+                &[1.],
+                &[0.],
+                x,
+                y,
+                Some(deadline),
+            )
+        };
+        run(now + std::time::Duration::from_secs(1), &mut dx, &mut dy).unwrap();
+        assert_eq!((dx, dy), ([1.], [1.]));
+        assert!(matches!(
+            run(now, &mut dx, &mut dy),
+            Err(KktError::DeadlineExceeded)
+        ));
+        assert_eq!((dx, dy), ([0.], [0.]));
     }
 
     #[test]
@@ -1186,88 +1214,47 @@ mod tests {
         assert!((y[1] - 1.1).abs() < 1e-12);
     }
 
-    /// Regression sentinel for audit 166 P1-A: Schur gondzio path used multiplicative stop
-    /// condition (`alpha_new <= alpha_prev * threshold`) instead of the correct additive form
-    /// (`alpha_new < alpha_prev + threshold`).
-    ///
-    /// With all-equality constraints, `fraction_to_boundary_masked` skips every row, so
-    /// `alpha_new = 1.0` regardless of the correction direction.
-    /// Setting `alpha_init = 0.9999`:
-    ///   - additive (correct): `1.0 < 0.9999 + 0.001` → true → early stop → returns 0.9999
-    ///   - multiplicative (drift): `1.0 <= 0.9999 * 0.001` → false → loop runs to completion → returns 1.0
     #[test]
-    fn test_gondzio_schur_stop_additive_sentinel() {
-        let n = 2;
-        let m_ext = 1;
-
-        let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2.0, 2.0], n, n).unwrap();
-        // Single equality constraint: x0 + x1 = 1
-        let a_ext = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], m_ext, n).unwrap();
-
-        let is_eq_ext = vec![true]; // all equality
-        let sigma_vec = vec![0.0_f64];
-        let rho_p = 0.1_f64;
-        let delta_d = 0.05_f64;
-
-        let (s_mat, d_inv) = build_schur_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
-        let s_perm = amd_with_deadline(s_mat.nrows(), s_mat.col_ptr(), s_mat.row_ind(), None);
-        let s_fac = otspot_num::linalg::kkt_solver::KktFactor::Direct(
-            otspot_num::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
-                &s_mat,
-                &s_perm,
+    fn checked_schur_gondzio_requires_additive_improvement_before_publishing() {
+        let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2., 2.], 2, 2).unwrap();
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1., 1.], 1, 2).unwrap();
+        let aug = build_augmented_system(&q, &a, &[0.], 0.1, 0.05);
+        let (schur, inv) = build_schur_system(&q, &a, &[0.], 0.1, 0.05);
+        let perm = amd_with_deadline(2, schur.col_ptr(), schur.row_ind(), None);
+        let fac = checked_factor(&schur, &perm);
+        // Equality-only steps reach alpha=1. The exact zero trial may
+        // replace the previous direction only if the gain is large enough.
+        for (start, accept) in [(0.9999, false), (1. - 2. * ALPHA_IMPROVE_THRESHOLD, true)] {
+            let (mut dx, mut dy, mut ds) = ([1., -1.], [2.], [0.]);
+            let alpha = gondzio_correctors_schur(
+                &[0.],
+                &[1.],
+                &[true],
+                0,
+                &[0., 0.],
+                &[0.],
+                &[0.],
+                &[0.],
+                &fac,
+                &inv,
+                &aug,
+                &a,
+                1,
+                5,
+                start,
+                &mut dx,
+                &mut dy,
+                &mut ds,
                 None,
-                None,
-                faer::Par::Seq,
             )
-            .unwrap(),
-        );
-
-        // alpha_init just below 1.0: improvement = 1.0 - 0.9999 = 0.0001 < ALPHA_IMPROVE_THRESHOLD
-        // so the additive check fires on the first iteration and the loop returns alpha_init.
-        let alpha_init = 0.9999_f64;
-        let s = vec![0.0_f64; m_ext];
-        let y = vec![1.0_f64; m_ext];
-        let r_dual = vec![0.0_f64; n];
-        let r_primal = vec![0.0_f64; m_ext];
-        let r_c_corr = vec![0.0_f64; m_ext];
-        let sigma_vec_loop = vec![0.0_f64; m_ext];
-        let mut dx = vec![0.0_f64; n];
-        let mut dy = vec![0.0_f64; m_ext];
-        let mut ds = vec![0.0_f64; m_ext];
-
-        let aug_mat = build_augmented_system(&q, &a_ext, &sigma_vec, rho_p, delta_d);
-        let result = gondzio_correctors_schur(
-            &s,
-            &y,
-            &is_eq_ext,
-            0,
-            &r_dual,
-            &r_primal,
-            &r_c_corr,
-            &sigma_vec_loop,
-            &s_fac,
-            &d_inv,
-            &aug_mat,
-            &a_ext,
-            m_ext,
-            /*max_correctors=*/ 5,
-            alpha_init,
-            &mut dx,
-            &mut dy,
-            &mut ds,
-            None,
-        )
-        .unwrap();
-
-        // With the fix (additive): loop breaks on first iteration → returns alpha_init.
-        // Under drift (multiplicative): 1.0 <= 0.9999 * 0.001 = false → loop continues
-        // → alpha_prev updated to 1.0 → returns 1.0.
-        assert!(
-            (result - alpha_init).abs() < 1e-12,
-            "expected early stop (additive criterion), got result={} (drift would return 1.0); \
-             ALPHA_IMPROVE_THRESHOLD={}",
-            result,
-            ALPHA_IMPROVE_THRESHOLD,
-        );
+            .unwrap();
+            if accept {
+                assert_eq!(alpha, 1.);
+                assert_eq!((dx, dy, ds), ([0., 0.], [0.], [0.]));
+            } else {
+                assert_eq!(alpha, start);
+                assert_eq!((dx, dy, ds), ([1., -1.], [2.], [0.]));
+            }
+        }
     }
 }

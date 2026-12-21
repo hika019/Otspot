@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3791 testcases, 45 ignored
+# totals: 3794 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1303,12 +1303,12 @@ otspot-core	qp::ipm_core::common::tests::verify_ray_rejects_zero_row_with_negati
 otspot-core	qp::ipm_core::common::tests::verify_ray_scans_only_rows_present_in_extended_matrix	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::dd_path_counts_only_original_materialize	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::identity_fallback_drops_rejected_ordering	active
+otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::identity_recovery_counts_each_build_and_releases_its_budget	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::pre_permuted_call_sites_attribute_original_and_permuted_time	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::pre_permuted_path_counts_both_materializes	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::qp_probes_minres_before_newton_steps	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::qp_retains_operator_workspace_and_factor_until_drop	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::retained_factors_survive_cancel_and_diagonal_refresh	active
-otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::retry_and_identity_fallback_count_builds_actually_run	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::schur_path_counts_no_materialize_builds	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::schur_retry_cannot_pair_inverse_with_augmented_fallback	active
 otspot-core	qp::ipm_core::ippmm::iter::gate_ordering_tests::accepted_ray_dir_only_carries_verified_unbounded_direction	active
@@ -1381,14 +1381,17 @@ otspot-core	qp::ipm_core::scaling::tests::scaled_eps_floor_lower_bound_still_app
 otspot-core	qp::ipm_core::scaling::tests::scaled_eps_no_upper_clamp_for_huge_finite_quotient	active
 otspot-core	qp::ipm_core::scaling::tests::unscale_is_pure_and_status_preserving	active
 otspot-core	qp::ipm_core::scaling::tests::unscale_passes_through_empty_solution	active
+otspot-core	qp::ipm_core::solver_loop::tests::augmented_gondzio_preserves_last_accepted_direction	active
+otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_and_augmented_satisfy_mixed_rows_at_multiple_scales	active
+otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_gondzio_requires_additive_improvement_before_publishing	active
+otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_minres_solves_live_and_clears_buffers_on_deadline_error	active
+otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_recovers_exact_two_variable_kkt_solution	active
+otspot-core	qp::ipm_core::solver_loop::tests::gondzio_propagates_budget_and_deadline_failures_without_publishing_trials	active
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_rejects_nonconverged_last_correction_and_expired_primary	active
 otspot-core	qp::ipm_core::solver_loop::tests::rejected_correction_keeps_verified_direction	active
+otspot-core	qp::ipm_core::solver_loop::tests::schur_gondzio_preserves_last_accepted_direction	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_rejects_exact_reduced_solve_with_wrong_recovered_direction	active
-otspot-core	qp::ipm_core::solver_loop::tests::schur_solve_honors_expired_deadline	active
 otspot-core	qp::ipm_core::solver_loop::tests::test_compute_sigma_vec_eq_row_is_zero	active
-otspot-core	qp::ipm_core::solver_loop::tests::test_gondzio_schur_stop_additive_sentinel	active
-otspot-core	qp::ipm_core::solver_loop::tests::test_schur_matches_augmented	active
-otspot-core	qp::ipm_core::solver_loop::tests::test_schur_matches_augmented_realistic	active
 otspot-core	qp::ipm_core::solver_loop::tests::test_update_variables_alpha_one	active
 otspot-core	qp::ipm_core::tests::test_a2t02_ipm_timeout_zero_returns_immediately	active
 otspot-core	qp::ipm_core::tests::test_a5s01_scaling_solution_equivalence_constrained	active

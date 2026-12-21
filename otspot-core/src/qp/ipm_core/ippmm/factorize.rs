@@ -722,47 +722,30 @@ mod r1_materialize_accounting_tests {
         assert!(caches.aug_permuted.is_none());
     }
 
-    /// 失敗 retry + identity fallback の回数忠実性: 正則化成分を全ゼロにした
-    /// 恒久不良系で、ループ全試行と fallback が「実際に実行された構築」と
-    /// 1:1 で計上されることを検証する (review §2 検証2・§2.2.4)。元順序は全
-    /// factorize 試行 (loop+fallback) で 1:1、置換済みは loop 分のみ —
-    /// fallback が元順序-only 構築であることも同時に pin する。
     #[test]
-    fn retry_and_identity_fallback_count_builds_actually_run() {
-        // σ=0・delta=0・rho=0 (rho_retry は 0*GROWTH で 0 のまま) で正則化
-        // 成分が消え、rank 不足な拡張 A により K が恒久不良。loop の各試行は
-        // 数値 LDL 上は Ok だが健全プローブが拒否して retry になる (LISWET7
-        // 実測と同じ probe 由来 retry)。identity fallback は delta_fallback
-        // (>= LDL_FALLBACK_DELTA_MIN) 入りの元順序再構築で救済し結果は Ok。
+    fn identity_recovery_counts_each_build_and_releases_its_budget() {
+        // The singular fixture rejects every permuted probe. Only the final
+        // unpermuted build has a positive constraint regularization.
         let fx = fixture(false);
-        let (outcome, rec, _caches) = factorize_once(&fx, false, false, 0.0);
-        let retry_count = match outcome {
-            FactorizeOutcome::Ok { retry_count, .. } => retry_count,
-            FactorizeOutcome::Timeout
-            | FactorizeOutcome::ResourceExhausted
-            | FactorizeOutcome::Failure => {
-                panic!("identity fallback で救済される想定 (Timeout/Failure は非期待)")
-            }
+        let (outcome, rec, caches) = factorize_once(&fx, false, false, 0.0);
+        let FactorizeOutcome::Ok {
+            factor,
+            retry_count,
+            d_inv: None,
+            ..
+        } = outcome
+        else {
+            panic!("expected recovery on the augmented system");
         };
-        let c = &rec.counts;
-        // loop 10 試行 + fallback 1 試行 = 11。fallback は元順序のみ構築。
-        assert_eq!(retry_count, LDL_REG_RETRY_MAX as u32);
-        assert_eq!(c.kkt_factorize_attempts, LDL_REG_RETRY_MAX as u64 + 1);
-        assert_eq!(
-            c.materialize_original_calls, c.kkt_factorize_attempts,
-            "元順序構築は全 factorize 試行と 1:1 (fallback 含む)"
-        );
-        assert_eq!(
-            c.materialize_permuted_calls,
-            c.kkt_factorize_attempts - 1,
-            "置換済み構築は loop 実行分だけ (fallback 分を数えない)"
-        );
-        // loop の 10 試行は数値的に Ok を返すが健全プローブが全員拒否
-        // (retry の出所は probe 失敗)。fallback 試行にプローブは走らない。
-        assert_eq!(
-            c.kkt_health_probes, LDL_REG_RETRY_MAX as u64,
-            "プローブ拒否 10 回 = retry 回数と一致"
-        );
+        let attempts = LDL_REG_RETRY_MAX as u64;
+        assert_eq!(retry_count as u64, attempts);
+        assert_eq!(rec.counts.kkt_factorize_attempts, attempts + 1);
+        assert_eq!(rec.counts.materialize_original_calls, attempts + 1);
+        assert_eq!(rec.counts.materialize_permuted_calls, attempts);
+        assert_eq!(rec.counts.kkt_health_probes, attempts);
+        assert!(caches.memory.memory_used_bytes() > 0);
+        drop(factor);
+        assert_eq!(caches.memory.memory_used_bytes(), 0);
     }
 
     #[test]
