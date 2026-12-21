@@ -30,7 +30,8 @@
 //!
 //! Objective values are reported in the CBF file's original sense (handles
 //! `OBJSENSE MAX` sign flip and the `OBJBCOORD` constant via
-//! [`CbfProblem::true_objective`]).
+//! [`CbfProblem::true_objective`]). With `--dump`, SOCP objectives use the
+//! dump's round-trip precision for independent certificate checks.
 //!
 //! The `iterations` column is interior-point iterations for a continuous
 //! SOCP, or branch-and-bound node count for a MISOCP (the two solvers count
@@ -229,8 +230,10 @@ fn main() {
                 let res = solve_socp(problem, &conic_opts);
                 let elapsed = start.elapsed().as_secs_f64();
                 let objective = cbf.true_objective(res.objective);
+                // Match dump.txt.unscaled while preserving the ordinary CSV format.
+                let precision = if dump_dir.is_some() { 17 } else { 10 };
                 println!(
-                    "{name},{},{objective:.10e},{},{elapsed:.3}",
+                    "{name},{},{objective:.precision$e},{},{elapsed:.3}",
                     csv_field(&res.status.to_string()),
                     res.iterations
                 );

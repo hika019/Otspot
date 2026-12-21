@@ -47,7 +47,7 @@ from cbflib import (emit_cbf, parse_cbf_text, apply_permutation,
                     scale_objective, scale_rows, check_cbf_structure,
                     has_var_side_cones, CbfError)  # noqa: E402
 from conic_harness import (classify, default_binary, binary_provenance,
-                           solve_one)  # noqa: E402
+                           parse_runner_args, solve_one)  # noqa: E402
 import gen_conic_bench as gcb  # オラクル関数の再利用  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -60,24 +60,22 @@ SCALE_DOWN = 0.5
 
 
 def build_variants(doc, base_name: str, transforms: list[str], seed: int):
-    """変換 -> (variant_name, new_doc, predicted_factor)。"""
+    """変換済みの文書と逆変換用の実パラメータを対で返す。"""
     out = []
     for tr in transforms:
         if tr == "perm":
-            # 変換 seed は base seed と独立系列にする (base の乱流を再利用しない)。
-            nd = apply_permutation(doc, seed=9_000_000 + seed)
-            out.append((f"{base_name}__perm", nd, 1.0))
-        elif tr == "objscale2":
-            out.append((f"{base_name}__objx2", scale_objective(doc, SCALE_UP),
-                        SCALE_UP))
-        elif tr == "objscale0.5":
-            out.append((f"{base_name}__objx05",
-                        scale_objective(doc, SCALE_DOWN), SCALE_DOWN))
-        elif tr == "rowsscale2":
-            out.append((f"{base_name}__rowx2", scale_rows(doc, SCALE_UP), 1.0))
-        elif tr == "rowsscale0.5":
-            out.append((f"{base_name}__rowx05", scale_rows(doc, SCALE_DOWN),
-                        1.0))
+            # 生成用 seed とは別系列で置換する。
+            actual_seed = 9_000_000 + seed
+            out.append((f"{base_name}__perm", apply_permutation(doc, seed=actual_seed),
+                        {"permutation_seed": actual_seed}))
+        elif tr in ("objscale2", "objscale0.5"):
+            suffix, alpha = ("2", SCALE_UP) if tr == "objscale2" else ("05", SCALE_DOWN)
+            out.append((f"{base_name}__objx{suffix}", scale_objective(doc, alpha),
+                        {"objective_scale": alpha}))
+        elif tr in ("rowsscale2", "rowsscale0.5"):
+            suffix, alpha = ("2", SCALE_UP) if tr == "rowsscale2" else ("05", SCALE_DOWN)
+            out.append((f"{base_name}__rowx{suffix}", scale_rows(doc, alpha),
+                        {"row_scale": alpha}))
         else:
             raise SystemExit(f"unknown transform {tr!r}")
     return out
@@ -99,6 +97,7 @@ def _rejected_record(vname: str, reason: str, result: str) -> dict:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    verify = getattr(args, "verify_certificate", False)
     suite = Path(args.suite_root)
     out_root = Path(args.out_root)
     derived = out_root / "derived"
@@ -114,6 +113,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     prov = binary_provenance(binary, REPO)
     transforms = [t.strip() for t in args.transforms.split(",") if t.strip()]
+    if verify and not transforms:
+        print("[metamorphic] no transforms selected for certificate verification", file=sys.stderr)
+        return 2
     bases = [p for p in manifest["problems"]
              if p["scale"] <= args.max_scale
              and p["seed"] in {int(s) for s in args.seeds.split(",")}
@@ -132,7 +134,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     for p in bases:
         text = (suite / p["file"]).read_text()
         doc = parse_cbf_text(text)
-        base_obj = p["objective"]
         for tr in transforms:
             try:
                 variants = build_variants(doc, p["problem"], [tr], p["seed"])
@@ -147,7 +148,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     f"{p['problem']}__{tr}", str(exc),
                     "TRANSFORM_UNSUPPORTED_INPUT"))
                 continue
-            for vname, ndoc, factor in variants:
+            for vname, ndoc, transform in variants:
                 errs = check_cbf_structure(ndoc)
                 if errs:
                     print(f"[metamorphic] {vname}: STRUCT {errs}",
@@ -158,17 +159,23 @@ def cmd_run(args: argparse.Namespace) -> int:
                 vpath = derived / f"{vname}.cbf"
                 vpath.write_text(emit_cbf(
                     ndoc, header_comment=f"metamorphic {vname}"))
-                jobs.append((p, vname, vpath, base_obj * factor, factor))
+                jobs.append((p, vname, vpath, transform))
 
     measure_solve = HERE / "measure_solve.py"
 
     def run_one(job) -> dict:
-        p, vname, vpath, predicted, factor = job
+        p, vname, vpath, transform = job
+        factor = transform.get("objective_scale", 1.0)
+        predicted = p["objective"] * factor
         rec = solve_one(name=vname, cbf=vpath, binary=binary,
                         measure_solve=measure_solve,
                         run_root=out_root / "runs",
                         unit_prefix="cnmeta", mem_max=args.mem_max,
-                        ext_timeout=args.timeout, eps=args.eps)
+                        ext_timeout=args.timeout, eps=args.eps,
+                        verify_certificate=verify, original=suite / p["file"],
+                        **transform)
+        if verify:
+            rec["transform"] = transform
         cls, rel = classify(rec, predicted, tol_rel, tol_abs)
         # harness 検証の状態は 5 値 (PR#151 P2-3 / N2):
         #   OK                         変換後オラクルが予測変換と一致
@@ -202,7 +209,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "variant_oracle_status": oracle_st,
                     "harness_prediction_check": harness_state,
                     "known_objective": p["objective"],
-                    "result": cls})
+                    "obj_rel_err": rel, "result": cls})
         print(f"[metamorphic] {vname}: {cls} "
               f"(harness={harness_state})", file=sys.stderr)
         return rec
@@ -210,6 +217,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         solve_records = list(pool.map(run_one, jobs))
+    if verify:
+        for rec in pre_records:
+            rec["certificate"] = {
+                "verified": False, "reason": rec["result"],
+                "metrics": {}, "eps": float(args.eps)}
     records = pre_records + solve_records
 
     # seed metamorphic: 基準 suite 自体は run_conic_sweep が覆盖済みだが、
@@ -218,7 +230,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "_meta": {"generated_by": "scripts/run_metamorphic.py (issue 132)",
                   "binary": prov,
                   "transforms": transforms,
-                  "options": {"eps": args.eps, "ext_timeout_s": args.timeout,
+                  "options": {"eps": args.eps, "verify_certificate": verify,
+                              "ext_timeout_s": args.timeout,
                               "jobs": args.jobs, "obj_tol_rel": tol_rel,
                               "obj_tol_abs": tol_abs}},
     }
@@ -227,7 +240,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     with jsonl.open("w") as f:
         f.write(json.dumps(header, ensure_ascii=False) + "\n")
         for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.write(json.dumps(r, ensure_ascii=False, allow_nan=not verify) + "\n")
 
     by_class: dict[str, int] = {}
     by_tr: dict[str, dict] = {}
@@ -296,8 +309,7 @@ def main() -> int:
     ap.add_argument("--skip-variant-oracle", action="store_true",
                     help="変換後ファイルの cvxpy 再検証を省略 (速走)")
     ap.add_argument("--oracle-time-limit", type=float, default=120.0)
-    args = ap.parse_args()
-    return cmd_run(args)
+    return cmd_run(parse_runner_args(ap))
 
 
 if __name__ == "__main__":

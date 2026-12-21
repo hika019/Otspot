@@ -1,9 +1,8 @@
 # issue 132 ベンチ基盤 — SOCP/QCQP 生成器・metamorphic 検証・規模 sweep
 
 #121 計測 MVP (`README-measure-mvp.md`) の拡張として、錐 (conic) 系統の
-known-reference ベンチ基盤を置く。**既存の `bench_parallel.sh` /
-Measure MVP workflow は使わない・変えない** (独立スクリプト追加のみ)。
-Rust 側の変更なし — 生成・変換・検証はすべて python/harness 側。
+既知の参照値と照合する。生成・変換・証明書検証は Python で行い、
+求解には Rust の `solve_cbf` を使う。
 
 ## 構成
 
@@ -11,6 +10,7 @@ Rust 側の変更なし — 生成・変換・検証はすべて python/harness 
 |---|---|
 | `cbflib.py` | CBF (Conic Benchmark Format) の python 側 read/emit と円錐保存 metamorphic 変換。otspot-io cbf parser (`otspot-io/src/cbf/parser.rs`) が読むサブセットに限定 |
 | `gen_conic_bench.py` | SOCP/QCQP 生成器 4 家族 + 独立オラクル (cvxpy/CLARABEL) manifest。規模は制約 nnz 予算 (`--scales`)。seed 導出は blake2b ダイジェストでプロセス横断決定論的。オラクル solve は worker サブプロセス化 (solve 内 time_limit + wall kill の 2 段、`--oracle-time-limit`)。`--verify` 相当の内部点検証既定 ON |
+| `conic_verify.py` | CBF と dump の解から KKT 残差を再計算し、変換前の問題でも検証 |
 | `conic_harness.py` | solve_cbf 実行 (measure_solve.py 経由) + 結果分類 + 計測バイナリ来歴 (sha256) |
 | `run_conic_sweep.py` | 規模 sweep を 1 コマンド (生成→solve→JSONL/CSV/md 表)。`--jobs`/`--timeout` 明示 |
 | `run_metamorphic.py` | 行・列置換 / 目的 scale / 制約 row scale の metamorphic 検証ランナー (FAIL 一覧) |
@@ -89,9 +89,85 @@ python3 scripts/run_conic_sweep.py --suite-root data/conic_bench_1m \
   プロセス・マシン横断でバイト一致 (PYTHONHASHSEED 非依存)。
 * 計測バイナリの来歴 (sha256 / mtime / repo commit) を JSONL `_meta` に記録。
 
+## 元座標の証明書検証 (#179)
+
+生成済み suite に対して、両ランナーで `--verify-certificate` を
+指定できる。既定では dump を取得せず従来の目的値比較を行う。
+
+```bash
+cargo build --release --example solve_cbf
+python3 scripts/run_conic_sweep.py --suite-root data/conic_bench \
+    --skip-generate --scales 1000 --seeds 1 --jobs 1 --timeout 1000 \
+    --eps 1e-6 --verify-certificate
+python3 scripts/run_metamorphic.py --suite-root data/conic_bench \
+    --max-scale 1000 --seeds 1 --jobs 1 --timeout 1000 \
+    --eps 1e-6 --verify-certificate
+python3 scripts/test_conic_verify.py
+python3 scripts/test_conic_dump.py target/release/examples/solve_cbf
+```
+
+各 solve で `<run-root>/<問題名>/verify-*/` を新規作成し、計測ログと
+`solve_cbf --dump` の出力を保存する。metamorphic の run-root は
+`<out-root>/runs`。JSONL の `certificate_dump` は今回の
+`dump.txt.unscaled` の期待パスを示す。計測プロセスの時間には dump の
+書き出しが入る。Python 検証はプロセス終了後に実行するため、個別の
+`wall_ms`・メモリ上限・外部 timeout の対象外。
+
+`_meta.options.verify_certificate` が真のとき、各行の `certificate` に
+`verified`、`reason`、`eps`、`metrics` を記録する。独立検証は連続 CBF の
+`Optimal` に限定する。欠損や非有限値、次元・status の不整合、許容差超過は
+目的値が一致しても `CERTIFICATE_FAILED`（exit 1）。外部失敗や
+`Infeasible`・`Unbounded` 等は既存分類を維持し、検証済みにはしない。
+検証に合格した場合も目的値比較を行う。参照値のない sweep の
+`NO_ORACLE` は従来どおり単独では exit 1 にしない。
+`--skip-variant-oracle` は CVXPY 再実行だけを省略する。
+検証対象が空なら exit 2。strict 判定の統合は #180 で扱う。
+
+`--dump` 使用時の連続問題は CSV の目的値も binary64 に復元できる桁数で出力する。
+検証器は binary64 として読み込んだ係数とベクトルの積を共通分母 2²¹⁴⁸ の整数で累積し、
+積の丸めによる桁落ちを防ぐ。円錐の回転・ノルム・逆変換は浮動小数点演算であり、
+判定は指定した許容差に対する数値検証に限る。
+
+### 判定式
+
+`metrics.solved` は求解した CBF での再計算結果。各比較 `a = b` は
+`|a-b|`、`a ≤ b` は `max(a-b,0)` を絶対誤差とし、相対誤差は各比較で
+`max(1,|a|,|b|)` で割る。各項目の最大値を `*_abs` と `*_rel` に記録し、
+すべての `*_rel ≤ --eps` を要求する。参照値用の許容差は流用しない。
+
+* `s,z` の L− の符号と QR の先頭2成分の直交変換を戻す。
+  `primal` は `(x, Ax+b) = s` を検査する（自由な CON 行の dump は 0）。
+  `primal_cone` は実際の値と s、`dual_cone` は z の所属を検査する。
+  SOC は `||w||₂ ≤ t`、回転 SOC は `u,v ≥ 0` と `||w||₂ ≤ √(2uv)`。
+* 最小化で σ=1、最大化で σ=−1 とし、`stationarity` は
+  `σc = z_VAR + Aᵀ z_CON`、`equality_dual` は等式の `−y = z` を検査する。
+  `p = cᵀx`、`d = −σ bᵀz_CON` に目的定数を加えて主・双対目的値を記録し、
+  主目的値と CSV、`σp` と dump の目的値を照合する。
+* `gap_abs = |p−d|`。相補性はスカラーごと、SOC・回転 SOC はブロックごとに
+  `|sᵀz|` を求めて合計する。両項目の分母は `max(1,|p|,|d|)`。
+
+metamorphic では JSONL の `transform` に実際の置換 seed または倍率を記録し、
+係数の対応を照合する。行倍率 r、目的倍率 q（未指定は各1）に対し置換を戻し、
+CON の s は 1/r 倍、CON の双対は r/q 倍、VAR の双対と目的値は 1/q 倍して
+原本でも同じ判定を行う（`metrics.original`）。検証器は solver の残差値や
+CVXPY の解に依存しない。CBF 読み込みと置換の再現には生成器と同じ
+`cbflib.py` を使うため、その共通部分は手計算の fixture で別途確認する。
+
+### 検証例（#132 評価 B）
+
+上記の seed 1、規模 1000、eps 1e-6 の 4 問は証明書検査を通過した。
+CVXPY の同じモデルを ECOS 2.0.14 でも解き、Otspot との目的値の相対差は最大 2.19e-7 未満。
+Clarabel と ECOS はモデル変換を共有するため、変換自体は解析解と実際の dump で検査する。
+
+5 変換を各問に施した 20 問は目的値がすべて一致した一方、証明書は 18 問が合格した。
+行を 0.5 倍した `socp_portfolio` と `qcqp_portfolio` は元座標でも相対ギャップが
+それぞれ 1.62e-6、2.71e-6 で、相補性も許容差を超えた。
+この実行では metamorphic の終了コード 1 が正しい。外部 holdout は #178、
+strict 判定と大規模 stress は #180 で扱う。
+
 ## 失敗の分類 (バグフロンティア 6 状態に寄せる)
 
-`OK / OBJ_MISMATCH / NO_OPT_PROOF / NON_CONVERGED / SOLVER_TIMEOUT /
+`OK / CERTIFICATE_FAILED / OBJ_MISMATCH / NO_OPT_PROOF / NON_CONVERGED / SOLVER_TIMEOUT /
 SOLVER_INFEASIBLE / PARSE_ERROR / UNSUPPORTED / EXTERNAL_TIMEOUT /
 EXTERNAL_TIMEOUT_KILL / MEMCG_OOM / MEMCG_OOM_SUSPECTED / KILLED_SIGTERM /
 KILLED_UNKNOWN / INTERNAL_ERROR / CRASH / MISSING_RUN / NO_ORACLE`
@@ -198,8 +274,7 @@ eps=1e-6、jobs=4 (1m smoke は jobs=1)、外部 timeout 300s (1m は 600s)、
   で独立確認済み (rel_err ≤ 2.8e-10)。第 2 ソルバ系の導入は次ラウンド課題。
 * `qcqp_ball` s2 b10^5 は otspot 側の数値フロンティア (NumericalError、
   上記実測)。外部 timeout 300s 未満で失敗が確定するため EXTERNAL_TIMEOUT
-  とは区別済み。バグフロンティア調査 (otspot conic IPM 側) は本 branch
-  対象外 (Rust 無変更) — solver 班への引き継ぎ項目。
+  とは区別済み。バグフロンティア調査 (otspot conic IPM 側) は #153 を参照。
 * `socp_ball` b10^3 は原点角落ち (新 seed 導出後の optimum ≈ 3.4e-10 /
   7.5e-10、円錐が仕事をしない退化例)。qcqp_ball 相当の非退化化 (負係数混在)
   の移植は次ラウンド課題。
