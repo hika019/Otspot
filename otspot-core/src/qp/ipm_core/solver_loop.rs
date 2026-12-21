@@ -31,12 +31,18 @@ pub(crate) fn solve_with_iterative_refinement(
     debug_assert_eq!(aug_mat.nrows(), aug_dim);
     debug_assert_eq!(aug_mat.ncols(), aug_dim);
 
-    fac.solve_with_deadline(rhs, sol, deadline)?;
-    // The primary solve already verified its final residual.
+    let primary = fac.solve_with_deadline(rhs, sol, deadline);
     const IR_SKIP_LARGE_THRESHOLD: usize = 100_000;
     if max_iters == 0 || aug_dim > IR_SKIP_LARGE_THRESHOLD {
-        return Ok(());
+        return primary;
     }
+    // LDL writes a candidate before checking its residual. Only that check
+    // may fail recoverably; a stop or allocation error can leave sol untouched.
+    let primary_ok = match primary {
+        Ok(()) => true,
+        Err(KktError::DidNotConverge) if !any_nonfinite(rhs) && !any_nonfinite(sol) => false,
+        Err(error) => return Err(error),
+    };
 
     let rhs_inf = rhs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
     let resid_skip_threshold = rhs_inf * IR_RESID_SKIP_REL;
@@ -50,9 +56,13 @@ pub(crate) fn solve_with_iterative_refinement(
         Err(error) => Err(error),
     };
     let mut verified = validate(sol, &mut residual)?;
+    if !primary_ok && verified {
+        // A stale augmented matrix must not certify the rejected primary.
+        return Err(KktError::DidNotConverge);
+    }
     for _ in 0..max_iters {
         let resid_inf = residual.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if resid_inf <= resid_skip_threshold {
+        if verified && resid_inf <= resid_skip_threshold {
             break;
         }
         correction.fill(0.);
@@ -62,9 +72,6 @@ pub(crate) fn solve_with_iterative_refinement(
             Ok(()) | Err(KktError::DidNotConverge) => {}
             Err(error) => return Err(error),
         }
-        if any_nonfinite(&correction) {
-            break;
-        }
         // correction が sol を超える = LDL 精度限界の虚偽補正 → IR を打ち切る。
         let correction_inf = correction.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let sol_inf = sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
@@ -73,6 +80,9 @@ pub(crate) fn solve_with_iterative_refinement(
         }
         for i in 0..aug_dim {
             correction[i] += sol[i];
+        }
+        if any_nonfinite(&correction) {
+            break;
         }
         let trial_ok = validate(&correction, &mut residual)?;
         if verified && !trial_ok {
@@ -950,6 +960,42 @@ mod tests {
             assert_eq!(direction, [0., -2., -2.]);
             assert_eq!(ctx.stop_reason(), None);
         }
+    }
+
+    #[test]
+    fn refinement_recovers_rejected_primary_on_nearly_singular_ldl() {
+        let d = 1. + 2_f64.powi(-43);
+        let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[1., 1., d], 2, 2).unwrap();
+        let fac = checked_factor(&k, &[0, 1]);
+        // Scaling by a power of two preserves the relative error, even when
+        // the absolute residual falls below the ordinary IR skip threshold.
+        for scale in [1., 2_f64.powi(-40)] {
+            let b = [-1.99_f64 * scale, 0.11 * scale];
+            let relative_error =
+                |[x, y]: [f64; 2]| (b[0] - (x + y)).hypot(b[1] - (x + d * y)) / b[0].hypot(b[1]);
+            let mut sol = [f64::NAN; 2];
+            let primary = super::solve_with_iterative_refinement(&fac, &k, &b, &mut sol, 0, None);
+            assert!(matches!(primary, Err(KktError::DidNotConverge)));
+            let initial = relative_error(sol);
+            assert!(initial > 1e-3, "primary residual {initial}");
+            sol.fill(f64::NAN);
+            super::solve_with_iterative_refinement(&fac, &k, &b, &mut sol, 1, None).unwrap();
+            let refined = relative_error(sol);
+            assert!(refined <= 1e-3, "refined residual {refined}");
+        }
+    }
+
+    #[test]
+    fn refinement_does_not_accept_unmodified_rejected_primary() {
+        // The original tiny pivot is regularized to 1e-8. A stale matrix
+        // containing that replacement would falsely certify the primary solve.
+        let k = CscMatrix::from_raw_parts(1, 1, vec![0, 1], vec![0], vec![1e-20]);
+        let stale = CscMatrix::from_triplets(&[0], &[0], &[1e-8], 1, 1).unwrap();
+        let fac = checked_factor(&k, &[0]);
+        let mut sol = [1.];
+        let result =
+            super::solve_with_iterative_refinement(&fac, &stale, &[1e-8], &mut sol, 1, None);
+        assert!(matches!(result, Err(KktError::DidNotConverge)));
     }
 
     #[test]
