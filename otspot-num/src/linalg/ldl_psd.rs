@@ -7,7 +7,6 @@
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::ldlt::factor::LdltRegularization;
-use faer::reborrow::Reborrow;
 use faer::sparse::linalg::cholesky::{simplicial, supernodal, SymbolicCholeskyRaw};
 
 use crate::sparse::CscMatrix;
@@ -89,7 +88,7 @@ fn extract_active_upper_tri_shifted(
 fn ldlt_all_pivots_positive(q_upper: &CscMatrix) -> bool {
     let n = q_upper.nrows;
     let a_upper = csc_upper_to_faer_upper(q_upper);
-    let symbolic = match build_symbolic_hl(&a_upper) {
+    let symbolic = match build_symbolic_hl(a_upper) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -104,7 +103,7 @@ fn ldlt_all_pivots_positive(q_upper: &CscMatrix) -> bool {
             let stack = MemStack::new(&mut mem);
             let res = simplicial::factorize_simplicial_numeric_ldlt::<usize, f64>(
                 &mut l_values,
-                a_upper.rb(),
+                a_upper,
                 reg,
                 simp_sym,
                 stack,
@@ -119,7 +118,7 @@ fn ldlt_all_pivots_positive(q_upper: &CscMatrix) -> bool {
             let stack = MemStack::new(&mut mem);
             let res = symbolic.factorize_numeric_ldlt(
                 &mut l_values,
-                a_upper.rb(),
+                a_upper,
                 faer::Side::Upper,
                 reg,
                 faer::Par::Seq,

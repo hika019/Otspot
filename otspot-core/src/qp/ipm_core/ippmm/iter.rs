@@ -223,8 +223,7 @@ fn solve_ippmm_inner_confined(
     let mut ds = vec![0.0f64; m_ext];
 
     // 反復間で sparsity 不変な構造はキャッシュ。
-    let aug_cache = crate::qp::ipm_core::kkt::build_augmented_cache(&problem.q, &a_ext);
-    let mut factor_caches = FactorizeCaches::new();
+    let mut factor_caches = FactorizeCaches::new(&problem.q, &a_ext);
 
     let inexact_eta = inexact_eta_for_eps(eps_orig);
 
@@ -408,7 +407,6 @@ fn solve_ippmm_inner_confined(
         let fact_ctx = FactorizeContext {
             problem,
             a_ext: &a_ext,
-            aug_cache: &aug_cache,
             sigma_vec: &sigma_vec,
             is_eq_ext: &is_eq_ext,
             s: &s,
@@ -428,10 +426,9 @@ fn solve_ippmm_inner_confined(
             },
         };
         let factorize_outcome = factorize_kkt_with_retry(&fact_ctx, &mut factor_caches);
-        let (mut fac, aug_mat, d_inv_opt) = match factorize_outcome {
+        let (mut fac, d_inv_opt) = match factorize_outcome {
             FactorizeOutcome::Ok {
                 factor,
-                aug_mat,
                 d_inv,
                 retry_count,
                 used_iterative,
@@ -440,7 +437,7 @@ fn solve_ippmm_inner_confined(
                 total_factorize_ns += factorize_ns;
                 total_reg_retries += retry_count;
                 any_iterative |= used_iterative;
-                (factor, aug_mat, d_inv)
+                (factor, d_inv)
             }
             FactorizeOutcome::Timeout => {
                 status = Some(SolveStatus::Timeout);
@@ -456,10 +453,9 @@ fn solve_ippmm_inner_confined(
         fac.set_iterative_tol(inexact_eta);
 
         let t_solve = std::time::Instant::now();
-        let (alpha, r_c_corr) = if use_schur {
-            let d_inv = d_inv_opt
-                .as_ref()
-                .expect("d_inv must be set when use_schur");
+        // Identity fallback uses the augmented system even after a Schur attempt.
+        let aug_mat = factor_caches.original.matrix();
+        let (alpha, r_c_corr) = if let Some(d_inv) = &d_inv_opt {
             let pred = predictor_step_schur(
                 &s,
                 &y,
@@ -503,7 +499,7 @@ fn solve_ippmm_inner_confined(
                 &r_p_pmm,
                 &sigma_vec,
                 &fac,
-                &aug_mat,
+                aug_mat,
                 n,
                 m_ext,
                 mu,
@@ -519,7 +515,7 @@ fn solve_ippmm_inner_confined(
                 &r_p_pmm,
                 &sigma_vec,
                 &fac,
-                &aug_mat,
+                aug_mat,
                 n,
                 m_ext,
                 &mut dx,
@@ -531,10 +527,7 @@ fn solve_ippmm_inner_confined(
 
         let mut alpha = alpha;
         if alpha < GONDZIO_ALPHA_TRIGGER {
-            alpha = if use_schur {
-                let d_inv = d_inv_opt
-                    .as_ref()
-                    .expect("d_inv must be set when use_schur");
+            alpha = if let Some(d_inv) = &d_inv_opt {
                 gondzio_correctors_schur(
                     &s,
                     &y,
@@ -566,7 +559,7 @@ fn solve_ippmm_inner_confined(
                     &r_c_corr,
                     &sigma_vec,
                     &fac,
-                    &aug_mat,
+                    aug_mat,
                     n,
                     m_ext,
                     options.ipm.max_correctors,

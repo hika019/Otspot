@@ -15,7 +15,7 @@
 //! the diagonal `w_i^2`; every second-order cone replaces its dense `W^2`
 //! with an `O(d)` rank-1 border (`cone::visit_border_pattern`) -- the dense
 //! block is not representable in `f64` near the cone boundary, see
-//! `cone::Scaling::border_values`. See [`build_rhs`] for the RHS derivation.
+//! `cone::Scaling::visit_border_values`. See [`build_rhs`] for the RHS derivation.
 
 use super::cone::{self, Blocks, Scaling};
 use otspot_num::linalg::amd::amd_with_deadline;
@@ -117,7 +117,7 @@ enum SlotTag {
     /// Orthant diagonal entry `-w_i^2`, indexed by orthant row.
     OrthantW2(usize),
     /// Dynamic entry of the rank-1-border representation: indexes into
-    /// `Scaling::border_values`'s output, which visits the same entries in
+    /// `Scaling::visit_border_values`'s output, which visits the same entries in
     /// the same order as `cone::visit_border_pattern`.
     Border(usize),
 }
@@ -130,9 +130,7 @@ enum SlotTag {
 /// always exactly those constants regardless of NT scaling) are copied once
 /// and never touched again.
 struct KktSkeleton {
-    col_ptr: Vec<usize>,
-    row_ind: Vec<usize>,
-    static_values: Vec<f64>,
+    matrix: CscMatrix,
     orthant_w2_slots: Vec<usize>,
     border_slots: Vec<usize>,
     dx_diag_slot: Vec<usize>,
@@ -158,10 +156,16 @@ impl KktSkeleton {
         self.n_e() + self.p + self.m + self.n_border
     }
 
-    fn materialize(&self, sc: &Scaling, blk: &Blocks, delta_p: f64, delta_d: f64) -> CscMatrix {
-        let mut values = self.static_values.clone();
+    fn materialize(
+        &mut self,
+        sc: &Scaling,
+        blk: &Blocks,
+        delta_p: f64,
+        delta_d: f64,
+    ) -> &CscMatrix {
+        let values = self.matrix.values_mut();
         let w2vals = sc.orthant_w2_values();
-        debug_assert_eq!(w2vals.len(), self.orthant_w2_slots.len());
+        assert_eq!(w2vals.len(), self.orthant_w2_slots.len());
         // `W^2` is left fully unregularized: unlike the QP `Sigma` block
         // (genuinely zero for an inactive inequality, hence its `-delta_d`
         // floor), `W^2` is always strictly positive by construction (`s`, `z`
@@ -174,29 +178,26 @@ impl KktSkeleton {
         // plateau in `socp_degenerate_fixed_var_infeasible_gets_certificate`).
         // When the true value underflows that clamp, the MINRES escalation in
         // `factorize_with_retry` (raw-matrix factor) picks up the slack.
-        for (k, &slot) in self.orthant_w2_slots.iter().enumerate() {
-            values[slot] = -w2vals[k];
+        for (&slot, w2) in self.orthant_w2_slots.iter().zip(w2vals) {
+            values[slot] = -w2;
         }
-        let border_vals = sc.border_values(blk);
-        debug_assert_eq!(border_vals.len(), self.border_slots.len());
-        // Same unregularized-by-design rationale as the orthant `W^2` above.
-        for (k, &slot) in self.border_slots.iter().enumerate() {
-            values[slot] = border_vals[k];
-        }
+        let mut slots = self.border_slots.iter();
+        sc.visit_border_values(blk, |value| {
+            values[*slots.next().expect("fixed SOC border pattern")] = value;
+        });
+        assert_eq!(slots.len(), 0);
+        self.regularize(delta_p, delta_d)
+    }
+
+    fn regularize(&mut self, delta_p: f64, delta_d: f64) -> &CscMatrix {
+        let values = self.matrix.values_mut();
         for &slot in &self.dx_diag_slot {
             values[slot] = delta_p;
         }
         for &slot in &self.dy_diag_slot {
             values[slot] = -delta_d;
         }
-        let total = self.total();
-        CscMatrix::from_raw_parts(
-            total,
-            total,
-            self.col_ptr.clone(),
-            self.row_ind.clone(),
-            values,
-        )
+        &self.matrix
     }
 
     /// Applies a symmetric permutation to the static skeleton (mirrors
@@ -212,13 +213,13 @@ impl KktSkeleton {
             inv_perm[i] = k;
         }
 
-        let nnz = self.row_ind.len();
+        let nnz = self.matrix.row_ind().len();
         // (new_row, new_col, orig_slot)
         let mut entries: Vec<(usize, usize, usize)> = Vec::with_capacity(nnz);
         for col in 0..total {
             let new_col = inv_perm[col];
-            for s in self.col_ptr[col]..self.col_ptr[col + 1] {
-                let row = self.row_ind[s];
+            for s in self.matrix.col_ptr()[col]..self.matrix.col_ptr()[col + 1] {
+                let row = self.matrix.row_ind()[s];
                 let new_row = inv_perm[row];
                 let (r, c) = if new_row <= new_col {
                     (new_row, new_col)
@@ -243,7 +244,7 @@ impl KktSkeleton {
             }
             let new_slot = new_row_ind.len();
             new_row_ind.push(r);
-            new_static_values.push(self.static_values[orig_slot]);
+            new_static_values.push(self.matrix.values()[orig_slot]);
             new_of_orig[orig_slot] = new_slot;
         }
         while cur_col < total {
@@ -254,9 +255,13 @@ impl KktSkeleton {
         let remap =
             |slots: &[usize]| -> Vec<usize> { slots.iter().map(|&s| new_of_orig[s]).collect() };
         KktSkeleton {
-            col_ptr: new_col_ptr,
-            row_ind: new_row_ind,
-            static_values: new_static_values,
+            matrix: CscMatrix::from_raw_parts(
+                total,
+                total,
+                new_col_ptr,
+                new_row_ind,
+                new_static_values,
+            ),
             orthant_w2_slots: remap(&self.orthant_w2_slots),
             border_slots: remap(&self.border_slots),
             dx_diag_slot: remap(&self.dx_diag_slot),
@@ -320,7 +325,7 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
 
     // Rank-1-border representation: dynamic diagonal/coupling
     // entries via the shared visitor (kept in lockstep with
-    // `Scaling::border_values` by construction, both driven by the same
+    // `Scaling::visit_border_values` by construction, both driven by the same
     // per-SOC iteration order). `aux_u` sits *before* `dz` (column `n+idx`
     // < any `dz` row), so its coupling is stored from the `dz` column's
     // side (row = `aux_u`'s smaller index); `aux_v` sits *after* `dz`
@@ -384,9 +389,7 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
     }
 
     KktSkeleton {
-        col_ptr,
-        row_ind,
-        static_values,
+        matrix: CscMatrix::from_raw_parts(total, total, col_ptr, row_ind, static_values),
         orthant_w2_slots,
         border_slots,
         dx_diag_slot,
@@ -424,6 +427,7 @@ pub(super) struct KktCaches {
     base: KktSkeleton,
     perm: Vec<usize>,
     permuted: KktSkeleton,
+    scaled: Option<(CscMatrix, CscMatrix)>,
     symbolic: Option<Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>>,
     /// Size of the positive-definite half (`dx` plus every `aux_u`; see
     /// `KktSkeleton::n_e`), used as the MINRES block-diagonal
@@ -492,6 +496,7 @@ fn caches_from_ordering(base: KktSkeleton, ordering: KktOrdering) -> KktCaches {
         base,
         perm: ordering.perm,
         permuted: ordering.permuted,
+        scaled: None,
         symbolic: None,
         n_top,
         hint: EscalationHint::Ladder(REG_DELTA_INIT),
@@ -605,7 +610,7 @@ impl<'a> FillCounter<'a> {
         let mut parent = vec![Self::NONE; n];
         let mut ancestor = vec![Self::NONE; n];
         for j in 0..n {
-            for &i in &sk.row_ind[sk.col_ptr[j]..sk.col_ptr[j + 1]] {
+            for &i in &sk.matrix.row_ind()[sk.matrix.col_ptr()[j]..sk.matrix.col_ptr()[j + 1]] {
                 let mut r = i;
                 while r < j {
                     let next = ancestor[r];
@@ -638,7 +643,9 @@ impl<'a> FillCounter<'a> {
         while self.next_col < n && spent < work {
             let j = self.next_col;
             self.mark[j] = j;
-            for &i in &self.sk.row_ind[self.sk.col_ptr[j]..self.sk.col_ptr[j + 1]] {
+            for &i in &self.sk.matrix.row_ind()
+                [self.sk.matrix.col_ptr()[j]..self.sk.matrix.col_ptr()[j + 1]]
+            {
                 spent += 1;
                 let mut r = i;
                 while r < j && self.mark[r] != j {
@@ -694,7 +701,7 @@ fn race(cb: &mut FillCounter, cp: &mut FillCounter, deadline: Option<Instant>) -
 /// are a correctness requirement, not a fill heuristic: an auxiliary
 /// eliminated before its cone's `dz` rows makes the Schur complement
 /// reassemble the dense `W^2`, whose `f64` rounding near the cone boundary is
-/// the defect the border representation removes (`cone::Scaling::border_values`;
+/// the defect the border representation removes (`cone::Scaling::visit_border_values`;
 /// measured: `qcqp_ball_s2_b1000` at `eps = 1e-10` ends in `NumericalError`
 /// with `aux` first, `Optimal` with `aux` after `dz`). Both candidates
 /// therefore keep every cone's `aux_u`/`aux_v` behind all of that cone's `dz`
@@ -709,7 +716,12 @@ fn race(cb: &mut FillCounter, cp: &mut FillCounter, deadline: Option<Instant>) -
 fn amd_pinned(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
     let total = base.total();
     if base.n_border == 0 {
-        return amd_with_deadline(total, &base.col_ptr, &base.row_ind, deadline);
+        return amd_with_deadline(
+            total,
+            base.matrix.col_ptr(),
+            base.matrix.row_ind(),
+            deadline,
+        );
     }
     let n_e = base.n_e();
     let core_end = n_e + base.p + base.m;
@@ -729,8 +741,8 @@ fn amd_pinned(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
     let mut sub_row_ind = Vec::new();
     sub_col_ptr.push(0);
     for &col in &full_of_core {
-        for k in base.col_ptr[col]..base.col_ptr[col + 1] {
-            let row = base.row_ind[k];
+        for k in base.matrix.col_ptr()[col]..base.matrix.col_ptr()[col + 1] {
+            let row = base.matrix.row_ind()[k];
             if core_of_full[row] != usize::MAX {
                 sub_row_ind.push(core_of_full[row]);
             }
@@ -753,7 +765,12 @@ fn amd_pinned(base: &KktSkeleton, deadline: Option<Instant>) -> Vec<usize> {
 /// cone's last `dz` row is moved to directly behind that row (`aux_u` then
 /// `aux_v`); the rest keep their positions. Memory is `O(nnz)`.
 fn amd_border_fixup(base: &KktSkeleton, blk: &Blocks, deadline: Option<Instant>) -> Vec<usize> {
-    let perm = amd_with_deadline(base.total(), &base.col_ptr, &base.row_ind, deadline);
+    let perm = amd_with_deadline(
+        base.total(),
+        base.matrix.col_ptr(),
+        base.matrix.row_ind(),
+        deadline,
+    );
     aux_behind_last_dz(base, blk, &perm)
 }
 
@@ -827,6 +844,16 @@ pub(super) fn factorize_with_retry(
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
 ) -> Option<ConicFactor> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+    let mut delta = match caches.hint {
+        EscalationHint::Ladder(d) => (d / REG_GROWTH).max(REG_DELTA_INIT),
+        EscalationHint::Equilibrated => REG_DELTA_INIT,
+    };
+    caches.permuted.materialize(sc, blk, delta, delta);
+    caches.base.materialize(sc, blk, delta, delta);
+
     // A trajectory pinned at the equilibration rung skips the (known-failing)
     // ladder. On equilibration failure the hint is reset and the full ladder
     // below still runs, so this is purely a fast path, never a narrowing.
@@ -834,25 +861,25 @@ pub(super) fn factorize_with_retry(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
-        if let Some(f) = try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg) {
+        if let Some(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
             return Some(f);
         }
         caches.hint = EscalationHint::Ladder(REG_DELTA_INIT);
     }
 
-    let mut delta = match caches.hint {
-        EscalationHint::Ladder(d) => (d / REG_GROWTH).max(REG_DELTA_INIT),
-        EscalationHint::Equilibrated => REG_DELTA_INIT,
-    };
-    for _ in 0..REG_RETRY_MAX {
+    for attempt in 0..REG_RETRY_MAX {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
-        let pre_permuted = caches.permuted.materialize(sc, blk, delta, delta);
-        let unpermuted = caches.base.materialize(sc, blk, delta, delta);
+        if attempt > 0 {
+            caches.permuted.regularize(delta, delta);
+            caches.base.regularize(delta, delta);
+        }
+        let pre_permuted = &caches.permuted.matrix;
+        let unpermuted = &caches.base.matrix;
         match factorize_kkt_pre_permuted_cached_par(
-            &pre_permuted,
-            &unpermuted,
+            pre_permuted,
+            unpermuted,
             &caches.perm,
             deadline,
             kkt_cfg,
@@ -864,7 +891,7 @@ pub(super) fn factorize_with_retry(
                 if caches.symbolic.is_none() {
                     caches.symbolic = f.symbolic_arc();
                 }
-                let healthy = probe_kkt_health(&f, &unpermuted, probe_rhs);
+                let healthy = probe_kkt_health(&f, unpermuted, probe_rhs);
                 if healthy {
                     caches.hint = EscalationHint::Ladder(delta);
                     return Some(ConicFactor::direct(f));
@@ -884,7 +911,7 @@ pub(super) fn factorize_with_retry(
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return None;
     }
-    if let Some(f) = try_equilibrated(caches, sc, blk, probe_rhs, deadline, kkt_cfg) {
+    if let Some(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
         caches.hint = EscalationHint::Equilibrated;
         return Some(f);
     }
@@ -906,9 +933,7 @@ pub(super) fn factorize_with_retry(
     // under DD as f64). Materialized at REG_DELTA_INIT, not the ladder's final
     // `delta`: a larger `dx`/`dy` regularization buys nothing and would only
     // perturb the system MINRES needs exact.
-    let unpermuted = caches
-        .base
-        .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
+    let unpermuted = &caches.base.matrix;
     if !kkt_cfg.dd_ldl {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
@@ -918,14 +943,14 @@ pub(super) fn factorize_with_retry(
             ..*kkt_cfg
         };
         if let Ok(f) = factorize_kkt_with_cached_perm_par(
-            &unpermuted,
+            unpermuted,
             &caches.perm,
             deadline,
             &dd_cfg,
             Some(caches.n_top),
             faer::Par::Seq,
         ) {
-            if probe_kkt_health(&f, &unpermuted, probe_rhs) {
+            if probe_kkt_health(&f, unpermuted, probe_rhs) {
                 return Some(ConicFactor::direct(f));
             }
         }
@@ -943,18 +968,17 @@ pub(super) fn factorize_with_retry(
     // solve, not the loose inexact-Newton search direction used elsewhere.
     const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
     const MINRES_LAST_RESORT_IR: usize = 2;
-    let minres_matrix = unpermuted.clone();
     let minres = PreconditionedMinres::with_block_diag_inexact(
-        unpermuted,
+        unpermuted.clone(),
         caches.n_top,
         MINRES_LAST_RESORT_TOL,
         MINRES_LAST_RESORT_IR,
     );
-    let mut probe_sol = vec![0.0; caches.base.total()];
+    let mut probe_sol = vec![0.0; unpermuted.nrows()];
     let minres_result = minres.solve(probe_rhs, &mut probe_sol, deadline);
     if minres_result.is_ok() {
         let factor = KktFactor::Iterative(minres);
-        if probe_kkt_health(&factor, &minres_matrix, probe_rhs) {
+        if probe_kkt_health(&factor, unpermuted, probe_rhs) {
             return Some(ConicFactor::direct(factor));
         }
     }
@@ -977,34 +1001,23 @@ pub(super) fn factorize_with_retry(
 /// `caches.perm`/`caches.symbolic`: equilibration only rescales values,
 /// the sparsity pattern is unchanged.
 fn try_equilibrated(
-    caches: &KktCaches,
-    sc: &Scaling,
-    blk: &Blocks,
+    caches: &mut KktCaches,
     probe_rhs: &[f64],
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
 ) -> Option<ConicFactor> {
-    let unpermuted = caches
-        .base
-        .materialize(sc, blk, REG_DELTA_INIT, REG_DELTA_INIT);
-    let (scaled, d) = equilibrate(&unpermuted);
-    let (perm_col_ptr, perm_row_ind, perm_values) = otspot_num::linalg::amd::permute_sym_upper(
-        scaled.nrows(),
-        scaled.col_ptr(),
-        scaled.row_ind(),
-        scaled.values(),
-        &caches.perm,
-    );
-    let pre_permuted_scaled = CscMatrix::from_raw_parts(
-        scaled.nrows(),
-        scaled.ncols(),
-        perm_col_ptr,
-        perm_row_ind,
-        perm_values,
-    );
+    let base = caches.base.regularize(REG_DELTA_INIT, REG_DELTA_INIT);
+    let permuted = caches.permuted.regularize(REG_DELTA_INIT, REG_DELTA_INIT);
+    // Keep original values intact for DD, MINRES and the next iteration.
+    let (scaled, pre_permuted_scaled) = caches
+        .scaled
+        .get_or_insert_with(|| (base.clone(), permuted.clone()));
+    let d = diagonal_scaling(base);
+    scale_into(base, scaled, &d, |i| i);
+    scale_into(permuted, pre_permuted_scaled, &d, |i| caches.perm[i]);
     if let Ok(f) = factorize_kkt_pre_permuted_cached_par(
-        &pre_permuted_scaled,
-        &scaled,
+        pre_permuted_scaled,
+        scaled,
         &caches.perm,
         deadline,
         kkt_cfg,
@@ -1013,7 +1026,7 @@ fn try_equilibrated(
         faer::Par::Seq,
     ) {
         let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
-        let healthy = probe_kkt_health(&f, &scaled, &scaled_rhs);
+        let healthy = probe_kkt_health(&f, scaled, &scaled_rhs);
         if healthy {
             return Some(ConicFactor::equilibrated(f, d));
         }
@@ -1028,8 +1041,7 @@ fn try_equilibrated(
 /// underflow to an exact `0.0` (or a subnormal whose reciprocal overflows)
 /// in `f64` on extreme trajectories -- those rows fall back to `D_i = 1`
 /// (no scaling) rather than poisoning the whole matrix with `inf`/`NaN`.
-/// Returns the scaled matrix and `D`.
-fn equilibrate(mat: &CscMatrix) -> (CscMatrix, Vec<f64>) {
+fn diagonal_scaling(mat: &CscMatrix) -> Vec<f64> {
     let n = mat.nrows();
     let mut diag = vec![0.0_f64; n];
     for col in 0..n {
@@ -1040,8 +1052,7 @@ fn equilibrate(mat: &CscMatrix) -> (CscMatrix, Vec<f64>) {
             }
         }
     }
-    let d: Vec<f64> = diag
-        .iter()
+    diag.iter()
         .map(|&v| {
             let s = v.abs();
             // `1.0/s` guards subnormal `s` whose reciprocal overflows even
@@ -1054,21 +1065,29 @@ fn equilibrate(mat: &CscMatrix) -> (CscMatrix, Vec<f64>) {
                 1.0
             }
         })
-        .collect();
-    let mut values = mat.values().to_vec();
-    for col in 0..n {
+        .collect()
+}
+
+fn scale_into(mat: &CscMatrix, dst: &mut CscMatrix, d: &[f64], original: impl Fn(usize) -> usize) {
+    let values = dst.values_mut();
+    for col in 0..mat.ncols() {
+        let dc = d[original(col)];
         for k in mat.col_ptr()[col]..mat.col_ptr()[col + 1] {
-            let row = mat.row_ind()[k];
-            values[k] *= d[row] * d[col];
+            values[k] = mat.values()[k] * (d[original(mat.row_ind()[k])] * dc);
         }
     }
-    let scaled =
-        CscMatrix::from_raw_parts(n, n, mat.col_ptr().to_vec(), mat.row_ind().to_vec(), values);
+}
+
+#[cfg(test)]
+fn equilibrate(mat: &CscMatrix) -> (CscMatrix, Vec<f64>) {
+    let mut scaled = mat.clone();
+    let d = diagonal_scaling(mat);
+    scale_into(mat, &mut scaled, &d, |i| i);
     (scaled, d)
 }
 
 /// A [`KktFactor`] together with an optional symmetric diagonal
-/// equilibration (see [`equilibrate`]). `solve` transparently rescales the
+/// equilibration (see [`diagonal_scaling`]). `solve` transparently rescales the
 /// RHS/solution around the wrapped factor's own (possibly-equilibrated)
 /// solve; callers never need to know whether equilibration was used.
 pub(super) struct ConicFactor {
@@ -1543,7 +1562,7 @@ mod tests {
             });
             let a = rand_csc(&mut rng, p, n, 0.5);
             let g = rand_csc(&mut rng, m, n, 0.2);
-            let base = build_skeleton(&a, &g, &blk, n, p);
+            let mut base = build_skeleton(&a, &g, &blk, n, p);
             let total = base.total();
             let past = Some(Instant::now() - std::time::Duration::from_secs(1));
             for perm in [
@@ -1583,12 +1602,12 @@ mod tests {
             }
             // lockstep: permuted.materialize == P base.materialize P^T
             let perm = candidate_perm(&base, &blk, Candidate::Border, None);
-            let permuted = base.permute(&perm);
+            let mut permuted = base.permute(&perm);
             let s = interior(&mut rng, &blk, 6.0);
             let z = interior(&mut rng, &blk, 6.0);
             let sc = cone::nt_scaling(&blk, &s, &z);
-            let kb = dense_of_upper(&base.materialize(&sc, &blk, 1e-3, 2e-3));
-            let kp = dense_of_upper(&permuted.materialize(&sc, &blk, 1e-3, 2e-3));
+            let kb = dense_of_upper(base.materialize(&sc, &blk, 1e-3, 2e-3));
+            let kp = dense_of_upper(permuted.materialize(&sc, &blk, 1e-3, 2e-3));
             for i in 0..total {
                 for j in 0..total {
                     assert_eq!(kp[i][j], kb[perm[i]][perm[j]], "cfg{ci} lockstep ({i},{j})");
@@ -1830,7 +1849,11 @@ mod tests {
             let want = if nb < np { &border_perm } else { &pinned_perm };
             assert_eq!(&got.perm, want, "{name}: border {nb} pinned {np}");
             assert_eq!(nnz_l(&got.permuted), nb.min(np), "{name}");
-            assert_eq!(got.permuted.col_ptr, base.permute(want).col_ptr, "{name}");
+            assert_eq!(
+                got.permuted.matrix.col_ptr(),
+                base.permute(want).matrix.col_ptr(),
+                "{name}"
+            );
             if nb < np {
                 border_wins += 1;
             } else {
@@ -1888,7 +1911,9 @@ mod tests {
                 }
                 let mut adj = vec![BTreeSet::new(); total];
                 for c in 0..total {
-                    for &r in &base.row_ind[base.col_ptr[c]..base.col_ptr[c + 1]] {
+                    for &r in &base.matrix.row_ind()
+                        [base.matrix.col_ptr()[c]..base.matrix.col_ptr()[c + 1]]
+                    {
                         if r != c {
                             adj[pos[r]].insert(pos[c]);
                             adj[pos[c]].insert(pos[r]);
@@ -2123,7 +2148,7 @@ mod tests {
                 let kmat = caches
                     .base
                     .materialize(&sc, &blk, REG_DELTA_INIT, REG_DELTA_INIT);
-                let want = dense_solve(dense_of_upper(&kmat), &rhs);
+                let want = dense_solve(dense_of_upper(kmat), &rhs);
                 let scale = want.iter().fold(0.0f64, |a0, v| a0.max(v.abs()));
                 let err = sol
                     .iter()
@@ -2135,6 +2160,177 @@ mod tests {
                      (max abs diff {err:e}, |x|inf {scale:e})"
                 );
                 drop(f);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_soc_reuses_both_csc_inputs_across_128_updates() {
+        use std::mem::size_of_val;
+        const UPDATES: usize = 128;
+        let mut rng = Rng(115);
+        let blk = Blocks::new(&ConeSpec {
+            l: 3,
+            soc: vec![3, 5, 2],
+        });
+        let (n, p) = (7, 2);
+        let a = rand_csc(&mut rng, p, n, 0.8);
+        let g = rand_csc(&mut rng, blk.dim(), n, 0.6);
+        let mut caches = build_kkt_caches(&a, &g, &blk, n, p, None);
+        let mut structural = (0, 0);
+        let mut numeric = (0, 0);
+        for step in 0..UPDATES {
+            let mut s = interior(&mut rng, &blk, 1.0);
+            let mut z = interior(&mut rng, &blk, 1.0);
+            if step % 2 == 0 {
+                // Zero SOC tail entries must be overwritten in both directions.
+                s[blk.l + 1..blk.l + blk.soc[0]].fill(0.0);
+                z[blk.l + 1..blk.l + blk.soc[0]].fill(0.0);
+            }
+            let sc = cone::nt_scaling(&blk, &s, &z);
+            let dp = REG_DELTA_INIT * (step + 1) as f64;
+            let dd = dp * REG_GROWTH;
+            let mut reference = build_skeleton(&a, &g, &blk, n, p);
+            let fresh = reference.materialize(&sc, &blk, dp, dd);
+            let dense = dense_of_upper(fresh);
+            for (index, sk) in [&mut caches.base, &mut caches.permuted]
+                .into_iter()
+                .enumerate()
+            {
+                let structure = (sk.matrix.col_ptr().as_ptr(), sk.matrix.row_ind().as_ptr());
+                let values = sk.matrix.values().as_ptr();
+                let current = sk.materialize(&sc, &blk, dp, dd);
+                for (src, dst) in [
+                    (structure.0, current.col_ptr()),
+                    (structure.1, current.row_ind()),
+                ] {
+                    if src != dst.as_ptr() {
+                        structural.0 += 1;
+                        structural.1 += size_of_val(dst);
+                    }
+                }
+                if values != current.values().as_ptr() {
+                    numeric.0 += 1;
+                    numeric.1 += size_of_val(current.values());
+                }
+                let order = |i| if index == 0 { i } else { caches.perm[i] };
+                for col in 0..current.ncols() {
+                    for k in current.col_ptr()[col]..current.col_ptr()[col + 1] {
+                        let row = current.row_ind()[k];
+                        assert_eq!(current.values()[k], dense[order(row)][order(col)]);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            (structural, numeric),
+            ((0, 0), (0, 0)),
+            "CSC (count, bytes) for structural and value buffers over {UPDATES} updates"
+        );
+    }
+
+    #[test]
+    fn mixed_soc_retry_preserves_operator_and_earlier_factors() {
+        // Explicit Kx for A=[1], G=[1,0,0,0]^T, W=wI. Layout:
+        // dx, aux_u, dy, orthant, SOC (head, two tails), aux_v.
+        fn apply(x: &[f64], w: f64, delta: f64) -> [f64; 8] {
+            let c = w * std::f64::consts::SQRT_2;
+            let q = w * w;
+            [
+                delta * x[0] + x[2] + x[3],
+                x[1] + c * x[4],
+                x[0] - delta * x[2],
+                x[0] - q * x[3],
+                c * x[1] - q * x[4] + c * x[7],
+                -q * x[5],
+                -q * x[6],
+                c * x[4] - x[7],
+            ]
+        }
+        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![3] });
+        let a = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let g = CscMatrix::from_triplets(&[0], &[0], &[1.], 4, 1).unwrap();
+        let mut caches = build_kkt_caches(&a, &g, &blk, 1, 1, None);
+        let mut factors = Vec::new();
+        let mut scaled_ptrs = None;
+        for (w, eq, dd, iterative) in [
+            (1., false, false, false),
+            (2., true, false, false),
+            (0.5, true, false, false),
+            (1., false, false, true),
+            (4., false, true, false),
+        ] {
+            let sc = cone::nt_scaling(&blk, &[w * w, w * w, 0., 0.], &[1., 1., 0., 0.]);
+            let mut cfg = KktConfig {
+                dd_ldl: dd,
+                ..Default::default()
+            };
+            if iterative {
+                cfg.max_l_nnz = 0;
+            }
+            let delta = if eq { REG_DELTA_INIT } else { 0.01 };
+            caches.hint = if eq {
+                EscalationHint::Equilibrated
+            } else {
+                EscalationHint::Ladder(delta * REG_GROWTH)
+            };
+            let rhs = apply(&[1.; 8], w, delta);
+            let factor = factorize_with_retry(&mut caches, &sc, &blk, &rhs, None, &cfg).unwrap();
+            assert_eq!(factor.scale.is_some(), eq);
+            assert_eq!(matches!(factor.factor, KktFactor::DirectDd(_)), dd);
+            assert_eq!(factor.factor.is_iterative(), iterative);
+            if eq {
+                let (base, permuted) = caches.scaled.as_ref().unwrap();
+                let ptrs = [base.values().as_ptr(), permuted.values().as_ptr()];
+                assert_eq!(*scaled_ptrs.get_or_insert(ptrs), ptrs);
+                let (cp, ri, v) = otspot_num::linalg::amd::permute_sym_upper(
+                    8,
+                    base.col_ptr(),
+                    base.row_ind(),
+                    base.values(),
+                    &caches.perm,
+                );
+                assert_eq!(permuted.col_ptr(), cp);
+                assert_eq!(permuted.row_ind(), ri);
+                assert_eq!(permuted.values(), v);
+            }
+            factors.push((factor, w, delta));
+            assert!(
+                factorize_with_retry(&mut caches, &sc, &blk, &rhs, Some(Instant::now()), &cfg)
+                    .is_none()
+            );
+        }
+        for (factor, w, delta) in factors {
+            for x in [[1.; 8], [2., -1., 3., 0., -2., 4., 1., -1.]] {
+                let rhs = apply(&x, w, delta);
+                let mut sol = [0.; 8];
+                factor.solve(&rhs, &mut sol, None).unwrap();
+                let reg = apply(&sol, w, delta);
+                let raw = apply(&sol, w, 0.);
+                let mut r_reg = 0.0_f64;
+                let mut r_raw = 0.0_f64;
+                for i in 0..8 {
+                    r_reg = r_reg.max((reg[i] - rhs[i]).abs());
+                    r_raw = r_raw.max((raw[i] - rhs[i]).abs());
+                }
+                // Base-rung equilibration may subtract O(1/delta) intermediates.
+                assert!(sol.iter().all(|x| x.is_finite()));
+                let norm = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                let op_norm = |d: f64| {
+                    (2.0 + d)
+                        .max(1.0 + w * w)
+                        .max(w * w + 2.0 * w * std::f64::consts::SQRT_2)
+                };
+                let scale = |d| op_norm(d) * norm(&sol) + norm(&rhs);
+                let reg_error = r_reg / scale(delta);
+                let raw_error = r_raw / scale(0.);
+                assert!(reg_error < 1e-6, "w={w}, backward error={reg_error}");
+                assert!(raw_error <= (r_reg + delta * norm(&sol)) / scale(0.) + 8. * f64::EPSILON);
+                assert!(r_reg < 1e-5, "w={w}, r={r_reg}");
+                assert!(
+                    (r_raw - delta * x[0].abs().max(x[2].abs())).abs() < 1e-5,
+                    "w={w}, r={r_raw}"
+                );
             }
         }
     }
