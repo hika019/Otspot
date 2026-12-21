@@ -3,10 +3,7 @@
 use super::common::fraction_to_boundary_masked;
 use super::{ALPHA_IMPROVE_THRESHOLD, BETA_GONDZIO, GAMMA_L, GAMMA_U, TAU};
 use crate::tolerances::any_nonfinite;
-use otspot_num::linalg::{
-    kkt_solver::{residual::verify, KktError, KktFactor},
-    verification::DIRECT_REL_TOL,
-};
+use otspot_num::linalg::kkt_solver::{KktError, KktFactor};
 use otspot_num::sparse::CscMatrix;
 
 /// f64 IR の反復上限。3 を超えると LDL 精度限界で利得が出ないため。
@@ -45,35 +42,49 @@ pub(crate) fn solve_with_iterative_refinement(
     let resid_skip_threshold = rhs_inf * IR_RESID_SKIP_REL;
     let mut residual = vec![0.0_f64; aug_dim];
     let mut correction = vec![0.0_f64; aug_dim];
-    let mut remaining = max_iters;
-    loop {
-        let checked = verify(aug_mat, rhs, sol, DIRECT_REL_TOL, &mut residual);
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Err(KktError::DeadlineExceeded);
-        }
+    let validate = |candidate: &[f64], work: &mut [f64]| match fac
+        .verify_direction(aug_mat, rhs, candidate, work, deadline)
+    {
+        Ok(()) => Ok(true),
+        Err(KktError::DidNotConverge) => Ok(false),
+        Err(error) => Err(error),
+    };
+    let mut verified = validate(sol, &mut residual)?;
+    for _ in 0..max_iters {
         let resid_inf = residual.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        if remaining == 0 || resid_inf <= resid_skip_threshold {
-            return checked;
+        if resid_inf <= resid_skip_threshold {
+            break;
         }
         correction.fill(0.);
-        // Reject a failed correction without discarding a verified primary direction.
+        // A direct solve can miss the relative tolerance for a tiny correction
+        // RHS. Only the combined direction is eligible for acceptance.
         match fac.solve_with_deadline(&residual, &mut correction, deadline) {
-            Err(KktError::DidNotConverge) => return checked,
-            other => other?,
+            Ok(()) | Err(KktError::DidNotConverge) => {}
+            Err(error) => return Err(error),
         }
         if any_nonfinite(&correction) {
-            return Err(KktError::DidNotConverge);
+            break;
         }
         // correction が sol を超える = LDL 精度限界の虚偽補正 → IR を打ち切る。
         let correction_inf = correction.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let sol_inf = sol.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
         if correction_inf > sol_inf {
-            return checked;
+            break;
         }
         for i in 0..aug_dim {
-            sol[i] += correction[i];
+            correction[i] += sol[i];
         }
-        remaining -= 1;
+        let trial_ok = validate(&correction, &mut residual)?;
+        if verified && !trial_ok {
+            break;
+        }
+        sol.copy_from_slice(&correction);
+        verified = trial_ok;
+    }
+    if verified {
+        Ok(())
+    } else {
+        Err(KktError::DidNotConverge)
     }
 }
 
@@ -167,11 +178,7 @@ pub(crate) fn solve_kkt_via_schur(
     // A small Schur residual does not bound the recovered dual direction.
     let rhs = [r_d, r_p_mod].concat();
     let sol = [&*dx_out, &*dy_out].concat();
-    let checked = verify(aug_mat, &rhs, &sol, DIRECT_REL_TOL, &mut work);
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Err(KktError::DeadlineExceeded);
-    }
-    checked
+    s_fac.verify_direction(aug_mat, &rhs, &sol, &mut work, deadline)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -944,32 +951,61 @@ mod tests {
     }
 
     #[test]
-    fn rejected_correction_keeps_verified_direction() {
-        use otspot_num::linalg::kkt_solver::{
-            factorize_kkt_with_cached_perm_par, KktConfig, KktError,
-        };
-        // Clamping the second pivot only affects a tiny component of the original RHS.
-        // The correction RHS, however, lies entirely in that component.
-        let k = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1., 1e-20], 2, 2).unwrap();
-        let fac = factorize_kkt_with_cached_perm_par(
-            &k,
-            &[0, 1],
-            None,
-            &KktConfig::default(),
-            Some(2),
-            faer::Par::Seq,
-        )
-        .unwrap();
+    fn refinement_validates_combined_direction_against_original_rhs() {
+        // The second pivot is replaced by 1e-8. The correction misses almost
+        // all of its tiny RHS but reduces the original residual.
+        // Construct the exact diagonal without the triplet drop tolerance.
+        let k = CscMatrix::from_raw_parts(2, 2, vec![0, 1, 2], vec![0, 1], vec![1., 1e-20]);
+        let fac = checked_factor(&k, &[0, 1]);
         let b = [1., 1e-8];
         let mut primary = [0.; 2];
         fac.solve(&b, &mut primary).unwrap();
         let residual = [1. - primary[0], 1e-8 - 1e-20 * primary[1]];
-        assert!(residual[0].hypot(residual[1]) <= 1e-8);
         assert!(matches!(
             fac.solve(&residual, &mut [0.; 2]),
             Err(KktError::DidNotConverge)
         ));
         let mut x = [0.; 2];
+        super::solve_with_iterative_refinement(&fac, &k, &b, &mut x, 1, None).unwrap();
+        let error = (1. - x[0]).hypot(1e-8 - 1e-20 * x[1]);
+        assert!(error < residual[0].hypot(residual[1]) && error <= 1e-8);
+        assert!((x[1] - (1. + residual[1] / 1e-8)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn refinement_preserves_verified_direction_when_combined_residual_fails() {
+        // The trailing block [1 1; 1 1-1e-8] has a negative Schur pivot
+        // replaced by +1e-8. Each correction doubles the last-row error:
+        // 8e-4 passes the original RHS check, 1.6e-3 fails it.
+        let k = CscMatrix::from_triplets(
+            &[0, 1, 1, 2],
+            &[0, 1, 2, 2],
+            &[1e-12, 1., 1., 1. - 1e-8],
+            3,
+            3,
+        )
+        .unwrap();
+        let fac = checked_factor(&k, &[0, 1, 2]);
+        let b = [1., 0., 4e-4];
+        let mut primary = [0.; 3];
+        fac.solve(&b, &mut primary).unwrap();
+        let residual = |x: [f64; 3]| {
+            [
+                1. - 1e-12 * x[0],
+                -x[1] - x[2],
+                4e-4 - (x[1] + (1. - 1e-8) * x[2]),
+            ]
+        };
+        let r = residual(primary);
+        assert!((r[2] - 8e-4).abs() < 1e-10);
+        let mut correction = [0.; 3];
+        assert!(matches!(
+            fac.solve(&r, &mut correction),
+            Err(KktError::DidNotConverge)
+        ));
+        let trial = std::array::from_fn(|i| primary[i] + correction[i]);
+        assert!((residual(trial)[2] - 1.6e-3).abs() < 1e-10);
+        let mut x = [0.; 3];
         super::solve_with_iterative_refinement(&fac, &k, &b, &mut x, 1, None).unwrap();
         assert_eq!(x, primary);
     }

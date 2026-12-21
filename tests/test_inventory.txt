@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3794 testcases, 45 ignored
+# totals: 3796 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1387,8 +1387,9 @@ otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_gondzio_requires_add
 otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_minres_solves_live_and_clears_buffers_on_deadline_error	active
 otspot-core	qp::ipm_core::solver_loop::tests::checked_schur_recovers_exact_two_variable_kkt_solution	active
 otspot-core	qp::ipm_core::solver_loop::tests::gondzio_propagates_budget_and_deadline_failures_without_publishing_trials	active
+otspot-core	qp::ipm_core::solver_loop::tests::refinement_preserves_verified_direction_when_combined_residual_fails	active
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_rejects_nonconverged_last_correction_and_expired_primary	active
-otspot-core	qp::ipm_core::solver_loop::tests::rejected_correction_keeps_verified_direction	active
+otspot-core	qp::ipm_core::solver_loop::tests::refinement_validates_combined_direction_against_original_rhs	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_gondzio_preserves_last_accepted_direction	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_rejects_exact_reduced_solve_with_wrong_recovered_direction	active
 otspot-core	qp::ipm_core::solver_loop::tests::test_compute_sigma_vec_eq_row_is_zero	active
@@ -2965,6 +2966,7 @@ otspot-num	linalg::kkt_solver::numeric_ledger::checked_sibling_releases_minres_a
 otspot-num	linalg::kkt_solver::numeric_ledger::checked_solve_rejects_wrong_dimensions_before_growing_workspace	active
 otspot-num	linalg::kkt_solver::numeric_ledger::common_selection_charges_cached_perm_and_auto_fallback	active
 otspot-num	linalg::kkt_solver::numeric_ledger::deadline_after_reservation_releases_work_and_factor	active
+otspot-num	linalg::kkt_solver::numeric_ledger::direction_verification_respects_live_cancel_and_expiry_after_matvec	active
 otspot-num	linalg::kkt_solver::numeric_ledger::manually_wrapped_factors_reject_a_clamped_pivot	active
 otspot-num	linalg::kkt_solver::numeric_ledger::minres_ledger_deadline_and_external_workspace_do_not_expand_storage	active
 otspot-num	linalg::kkt_solver::numeric_ledger::minres_ledger_exact_peak_and_concurrent_workspace	active

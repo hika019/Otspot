@@ -510,6 +510,42 @@ pub enum KktFactor {
 }
 
 impl KktFactor {
+    /// Validate a refined or Schur-recovered direction in the augmented system,
+    /// respecting the factor's live cancellation and both deadlines.
+    pub fn verify_direction(
+        &self,
+        k: &CscMatrix,
+        rhs: &[f64],
+        sol: &[f64],
+        work: &mut [f64],
+        deadline: Option<Instant>,
+    ) -> Result<(), KktError> {
+        let check_stop = || {
+            let verification = match self {
+                Self::Direct(f) => &f.verification,
+                Self::DirectDd(f) => &f.verification,
+                Self::Iterative(it) => {
+                    return if it.stopped(deadline) {
+                        Err(KktError::DeadlineExceeded)
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            check(deadline, verification.as_ref().and_then(|v| v.ctx.as_ref()))
+        };
+        check_stop()?;
+        let result = residual::verify(
+            k,
+            rhs,
+            sol,
+            crate::linalg::verification::DIRECT_REL_TOL,
+            work,
+        );
+        check_stop()?;
+        result
+    }
+
     /// Reserve one concurrent solve until this context-backed f64 LDL factor drops.
     /// Repeated calls are idempotent. Other backends require no reservation here.
     pub fn reserve_solve_workspace(&mut self) -> Result<(), KktError> {

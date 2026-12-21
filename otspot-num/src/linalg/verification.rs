@@ -41,7 +41,7 @@ pub struct Verification {
     matrix: CscMatrix,
     work: Mutex<Vec<f64>>,
     concurrent_bytes: usize,
-    ctx: Option<SolveContext>,
+    pub(super) ctx: Option<SolveContext>,
     _lease: Option<MemoryLease>,
 }
 

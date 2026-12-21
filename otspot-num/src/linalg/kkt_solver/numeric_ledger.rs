@@ -854,3 +854,49 @@ fn checked_solve_rejects_wrong_dimensions_before_growing_workspace() {
     );
     assert_eq!(ctx.memory_used_bytes(), 0);
 }
+
+#[test]
+fn direction_verification_respects_live_cancel_and_expiry_after_matvec() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    #[derive(Debug)]
+    struct ExpireOnSecondPoll {
+        base: Instant,
+        armed: AtomicBool,
+        polled: AtomicBool,
+    }
+    impl crate::Clock for ExpireOnSecondPoll {
+        fn now(&self) -> Instant {
+            if self.armed.load(Ordering::SeqCst) && self.polled.swap(true, Ordering::SeqCst) {
+                self.base + Duration::from_secs(1)
+            } else {
+                self.base
+            }
+        }
+    }
+    let k = matrix();
+    for cancel in [true, false] {
+        let clock = Arc::new(ExpireOnSecondPoll {
+            base: Instant::now(),
+            armed: AtomicBool::new(false),
+            polled: AtomicBool::new(false),
+        });
+        let ctx = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(Duration::from_secs(1)),
+            clock.clone(),
+            None,
+        );
+        let f = factor(&k, &ctx, None).unwrap();
+        let mut work = [7.; 2];
+        if cancel {
+            ctx.cancel();
+        } else {
+            clock.armed.store(true, Ordering::SeqCst);
+        }
+        assert!(matches!(
+            f.verify_direction(&k, &[4., -1.], &[1., 2.], &mut work, None),
+            Err(KktError::DeadlineExceeded)
+        ));
+        assert_eq!(work, if cancel { [7.; 2] } else { [0.; 2] });
+    }
+}
