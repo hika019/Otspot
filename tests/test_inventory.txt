@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3756 testcases, 45 ignored
+# totals: 3757 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -78,6 +78,7 @@ otspot-core	conic::kkt::tests::conic_ldl_keeps_one_verified_solve_available_unde
 otspot-core	conic::kkt::tests::conic_ldl_rejects_full_parent_and_zero_child	active
 otspot-core	conic::kkt::tests::equilibrate_guards_zero_and_subnormal_diagonals	active
 otspot-core	conic::kkt::tests::equilibrated_ldl_charges_retained_factor_until_drop	active
+otspot-core	conic::kkt::tests::equilibrated_verification_refusal_preserves_memory_failure	active
 otspot-core	conic::kkt::tests::factorize_with_retry_rejects_terminal_unhealthy_factor	active
 otspot-core	conic::kkt::tests::fill_counter_matches_naive_symbolic_elimination	active
 otspot-core	conic::kkt::tests::ldl_probes_reject_nonfinite_inputs_and_mismatched_operators	active

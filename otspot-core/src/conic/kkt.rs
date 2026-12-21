@@ -902,7 +902,7 @@ pub(super) fn factorize_with_retry(
         if caches.stopped(deadline) {
             return None;
         }
-        if let Some(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
+        if let Ok(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
             return Some(f);
         }
         caches.hint = EscalationHint::Ladder(REG_DELTA_INIT);
@@ -958,40 +958,44 @@ pub(super) fn factorize_with_retry(
     if caches.stopped(deadline) {
         return None;
     }
-    if let Some(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
-        caches.hint = EscalationHint::Equilibrated;
-        return Some(f);
-    }
-    // On the next iteration retry near the ceiling before equilibration.
-    caches.hint = EscalationHint::Ladder(REG_CEILING);
-    if kkt_cfg.dd_ldl || caches.stopped(deadline) {
-        return None;
-    }
-    // Equilibration restored the original regularization. Extra precision
-    // helps with cancellation, but the same pivot clamp still applies.
-    let k = &caches.base.matrix;
-    let cfg = KktConfig {
-        dd_ldl: true,
-        ..*kkt_cfg
-    };
-    let factor = factorize_kkt_with_cached_perm_par_with_context(
-        k,
-        &caches.perm,
-        deadline,
-        &cfg,
-        faer::Par::Seq,
-        &caches.memory,
-    )
-    .inspect_err(|err| {
-        if matches!(err, KktError::WouldExceedMemory) {
-            caches
-                .memory
-                .record_stop(otspot_num::StopReason::MemoryBudgetExceeded);
+    let mut refused = match try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
+        Ok(f) => {
+            caches.hint = EscalationHint::Equilibrated;
+            return Some(f);
         }
-    })
-    .ok()?;
-    (!caches.stopped(deadline) && probe(&factor, k, probe_rhs, deadline))
-        .then(|| ConicFactor::direct(factor))
+        Err(KktError::DeadlineExceeded) => return None,
+        Err(err) => matches!(err, KktError::WouldExceedMemory),
+    };
+    caches.hint = EscalationHint::Ladder(REG_CEILING);
+    if !kkt_cfg.dd_ldl && !caches.stopped(deadline) {
+        // Equilibration restored the original regularization. Extra precision
+        // helps with cancellation, but the same pivot clamp still applies.
+        let k = &caches.base.matrix;
+        let cfg = KktConfig {
+            dd_ldl: true,
+            ..*kkt_cfg
+        };
+        match factorize_kkt_with_cached_perm_par_with_context(
+            k,
+            &caches.perm,
+            deadline,
+            &cfg,
+            faer::Par::Seq,
+            &caches.memory,
+        ) {
+            Ok(f) if !caches.stopped(deadline) && probe(&f, k, probe_rhs, deadline) => {
+                return Some(ConicFactor::direct(f));
+            }
+            Err(KktError::WouldExceedMemory) => refused = true,
+            _ => {}
+        }
+    }
+    if refused {
+        caches
+            .memory
+            .record_stop(otspot_num::StopReason::MemoryBudgetExceeded);
+    }
+    None
 }
 
 /// Jacobi (symmetric diagonal) equilibration escalation rung. `faer`'s LDL
@@ -1014,7 +1018,7 @@ fn try_equilibrated(
     probe_rhs: &[f64],
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
-) -> Option<ConicFactor> {
+) -> Result<ConicFactor, KktError> {
     let base = caches.base.regularize(REG_DELTA_INIT, REG_DELTA_INIT);
     let permuted = caches.permuted.regularize(REG_DELTA_INIT, REG_DELTA_INIT);
     // Keep original values intact for DD and the next iteration.
@@ -1024,7 +1028,7 @@ fn try_equilibrated(
     let d = diagonal_scaling(base);
     scale_into(base, scaled, &d, |i| i);
     scale_into(permuted, pre_permuted_scaled, &d, |i| caches.perm[i]);
-    if let Ok(f) = factorize_kkt_with_reserved_solve(
+    let f = factorize_kkt_with_reserved_solve(
         pre_permuted_scaled,
         scaled,
         &caches.perm,
@@ -1033,15 +1037,14 @@ fn try_equilibrated(
         caches.symbolic.clone(),
         faer::Par::Seq,
         &caches.memory,
-    ) {
-        let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
-        let healthy = probe(&f, scaled, &scaled_rhs, deadline);
-        if healthy && !caches.stopped(deadline) {
-            let original = Verification::original(&caches.base.matrix, &caches.memory).ok()?;
-            return Some(ConicFactor::equilibrated(f, d, original));
-        }
+    )?;
+    let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
+    let healthy = probe(&f, scaled, &scaled_rhs, deadline);
+    if healthy && !caches.stopped(deadline) {
+        let original = Verification::original(&caches.base.matrix, &caches.memory)?;
+        return Ok(ConicFactor::equilibrated(f, d, original));
     }
-    None
+    Err(KktError::DidNotConverge)
 }
 
 /// Symmetric diagonal equilibration `K -> D K D`, `D_i = 1/sqrt(|K_ii|)`.
@@ -1477,6 +1480,40 @@ mod tests {
             drop((busy, factor));
             assert_eq!(parent.memory_used_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn equilibrated_verification_refusal_preserves_memory_failure() {
+        // Make the retained verification copy larger than temporary factorization scratch.
+        const N: usize = 128;
+        let blk = Blocks::new(&ConeSpec { l: N, soc: vec![] });
+        // The tiny orthant pivot requires equilibration even with DD.
+        let sc = cone::nt_scaling(&blk, &[1e-30; N], &[1.; N]);
+        let cfg = KktConfig {
+            dd_ldl: true,
+            ..Default::default()
+        };
+        let make = |budget| {
+            build_kkt_caches_in_context(
+                &CscMatrix::new(0, 0),
+                &CscMatrix::new(N, 0),
+                &blk,
+                0,
+                0,
+                None,
+                otspot_num::SolveContext::root(budget),
+            )
+        };
+        let mut caches = make(otspot_num::ScopeBudget::new());
+        let f = factorize_with_retry(&mut caches, &sc, &blk, &[1.; N], None, &cfg).unwrap();
+        assert!(f.scale.is_some());
+        let limit = caches.memory.memory_used_bytes() - 1;
+        drop(f);
+        let mut limited = make(otspot_num::ScopeBudget::new().with_memory_limit_bytes(limit));
+        assert!(factorize_with_retry(&mut limited, &sc, &blk, &[1.; N], None, &cfg).is_none());
+        assert!(limited.scaled.is_some());
+        assert!(matches!(limited.failure(None), KktError::WouldExceedMemory));
+        assert_eq!(limited.memory.memory_used_bytes(), 0);
     }
 
     #[test]
