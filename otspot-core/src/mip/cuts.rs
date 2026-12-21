@@ -362,6 +362,7 @@ fn solve_validate(
         threads: options.threads,
         tolerance: options.tolerance,
         cancel_flag: options.cancel_flag.clone(),
+        extra_cancel_flags: options.extra_cancel_flags.clone(),
         ..SolverOptions::default()
     };
     crate::lp::solve_lp_with(lp, &opts)
@@ -391,6 +392,7 @@ fn solve_cut_lp_options(
         threads: options.threads,
         tolerance: options.tolerance,
         cancel_flag: options.cancel_flag.clone(),
+        extra_cancel_flags: options.extra_cancel_flags.clone(),
         ..SolverOptions::default()
     }
 }
@@ -450,6 +452,7 @@ fn tree_cut_warm_options(
         threads: options.threads,
         tolerance: options.tolerance,
         cancel_flag: options.cancel_flag.clone(),
+        extra_cancel_flags: options.extra_cancel_flags.clone(),
         ..SolverOptions::default()
     }
 }

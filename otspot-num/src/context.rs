@@ -386,6 +386,12 @@ impl Default for SolveContext {
     }
 }
 
+impl crate::kkt::Cancellation for SolveContext {
+    fn is_cancelled(&self) -> bool {
+        SolveContext::is_cancelled(self)
+    }
+}
+
 impl SolveContext {
     /// Create a root `SolveContext` using [`SystemClock`].
     pub fn root(budget: ScopeBudget) -> Self {
@@ -405,16 +411,27 @@ impl SolveContext {
         clock: Arc<dyn Clock>,
         external_cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
+        Self::root_with_cancel_flags(budget, clock, external_cancel, &[])
+    }
+
+    /// Create a root retaining every independent cancellation source.
+    pub fn root_with_cancel_flags(
+        budget: ScopeBudget,
+        clock: Arc<dyn Clock>,
+        external_cancel: Option<Arc<AtomicBool>>,
+        extra_cancel_flags: &[Arc<AtomicBool>],
+    ) -> Self {
         let now = clock.now();
         let deadline = resolve_deadline(now, budget.timeout, budget.deadline);
         let initial_cancel = external_cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire));
+            .iter()
+            .chain(extra_cancel_flags)
+            .any(|flag| flag.load(Ordering::Acquire));
         let node = Arc::new(ContextNode {
             parent: None,
             clock,
             external_cancel,
-            extra_cancel_flags: Vec::new(),
+            extra_cancel_flags: extra_cancel_flags.to_vec(),
             local_cancel: Arc::new(AtomicBool::new(initial_cancel)),
             children: Mutex::new(Vec::new()),
             deadline,
@@ -450,6 +467,15 @@ impl SolveContext {
         budget: ScopeBudget,
         extra_cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
+        self.child_with_cancel_flags(budget, extra_cancel)
+    }
+
+    /// Extend a child scope with live cancellation sources from projected options.
+    pub fn child_with_cancel_flags(
+        &self,
+        budget: ScopeBudget,
+        flags: impl IntoIterator<Item = Arc<AtomicBool>>,
+    ) -> Self {
         let now = self.node.clock.now();
         let requested_deadline = resolve_deadline(now, budget.timeout, budget.deadline);
         let effective_deadline = min_opt(self.node.deadline, requested_deadline);
@@ -464,7 +490,7 @@ impl SolveContext {
         let effective_work = min_opt(parent_remaining_work, budget.work_limit);
 
         let mut extra_flags = self.node.extra_cancel_flags.clone();
-        if let Some(flag) = extra_cancel {
+        for flag in flags {
             let dup_ext = self
                 .node
                 .external_cancel
@@ -693,22 +719,12 @@ impl SolveContext {
     /// Project this context onto a lightweight [`SolveControl`] for numerical
     /// kernels that only accept `SolveControl`.
     ///
-    /// Note: when an external cancel flag is attached and this scope is not yet
-    /// locally cancelled, the external flag is forwarded so external flips are
-    /// visible immediately. Kernels that support `&SolveContext` directly
-    /// should prefer [`SolveContext::check`] so mock clocks, work budgets, and
-    /// nested local cancellations are all honored.
+    /// All cancellation sources remain live. Use [`SolveContext::check`]
+    /// directly for mock clocks and resource budgets.
     pub fn as_solve_control(&self) -> SolveControl<'_> {
-        let cancel = if self.node.local_cancel.load(Ordering::Acquire) {
-            Some(self.node.local_cancel.as_ref())
-        } else if let Some(ext) = self.node.external_cancel.as_deref() {
-            Some(ext)
-        } else {
-            Some(self.node.local_cancel.as_ref())
-        };
         SolveControl {
             deadline: self.node.deadline,
-            cancel,
+            cancel: Some(self),
         }
     }
 
@@ -1088,6 +1104,27 @@ fn try_add_bounded_u64(used: &AtomicU64, limit: Option<u64>, delta: u64) -> Opti
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn projected_control_polls_each_live_cancel_source() {
+        for trigger in 0..3 {
+            let external = Arc::new(AtomicBool::new(false));
+            let added = Arc::new(AtomicBool::new(false));
+            let root = SolveContext::root_with_cancel(ScopeBudget::new(), Some(external.clone()));
+            let child = root.child_with_cancel(ScopeBudget::new(), Some(added.clone()));
+            let control = child.as_solve_control();
+            assert!(control.check().is_ok());
+            match trigger {
+                0 => root.cancel(),
+                1 => external.store(true, Ordering::Release),
+                _ => added.store(true, Ordering::Release),
+            }
+            assert!(matches!(
+                control.check(),
+                Err(crate::NumericError::Cancelled)
+            ));
+        }
+    }
 
     #[test]
     fn child_deadline_never_exceeds_parent_with_mock_clock() {

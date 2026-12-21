@@ -810,18 +810,6 @@ impl SolverOptions {
         .with_extra_cancel_flags(self.extra_cancel_flags.clone())
     }
 
-    pub(crate) fn effective_single_cancel_flag(&self) -> Option<Arc<AtomicBool>> {
-        if self
-            .extra_cancel_flags
-            .iter()
-            .any(|f| f.load(std::sync::atomic::Ordering::Acquire))
-        {
-            Some(Arc::new(AtomicBool::new(true)))
-        } else {
-            self.cancel_flag.clone()
-        }
-    }
-
     /// Effective IPM eps: derived from `tolerance` if set, otherwise `ipm.eps`.
     pub fn ipm_eps(&self) -> f64 {
         match self.tolerance {
@@ -984,10 +972,11 @@ impl SolverOptions {
         &self,
         clock: Arc<dyn otspot_num::Clock>,
     ) -> otspot_num::SolveContext {
-        otspot_num::SolveContext::root_with_clock(
+        otspot_num::SolveContext::root_with_cancel_flags(
             self.to_scope_budget(),
             clock,
             self.cancel_flag.clone(),
+            &self.extra_cancel_flags,
         )
     }
 
@@ -995,19 +984,31 @@ impl SolverOptions {
     /// bounded by both `parent` and `self` so child options can never reset or
     /// widen a parent's deadline, memory, worker, or work budget (issue 125).
     pub fn child_context(&self, parent: &otspot_num::SolveContext) -> otspot_num::SolveContext {
-        parent.child_with_cancel(self.to_scope_budget(), self.cancel_flag.clone())
+        parent.child_with_cancel_flags(
+            self.to_scope_budget(),
+            self.cancel_flag
+                .iter()
+                .chain(&self.extra_cancel_flags)
+                .cloned(),
+        )
     }
 
     /// Project a [`otspot_num::SolveContext`] onto a cloned [`SolverOptions`]
     /// for legacy subsolve routes without ever widening or resetting parent
     /// budgets (issue 125).
     ///
-    /// Preserves all live cancellation flags from both `self` and `ctx`,
-    /// clamps `threads` to `ctx.remaining_workers()` (allowing `0` when zero
-    /// slots remain), and retains a [`otspot_num::WorkerLease`] for the
-    /// projected threads so concurrent sibling work cannot oversubscribe the
-    /// parent's worker pool.
-    pub fn with_context(&self, ctx: &otspot_num::SolveContext) -> Self {
+    /// Preserves live cancellation flags and holds a worker lease for the
+    /// projected threads. A stopped context or unavailable worker pool returns
+    /// the stop reason before any legacy solver can start.
+    pub fn with_context(
+        &self,
+        ctx: &otspot_num::SolveContext,
+    ) -> Result<Self, otspot_num::StopReason> {
+        use otspot_num::StopReason;
+        if self.cancel_requested() {
+            return Err(StopReason::Cancelled);
+        }
+        ctx.check()?;
         let mut out = self.clone();
 
         let self_timeout_dl = self
@@ -1029,38 +1030,30 @@ impl SolverOptions {
             out.timeout_secs = None;
         }
 
-        // Release any prior projection lease on `out` before reserving against `ctx`.
-        out.worker_lease = None;
-        let mut desired_threads = self.threads.min(ctx.remaining_workers());
-        let mut reserved_lease = None;
-        while desired_threads > 0 {
-            match ctx.try_acquire_workers(desired_threads) {
-                Ok(lease) => {
-                    reserved_lease = Some(Arc::new(lease));
-                    break;
-                }
-                Err(otspot_num::StopReason::WorkerBudgetExceeded) => {
-                    let rem = ctx.remaining_workers();
-                    if rem == 0 {
-                        desired_threads = 0;
-                        break;
-                    }
-                    desired_threads = desired_threads.min(rem);
-                }
-                Err(_) => {
-                    desired_threads = 0;
-                    break;
-                }
-            }
+        if self_dl.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(StopReason::DeadlineExceeded);
         }
-        out.threads = desired_threads;
-        out.worker_lease = reserved_lease;
+        out.threads = self.threads.min(ctx.remaining_workers());
+        if out.threads == 0 {
+            return Err(StopReason::WorkerBudgetExceeded);
+        }
+        out.worker_lease = Some(Arc::new(ctx.try_acquire_workers(out.threads)?));
 
         out.max_iters = match (self.max_iters, ctx.remaining_work()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+
+        if let Some(limit) = out.max_iters {
+            if limit == 0 {
+                return Err(StopReason::WorkBudgetExceeded);
+            }
+            out.ipm.max_iter = self
+                .ipm
+                .max_iter
+                .min(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
 
         if out.cancel_flag.is_none() {
             out.cancel_flag = Some(ctx.local_cancel_flag());
@@ -1076,7 +1069,7 @@ impl SolverOptions {
             }
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -1583,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    fn solver_options_context_bridge_strict_narrowing_and_cancel() {
+    fn projection_preserves_stricter_limits_and_live_cancellation() {
         use otspot_num::{MockClock, SolveContext, StopReason};
         use std::sync::atomic::Ordering;
         use std::time::Duration;
@@ -1619,11 +1612,13 @@ mod tests {
         assert_eq!(child.work_limit(), Some(60));
 
         // Projecting back to SolverOptions never resets parent deadline/threads/work.
-        let projected = wider_child_opts.with_context(&child);
+        let projected = wider_child_opts.with_context(&child).unwrap();
         assert_eq!(projected.deadline, Some(root_dl));
         assert_eq!(projected.timeout_secs, None);
         assert_eq!(projected.threads, 4);
         assert_eq!(projected.max_iters, Some(60));
+        assert_eq!(projected.ipm.max_iter, 60);
+        projected.validate().unwrap();
         assert!(!projected.cancel_requested());
 
         // Flipping external cancel propagates through both context and projected options.
@@ -1638,7 +1633,7 @@ mod tests {
             None,
         );
         let local_child = clean_root.child(otspot_num::ScopeBudget::new());
-        let projected_local = SolverOptions::default().with_context(&local_child);
+        let projected_local = SolverOptions::default().with_context(&local_child).unwrap();
         assert!(!projected_local.cancel_requested());
         local_child.cancel();
         assert!(projected_local.cancel_requested());
@@ -1660,7 +1655,7 @@ mod tests {
         let late_child = opts_with_ext.child_context(&ctx_with_ext);
         assert!(!late_child.is_cancelled());
         let sibling_lease = ctx_with_ext.try_acquire_workers(3).unwrap();
-        let projected_live = opts_with_ext.with_context(&ctx_with_ext);
+        let projected_live = opts_with_ext.with_context(&ctx_with_ext).unwrap();
         assert_eq!(projected_live.threads, 1);
         assert_eq!(ctx_with_ext.remaining_workers(), 0);
         assert!(!projected_live.cancel_requested());
@@ -1670,26 +1665,39 @@ mod tests {
         drop(projected_live);
         assert_eq!(ctx_with_ext.remaining_workers(), 1);
         drop(sibling_lease);
-
-        // Zero-worker context projects threads = 0 (does not widen to 1).
-        let zero_ctx = SolveContext::root(otspot_num::ScopeBudget::new().with_worker_limit(0));
-        let zero_proj = SolverOptions::default().with_context(&zero_ctx);
-        assert_eq!(zero_proj.threads, 0);
     }
 
     #[test]
-    fn with_context_does_not_hang_on_cancelled_or_expired_context() {
-        let cancelled =
-            otspot_num::SolveContext::root(otspot_num::ScopeBudget::new().with_worker_limit(2));
-        cancelled.cancel();
-        let proj_c = SolverOptions {
+    fn projection_reports_unavailable_workers_and_stops_without_leaking_slots() {
+        use otspot_num::{ScopeBudget, SolveContext, StopReason};
+        let opts = SolverOptions {
             threads: 2,
             ..Default::default()
-        }
-        .with_context(&cancelled);
-        assert_eq!(proj_c.threads, 0);
-        assert!(proj_c.cancel_requested());
-        assert!(proj_c.external_stop_requested());
+        };
+        let zero = SolveContext::root(ScopeBudget::new().with_worker_limit(0));
+        assert_eq!(
+            opts.with_context(&zero).err(),
+            Some(StopReason::WorkerBudgetExceeded)
+        );
+        let root = SolveContext::root(ScopeBudget::new().with_worker_limit(2));
+        let held = root.try_acquire_workers(2).unwrap();
+        assert_eq!(
+            opts.with_context(&root).err(),
+            Some(StopReason::WorkerBudgetExceeded)
+        );
+        drop(held);
+        let projected = opts.with_context(&root).unwrap();
+        assert_eq!(projected.threads, 2);
+        drop(projected);
+        root.cancel();
+        assert_eq!(opts.with_context(&root).err(), Some(StopReason::Cancelled));
+        assert_eq!(root.active_workers(), 0);
+        let exhausted = SolveContext::root(ScopeBudget::new().with_work_limit(0));
+        assert_eq!(
+            opts.with_context(&exhausted).err(),
+            Some(StopReason::WorkBudgetExceeded)
+        );
+        assert_eq!(exhausted.active_workers(), 0);
 
         let clock = Arc::new(otspot_num::MockClock::new());
         let expired = otspot_num::SolveContext::root_with_clock(
@@ -1700,23 +1708,30 @@ mod tests {
             None,
         );
         clock.advance(std::time::Duration::from_secs(2));
-        let proj_e = SolverOptions {
-            threads: 2,
-            ..Default::default()
-        }
-        .with_context(&expired);
-        assert_eq!(proj_e.threads, 0);
+        assert_eq!(
+            opts.with_context(&expired).err(),
+            Some(StopReason::DeadlineExceeded)
+        );
+        assert_eq!(expired.active_workers(), 0);
     }
 
     #[test]
-    fn with_context_external_cancel_stops_legacy_checks_and_timeout_ctx() {
+    fn projection_keeps_smaller_ipm_iteration_cap() {
+        let ctx = otspot_num::SolveContext::root(otspot_num::ScopeBudget::new().with_work_limit(8));
+        let mut opts = SolverOptions::default();
+        opts.ipm.max_iter = 3;
+        assert_eq!(opts.with_context(&ctx).unwrap().ipm.max_iter, 3);
+    }
+
+    #[test]
+    fn successful_projection_propagates_to_legacy_checks_and_timeout_ctx() {
         let ext = Arc::new(AtomicBool::new(false));
         let ctx = otspot_num::SolveContext::root_with_clock(
             otspot_num::ScopeBudget::new(),
             Arc::new(otspot_num::SystemClock),
             Some(ext.clone()),
         );
-        let projected = SolverOptions::default().with_context(&ctx);
+        let projected = SolverOptions::default().with_context(&ctx).unwrap();
         assert!(!projected.external_stop_requested());
 
         let tctx = otspot_num::linalg::timeout::TimeoutCtx::new(
@@ -1730,5 +1745,32 @@ mod tests {
         ext.store(true, std::sync::atomic::Ordering::Release);
         assert!(projected.external_stop_requested());
         assert!(tctx.should_stop());
+    }
+
+    #[test]
+    fn projected_flags_survive_root_and_child_roundtrips() {
+        use otspot_num::{ScopeBudget, SolveContext, StopReason};
+        for trigger in 0..3 {
+            let flags = [(); 3].map(|_| Arc::new(AtomicBool::new(false)));
+            let source = SolveContext::root_with_cancel(ScopeBudget::new(), Some(flags[1].clone()));
+            let opts = SolverOptions {
+                cancel_flag: Some(flags[0].clone()),
+                extra_cancel_flags: vec![flags[2].clone()],
+                ..Default::default()
+            }
+            .with_context(&source)
+            .unwrap();
+            let root = opts.to_solve_context();
+            let parent = SolveContext::root(ScopeBudget::new());
+            let child = opts.child_context(&parent);
+            let grandchild = child.child(ScopeBudget::new());
+            assert_eq!(root.check(), Ok(()));
+            assert_eq!(grandchild.check(), Ok(()));
+            flags[trigger].store(true, std::sync::atomic::Ordering::Release);
+            for ctx in [&root, &child, &grandchild] {
+                assert_eq!(ctx.check(), Err(StopReason::Cancelled));
+            }
+            assert_eq!(parent.check(), Ok(()));
+        }
     }
 }

@@ -12,20 +12,27 @@ pub use qp_postsolve::postsolve_qp_with_dual_recovery;
 pub(crate) use qp_postsolve::recover_y_for_singleton_row_with_bound;
 pub use qp_transforms::{run_qp_presolve_phase1, QpPresolveResult};
 pub use scaling::{LpEquilibration, LpScalingResult};
-pub(crate) use transforms::run_presolve_with_extra_cancel;
+
 pub use transforms::{run_presolve, run_presolve_with_flags, PresolveFlags, PresolveStatus};
+
+impl otspot_num::kkt::Cancellation for crate::options::SolverOptions {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_requested()
+    }
+}
 
 pub(crate) fn run_presolve_for_options(
     problem: &crate::problem::LpProblem,
     options: &crate::options::SolverOptions,
     flags: PresolveFlags,
 ) -> Result<transforms::PresolveResult, PresolveStatus> {
-    run_presolve_with_extra_cancel(
+    transforms::run_presolve_controlled(
         problem,
-        options.deadline,
+        otspot_num::SolveControl {
+            deadline: options.deadline,
+            cancel: Some(options),
+        },
         options.presolve_max_pass,
-        options.cancel_flag.as_deref(),
-        &options.extra_cancel_flags,
         flags,
     )
 }

@@ -74,9 +74,8 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
 
     let control = SolveControl {
         deadline,
-        cancel: opts.cancel_flag.as_deref(),
+        cancel: Some(opts),
     };
-    let extra_cancelled = || opts.cancel_requested();
     let mut interrupted = false;
     let result = run_fixpoint(max_iter_pass, control, |_| {
         let before = ws.removed_cols.iter().filter(|&&b| b).count()
@@ -84,7 +83,7 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
 
         macro_rules! run_or_stop {
             ($step:expr) => {{
-                if extra_cancelled() || !run_step(control, || $step)? {
+                if !run_step(control, || $step)? {
                     interrupted = true;
                     return Ok(false);
                 }
@@ -113,7 +112,7 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
         Err(early_result) => return early_result,
         Ok(stop) => stop,
     };
-    if interrupted {
+    if interrupted || stop == PipelineStop::Interrupted || control.check().is_err() {
         return QpPresolveResult::no_reduction(prob);
     }
 
@@ -260,6 +259,27 @@ mod per_step_control_tests {
              run_step must let exactly that many steps through before \
              skipping the rest (out of {STEP_COUNT}), got {executed}"
         );
+    }
+
+    #[test]
+    fn qp_extra_cancel_on_last_step_discards_reduction() {
+        let mut prob = wide_qp(1);
+        prob.bounds[0] = (0.0, 0.0);
+        let opts = CANCEL_SIGNAL.with(|flag| {
+            flag.store(false, Ordering::Release);
+            SolverOptions {
+                presolve_max_pass: 1,
+                use_ruiz_scaling: false,
+                extra_cancel_flags: vec![flag.clone()],
+                ..Default::default()
+            }
+        });
+        STEPS_EXECUTED_TOTAL.set(0);
+        CANCEL_AFTER_STEPS.set(Some(STEP_COUNT));
+        let result = run_qp_presolve_phase1(&prob, &opts);
+        CANCEL_AFTER_STEPS.set(None);
+        assert!(opts.cancel_requested());
+        assert!(!result.was_reduced);
     }
 
     /// Sentinel: without any interruption, all `STEP_COUNT` steps of one

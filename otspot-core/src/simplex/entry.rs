@@ -225,12 +225,11 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
                 {
                     return propagated;
                 }
-                let mut res = presolve::postsolve::run_postsolve(
+                let mut res = presolve::postsolve::run_postsolve_for_options(
                     &raw,
                     &presolve_result,
                     problem,
-                    eff_opts.deadline,
-                    eff_opts.effective_single_cancel_flag(),
+                    eff_opts,
                 );
                 crate::simplex::apply_recovered_warm_start_basis(&mut res, problem, options);
                 // Postsolve lifts the solution to original space but says nothing

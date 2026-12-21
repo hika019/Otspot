@@ -301,17 +301,24 @@ impl ConicOptions {
         &self,
         clock: std::sync::Arc<dyn otspot_num::Clock>,
     ) -> otspot_num::SolveContext {
-        otspot_num::SolveContext::root_with_clock(
+        otspot_num::SolveContext::root_with_cancel_flags(
             self.to_scope_budget(),
             clock,
             self.cancel_flag.clone(),
+            &self.extra_cancel_flags,
         )
     }
 
     /// Derive a child [`otspot_num::SolveContext`] under `parent`, strictly
     /// bounded by both `parent` and `self` (issue 125).
     pub fn child_context(&self, parent: &otspot_num::SolveContext) -> otspot_num::SolveContext {
-        parent.child_with_cancel(self.to_scope_budget(), self.cancel_flag.clone())
+        parent.child_with_cancel_flags(
+            self.to_scope_budget(),
+            self.cancel_flag
+                .iter()
+                .chain(&self.extra_cancel_flags)
+                .cloned(),
+        )
     }
 
     /// Project a [`otspot_num::SolveContext`] onto a cloned [`ConicOptions`]
@@ -492,5 +499,31 @@ mod context_bridge_tests {
         opt_ext.store(true, Ordering::Release);
         assert!(child_live.is_cancelled());
         assert!(proj_live.stop_requested());
+    }
+
+    #[test]
+    fn projected_flags_survive_root_and_child_roundtrips() {
+        use otspot_num::{ScopeBudget, SolveContext, StopReason};
+        for trigger in 0..3 {
+            let flags = [(); 3].map(|_| Arc::new(AtomicBool::new(false)));
+            let source = SolveContext::root_with_cancel(ScopeBudget::new(), Some(flags[1].clone()));
+            let opts = ConicOptions {
+                cancel_flag: Some(flags[0].clone()),
+                extra_cancel_flags: vec![flags[2].clone()],
+                ..Default::default()
+            }
+            .with_context(&source);
+            let root = opts.to_solve_context();
+            let parent = SolveContext::root(ScopeBudget::new());
+            let child = opts.child_context(&parent);
+            let grandchild = child.child(ScopeBudget::new());
+            assert_eq!(root.check(), Ok(()));
+            assert_eq!(grandchild.check(), Ok(()));
+            flags[trigger].store(true, std::sync::atomic::Ordering::Release);
+            for ctx in [&root, &child, &grandchild] {
+                assert_eq!(ctx.check(), Err(StopReason::Cancelled));
+            }
+            assert_eq!(parent.check(), Ok(()));
+        }
     }
 }

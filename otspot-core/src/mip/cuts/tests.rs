@@ -15,6 +15,25 @@ use crate::options::{MipConfig, SolverOptions};
 use crate::problem::ConstraintType;
 use otspot_num::sparse::CscMatrix;
 
+#[test]
+fn cut_subsolves_poll_late_extra_cancellation() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let signal = Arc::new(AtomicBool::new(false));
+    let caller = SolverOptions {
+        cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+        extra_cancel_flags: vec![signal.clone()],
+        ..Default::default()
+    };
+    let cold = solve_cut_lp_options(&caller, None, None);
+    let warm = tree_cut_warm_options(&caller, None, None, vec![0]);
+    assert!(!cold.cancel_requested() && !warm.cancel_requested());
+    signal.store(true, Ordering::Release);
+    assert!(cold.cancel_requested() && warm.cancel_requested());
+}
+
 fn lp(
     c: Vec<f64>,
     rows: &[usize],

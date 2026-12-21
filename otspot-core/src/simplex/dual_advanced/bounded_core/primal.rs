@@ -10,10 +10,8 @@ use super::BoundedDualState;
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
 use crate::tolerances::PIVOT_TOL;
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use otspot_num::SolverError;
-use std::sync::atomic::Ordering;
 
 use super::super::super::dual_common::{
     compute_dual_vars_into, NO_PROGRESS_MIN, NO_PROGRESS_TRIGGER_FACTOR,
@@ -70,15 +68,10 @@ fn primal_alpha_sv_disabled() -> bool {
 /// the (throttled) objective-plateau bail. Returns `Some(outcome)` when the
 /// loop must return immediately, `None` to continue. `compute_obj` recomputes
 /// `bounded_obj` for whichever cost/bounds vectors the caller is using.
-///
-/// `cancelled` is the caller's own `options.cancel_flag` check result (or
-/// `false` to skip it): `phase2_primal_bounded` does not check it here, an
-/// existing behavior difference this extraction preserves, not introduces.
 #[allow(clippy::too_many_arguments)]
 fn check_plateau_stop_conditions(
     iters: &mut usize,
     options: &SolverOptions,
-    cancelled: bool,
     trace: &mut Option<IterTrace>,
     basis: &[usize],
     bland_mode: bool,
@@ -88,7 +81,7 @@ fn check_plateau_stop_conditions(
     compute_obj: impl Fn() -> f64,
 ) -> Option<SimplexOutcome> {
     *iters = iters.saturating_add(1);
-    if deadline_reached(options.deadline) || cancelled {
+    if options.external_stop_requested() {
         return Some(SimplexOutcome::Timeout(compute_obj()));
     }
     if let Some(t) = trace.as_mut() {
@@ -112,7 +105,7 @@ fn check_plateau_stop_conditions(
             return Some(SimplexOutcome::Stalled(obj));
         }
     }
-    if deadline_reached(options.deadline) {
+    if options.external_stop_requested() {
         return Some(SimplexOutcome::Timeout(compute_obj()));
     }
     None
@@ -156,7 +149,7 @@ pub(crate) fn phase2_primal_bounded(
             ubs,
         ))
     };
-    if deadline_reached(options.deadline) {
+    if options.external_stop_requested() {
         return (timeout_obj(&state), state);
     }
 
@@ -196,7 +189,6 @@ pub(crate) fn phase2_primal_bounded(
         if let Some(outcome) = check_plateau_stop_conditions(
             iters,
             options,
-            false,
             &mut trace,
             &state.basis,
             bland_mode,
@@ -286,7 +278,7 @@ pub(crate) fn phase2_primal_bounded(
 
         ftran_column(a, &mut basis_mgr, q, m, &mut alpha);
 
-        if deadline_reached(options.deadline) {
+        if options.external_stop_requested() {
             return (
                 SimplexOutcome::Timeout(bounded_obj(
                     c,
@@ -559,7 +551,7 @@ pub(super) fn primal_simplex_aug(
             ubs_aug,
         ))
     };
-    if deadline_reached(options.deadline) {
+    if options.external_stop_requested() {
         return timeout_obj(state);
     }
 
@@ -593,14 +585,9 @@ pub(super) fn primal_simplex_aug(
     let mut bland_mode = force_bland;
 
     loop {
-        let cancelled = options
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed));
         if let Some(outcome) = check_plateau_stop_conditions(
             iters,
             options,
-            cancelled,
             &mut trace,
             &state.basis,
             bland_mode,

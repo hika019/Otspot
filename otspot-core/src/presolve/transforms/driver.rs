@@ -44,7 +44,7 @@ pub(crate) fn build_reduced_result_for_test(
 thread_local! {
     static STEPS_EXECUTED_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANCEL_AFTER_STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static CANCEL_SIGNAL: AtomicBool = const { AtomicBool::new(false) };
+    static CANCEL_SIGNAL: std::sync::Arc<AtomicBool> = std::sync::Arc::new(AtomicBool::new(false));
 }
 
 #[cfg(test)]
@@ -86,23 +86,21 @@ pub fn run_presolve_with_flags(
     cancel: Option<&AtomicBool>,
     flags: PresolveFlags,
 ) -> Result<PresolveResult, PresolveStatus> {
-    run_presolve_with_extra_cancel(problem, deadline, max_pass, cancel, &[], flags)
+    let control = SolveControl {
+        deadline,
+        cancel: cancel.map(|f| f as &dyn otspot_num::kkt::Cancellation),
+    };
+    run_presolve_controlled(problem, control, max_pass, flags)
 }
 
-pub(crate) fn run_presolve_with_extra_cancel(
+pub(crate) fn run_presolve_controlled(
     problem: &LpProblem,
-    deadline: Option<std::time::Instant>,
+    control: SolveControl<'_>,
     max_pass: usize,
-    cancel: Option<&AtomicBool>,
-    extra_cancel: &[std::sync::Arc<AtomicBool>],
     flags: PresolveFlags,
 ) -> Result<PresolveResult, PresolveStatus> {
-    let extra_cancelled = || {
-        extra_cancel
-            .iter()
-            .any(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-    };
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) || extra_cancelled() {
+    let deadline = control.deadline;
+    if control.check().is_err() {
         return Ok(PresolveResult::no_reduction(problem));
     }
 
@@ -114,7 +112,6 @@ pub(crate) fn run_presolve_with_extra_cancel(
     // `run_step` gives each transform below its own deadline/cancel check so a
     // slow pass can bail before running its remaining transforms, instead of
     // only at the next pass boundary.
-    let control = SolveControl { deadline, cancel };
     let mut interrupted = false;
     let pipeline = run_fixpoint(max_pass, control, |_| {
         let prev_removed = st.removed_cols.iter().filter(|&&r| r).count()
@@ -124,7 +121,7 @@ pub(crate) fn run_presolve_with_extra_cancel(
 
         macro_rules! run_or_stop {
             ($step:expr) => {{
-                if extra_cancelled() || !run_step(control, || $step)? {
+                if !run_step(control, || $step)? {
                     interrupted = true;
                     return Ok(false);
                 }
@@ -192,7 +189,7 @@ pub(crate) fn run_presolve_with_extra_cancel(
         Ok(reduction != 0 || new_fixed_by_step5 != 0 || new_subst_steps != 0)
     });
     let stop = pipeline?;
-    if interrupted {
+    if interrupted || stop == PipelineStop::Interrupted || control.check().is_err() {
         return Ok(PresolveResult::no_reduction(problem));
     }
 
@@ -500,6 +497,30 @@ mod per_step_control_tests {
              run_step must let exactly that many steps through before \
              skipping the rest (out of 13), got {executed}"
         );
+    }
+
+    #[test]
+    fn lp_extra_cancel_on_last_step_discards_reduction() {
+        // The default pass runs ten unconditional steps and four optional ones.
+        const LAST_STEP: usize = 14;
+        let options = CANCEL_SIGNAL.with(|flag| {
+            flag.store(false, Ordering::Release);
+            crate::options::SolverOptions {
+                presolve_max_pass: 1,
+                extra_cancel_flags: vec![flag.clone()],
+                ..Default::default()
+            }
+        });
+        STEPS_EXECUTED_TOTAL.set(0);
+        CANCEL_AFTER_STEPS.set(Some(LAST_STEP));
+        let result = crate::presolve::run_presolve_for_options(
+            &any_lp(),
+            &options,
+            PresolveFlags::default(),
+        );
+        CANCEL_AFTER_STEPS.set(None);
+        assert!(options.cancel_requested());
+        assert!(!result.unwrap().was_reduced);
     }
 
     /// Sentinel: without any interruption, all baseline steps of one pass run

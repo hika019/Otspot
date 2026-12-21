@@ -5,16 +5,33 @@ use std::time::Instant;
 
 use crate::{CscMatrixView, NumericError};
 
+/// A live cancellation source, polled at each kernel checkpoint.
+pub trait Cancellation: Sync {
+    fn is_cancelled(&self) -> bool;
+}
+
+impl Cancellation for AtomicBool {
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+impl Cancellation for std::sync::Arc<AtomicBool> {
+    fn is_cancelled(&self) -> bool {
+        self.as_ref().is_cancelled()
+    }
+}
+
 /// Deadline and cancellation state passed to every expensive numerical call.
 #[derive(Clone, Copy, Default)]
 pub struct SolveControl<'a> {
     pub deadline: Option<Instant>,
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a dyn Cancellation>,
 }
 
 impl SolveControl<'_> {
     pub fn check(&self) -> Result<(), NumericError> {
-        if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if self.cancel.is_some_and(Cancellation::is_cancelled) {
             return Err(NumericError::Cancelled);
         }
         if self

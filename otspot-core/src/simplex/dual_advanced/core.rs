@@ -376,12 +376,7 @@ pub(crate) fn dual_simplex_core_advanced(
     // to FLOOR within a few pivots (verified on textbook degenerate LP).
     // Cost: O(m²). Acceptable: one-shot per warm-start solve.
     if needs_sigma {
-        match recompute_gamma_truth(
-            &mut basis_mgr,
-            m,
-            options.deadline,
-            options.cancel_flag.as_deref(),
-        ) {
+        match recompute_gamma_truth(&mut basis_mgr, m, options.deadline, Some(options)) {
             None => {
                 let obj = basic_obj(c, basis, x_b);
                 return SimplexOutcome::Timeout(obj);

@@ -1142,7 +1142,7 @@ fn propagate_node_bounds<R: Relaxation>(
             // #101 granularity).
             let control = SolveControl {
                 deadline: ctx.deadline,
-                cancel: ctx.shared.cancel_flag.as_deref(),
+                cancel: Some(ctx.shared),
             };
             presolve::tighten_bounds_at_node_diff(
                 rows,
