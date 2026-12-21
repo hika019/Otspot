@@ -105,6 +105,9 @@ pub(crate) fn solve_ippmm_inner(
         })
     });
     crate::qp::diagnostics::merge_worker_attempt_sink(worker_sink);
+    if result.status != SolveStatus::Timeout && options.projected_stop_requested() {
+        return timeout_result(problem.num_vars);
+    }
     result
 }
 
@@ -126,7 +129,7 @@ fn solve_ippmm_inner_confined(
     let dbg_t0 = std::time::Instant::now();
     let timeout_ctx = options.timeout_ctx();
 
-    if timeout_ctx.should_stop() {
+    if timeout_ctx.should_stop() || options.projected_stop_requested() {
         return timeout_result(n);
     }
 
@@ -223,7 +226,7 @@ fn solve_ippmm_inner_confined(
     let mut ds = vec![0.0f64; m_ext];
 
     // 反復間で sparsity 不変な構造はキャッシュ。
-    let mut factor_caches = FactorizeCaches::new(&problem.q, &a_ext);
+    let mut factor_caches = FactorizeCaches::in_context(&problem.q, &a_ext, options.kkt_context());
 
     let inexact_eta = inexact_eta_for_eps(eps_orig);
 
@@ -265,7 +268,7 @@ fn solve_ippmm_inner_confined(
     for iter in 0..options.ipm.max_iter {
         // 診断: フェーズ境界カーソル (residual_update はループ先頭〜sigma 算出まで)。
         let dbg_cursor = std::time::Instant::now();
-        if timeout_ctx.should_stop() {
+        if timeout_ctx.should_stop() || options.projected_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -399,7 +402,7 @@ fn solve_ippmm_inner_confined(
         // 診断: ループ先頭〜sigma 算出までを residual_update と呼ぶ排他的 bucket に積む。
         dbg.residual_update_us += dbg_cursor.elapsed().as_micros() as u64;
 
-        if timeout_ctx.should_stop() {
+        if timeout_ctx.should_stop() || options.projected_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -1259,6 +1262,36 @@ mod gate_ordering_tests {
     use crate::problem::ConstraintType;
     use crate::qp::ipm_core::common::DetectionScales;
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn projected_qp_clone_charges_and_releases_parent_ldl_memory() {
+        // min x² with x >= 1 has unique optimizer x = 1.
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap(),
+            vec![1.],
+            vec![(-inf(), inf())],
+            vec![ConstraintType::Ge],
+        )
+        .unwrap();
+        let parent = otspot_num::SolveContext::default();
+        let source = SolverOptions {
+            schur_hint: Some(false),
+            ..Default::default()
+        };
+        let projected = source.with_context(&parent).unwrap();
+        let options = projected.clone();
+        drop(projected);
+        let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.solution[0] - 1.).abs() <= options.ipm_eps());
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        assert_eq!(parent.active_workers(), 1);
+        drop(options);
+        assert_eq!(parent.active_workers(), 0);
+    }
 
     fn inf() -> f64 {
         f64::INFINITY

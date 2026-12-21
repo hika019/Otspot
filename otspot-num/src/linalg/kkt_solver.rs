@@ -745,28 +745,95 @@ pub fn factorize_kkt_pre_permuted_cached_par(
     >,
     par: faer::Par,
 ) -> Result<KktFactor, KktError> {
+    pre_permuted_factor(
+        pre_permuted_k,
+        unpermuted_k,
+        perm,
+        deadline,
+        cfg,
+        n_top,
+        cached_symbolic,
+        par,
+        None,
+    )
+}
+
+/// Reserve f64 numeric LDL values, signs, factor scratch and the retained permutation
+/// against the shared context. A denied attempt falls back to MINRES.
+/// Symbolic analysis, solve workspace, DD and MINRES allocations are outside this ledger.
+/// Cancellation and deadline expiry both return [`KktError::DeadlineExceeded`].
+pub fn factorize_kkt_pre_permuted_cached_par_with_context(
+    pre_permuted_k: &CscMatrix,
+    unpermuted_k: &CscMatrix,
+    perm: &[usize],
+    deadline: Option<Instant>,
+    cfg: &KktConfig,
+    n_top: Option<usize>,
+    cached_symbolic: Option<
+        std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>,
+    >,
+    par: faer::Par,
+    ctx: &crate::SolveContext,
+) -> Result<KktFactor, KktError> {
+    pre_permuted_factor(
+        pre_permuted_k,
+        unpermuted_k,
+        perm,
+        deadline,
+        cfg,
+        n_top,
+        cached_symbolic,
+        par,
+        Some(ctx),
+    )
+}
+
+fn pre_permuted_factor(
+    pre_permuted_k: &CscMatrix,
+    unpermuted_k: &CscMatrix,
+    perm: &[usize],
+    deadline: Option<Instant>,
+    cfg: &KktConfig,
+    n_top: Option<usize>,
+    cached_symbolic: Option<
+        std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>,
+    >,
+    par: faer::Par,
+    ctx: Option<&crate::SolveContext>,
+) -> Result<KktFactor, KktError> {
+    let check = || {
+        crate::linalg::ldl::check_ldl_stop(deadline, ctx).map_err(|_| KktError::DeadlineExceeded)
+    };
+    check()?;
     // The DD LDL path doesn't accept a pre-permuted matrix; fall back to the standard route.
     if cfg.dd_ldl {
-        return factorize_kkt_with_cached_perm_par(unpermuted_k, perm, deadline, cfg, n_top, par);
+        let result =
+            factorize_kkt_with_cached_perm_par(unpermuted_k, perm, deadline, cfg, n_top, par);
+        check()?;
+        return result;
     }
     let eta = MINRES_INEXACT_NEWTON_ETA;
     let ir = cfg.minres_ir;
-    match crate::linalg::ldl::factorize_quasidefinite_pre_permuted_cached_par(
+    let result = crate::linalg::ldl::pre_permuted_attempt(
         pre_permuted_k,
         perm,
         deadline,
         Some(cfg.max_l_nnz),
         cached_symbolic,
         par,
-    ) {
-        Ok(f) => Ok(KktFactor::Direct(f)),
-        Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
+        ctx,
+    );
+    check()?;
+    match result {
+        Ok(Some(f)) => Ok(KktFactor::Direct(f)),
+        Ok(None) | Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
             let minres = match n_top {
                 Some(n) if n <= unpermuted_k.nrows => {
                     PreconditionedMinres::with_block_diag_inexact(unpermuted_k.clone(), n, eta, ir)
                 }
                 _ => PreconditionedMinres::new_inexact(unpermuted_k.clone(), eta, ir),
             };
+            check()?;
             Ok(KktFactor::Iterative(minres))
         }
         Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => Err(KktError::DeadlineExceeded),
@@ -1518,3 +1585,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod numeric_ledger;

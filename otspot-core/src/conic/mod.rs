@@ -20,11 +20,11 @@ pub use nonconvex::{
     solve_global_miqcp, solve_global_qcqp, GQuadConstraint, GlobalOptions, GlobalResult,
     GlobalSeed, NonconvexQcqp,
 };
-pub(crate) use qcqp::qcqp_matrix_to_csc;
 pub use qcqp::{
     qcqp_from_qp_problem, solve_qcqp, solve_qp_problem_as_qcqp, to_conic, QcqpProblem, QcqpResult,
     QuadConstraint,
 };
+pub(crate) use qcqp::{qcqp_matrix_to_csc, solve_qp_problem_as_qcqp_in_context};
 pub use qcqp_classify::{
     classify_bound_requirements, effective_bound_requirement, require_finite_bounds,
     BoundRequirement,
@@ -323,6 +323,7 @@ impl ConicOptions {
 
     /// Project a [`otspot_num::SolveContext`] onto a cloned [`ConicOptions`]
     /// without ever widening or resetting parent budgets (issue 125).
+    /// Use [`solve_socp_with_context`] to account for KKT memory under the parent.
     pub fn with_context(&self, ctx: &otspot_num::SolveContext) -> Self {
         let mut out = self.clone();
 
@@ -365,6 +366,63 @@ impl ConicOptions {
 /// solution/duals/certificates back to `problem`'s original space. Exact up
 /// to rounding — changes neither optimum nor feasible set.
 pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
+    solve_socp_in_context(problem, opts, opts.kkt_context(None))
+}
+
+impl ConicOptions {
+    fn kkt_context(&self, parent: Option<&otspot_num::SolveContext>) -> otspot_num::SolveContext {
+        let budget = otspot_num::ScopeBudget {
+            memory_limit_bytes: Some(otspot_num::linalg::kkt_solver::DEFAULT_MEMORY_BUDGET_BYTES),
+            // With a parent, its clock governs the child. The local absolute
+            // deadline stays on the system clock passed to the IPM kernels.
+            deadline: if parent.is_some() {
+                None
+            } else {
+                self.deadline
+            },
+            ..Default::default()
+        };
+        match parent {
+            Some(parent) => parent.child_with_cancel_flags(
+                budget,
+                self.cancel_flag
+                    .iter()
+                    .chain(&self.extra_cancel_flags)
+                    .cloned(),
+            ),
+            None => otspot_num::SolveContext::root_with_cancel_flags(
+                budget,
+                std::sync::Arc::new(otspot_num::SystemClock),
+                self.cancel_flag.clone(),
+                &self.extra_cancel_flags,
+            ),
+        }
+    }
+}
+
+/// Solve with the parent's live cancellation, deadline and iteration limits.
+/// Direct pre-permuted LDL reservations also count against the parent memory budget.
+pub fn solve_socp_with_context(
+    problem: &ConicProblem,
+    opts: &ConicOptions,
+    parent: &otspot_num::SolveContext,
+) -> ConicResult {
+    let mut projected = opts.with_context(parent);
+    // Parent instants may have a different origin. Sample the system clock
+    // first so projecting the remaining duration cannot extend a real deadline.
+    let now = std::time::Instant::now();
+    let parent_deadline = parent
+        .remaining_time()
+        .and_then(|left| now.checked_add(left));
+    projected.deadline = opts.deadline.into_iter().chain(parent_deadline).min();
+    solve_socp_in_context(problem, &projected, opts.kkt_context(Some(parent)))
+}
+
+fn solve_socp_in_context(
+    problem: &ConicProblem,
+    opts: &ConicOptions,
+    memory: otspot_num::SolveContext,
+) -> ConicResult {
     // Validate before equilibrating: the Ruiz sweeps assume `validate()`'s
     // shape invariants, so reject an invalid problem here (ipm::solve keeps
     // its own guard as second line of defense).
@@ -380,12 +438,12 @@ pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
     // immediately, not after that up-front work runs on data nobody will use
     // (PR #25 review: on a 2M-variable orthant problem this up-front work
     // alone measured multi-second wall time before this check existed).
-    if opts.stop_requested() {
+    if opts.stop_requested() || memory.check_cancel_and_deadline().is_err() {
         return invalid_result(problem, SolveStatus::Timeout);
     }
     let eq = equil::Equilibrator::compute(problem);
     let scaled = eq.scale_problem(problem);
-    let res = ipm::solve(&scaled, opts, true);
+    let res = ipm::solve_in_context(&scaled, opts, true, memory.clone());
     #[cfg(test)]
     test_maybe_cancel_after_ipm_solve(opts);
     let mut res = eq.unscale_result(problem, opts.tol, res);
@@ -393,9 +451,10 @@ pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
     // (`unscale_result`) は `ipm::solve` 内の受理直前チェックより後の、追加の
     // 実処理時間を持つ窓 -- ここで外部停止が観測されていれば、certificate が
     // original-space 再検証を通っていても Timeout を優先する (正直化: 検証済み
-    // 証明を捨てる保守的選択)。Optimal 等それ以外の status はこの判定に含めない。
-    if matches!(res.status, SolveStatus::Infeasible | SolveStatus::Unbounded)
-        && opts.stop_requested()
+    // 証明を捨てる保守的選択)。親の時計も結果確定まで監視する。
+    // A committed optimum remains valid when cancellation arrives during unscaling.
+    if res.status != SolveStatus::Optimal
+        && (opts.stop_requested() || memory.check_cancel_and_deadline().is_err())
     {
         res.status = SolveStatus::Timeout;
         res.primal_ray = None;
@@ -439,6 +498,132 @@ mod context_bridge_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    fn min_x_at_least_one() -> ConicProblem {
+        ConicProblem {
+            c: vec![1.],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
+            h: vec![-1.],
+            cone: ConeSpec { l: 1, soc: vec![] },
+        }
+    }
+
+    #[test]
+    fn post_ipm_cancel_keeps_committed_socp_optimum() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let opts = ConicOptions {
+            cancel_flag: Some(flag.clone()),
+            ..Default::default()
+        };
+        POST_SOLVE_COMMIT_COUNT.set(0);
+        CANCEL_AFTER_POST_SOLVE_COMMIT.set(Some(1));
+        let result = solve_socp(&min_x_at_least_one(), &opts);
+        CANCEL_AFTER_POST_SOLVE_COMMIT.set(None);
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.objective - 1.).abs() <= opts.tol * (1. + result.objective.abs()));
+    }
+
+    #[test]
+    fn socp_context_projects_remaining_time_across_clock_origins() {
+        #[derive(Debug)]
+        struct FixedClock(std::time::Instant);
+        impl otspot_num::Clock for FixedClock {
+            fn now(&self) -> std::time::Instant {
+                self.0
+            }
+        }
+        let now = std::time::Instant::now();
+        let timeout = Duration::from_secs(60);
+        let problem = min_x_at_least_one();
+        for origin in [now - 2 * timeout, now + 2 * timeout] {
+            let parent = SolveContext::root_with_clock(
+                ScopeBudget::new().with_timeout(timeout),
+                Arc::new(FixedClock(origin)),
+                None,
+            );
+            let mut opts = ConicOptions {
+                deadline: Some(now + timeout),
+                ..Default::default()
+            };
+            let result = solve_socp_with_context(&problem, &opts, &parent);
+            assert_eq!(result.status, SolveStatus::Optimal);
+            opts.deadline = Some(now);
+            let expired = solve_socp_with_context(&problem, &opts, &parent);
+            assert_eq!(expired.status, SolveStatus::Timeout);
+            assert_eq!(expired.iterations, 0);
+        }
+    }
+
+    #[test]
+    fn context_deadline_during_ldl_reservation_returns_timeout() {
+        #[derive(Debug)]
+        struct ExpireOnReservation {
+            start: std::time::Instant,
+            parent: std::sync::Weak<SolveContext>,
+        }
+        impl otspot_num::Clock for ExpireOnReservation {
+            fn now(&self) -> std::time::Instant {
+                if self
+                    .parent
+                    .upgrade()
+                    .is_some_and(|p| p.memory_peak_bytes() != 0)
+                {
+                    self.start + Duration::from_secs(60)
+                } else {
+                    self.start
+                }
+            }
+        }
+        let parent = Arc::new_cyclic(|weak| {
+            SolveContext::root_with_clock(
+                ScopeBudget::new().with_timeout(Duration::from_secs(60)),
+                Arc::new(ExpireOnReservation {
+                    start: std::time::Instant::now(),
+                    parent: weak.clone(),
+                }),
+                None,
+            )
+        });
+        let problem = ConicProblem {
+            c: vec![1.],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
+            h: vec![-1.],
+            cone: ConeSpec { l: 1, soc: vec![] },
+        };
+        let result = solve_socp_with_context(&problem, &ConicOptions::default(), &parent);
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        assert_eq!(result.status, SolveStatus::Timeout);
+        assert!(result.infeas_cert.is_none() && result.primal_ray.is_none());
+        let expired = solve_socp_with_context(&problem, &ConicOptions::default(), &parent);
+        assert_eq!(expired.status, SolveStatus::Timeout);
+        assert_eq!(expired.iterations, 0);
+    }
+
+    #[test]
+    fn socp_context_charges_and_releases_parent_ldl_memory() {
+        // min x subject to -x + s = -1, s >= 0.
+        let problem = ConicProblem {
+            c: vec![1.],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
+            h: vec![-1.],
+            cone: ConeSpec { l: 1, soc: vec![] },
+        };
+        let parent = SolveContext::default();
+        let options = ConicOptions::default();
+        let result = solve_socp_with_context(&problem, &options, &parent);
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.objective - 1.).abs() <= options.tol * (1. + result.objective.abs()));
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+    }
 
     #[test]
     fn conic_options_context_bridge_narrows_deadline_work_and_cancel() {

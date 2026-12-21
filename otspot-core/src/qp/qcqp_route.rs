@@ -36,7 +36,8 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
     // convention as the LP/QP routes' `external_stop_requested`), so a flag
     // already set or fired during that attempt surfaces as `Timeout` from
     // `convex` below without any extra handling here.
-    let convex = conic::solve_qp_problem_as_qcqp(problem, &c_opts);
+    let convex =
+        conic::solve_qp_problem_as_qcqp_in_context(problem, &c_opts, options.kkt_context());
     if is_clean_convex_outcome(&convex) {
         return qcqp_result_to_solver_result(convex, problem.obj_offset);
     }
@@ -832,6 +833,30 @@ mod tests {
     use crate::options::{GlobalOptimizationConfig, Tolerance};
     use crate::qp::{solve_qp_with, QcqpMatrix};
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn projected_convex_qcqp_charges_and_releases_parent_ldl_memory() {
+        // min x subject to x² <= 1.
+        let mut problem = QpProblem::new(
+            CscMatrix::new(1, 1),
+            vec![1.],
+            CscMatrix::new(1, 1),
+            vec![1.],
+            vec![(f64::NEG_INFINITY, f64::INFINITY)],
+            vec![ConstraintType::Le],
+        )
+        .unwrap();
+        let mut qc = QcqpMatrix::new(1);
+        qc.triplets.push((0, 0, 2.));
+        problem.set_quadratic_constraints(vec![qc]).unwrap();
+        let parent = otspot_num::SolveContext::default();
+        let options = SolverOptions::default().with_context(&parent).unwrap();
+        let result = solve_qcqp_via_conic(&problem, &options);
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.objective + 1.).abs() <= options.ipm_eps());
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+    }
 
     /// Phase-2 headline (plan §4.1 line 123): an indefinite QCQP row over a
     /// **free** objective variable. Pre-Phase-2 this died at the raw-bound

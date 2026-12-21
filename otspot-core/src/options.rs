@@ -783,6 +783,13 @@ impl SolverOptions {
         self.deadline
             .is_some_and(|d| std::time::Instant::now() >= d)
             || self.cancel_requested()
+            || self.projected_stop_requested()
+    }
+
+    pub(crate) fn projected_stop_requested(&self) -> bool {
+        self.worker_lease
+            .as_ref()
+            .is_some_and(|lease| lease.external_stop_requested())
     }
 
     /// 呼び出し側が明示的にキャンセルを要求したか (deadline 超過は含まない)。
@@ -942,6 +949,30 @@ impl SolverOptions {
         Ok(self)
     }
 
+    /// Keep the projected parent live across clones and bound each IPM attempt.
+    pub(crate) fn kkt_context(&self) -> otspot_num::SolveContext {
+        let budget = otspot_num::ScopeBudget {
+            memory_limit_bytes: Some(self.ipm.effective_kkt_memory_budget_bytes()),
+            deadline: self.deadline,
+            ..Default::default()
+        };
+        match &self.worker_lease {
+            Some(lease) => lease.child_context_with_cancel_flags(
+                budget,
+                self.cancel_flag
+                    .iter()
+                    .chain(&self.extra_cancel_flags)
+                    .cloned(),
+            ),
+            None => otspot_num::SolveContext::root_with_cancel_flags(
+                budget,
+                Arc::new(otspot_num::SystemClock),
+                self.cancel_flag.clone(),
+                &self.extra_cancel_flags,
+            ),
+        }
+    }
+
     /// Build a [`otspot_num::ScopeBudget`] reflecting this option set's
     /// deadline/timeout, worker (`threads`), and work (`max_iters`) caps.
     pub fn to_scope_budget(&self) -> otspot_num::ScopeBudget {
@@ -998,7 +1029,8 @@ impl SolverOptions {
     /// budgets (issue 125).
     ///
     /// Preserves live cancellation flags and holds a worker lease for the
-    /// projected threads. A stopped context or unavailable worker pool returns
+    /// projected threads. That lease also parents KKT memory reservations.
+    /// A stopped context or unavailable worker pool returns
     /// the stop reason before any legacy solver can start.
     pub fn with_context(
         &self,
@@ -1076,6 +1108,42 @@ impl SolverOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_kkt_context_polls_local_flags_and_parent_clock() {
+        use otspot_num::{MockClock, ScopeBudget, SolveContext, StopReason};
+        for source in 0..3 {
+            let clock = Arc::new(MockClock::new());
+            let timeout = std::time::Duration::from_secs(60);
+            let parent = SolveContext::root_with_clock(
+                ScopeBudget::new().with_timeout(timeout),
+                clock.clone(),
+                None,
+            );
+            let flags = [
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            ];
+            let options = SolverOptions {
+                cancel_flag: Some(flags[0].clone()),
+                extra_cancel_flags: vec![flags[1].clone()],
+                ..Default::default()
+            }
+            .with_context(&parent)
+            .unwrap();
+            let child = options.kkt_context();
+            assert!(child.check_cancel_and_deadline().is_ok());
+            let reason = if let Some(flag) = flags.get(source) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                StopReason::Cancelled
+            } else {
+                clock.advance(timeout);
+                StopReason::DeadlineExceeded
+            };
+            assert_eq!(child.check_cancel_and_deadline(), Err(reason));
+            assert!(options.external_stop_requested());
+        }
+    }
 
     // ---- MipConfig defaults -----------------------------------------------
 

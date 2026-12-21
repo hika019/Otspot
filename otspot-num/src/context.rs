@@ -995,6 +995,30 @@ pub struct WorkerLease {
 }
 
 impl WorkerLease {
+    /// Derive a scope under the reserving context without exposing the parent
+    /// or acquiring additional worker slots.
+    pub fn child_context_with_cancel_flags(
+        &self,
+        budget: ScopeBudget,
+        flags: impl IntoIterator<Item = Arc<AtomicBool>>,
+    ) -> SolveContext {
+        self.context().child_with_cancel_flags(budget, flags)
+    }
+
+    /// Check external stops using the reserving scope's clock.
+    pub fn external_stop_requested(&self) -> bool {
+        matches!(
+            self.context().check_cancel_and_deadline(),
+            Err(StopReason::Cancelled | StopReason::DeadlineExceeded)
+        )
+    }
+
+    fn context(&self) -> SolveContext {
+        SolveContext {
+            node: Arc::clone(&self.node),
+        }
+    }
+
     /// Number of worker slots currently held by this lease.
     pub fn count(&self) -> usize {
         self.count

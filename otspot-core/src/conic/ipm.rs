@@ -170,6 +170,15 @@ fn balance_start(e: &[f64], s: &mut [f64], z: &mut [f64]) {
 /// discarding an already-verified proof is the conservative choice once the
 /// caller's stop request has been observed.
 pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) -> ConicResult {
+    solve_in_context(problem, opts, balance, opts.kkt_context(None))
+}
+
+pub(super) fn solve_in_context(
+    problem: &ConicProblem,
+    opts: &ConicOptions,
+    balance: bool,
+    memory: otspot_num::SolveContext,
+) -> ConicResult {
     if let Err(e) = problem.validate() {
         return failed(problem, SolveStatus::NotSupported(e));
     }
@@ -191,10 +200,6 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     let nh = 1.0 + norm2(hvec);
 
     let e = cone::identity(&blk);
-    let mut x = vec![0.0; n];
-    let mut y = vec![0.0; p];
-    let mut z = e.clone();
-    let mut s = e.clone();
 
     let mut status = SolveStatus::MaxIterations;
     let mut iterations = 0;
@@ -205,34 +210,24 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
     let mut verified_infeas_cert: Option<(Vec<f64>, Vec<f64>)> = None;
     let mut verified_primal_ray: Option<Vec<f64>> = None;
 
-    let mut kkt_caches = kkt::build_kkt_caches(&problem.a, &problem.g, &blk, n, p, opts.deadline);
+    let mut kkt_caches =
+        kkt::build_kkt_caches_in_context(&problem.a, &problem.g, &blk, n, p, opts.deadline, memory);
     let kkt_cfg = KktConfig::default();
 
-    // `starting_point` is an optional acceleration, not a proof-bearing solve.
-    // If its health-checked factor cannot solve both initializer RHS vectors,
-    // retain the canonical central point above. Every main-loop direction is
-    // independently factorized/solved with error propagation, and termination
-    // still passes the ordinary residual/certificate gates.
-    if let Some((sx, sy, sz, ss)) = starting_point(
+    // If either initializer solve fails, start from the canonical central point.
+    let (mut x, mut y, mut z, mut s) = starting_point(
         problem,
         &blk,
-        n,
-        p,
-        m,
         &e,
         &mut kkt_caches,
         &kkt_cfg,
         opts.deadline,
         balance,
-    ) {
-        x = sx;
-        y = sy;
-        z = sz;
-        s = ss;
-    }
+    )
+    .unwrap_or_else(|| (vec![0.; n], vec![0.; p], e.clone(), e.clone()));
 
     for it in 0..opts.max_iter {
-        let stop_hit = opts.stop_requested();
+        let stop_hit = kkt_caches.stopped(opts.deadline);
         // Test-only: force this iteration's deadline check regardless of the
         // real deadline/cancel flag (see `FORCE_TIMEOUT_AFTER_ITER`).
         #[cfg(test)]
@@ -273,7 +268,11 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         last = (pres, dres, gap);
 
         if pres < opts.tol && dres < opts.tol && gap < opts.tol {
-            status = SolveStatus::Optimal;
+            status = if kkt_caches.stopped(opts.deadline) {
+                SolveStatus::Timeout
+            } else {
+                SolveStatus::Optimal
+            };
             break;
         }
         // Certificate-based early termination, checked every iteration
@@ -370,7 +369,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         ) {
             Some(f) => f,
             None => {
-                status = if opts.stop_requested() {
+                status = if kkt_caches.stopped(opts.deadline) {
                     SolveStatus::Timeout
                 } else {
                     SolveStatus::NumericalError
@@ -483,6 +482,11 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         }
     }
 
+    if status != SolveStatus::Optimal && kkt_caches.stopped(opts.deadline) {
+        status = SolveStatus::Timeout;
+        verified_primal_ray = None;
+        verified_infeas_cert = None;
+    }
     let objective = dot(c, &x);
     ConicResult {
         status,
@@ -549,13 +553,9 @@ fn shift_into_cone(blk: &Blocks, v: &mut [f64]) {
 /// Primal--dual starting iterate `(x, y, z, s)` from [`starting_point`].
 type StartingPoint = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
-#[allow(clippy::too_many_arguments)]
 fn starting_point(
     problem: &ConicProblem,
     blk: &Blocks,
-    n: usize,
-    p: usize,
-    m: usize,
     e: &[f64],
     caches: &mut kkt::KktCaches,
     kkt_cfg: &KktConfig,
@@ -566,6 +566,7 @@ fn starting_point(
     if FORCE_STARTING_POINT_UNAVAILABLE.get() {
         return None;
     }
+    let (n, p, m) = (problem.n(), problem.p(), problem.m());
     let sc = cone::nt_scaling(blk, e, e); // s = z = e => W = I
     let n_e = n + blk.n_border();
     let total = n_e + p + m + blk.n_border();

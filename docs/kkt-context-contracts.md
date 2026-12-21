@@ -41,7 +41,7 @@
 回帰検査は [参照再帰との一致](../otspot-num/src/linalg/minres.rs#L689)、
 [次元変更と中断後の再使用](../otspot-num/src/linalg/minres.rs#L747)、
 [割当・並列実行](../otspot-num/tests/minres_zero_alloc.rs#L190)、
-[反復改良](../otspot-num/src/linalg/kkt_solver.rs#L1265)。
+[反復改良](../otspot-num/src/linalg/kkt_solver.rs#L1332)。
 上の反例は最終判定を変更するときの追加検査とする。
 
 ## 予算と停止理由
@@ -52,7 +52,7 @@
 [階層的な予約と停止順位](../otspot-num/src/context.rs) を採用する。
 [LU の予約](../otspot-core/src/basis/lu.rs#L71) は先例になる。
 [LDL の既定値](../otspot-num/src/linalg/kkt_solver.rs) は因子ごとに L の 1 要素を 16 B として
-4 GiB 分を制限する。求解全体の同時生存量に対する実証は #116 に残る。
+4 GiB 分を制限する。事前置換済みの数値 LDL には下記の共有予算も適用する。
 
 | 場面 | 契約 |
 |---|---|
@@ -83,10 +83,39 @@ ResourceExhausted で返せる情報は次のとおり。資源不足だけで O
 | 元問題で可行性と目的を検証した候補あり | 停止状態を維持し、解と再計算した目的値を組で返せる。未検証の試行点では置き換えない。 |
 | 双対・下界・証明書あり | 元問題で独立に検証済みで対象範囲が有効なものだけ保持する。分枝中の全体下界には未処理ノードも含める。有効な上下界がそろわなければ gap は未確定とする。 |
 
-回帰検査は [予約失敗の巻き戻し](../otspot-num/src/context.rs#L1204)、
-[競合時の順位](../otspot-num/src/context.rs#L1311) と
-[LU の中断・解放](../otspot-core/src/basis/lu.rs#L839)。#116 では並列 retry、サイズ計算失敗、
-symbolic 途中の停止を注入し、解放後の使用量と実割当のピーク、RSS を区別して記録する。
+回帰検査は [予約失敗の巻き戻し](../otspot-num/src/context.rs#L1228)、
+[競合時の順位](../otspot-num/src/context.rs#L1335) と
+[LU の中断・解放](../otspot-core/src/basis/lu.rs#L839)。記号解析中の中断とメモリ上限は #116 の残課題とする。
+
+### #116 の数値 LDL 予約
+
+QP と円錐の事前置換済み f64 経路では、従来の L 要素数の制限に加えて
+`SolveContext` に数値因子化のバイト数を予約する。親の予算を共有するには
+QP・凸 QCQP は `SolverOptions::with_context`、SOCP は `solve_socp_with_context` を使う。
+`ConicOptions::with_context` だけでは親の予約を引き継がない。
+
+記号解析後、数値配列と `max(符号配列 + faer の因子化用作業領域, 置換配列)` の合計を
+試行ごとの子に予約する。符号と作業領域の解放後は数値配列と置換配列の分だけを因子の破棄まで保持する。
+サイズの計算不能・残量不足では MINRES を試す。記号解析、入力、求解用作業領域、DD、Schur、
+MINRES、分枝探索のメモリはこの予約に含まれず、プロセス RSS は制限しない。
+
+Release、自然順序、逐次実行で、単位行列にグラフのラプラシアンを加えた 3 問を一時計測した。
+256 MiB 時の初回の値を示す。割当ピークは因子化開始から求解終了までの同時生存量で入力と出力を除く。
+
+| 行列 | 次元 | 予約ピーク B | 割当ピーク B |
+|---|---:|---:|---:|
+| 14³ 格子 | 2,744 | 5,666,272 | 5,890,416 |
+| 矢じり型 | 3,072 | 75,675,712 | 77,707,968 |
+| 256 頂点の密な分離集合 | 4,096 | 1,955,904 | 2,634,936 |
+
+64 MiB で矢じり型のみ、親の残量 1 KiB で全件が MINRES に切り替わった。
+256・1,024 MiB では全件 LDL。記号解析の再利用を含む 20 回で解放後の予約残高は 0 B、
+相対残差の最大値（∞ ノルム）は LDL 3.84e−15 以下、MINRES 1.47e−7 以下だった。
+
+`9fe7c067` と下記 #115 と同じ条件で 40 件を再比較した。判定、目的値、反復数（計 567）、
+証明書検査結果は全件一致した。既存の証明書不合格 5 件を含む。
+実時間合計は 9,159 → 9,064 ms、最大プロセス RSS は 152,297,472 → 152,293,376 B。
+QP 6 件の総割当は 27,834 B、312 回増えた。単回計測のため速度の優劣は判定しない。
 
 ## KKT の構造世代と入力所有権
 
@@ -118,10 +147,10 @@ symbolic 途中の停止を注入し、解放後の使用量と実割当のピ�
 回帰検査は [QP の値更新と再構築の比較](../otspot-core/src/qp/ipm_core/kkt.rs#L678)、
 [QP の配列再利用と残差](../otspot-core/src/qp/ipm_core/kkt.rs#L764)、
 [同じ非零数で位置が異なる QP を並行更新したときの行列積](../otspot-core/src/qp/ipm_core/kkt.rs#L882)、
-[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2122)、
-[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2168)、
-[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2233)、
-[入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L764)。
+[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2230)、
+[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2276)、
+[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2341)、
+[入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L823)。
 精度切替中の停止は今後の検査対象とする。
 [#153](https://github.com/hika019/Otspot/issues/153) の置換順と演算順を保った比較と順序変更の比較を分ける。
 
