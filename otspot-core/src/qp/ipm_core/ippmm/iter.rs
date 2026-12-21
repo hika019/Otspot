@@ -1263,6 +1263,76 @@ mod gate_ordering_tests {
     use crate::qp::ipm_core::common::DetectionScales;
     use otspot_num::sparse::CscMatrix;
 
+    fn solve_with_shifted_clock(ahead: bool) {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        #[derive(Debug)]
+        struct FixedClock(Instant);
+        impl otspot_num::Clock for FixedClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+
+        let now = Instant::now();
+        let timeout = Duration::from_secs(60);
+        let origin = if ahead {
+            now + 2 * timeout
+        } else {
+            now - 2 * timeout
+        };
+        let parent = otspot_num::SolveContext::root_with_clock(
+            otspot_num::ScopeBudget::new().with_timeout(timeout),
+            Arc::new(FixedClock(origin)),
+            None,
+        );
+        assert_eq!(parent.remaining_time(), Some(timeout));
+        let source = SolverOptions {
+            schur_hint: Some(false),
+            deadline: Some(now + timeout),
+            ..Default::default()
+        };
+        // min x² subject to x >= 1.
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap(),
+            vec![1.],
+            vec![(-inf(), inf())],
+            vec![ConstraintType::Ge],
+        )
+        .unwrap();
+        let mut options = source.with_context(&parent).unwrap();
+        let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.solution[0] - 1.).abs() <= options.ipm_eps());
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        options.deadline = Some(now);
+        let expired = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        assert_eq!(expired.status, SolveStatus::Timeout);
+        drop(options);
+        let expired_source = SolverOptions {
+            deadline: Some(now),
+            ..source
+        };
+        assert_eq!(
+            expired_source.with_context(&parent).err(),
+            Some(otspot_num::StopReason::DeadlineExceeded)
+        );
+    }
+
+    #[test]
+    fn projected_qp_clock_ahead_of_system() {
+        solve_with_shifted_clock(true);
+    }
+
+    #[test]
+    fn projected_qp_clock_behind_system() {
+        solve_with_shifted_clock(false);
+    }
+
     #[test]
     fn projected_qp_clone_charges_and_releases_parent_ldl_memory() {
         // min x² with x >= 1 has unique optimizer x = 1.

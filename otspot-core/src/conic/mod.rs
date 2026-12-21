@@ -302,7 +302,8 @@ impl ConicOptions {
         clock: std::sync::Arc<dyn otspot_num::Clock>,
     ) -> otspot_num::SolveContext {
         otspot_num::SolveContext::root_with_cancel_flags(
-            self.to_scope_budget(),
+            self.to_scope_budget()
+                .project_system_deadline(clock.as_ref()),
             clock,
             self.cancel_flag.clone(),
             &self.extra_cancel_flags,
@@ -312,7 +313,7 @@ impl ConicOptions {
     /// Derive a child [`otspot_num::SolveContext`] under `parent`, strictly
     /// bounded by both `parent` and `self` (issue 125).
     pub fn child_context(&self, parent: &otspot_num::SolveContext) -> otspot_num::SolveContext {
-        parent.child_with_cancel_flags(
+        parent.child_from_system_budget(
             self.to_scope_budget(),
             self.cancel_flag
                 .iter()
@@ -327,7 +328,7 @@ impl ConicOptions {
     pub fn with_context(&self, ctx: &otspot_num::SolveContext) -> Self {
         let mut out = self.clone();
 
-        out.deadline = match (self.deadline, ctx.deadline()) {
+        out.deadline = match (self.deadline, ctx.system_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -407,15 +408,11 @@ pub fn solve_socp_with_context(
     opts: &ConicOptions,
     parent: &otspot_num::SolveContext,
 ) -> ConicResult {
-    let mut projected = opts.with_context(parent);
-    // Parent instants may have a different origin. Sample the system clock
-    // first so projecting the remaining duration cannot extend a real deadline.
-    let now = std::time::Instant::now();
-    let parent_deadline = parent
-        .remaining_time()
-        .and_then(|left| now.checked_add(left));
-    projected.deadline = opts.deadline.into_iter().chain(parent_deadline).min();
-    solve_socp_in_context(problem, &projected, opts.kkt_context(Some(parent)))
+    solve_socp_in_context(
+        problem,
+        &opts.with_context(parent),
+        opts.kkt_context(Some(parent)),
+    )
 }
 
 fn solve_socp_in_context(

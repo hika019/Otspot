@@ -953,7 +953,13 @@ impl SolverOptions {
     pub(crate) fn kkt_context(&self) -> otspot_num::SolveContext {
         let budget = otspot_num::ScopeBudget {
             memory_limit_bytes: Some(self.ipm.effective_kkt_memory_budget_bytes()),
-            deadline: self.deadline,
+            // The IPM checks the local deadline on the system clock. A leased
+            // child must inherit only the deadline on its parent's clock.
+            deadline: if self.worker_lease.is_some() {
+                None
+            } else {
+                self.deadline
+            },
             ..Default::default()
         };
         match &self.worker_lease {
@@ -1004,7 +1010,8 @@ impl SolverOptions {
         clock: Arc<dyn otspot_num::Clock>,
     ) -> otspot_num::SolveContext {
         otspot_num::SolveContext::root_with_cancel_flags(
-            self.to_scope_budget(),
+            self.to_scope_budget()
+                .project_system_deadline(clock.as_ref()),
             clock,
             self.cancel_flag.clone(),
             &self.extra_cancel_flags,
@@ -1015,7 +1022,7 @@ impl SolverOptions {
     /// bounded by both `parent` and `self` so child options can never reset or
     /// widen a parent's deadline, memory, worker, or work budget (issue 125).
     pub fn child_context(&self, parent: &otspot_num::SolveContext) -> otspot_num::SolveContext {
-        parent.child_with_cancel_flags(
+        parent.child_from_system_budget(
             self.to_scope_budget(),
             self.cancel_flag
                 .iter()
@@ -1052,7 +1059,7 @@ impl SolverOptions {
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        let effective_dl = match (ctx.deadline(), self_dl) {
+        let effective_dl = match (ctx.system_deadline(), self_dl) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -1108,6 +1115,95 @@ impl SolverOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kkt_parent_clock_does_not_expire_a_live_system_deadline() {
+        use otspot_num::{MockClock, ScopeBudget, SolveContext, StopReason};
+        use std::time::Duration;
+        let clock = Arc::new(MockClock::new());
+        let timeout = Duration::from_secs(180);
+        let parent = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(timeout),
+            clock.clone(),
+            None,
+        );
+        let options = SolverOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            ..Default::default()
+        }
+        .with_context(&parent)
+        .unwrap();
+        let kkt = options.kkt_context();
+        clock.advance(Duration::from_secs(61));
+        assert_eq!(parent.check_cancel_and_deadline(), Ok(()));
+        assert!(!options.external_stop_requested());
+        assert_eq!(kkt.check_cancel_and_deadline(), Ok(()));
+        clock.advance(timeout - clock.elapsed());
+        assert_eq!(
+            kkt.check_cancel_and_deadline(),
+            Err(StopReason::DeadlineExceeded)
+        );
+    }
+
+    #[test]
+    fn shifted_clock_budget_preserves_local_and_parent_limits() {
+        use crate::conic::ConicOptions;
+        use otspot_num::{ScopeBudget, SolveContext};
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct FixedClock(Instant);
+        impl otspot_num::Clock for FixedClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+
+        let now = Instant::now();
+        let timeout = Duration::from_secs(60);
+        let local = now + timeout;
+        for origin in [now - 2 * timeout, now + 2 * timeout] {
+            let clock = Arc::new(FixedClock(origin));
+            let parent = SolveContext::root_with_clock(
+                ScopeBudget::new().with_timeout(2 * timeout),
+                clock.clone(),
+                None,
+            );
+            let qp = SolverOptions {
+                deadline: Some(local),
+                ..Default::default()
+            };
+            let conic = ConicOptions {
+                deadline: Some(local),
+                ..Default::default()
+            };
+            for ctx in [
+                qp.to_solve_context_with_clock(clock.clone()),
+                conic.to_solve_context_with_clock(clock.clone()),
+                qp.child_context(&parent),
+                conic.child_context(&parent),
+            ] {
+                let remaining = ctx.remaining_time().unwrap();
+                assert!(
+                    remaining > Duration::ZERO && remaining <= timeout,
+                    "{remaining:?}"
+                );
+            }
+            assert_eq!(
+                qp.with_context(&parent).unwrap().kkt_context().deadline(),
+                parent.deadline()
+            );
+            assert_eq!(qp.with_context(&parent).unwrap().deadline, Some(local));
+            assert_eq!(conic.with_context(&parent).deadline, Some(local));
+            let wider = SolverOptions {
+                deadline: Some(now + 4 * timeout),
+                ..Default::default()
+            };
+            let system_cap = wider.with_context(&parent).unwrap().deadline.unwrap();
+            assert!(system_cap >= now + 2 * timeout);
+            assert!(system_cap <= Instant::now() + 2 * timeout);
+        }
+    }
 
     #[test]
     fn projected_kkt_context_polls_local_flags_and_parent_clock() {
