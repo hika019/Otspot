@@ -3,6 +3,9 @@
 //! failures in distinct categories so the dispatcher can fall back from direct to
 //! iterative methods on memory pressure or singularity.
 
+mod reserved_solve;
+pub use reserved_solve::factorize_kkt_with_reserved_solve;
+
 use crate::sparse::CscMatrix;
 use std::time::Instant;
 
@@ -55,7 +58,7 @@ pub enum KktError {
     DeadlineExceeded,
     /// Singular or indefinite K; the caller may retry after regularisation.
     SingularOrIndefinite,
-    /// Symbolic estimation predicts the factor would exceed the memory budget.
+    /// Factor or solve workspace exceeds the available memory budget.
     WouldExceedMemory,
     DidNotConverge,
 }
@@ -574,6 +577,15 @@ pub enum KktFactor {
 }
 
 impl KktFactor {
+    /// Reserve one concurrent solve until this context-backed f64 LDL factor drops.
+    /// Repeated calls are idempotent. Other backends require no reservation here.
+    pub fn reserve_solve_workspace(&mut self) -> Result<(), KktError> {
+        if let Self::Direct(ldl) = self {
+            ldl.reserve_solve_workspace()?;
+        }
+        Ok(())
+    }
+
     /// Override the MINRES tolerance (no-op for the direct backends).
     pub fn set_iterative_tol(&mut self, tol: f64) {
         if let KktFactor::Iterative(minres) = self {
@@ -591,8 +603,8 @@ impl KktFactor {
     ///
     /// Returns [`KktError::DeadlineExceeded`] before dispatch when `deadline`
     /// has already expired, including for Direct/DirectDd backends. Once
-    /// dispatched, Direct/DirectDd complete synchronously; MINRES additionally
-    /// observes the deadline while iterating and returns an error on timeout or
+    /// dispatched, Direct/DirectDd complete synchronously. Direct checks for a stop
+    /// before writing the solution. MINRES checks during iteration and returns an error on timeout or
     /// non-convergence. On a MINRES error, `sol` may contain a partial iterate.
     pub fn solve_with_deadline(
         &self,
@@ -604,10 +616,7 @@ impl KktFactor {
             return Err(KktError::DeadlineExceeded);
         }
         match self {
-            KktFactor::Direct(ldl) => {
-                ldl.solve(rhs, sol);
-                Ok(())
-            }
+            KktFactor::Direct(ldl) => ldl.try_solve(rhs, sol, deadline),
             KktFactor::DirectDd(ldl_dd) => {
                 ldl_dd.solve(rhs, sol);
                 Ok(())
@@ -629,10 +638,7 @@ impl KktFactor {
             return Err(KktError::DeadlineExceeded);
         }
         match self {
-            KktFactor::Direct(ldl) => {
-                ldl.solve(rhs, sol);
-                Ok(())
-            }
+            KktFactor::Direct(ldl) => ldl.try_solve(rhs, sol, deadline),
             KktFactor::DirectDd(ldl_dd) => {
                 ldl_dd.solve(rhs, sol);
                 Ok(())
@@ -658,8 +664,6 @@ pub fn factorize_kkt_with_cached_perm_par(
     n_top: Option<usize>,
     par: faer::Par,
 ) -> Result<KktFactor, KktError> {
-    let eta = MINRES_INEXACT_NEWTON_ETA;
-    let ir = cfg.minres_ir;
     if cfg.dd_ldl {
         // TwoFloat (~106-bit) LDL for ill-conditioned systems.
         // Run f64 symbolic factorisation first to honour the same memory budget.
@@ -698,13 +702,7 @@ pub fn factorize_kkt_with_cached_perm_par(
                 return Err(KktError::SingularOrIndefinite);
             }
         }
-        let minres = match n_top {
-            Some(n) if n <= k.nrows => {
-                PreconditionedMinres::with_block_diag_inexact(k.clone(), n, eta, ir)
-            }
-            _ => PreconditionedMinres::new_inexact(k.clone(), eta, ir),
-        };
-        return Ok(KktFactor::Iterative(minres));
+        return Ok(iterative_fallback(k, n_top, cfg));
     }
 
     match crate::linalg::ldl::factorize_quasidefinite_with_cached_perm_budget_par(
@@ -716,13 +714,7 @@ pub fn factorize_kkt_with_cached_perm_par(
     ) {
         Ok(f) => Ok(KktFactor::Direct(f)),
         Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-            let minres = match n_top {
-                Some(n) if n <= k.nrows => {
-                    PreconditionedMinres::with_block_diag_inexact(k.clone(), n, eta, ir)
-                }
-                _ => PreconditionedMinres::new_inexact(k.clone(), eta, ir),
-            };
-            Ok(KktFactor::Iterative(minres))
+            Ok(iterative_fallback(k, n_top, cfg))
         }
         Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => Err(KktError::DeadlineExceeded),
         Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {
@@ -760,7 +752,9 @@ pub fn factorize_kkt_pre_permuted_cached_par(
 
 /// Reserve f64 numeric LDL values, signs, factor scratch and the retained permutation
 /// against the shared context. A denied attempt falls back to MINRES.
-/// Symbolic analysis, solve workspace, DD and MINRES allocations are outside this ledger.
+/// Each f64 direct KKT solve reserves its own temporary workspace on demand.
+/// Use [`factorize_kkt_with_reserved_solve`] to guarantee space for one solve.
+/// The faer symbolic plan and its scratch, DD and MINRES are outside this ledger.
 /// Cancellation and deadline expiry both return [`KktError::DeadlineExceeded`].
 pub fn factorize_kkt_pre_permuted_cached_par_with_context(
     pre_permuted_k: &CscMatrix,
@@ -788,6 +782,17 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
     )
 }
 
+fn iterative_fallback(k: &CscMatrix, n_top: Option<usize>, cfg: &KktConfig) -> KktFactor {
+    let eta = MINRES_INEXACT_NEWTON_ETA;
+    let ir = cfg.minres_ir;
+    KktFactor::Iterative(match n_top {
+        Some(n) if n <= k.nrows => {
+            PreconditionedMinres::with_block_diag_inexact(k.clone(), n, eta, ir)
+        }
+        _ => PreconditionedMinres::new_inexact(k.clone(), eta, ir),
+    })
+}
+
 fn pre_permuted_factor(
     pre_permuted_k: &CscMatrix,
     unpermuted_k: &CscMatrix,
@@ -812,8 +817,6 @@ fn pre_permuted_factor(
         check()?;
         return result;
     }
-    let eta = MINRES_INEXACT_NEWTON_ETA;
-    let ir = cfg.minres_ir;
     let result = crate::linalg::ldl::pre_permuted_attempt(
         pre_permuted_k,
         perm,
@@ -827,14 +830,9 @@ fn pre_permuted_factor(
     match result {
         Ok(Some(f)) => Ok(KktFactor::Direct(f)),
         Ok(None) | Err(crate::linalg::ldl::LdlError::WouldExceedBudget { .. }) => {
-            let minres = match n_top {
-                Some(n) if n <= unpermuted_k.nrows => {
-                    PreconditionedMinres::with_block_diag_inexact(unpermuted_k.clone(), n, eta, ir)
-                }
-                _ => PreconditionedMinres::new_inexact(unpermuted_k.clone(), eta, ir),
-            };
+            let fallback = iterative_fallback(unpermuted_k, n_top, cfg);
             check()?;
-            Ok(KktFactor::Iterative(minres))
+            Ok(fallback)
         }
         Err(crate::linalg::ldl::LdlError::DeadlineExceeded) => Err(KktError::DeadlineExceeded),
         Err(crate::linalg::ldl::LdlError::SingularOrIndefinite) => {

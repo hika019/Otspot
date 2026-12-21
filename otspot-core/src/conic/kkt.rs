@@ -20,8 +20,8 @@
 use super::cone::{self, Blocks, Scaling};
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_pre_permuted_cached_par_with_context, factorize_kkt_with_cached_perm_par,
-    KktConfig, KktError, KktFactor, KktSolver, PreconditionedMinres,
+    factorize_kkt_with_cached_perm_par, factorize_kkt_with_reserved_solve, KktConfig, KktError,
+    KktFactor, KktSolver, PreconditionedMinres,
 };
 use otspot_num::sparse::CscMatrix;
 use std::sync::Arc;
@@ -916,7 +916,7 @@ pub(super) fn factorize_with_retry(
         }
         let pre_permuted = &caches.permuted.matrix;
         let unpermuted = &caches.base.matrix;
-        match factorize_kkt_pre_permuted_cached_par_with_context(
+        match factorize_kkt_with_reserved_solve(
             pre_permuted,
             unpermuted,
             &caches.perm,
@@ -1058,7 +1058,7 @@ fn try_equilibrated(
     let d = diagonal_scaling(base);
     scale_into(base, scaled, &d, |i| i);
     scale_into(permuted, pre_permuted_scaled, &d, |i| caches.perm[i]);
-    if let Ok(f) = factorize_kkt_pre_permuted_cached_par_with_context(
+    if let Ok(f) = factorize_kkt_with_reserved_solve(
         pre_permuted_scaled,
         scaled,
         &caches.perm,
@@ -1487,6 +1487,47 @@ mod tests {
             assert_eq!(solution, [-1.]);
             assert_eq!(parent.memory_used_bytes(), held.bytes());
             assert_eq!(parent.stop_reason(), None);
+        }
+    }
+
+    #[test]
+    fn conic_ldl_keeps_one_solve_available_under_parent_pressure() {
+        use otspot_num::{ScopeBudget, SolveContext};
+        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
+        for equilibrate in [false, true] {
+            let parent = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(
+                otspot_num::linalg::kkt_solver::DEFAULT_MEMORY_BUDGET_BYTES,
+            ));
+            let mut caches = build_kkt_caches_in_context(
+                &CscMatrix::new(0, 0),
+                &CscMatrix::new(1, 0),
+                &blk,
+                0,
+                0,
+                None,
+                parent.child(ScopeBudget::new()),
+            );
+            if equilibrate {
+                caches.hint = EscalationHint::Equilibrated;
+            }
+            let factor =
+                factorize_with_retry(&mut caches, &sc, &blk, &[1.], None, &KktConfig::default())
+                    .unwrap();
+            let plan = factor.factor.symbolic_arc().unwrap();
+            let solve = plan.solve_in_place_scratch::<f64>(1, faer::Par::Seq);
+            let expected =
+                size_of::<usize>() + (plan.len_val() + 1) * size_of::<f64>() + solve.size_bytes();
+            assert_eq!(parent.memory_used_bytes(), expected);
+            let busy = parent
+                .try_reserve_memory(parent.remaining_memory_bytes().unwrap())
+                .unwrap();
+            let mut out = [0.];
+            factor.solve(&[1.], &mut out, None).unwrap();
+            // Only the cone diagonal -s/z = -1 is present.
+            assert_eq!(out, [-1.]);
+            drop((busy, factor));
+            assert_eq!(parent.memory_used_bytes(), 0);
         }
     }
 

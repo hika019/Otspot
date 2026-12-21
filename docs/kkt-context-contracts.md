@@ -41,7 +41,7 @@
 回帰検査は [参照再帰との一致](../otspot-num/src/linalg/minres.rs#L689)、
 [次元変更と中断後の再使用](../otspot-num/src/linalg/minres.rs#L747)、
 [割当・並列実行](../otspot-num/tests/minres_zero_alloc.rs#L190)、
-[反復改良](../otspot-num/src/linalg/kkt_solver.rs#L1332)。
+[反復改良](../otspot-num/src/linalg/kkt_solver.rs#L1330)。
 上の反例は最終判定を変更するときの追加検査とする。
 
 ## 予算と停止理由
@@ -96,7 +96,7 @@ QP・凸 QCQP は `SolverOptions::with_context`、SOCP は `solve_socp_with_cont
 
 記号解析後、数値配列と `max(符号配列 + faer の因子化用作業領域, 置換配列)` の合計を
 試行ごとの子に予約する。符号と作業領域の解放後は数値配列と置換配列の分だけを因子の破棄まで保持する。
-サイズの計算不能・残量不足では MINRES を試す。記号解析、入力、求解用作業領域、DD、Schur、
+サイズの計算不能・残量不足では MINRES を試す。faer の記号解析、入力、DD、Schur、
 MINRES、分枝探索のメモリはこの予約に含まれず、プロセス RSS は制限しない。
 
 Release、自然順序、逐次実行で、単位行列にグラフのラプラシアンを加えた 3 問を一時計測した。
@@ -143,6 +143,32 @@ MINRES に切り替える。密な三角形 `n(n+1)/2` が収まる場合とキ�
 最大プロセス RSS の中央値は 152,229,888 → 152,289,280 B だった。
 予算不足を早く検出できる一方、検査後に LDL に進む場合は構造を数える分の負担が増える。
 
+### #116 の LDL 求解用作業領域
+
+QP 拡大系・円錐のうち事前置換済みの f64 経路では、数値因子化後に置換した右辺
+（`n` 個の f64）と faer の 1 右辺用作業領域の合計を予約する。
+不足時は因子を解放し、元の順序の行列で MINRES を試す。
+予約は因子の破棄まで保持し、健全性検査と各 Newton ステップで繰り返し使う。
+配列自体は求解ごとに確保し、逆置換は出力へ直接書き込む。
+
+同じ因子で同時に解く場合、先に取得した呼び出しだけが事前予約を使う。
+残りは個別に一時予約し、終了時に解放する。低水準の
+`factorize_kkt_pre_permuted_cached_par_with_context` で作成した因子も
+`KktFactor` 経由では求解ごとに予約する。予約不足では出力を変更せず
+`WouldExceedMemory` を返す。QP の初期化や恒等置換での再試行、
+`LdlFactorizationAmd::solve` の直接呼び出しでは求解用の予約を行わない。
+呼び出し側の配列、スケーリングや反復改良の作業領域はどの経路でも対象外とする。
+
+`7d9ebd2b` と比較し、上記の 16 ケースで解法（LDL 12 件、MINRES 4 件）と
+相対残差の記録値が一致した。因子が保持する予約は格子で 5,085,352 → 5,130,856 B、
+密な分離集合で 833,536 → 899,136 B。全件で割当ピークは変わらず、解放後の予約残高は 0 B だった。
+
+下記 #115 と同条件の 40 件で判定・目的値・反復数（計 567）・証明書検査結果が一致した。
+既存の証明書不合格 5 件と参照値なし 1 件を含み、タイムアウトと OOM はなかった。
+QP 6 件の累積割当要求は 3,869,770,610 → 3,725,693,492 B。
+40 件の実時間合計は 9,874 → 9,496 ms、最大プロセス RSS は 152,162,304 → 152,154,112 B。
+単回計測のため、速度の優劣は判定しない。
+
 ## KKT の構造世代と入力所有権
 
 [レビュー #175](https://github.com/hika019/Otspot/issues/175) ｜ [設計 #126](https://github.com/hika019/Otspot/issues/126) ｜ [実装 #115](https://github.com/hika019/Otspot/issues/115)
@@ -173,10 +199,10 @@ MINRES に切り替える。密な三角形 `n(n+1)/2` が収まる場合とキ�
 回帰検査は [QP の値更新と再構築の比較](../otspot-core/src/qp/ipm_core/kkt.rs#L678)、
 [QP の配列再利用と残差](../otspot-core/src/qp/ipm_core/kkt.rs#L764)、
 [同じ非零数で位置が異なる QP を並行更新したときの行列積](../otspot-core/src/qp/ipm_core/kkt.rs#L882)、
-[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2230)、
-[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2276)、
-[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2341)、
-[入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L823)。
+[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2271)、
+[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2317)、
+[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2382)、
+[入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L804)。
 精度切替中の停止は今後の検査対象とする。
 [#153](https://github.com/hika019/Otspot/issues/153) の置換順と演算順を保った比較と順序変更の比較を分ける。
 
