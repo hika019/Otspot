@@ -154,6 +154,7 @@ impl KktSolver for DirectLdl {
     }
 
     fn refactor(&mut self, k: &CscMatrix, deadline: Option<Instant>) -> Result<(), KktError> {
+        self.factor = None;
         if k.nrows != self.n || k.ncols != self.n {
             return Err(KktError::SingularOrIndefinite);
         }
@@ -377,6 +378,23 @@ mod tests {
         solver.solve(&[4.0, -2.0], &mut sol, None).expect("solve 2");
         assert!((sol[0] - 1.0).abs() < 1e-10);
         assert!((sol[1] - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn failed_refactor_invalidates_previous_operator_until_recovery() {
+        let k1 = CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap();
+        let k2 = CscMatrix::from_triplets(&[0], &[0], &[4.], 1, 1).unwrap();
+        let mut solver = DirectLdl::from_matrix(&k1, None).unwrap();
+        let mut sol = [0.];
+        assert!(matches!(
+            solver.refactor(&k2, Some(Instant::now())),
+            Err(KktError::DeadlineExceeded)
+        ));
+        assert!(solver.solve(&[4.], &mut sol, None).is_err());
+        assert_eq!(sol, [0.]);
+        solver.refactor(&k2, None).unwrap();
+        solver.solve(&[4.], &mut sol, None).unwrap();
+        assert!((sol[0] - 1.).abs() < 1e-12);
     }
 
     /// DirectLdl: 過去に経過した deadline を渡すと DeadlineExceeded を返すこと

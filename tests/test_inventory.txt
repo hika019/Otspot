@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3757 testcases, 45 ignored
+# totals: 3758 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2990,6 +2990,7 @@ otspot-num	linalg::kkt_solver::tests::directldl_past_deadline_returns_deadline_e
 otspot-num	linalg::kkt_solver::tests::directldl_refactor_changes_k	active
 otspot-num	linalg::kkt_solver::tests::directldl_with_tight_budget_returns_would_exceed_memory	active
 otspot-num	linalg::kkt_solver::tests::directldl_without_budget_is_unconstrained	active
+otspot-num	linalg::kkt_solver::tests::failed_refactor_invalidates_previous_operator_until_recovery	active
 otspot-num	linalg::kkt_solver::tests::kkt_solver_works_as_trait_object	active
 otspot-num	linalg::kkt_solver::tests::max_l_nnz_from_budget_conversion	active
 otspot-num	linalg::kkt_solver::tests::memory_budget_returns_static_default	active
