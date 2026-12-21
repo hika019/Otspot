@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3746 testcases, 45 ignored
+# totals: 3754 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2947,6 +2947,9 @@ otspot-num	linalg::kkt_solver::numeric_ledger::concurrent_sibling_rolls_back_and
 otspot-num	linalg::kkt_solver::numeric_ledger::deadline_after_reservation_releases_work_and_factor	active
 otspot-num	linalg::kkt_solver::numeric_ledger::exact_peak_accepts_and_one_byte_less_falls_back	active
 otspot-num	linalg::kkt_solver::numeric_ledger::stop_precedes_memory_fallback	active
+otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_preflight_counts_permutation_against_busy_parent_and_skips_cache_hits	active
+otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_preflight_deadline_releases_count_workspace_before_fallback	active
+otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_preflight_rejects_dense_fill_but_accepts_reordered_star	active
 otspot-num	linalg::kkt_solver::tests::auto_falls_back_to_iterative_when_budget_exceeded	active
 otspot-num	linalg::kkt_solver::tests::auto_remembers_iterative_after_first_overflow	active
 otspot-num	linalg::kkt_solver::tests::auto_uses_direct_when_budget_sufficient	active
@@ -2974,6 +2977,11 @@ otspot-num	linalg::kkt_solver::tests::minres_kkt_refactor	active
 otspot-num	linalg::kkt_solver::tests::minres_kkt_refactor_reuses_buffers	active
 otspot-num	linalg::kkt_solver::tests::minres_kkt_solve_with_workspace_matches_solve	active
 otspot-num	linalg::kkt_solver::tests::minres_kkt_works_as_trait_object	active
+otspot-num	linalg::ldl::fill::tests::all_five_vertex_patterns_match_dense_elimination	active
+otspot-num	linalg::ldl::fill::tests::budget_counts_only_live_arrays_and_releases_the_walk	active
+otspot-num	linalg::ldl::fill::tests::cancellation_and_expiry_during_count_drop_workspace	active
+otspot-num	linalg::ldl::fill::tests::impossible_sizes_and_diagonal_minimum_skip_the_walk	active
+otspot-num	linalg::ldl::fill::tests::uncached_attempt_stops_at_the_entry_cap_before_numeric	active
 otspot-num	linalg::ldl::tests::cached_ldl_factors_survive_value_updates_and_input_drop	active
 otspot-num	linalg::ldl::tests::diag_banded_supernode_vs_simplicial	active
 otspot-num	linalg::ldl::tests::factorize_budget_accepts_within_budget	active

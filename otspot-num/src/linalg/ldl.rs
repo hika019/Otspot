@@ -3,14 +3,8 @@
 //! Uses faer's high-level Cholesky API (SymbolicCholesky + SupernodalThreshold::AUTO)
 //! to automatically select simplicial or supernodal factorization based on matrix structure.
 //! Banded/sparse matrices (LISWET etc.) → simplicial; dense fill (AUG2D etc.) → supernodal.
-//!
-//! Public API:
-//! - `LdlFactorization`        — positive definite, no AMD
-//! - `LdlFactorizationAmd`     — quasidefinite, with AMD permutation
-//! - `LdlError`
-//! - `factorize`
-//! - `factorize_quasidefinite_with_amd`
-//! - `factorize_quasidefinite_with_cached_perm_budget_par`
+
+mod fill;
 
 use crate::linalg::amd::{amd_with_deadline, inv_permute_vec, permute_sym_upper, permute_vec};
 use crate::sparse::CscMatrix;
@@ -700,6 +694,12 @@ pub(super) fn pre_permuted_attempt(
     ctx: Option<&SolveContext>,
 ) -> Result<Option<LdlFactorizationAmd>, LdlError> {
     check_ldl_stop(deadline, ctx)?;
+    if let (Some(parent), None) = (ctx, &cached_symbolic) {
+        if !fill::fits(mat, perm.len(), max_l_nnz, parent, deadline)? {
+            return Ok(None);
+        }
+        check_ldl_stop(deadline, ctx)?;
+    }
     let upper = csc_upper_to_faer_upper(mat);
     let analysis = checked_symbolic(upper, max_l_nnz, cached_symbolic);
     check_ldl_stop(deadline, ctx)?;
