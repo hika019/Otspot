@@ -494,7 +494,7 @@ pub struct QcqpResult {
     pub status: SolveStatus,
     /// Objective value of the original QCQP.
     pub objective: f64,
-    /// Solution for the original `n` variables.
+    /// Solution for the original `n` variables, empty on `ResourceExhausted`.
     pub x: Vec<f64>,
     /// Iterations.
     pub iterations: usize,

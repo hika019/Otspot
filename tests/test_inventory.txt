@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3785 testcases, 45 ignored
+# totals: 3790 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2764,6 +2764,8 @@ otspot-model	model::conic_dsl_tests::qcqp_disk_constraint_routes_to_conic_solver
 otspot-model	model::conic_dsl_tests::soc_norm_min_on_line	active
 otspot-model	model::conic_dsl_tests::soc_with_all_linear_constraint_kinds_and_finite_bounds	active
 otspot-model	model::conic_dsl_tests::socp_zero_timeout_returns_timeout_error	active
+otspot-model	model::conic_resource_tests::exhausted_qcqp_skips_spatial_fallback	active
+otspot-model	model::conic_resource_tests::exhausted_socp_skips_projection_and_objective	active
 otspot-model	model::mip_model_tests::model_add_int_var_maximize_branches	active
 otspot-model	model::mip_model_tests::model_binary_knapsack	active
 otspot-model	model::mip_model_tests::model_cancel_flag_preset_stops_mip_solve	active
@@ -3162,6 +3164,9 @@ otspot::cbf_feasibility	classical_30_0_solution_satisfies_original_constraints	a
 otspot::cbf_feasibility	sssd_strong_15_4_root_relaxation_recovers_optimum_via_equilibration	active
 otspot::cbf_full_layout_dump	dump_dual_residual_holds_with_active_equality_multiplier	active
 otspot::cbf_full_layout_dump	dump_primal_residual_holds_for_var_lneg_slot	active
+otspot::cbf_full_layout_dump	dump_rejects_inconsistent_dimensions_and_invalid_sources_before_writing	active
+otspot::cbf_full_layout_dump	empty_problem_can_dump_a_zero_dimensional_solution	active
+otspot::cbf_full_layout_dump	exhausted_solver_has_no_iterate_to_dump	active
 otspot::cbf_full_layout_dump	full_layout_dump_covers_free_and_eq_slots_with_independent_residuals	active
 otspot::cert_phase1_sentinel	dual_sign_convention_observation_qadlittl	active
 otspot::cert_phase1_sentinel	mutation_only_bound_feas_fails	active

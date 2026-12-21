@@ -163,7 +163,7 @@ fn find_non_finite(field: &str, xs: &[f64]) -> Result<(), String> {
     Ok(())
 }
 
-/// Result of a conic solve.
+/// Result of a conic solve. On `ResourceExhausted`, all four candidate vectors are empty.
 #[derive(Debug, Clone)]
 pub struct ConicResult {
     /// Solve status.

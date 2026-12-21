@@ -114,7 +114,7 @@ fn parse_eps_flag(args: Vec<String>) -> (f64, Vec<String>) {
 }
 
 /// Pulls a `--dump <dir>` flag out of the CLI args (mirrors
-/// [`parse_eps_flag`]). For every SOCP solved, `<dir>/<stem>/` receives
+/// [`parse_eps_flag`]). For each SOCP iterate, `<dir>/<stem>/` receives
 /// `dump.txt.unscaled` and `dump-map.json` in the full CBF-file
 /// coordinates (`s`/`z` including `F` and `L=` slots), as consumed by the
 /// independent verifier (#153 review (C)). Exits with status 2 if the
@@ -237,6 +237,10 @@ fn main() {
                     csv_field(&res.status.to_string()),
                     res.iterations
                 );
+                if res.status == otspot_core::problem::SolveStatus::ResourceExhausted {
+                    // There is no iterate. A valid zero-dimensional solution can also have empty vectors.
+                    continue;
+                }
                 if let Some(base) = &dump_dir {
                     if let Some(map) = cbf.dump_map() {
                         let dir = Path::new(base).join(dump_name);
