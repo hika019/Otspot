@@ -1263,7 +1263,7 @@ mod gate_ordering_tests {
     use crate::qp::ipm_core::common::DetectionScales;
     use otspot_num::sparse::CscMatrix;
 
-    fn solve_with_shifted_clock(ahead: bool) {
+    fn solve_with_shifted_clock(ahead: bool) -> SolveStatus {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
@@ -1305,7 +1305,9 @@ mod gate_ordering_tests {
         .unwrap();
         let mut options = source.with_context(&parent).unwrap();
         let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
-        assert_eq!(result.status, SolveStatus::Optimal);
+        if result.status != SolveStatus::Optimal {
+            return result.status;
+        }
         assert!((result.solution[0] - 1.).abs() <= options.ipm_eps());
         assert!(parent.memory_peak_bytes() > 0);
         assert_eq!(parent.memory_used_bytes(), 0);
@@ -1321,16 +1323,17 @@ mod gate_ordering_tests {
             expired_source.with_context(&parent).err(),
             Some(otspot_num::StopReason::DeadlineExceeded)
         );
+        result.status
     }
 
     #[test]
     fn projected_qp_clock_ahead_of_system() {
-        solve_with_shifted_clock(true);
+        assert_eq!(solve_with_shifted_clock(true), SolveStatus::Optimal);
     }
 
     #[test]
     fn projected_qp_clock_behind_system() {
-        solve_with_shifted_clock(false);
+        assert_eq!(solve_with_shifted_clock(false), SolveStatus::Optimal);
     }
 
     #[test]
