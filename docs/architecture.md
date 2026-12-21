@@ -28,6 +28,9 @@ solver algorithms (`otspot-core`) ──→ numerics (`otspot-num`)
 比例行・列の削除条件、作業領域と索引の所有権、等式のランク判定と復元については
 [Presolve の契約レビュー](presolve-contracts.md) を参照。
 
+MINRES の収束判定、KKT の因子再利用、SolveContext の資源予約と停止理由は
+[数値計算と資源管理の契約レビュー](kkt-context-contracts.md) を参照。
+
 ## 機械ゲート
 
 `Architecture` workflowで以下を検査する。
