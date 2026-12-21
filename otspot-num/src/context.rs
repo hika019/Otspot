@@ -38,6 +38,17 @@ use crate::kkt::SolveControl;
 pub trait Clock: Send + Sync + fmt::Debug {
     /// Return the current monotonic instant.
     fn now(&self) -> Instant;
+
+    /// Whether deadlines can be exchanged with the system clock unchanged.
+    /// Other clocks transfer the remaining duration across clock origins.
+    fn uses_system_timeline(&self) -> bool {
+        false
+    }
+}
+
+// A finite deadline outside the destination clock's range expires immediately.
+fn projected_deadline(target: Instant, remaining: Duration) -> Instant {
+    target.checked_add(remaining).unwrap_or(target)
 }
 
 /// Production clock backed by [`Instant::now`].
@@ -47,6 +58,10 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn uses_system_timeline(&self) -> bool {
+        true
     }
 }
 
@@ -92,6 +107,11 @@ impl Default for MockClock {
 impl Clock for MockClock {
     fn now(&self) -> Instant {
         self.origin + self.elapsed()
+    }
+
+    fn uses_system_timeline(&self) -> bool {
+        // Preserve deadlines anchored at construction until the first advance.
+        self.elapsed().is_zero()
     }
 }
 
@@ -221,6 +241,21 @@ impl ScopeBudget {
     /// with 1 worker).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Translate a system-clock absolute deadline into the destination clock.
+    /// Sampling the destination first avoids extending the remaining duration.
+    pub fn project_system_deadline(mut self, clock: &dyn Clock) -> Self {
+        if let Some(deadline) = self.deadline {
+            if !clock.uses_system_timeline() {
+                let target = clock.now();
+                self.deadline = Some(projected_deadline(
+                    target,
+                    deadline.saturating_duration_since(Instant::now()),
+                ));
+            }
+        }
+        self
     }
 
     /// Set a relative timeout resolved against the context clock at scope creation.
@@ -470,6 +505,18 @@ impl SolveContext {
         self.child_with_cancel_flags(budget, extra_cancel)
     }
 
+    /// Derive a child from solver options whose absolute deadline uses system time.
+    pub fn child_from_system_budget(
+        &self,
+        budget: ScopeBudget,
+        flags: impl IntoIterator<Item = Arc<AtomicBool>>,
+    ) -> Self {
+        self.child_with_cancel_flags(
+            budget.project_system_deadline(self.node.clock.as_ref()),
+            flags,
+        )
+    }
+
     /// Extend a child scope with live cancellation sources from projected options.
     pub fn child_with_cancel_flags(
         &self,
@@ -559,6 +606,19 @@ impl SolveContext {
     /// Effective absolute deadline for this scope (never later than parent's).
     pub fn deadline(&self) -> Option<Instant> {
         self.node.deadline
+    }
+
+    /// Effective deadline for legacy kernels polling [`Instant::now`].
+    pub fn system_deadline(&self) -> Option<Instant> {
+        let deadline = self.deadline()?;
+        if self.node.clock.uses_system_timeline() {
+            return Some(deadline);
+        }
+        let target = Instant::now();
+        Some(projected_deadline(
+            target,
+            deadline.saturating_duration_since(self.node.clock.now()),
+        ))
     }
 
     /// Remaining wall-clock duration until deadline (`None` if no deadline is
@@ -995,6 +1055,30 @@ pub struct WorkerLease {
 }
 
 impl WorkerLease {
+    /// Derive a scope under the reserving context without exposing the parent
+    /// or acquiring additional worker slots.
+    pub fn child_context_with_cancel_flags(
+        &self,
+        budget: ScopeBudget,
+        flags: impl IntoIterator<Item = Arc<AtomicBool>>,
+    ) -> SolveContext {
+        self.context().child_with_cancel_flags(budget, flags)
+    }
+
+    /// Check external stops using the reserving scope's clock.
+    pub fn external_stop_requested(&self) -> bool {
+        matches!(
+            self.context().check_cancel_and_deadline(),
+            Err(StopReason::Cancelled | StopReason::DeadlineExceeded)
+        )
+    }
+
+    fn context(&self) -> SolveContext {
+        SolveContext {
+            node: Arc::clone(&self.node),
+        }
+    }
+
     /// Number of worker slots currently held by this lease.
     pub fn count(&self) -> usize {
         self.count

@@ -105,6 +105,9 @@ pub(crate) fn solve_ippmm_inner(
         })
     });
     crate::qp::diagnostics::merge_worker_attempt_sink(worker_sink);
+    if result.status != SolveStatus::Timeout && options.projected_stop_requested() {
+        return timeout_result(problem.num_vars);
+    }
     result
 }
 
@@ -126,7 +129,7 @@ fn solve_ippmm_inner_confined(
     let dbg_t0 = std::time::Instant::now();
     let timeout_ctx = options.timeout_ctx();
 
-    if timeout_ctx.should_stop() {
+    if timeout_ctx.should_stop() || options.projected_stop_requested() {
         return timeout_result(n);
     }
 
@@ -223,7 +226,7 @@ fn solve_ippmm_inner_confined(
     let mut ds = vec![0.0f64; m_ext];
 
     // 反復間で sparsity 不変な構造はキャッシュ。
-    let mut factor_caches = FactorizeCaches::new(&problem.q, &a_ext);
+    let mut factor_caches = FactorizeCaches::in_context(&problem.q, &a_ext, options.kkt_context());
 
     let inexact_eta = inexact_eta_for_eps(eps_orig);
 
@@ -265,7 +268,7 @@ fn solve_ippmm_inner_confined(
     for iter in 0..options.ipm.max_iter {
         // 診断: フェーズ境界カーソル (residual_update はループ先頭〜sigma 算出まで)。
         let dbg_cursor = std::time::Instant::now();
-        if timeout_ctx.should_stop() {
+        if timeout_ctx.should_stop() || options.projected_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -399,7 +402,7 @@ fn solve_ippmm_inner_confined(
         // 診断: ループ先頭〜sigma 算出までを residual_update と呼ぶ排他的 bucket に積む。
         dbg.residual_update_us += dbg_cursor.elapsed().as_micros() as u64;
 
-        if timeout_ctx.should_stop() {
+        if timeout_ctx.should_stop() || options.projected_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -1259,6 +1262,109 @@ mod gate_ordering_tests {
     use crate::problem::ConstraintType;
     use crate::qp::ipm_core::common::DetectionScales;
     use otspot_num::sparse::CscMatrix;
+
+    fn solve_with_shifted_clock(ahead: bool) -> SolveStatus {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        #[derive(Debug)]
+        struct FixedClock(Instant);
+        impl otspot_num::Clock for FixedClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+
+        let now = Instant::now();
+        let timeout = Duration::from_secs(60);
+        let origin = if ahead {
+            now + 2 * timeout
+        } else {
+            now - 2 * timeout
+        };
+        let parent = otspot_num::SolveContext::root_with_clock(
+            otspot_num::ScopeBudget::new().with_timeout(timeout),
+            Arc::new(FixedClock(origin)),
+            None,
+        );
+        assert_eq!(parent.remaining_time(), Some(timeout));
+        let source = SolverOptions {
+            schur_hint: Some(false),
+            deadline: Some(now + timeout),
+            ..Default::default()
+        };
+        // min x² subject to x >= 1.
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap(),
+            vec![1.],
+            vec![(-inf(), inf())],
+            vec![ConstraintType::Ge],
+        )
+        .unwrap();
+        let mut options = source.with_context(&parent).unwrap();
+        let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        if result.status != SolveStatus::Optimal {
+            return result.status;
+        }
+        assert!((result.solution[0] - 1.).abs() <= options.ipm_eps());
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        options.deadline = Some(now);
+        let expired = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        assert_eq!(expired.status, SolveStatus::Timeout);
+        drop(options);
+        let expired_source = SolverOptions {
+            deadline: Some(now),
+            ..source
+        };
+        assert_eq!(
+            expired_source.with_context(&parent).err(),
+            Some(otspot_num::StopReason::DeadlineExceeded)
+        );
+        result.status
+    }
+
+    #[test]
+    fn projected_qp_clock_ahead_of_system() {
+        assert_eq!(solve_with_shifted_clock(true), SolveStatus::Optimal);
+    }
+
+    #[test]
+    fn projected_qp_clock_behind_system() {
+        assert_eq!(solve_with_shifted_clock(false), SolveStatus::Optimal);
+    }
+
+    #[test]
+    fn projected_qp_clone_charges_and_releases_parent_ldl_memory() {
+        // min x² with x >= 1 has unique optimizer x = 1.
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap(),
+            vec![1.],
+            vec![(-inf(), inf())],
+            vec![ConstraintType::Ge],
+        )
+        .unwrap();
+        let parent = otspot_num::SolveContext::default();
+        let source = SolverOptions {
+            schur_hint: Some(false),
+            ..Default::default()
+        };
+        let projected = source.with_context(&parent).unwrap();
+        let options = projected.clone();
+        drop(projected);
+        let result = solve_ippmm_inner(&problem, &options, options.ipm_eps());
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.solution[0] - 1.).abs() <= options.ipm_eps());
+        assert!(parent.memory_peak_bytes() > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        assert_eq!(parent.active_workers(), 1);
+        drop(options);
+        assert_eq!(parent.active_workers(), 0);
+    }
 
     fn inf() -> f64 {
         f64::INFINITY

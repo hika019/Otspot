@@ -20,8 +20,8 @@
 use super::cone::{self, Blocks, Scaling};
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_pre_permuted_cached_par, factorize_kkt_with_cached_perm_par, KktConfig, KktError,
-    KktFactor, KktSolver, PreconditionedMinres,
+    factorize_kkt_pre_permuted_cached_par_with_context, factorize_kkt_with_cached_perm_par,
+    KktConfig, KktError, KktFactor, KktSolver, PreconditionedMinres,
 };
 use otspot_num::sparse::CscMatrix;
 use std::sync::Arc;
@@ -424,6 +424,7 @@ enum EscalationHint {
 /// regularization retries and outer iterations), and the previous
 /// iteration's successful escalation rung.
 pub(super) struct KktCaches {
+    memory: otspot_num::SolveContext,
     base: KktSkeleton,
     perm: Vec<usize>,
     permuted: KktSkeleton,
@@ -460,6 +461,21 @@ pub(super) struct KktCaches {
 ///   skeletons plus one faer scratch allocation each (Θ(n+nnz)), strictly
 ///   below the symbolic factorization the same solve performs anyway; the
 ///   race cost is bounded by ~2x the winner (lockstep abandonment).
+pub(super) fn build_kkt_caches_in_context(
+    a: &CscMatrix,
+    g: &CscMatrix,
+    blk: &Blocks,
+    n: usize,
+    p: usize,
+    deadline: Option<Instant>,
+    memory: otspot_num::SolveContext,
+) -> KktCaches {
+    let base = build_skeleton(a, g, blk, n, p);
+    let ordering = choose_ordering(&base, blk, deadline);
+    caches_from_ordering_in_context(base, ordering, memory)
+}
+
+#[cfg(test)]
 pub(super) fn build_kkt_caches(
     a: &CscMatrix,
     g: &CscMatrix,
@@ -468,9 +484,15 @@ pub(super) fn build_kkt_caches(
     p: usize,
     deadline: Option<Instant>,
 ) -> KktCaches {
-    let base = build_skeleton(a, g, blk, n, p);
-    let ordering = choose_ordering(&base, blk, deadline);
-    caches_from_ordering(base, ordering)
+    build_kkt_caches_in_context(
+        a,
+        g,
+        blk,
+        n,
+        p,
+        deadline,
+        otspot_num::SolveContext::default(),
+    )
 }
 
 /// [`build_kkt_caches`] with one candidate order forced (calibration and
@@ -490,9 +512,19 @@ pub(super) fn build_kkt_caches_forced(
     caches_from_ordering(base, KktOrdering { perm, permuted })
 }
 
+#[cfg(test)]
 fn caches_from_ordering(base: KktSkeleton, ordering: KktOrdering) -> KktCaches {
+    caches_from_ordering_in_context(base, ordering, otspot_num::SolveContext::default())
+}
+
+fn caches_from_ordering_in_context(
+    base: KktSkeleton,
+    ordering: KktOrdering,
+    memory: otspot_num::SolveContext,
+) -> KktCaches {
     let n_top = base.n_e();
     KktCaches {
+        memory,
         base,
         perm: ordering.perm,
         permuted: ordering.permuted,
@@ -828,6 +860,13 @@ fn aux_behind_last_dz(base: &KktSkeleton, blk: &Blocks, perm: &[usize]) -> Vec<u
     out
 }
 
+impl KktCaches {
+    pub(super) fn stopped(&self, deadline: Option<Instant>) -> bool {
+        deadline.is_some_and(|d| Instant::now() >= d)
+            || self.memory.check_cancel_and_deadline().is_err()
+    }
+}
+
 /// Factorizes the augmented KKT matrix for the current NT scaling `sc`,
 /// growing the static `dx`/`dy` regularization on factorization failure or
 /// an unhealthy sanity probe (`probe_rhs`, the real affine-step RHS) up to
@@ -844,7 +883,7 @@ pub(super) fn factorize_with_retry(
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
 ) -> Option<ConicFactor> {
-    if deadline.is_some_and(|d| Instant::now() >= d) {
+    if caches.stopped(deadline) {
         return None;
     }
     let mut delta = match caches.hint {
@@ -858,7 +897,7 @@ pub(super) fn factorize_with_retry(
     // ladder. On equilibration failure the hint is reset and the full ladder
     // below still runs, so this is purely a fast path, never a narrowing.
     if matches!(caches.hint, EscalationHint::Equilibrated) {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if caches.stopped(deadline) {
             return None;
         }
         if let Some(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
@@ -868,7 +907,7 @@ pub(super) fn factorize_with_retry(
     }
 
     for attempt in 0..REG_RETRY_MAX {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if caches.stopped(deadline) {
             return None;
         }
         if attempt > 0 {
@@ -877,7 +916,7 @@ pub(super) fn factorize_with_retry(
         }
         let pre_permuted = &caches.permuted.matrix;
         let unpermuted = &caches.base.matrix;
-        match factorize_kkt_pre_permuted_cached_par(
+        match factorize_kkt_pre_permuted_cached_par_with_context(
             pre_permuted,
             unpermuted,
             &caches.perm,
@@ -886,13 +925,14 @@ pub(super) fn factorize_with_retry(
             Some(caches.n_top),
             caches.symbolic.clone(),
             faer::Par::Seq,
+            &caches.memory,
         ) {
             Ok(f) => {
                 if caches.symbolic.is_none() {
                     caches.symbolic = f.symbolic_arc();
                 }
                 let healthy = probe_kkt_health(&f, unpermuted, probe_rhs);
-                if healthy {
+                if healthy && !caches.stopped(deadline) {
                     caches.hint = EscalationHint::Ladder(delta);
                     return Some(ConicFactor::direct(f));
                 }
@@ -908,7 +948,7 @@ pub(super) fn factorize_with_retry(
     }
 
     // Jacobi-equilibration escalation (see [`try_equilibrated`]).
-    if deadline.is_some_and(|d| Instant::now() >= d) {
+    if caches.stopped(deadline) {
         return None;
     }
     if let Some(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
@@ -935,7 +975,7 @@ pub(super) fn factorize_with_retry(
     // perturb the system MINRES needs exact.
     let unpermuted = &caches.base.matrix;
     if !kkt_cfg.dd_ldl {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if caches.stopped(deadline) {
             return None;
         }
         let dd_cfg = KktConfig {
@@ -950,7 +990,7 @@ pub(super) fn factorize_with_retry(
             Some(caches.n_top),
             faer::Par::Seq,
         ) {
-            if probe_kkt_health(&f, unpermuted, probe_rhs) {
+            if !caches.stopped(deadline) && probe_kkt_health(&f, unpermuted, probe_rhs) {
                 return Some(ConicFactor::direct(f));
             }
         }
@@ -968,6 +1008,9 @@ pub(super) fn factorize_with_retry(
     // solve, not the loose inexact-Newton search direction used elsewhere.
     const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
     const MINRES_LAST_RESORT_IR: usize = 2;
+    if caches.stopped(deadline) {
+        return None;
+    }
     let minres = PreconditionedMinres::with_block_diag_inexact(
         unpermuted.clone(),
         caches.n_top,
@@ -976,7 +1019,7 @@ pub(super) fn factorize_with_retry(
     );
     let mut probe_sol = vec![0.0; unpermuted.nrows()];
     let minres_result = minres.solve(probe_rhs, &mut probe_sol, deadline);
-    if minres_result.is_ok() {
+    if minres_result.is_ok() && !caches.stopped(deadline) {
         let factor = KktFactor::Iterative(minres);
         if probe_kkt_health(&factor, unpermuted, probe_rhs) {
             return Some(ConicFactor::direct(factor));
@@ -1015,7 +1058,7 @@ fn try_equilibrated(
     let d = diagonal_scaling(base);
     scale_into(base, scaled, &d, |i| i);
     scale_into(permuted, pre_permuted_scaled, &d, |i| caches.perm[i]);
-    if let Ok(f) = factorize_kkt_pre_permuted_cached_par(
+    if let Ok(f) = factorize_kkt_pre_permuted_cached_par_with_context(
         pre_permuted_scaled,
         scaled,
         &caches.perm,
@@ -1024,10 +1067,11 @@ fn try_equilibrated(
         Some(caches.n_top),
         caches.symbolic.clone(),
         faer::Par::Seq,
+        &caches.memory,
     ) {
         let scaled_rhs: Vec<f64> = probe_rhs.iter().zip(&d).map(|(&r, &di)| r * di).collect();
         let healthy = probe_kkt_health(&f, scaled, &scaled_rhs);
-        if healthy {
+        if healthy && !caches.stopped(deadline) {
             return Some(ConicFactor::equilibrated(f, d));
         }
     }
@@ -1404,6 +1448,70 @@ mod tests {
                 .is_none(),
             "a factor that failed the real-RHS health probe must not escape the ladder"
         );
+    }
+
+    #[test]
+    fn projected_kkt_limit_or_busy_parent_forces_minres() {
+        // K = [-1] has the exact solution x = -1 for rhs = 1.
+        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
+        for busy in [false, true] {
+            let cap = otspot_num::linalg::kkt_solver::DEFAULT_MEMORY_BUDGET_BYTES;
+            let parent = otspot_num::SolveContext::root(
+                otspot_num::ScopeBudget::new().with_memory_limit_bytes(cap),
+            );
+            let held = parent
+                .try_reserve_memory(if busy { cap } else { 0 })
+                .unwrap();
+            let mut options = crate::options::SolverOptions::default()
+                .with_context(&parent)
+                .unwrap();
+            if !busy {
+                options.ipm.kkt_memory_budget_bytes = Some(0);
+            }
+            let mut caches = build_kkt_caches_in_context(
+                &CscMatrix::new(0, 0),
+                &CscMatrix::new(1, 0),
+                &blk,
+                0,
+                0,
+                None,
+                options.kkt_context(),
+            );
+            let factor =
+                factorize_with_retry(&mut caches, &sc, &blk, &[1.], None, &KktConfig::default())
+                    .unwrap();
+            assert!(factor.factor.is_iterative());
+            let mut solution = [0.];
+            factor.solve(&[1.], &mut solution, None).unwrap();
+            assert_eq!(solution, [-1.]);
+            assert_eq!(parent.memory_used_bytes(), held.bytes());
+            assert_eq!(parent.stop_reason(), None);
+        }
+    }
+
+    #[test]
+    fn equilibrated_ldl_charges_retained_factor_until_drop() {
+        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
+        let parent = otspot_num::SolveContext::default();
+        let mut caches = build_kkt_caches_in_context(
+            &CscMatrix::new(0, 0),
+            &CscMatrix::new(1, 0),
+            &blk,
+            0,
+            0,
+            None,
+            parent.child(otspot_num::ScopeBudget::new()),
+        );
+        caches.hint = EscalationHint::Equilibrated;
+        let factor =
+            factorize_with_retry(&mut caches, &sc, &blk, &[1.], None, &KktConfig::default())
+                .unwrap();
+        assert!(factor.scale.is_some());
+        assert!(parent.memory_used_bytes() > 0);
+        drop(factor);
+        assert_eq!(parent.memory_used_bytes(), 0);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 use crate::linalg::amd::{amd_with_deadline, inv_permute_vec, permute_sym_upper, permute_vec};
 use crate::sparse::CscMatrix;
+use crate::{MemoryLease, ScopeBudget, SolveContext, StopReason};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::ldlt::factor::{LdltError, LdltRegularization};
 use faer::reborrow::*;
@@ -117,6 +118,8 @@ pub struct LdlFactorizationAmd {
     n: usize,
     /// factorize 時に指定された per-call parallelism。solve 時に再利用する。
     par: faer::Par,
+    // Fields drop in declaration order. Release only after l_values and perm.
+    _numeric_lease: Option<MemoryLease>,
 }
 
 impl LdlFactorizationAmd {
@@ -214,19 +217,20 @@ fn do_numeric_factorize(
     max_l_nnz: Option<usize>,
     par: faer::Par,
 ) -> Result<(Arc<SymbolicCholesky<usize>>, Vec<f64>), LdlError> {
-    do_numeric_factorize_with_cache(mat, signs, deadline, max_l_nnz, None, par)
+    let a_upper = csc_upper_to_faer_upper(mat);
+    let symbolic = checked_symbolic(a_upper, max_l_nnz, None)?;
+    let scratch = symbolic.factorize_numeric_ldlt_scratch::<f64>(par, Default::default());
+    let l_values = factorize_numeric_with_deadline_check(
+        &symbolic, a_upper, signs, par, deadline, scratch, None,
+    )?;
+    Ok((symbolic, l_values))
 }
 
-/// Reuse symbolic analysis only for the same pre-permuted pattern.
-fn do_numeric_factorize_with_cache(
-    mat: &CscMatrix,
-    signs: Option<&[i8]>,
-    deadline: Option<Instant>,
+fn checked_symbolic(
+    a_upper: SparseColMatRef<'_, usize, f64>,
     max_l_nnz: Option<usize>,
     cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
-    par: faer::Par,
-) -> Result<(Arc<SymbolicCholesky<usize>>, Vec<f64>), LdlError> {
-    let a_upper = csc_upper_to_faer_upper(mat);
+) -> Result<Arc<SymbolicCholesky<usize>>, LdlError> {
     let symbolic: Arc<SymbolicCholesky<usize>> = match cached_symbolic {
         Some(s) => s,
         None => Arc::new(build_symbolic_hl(a_upper)?),
@@ -244,15 +248,24 @@ fn do_numeric_factorize_with_cache(
         }
     }
 
-    // symbolic 完了後・numeric 前に deadline 再チェック (numeric は最も時間がかかる)。
-    if let Some(d) = deadline {
-        if Instant::now() >= d {
-            return Err(LdlError::DeadlineExceeded);
-        }
-    }
+    Ok(symbolic)
+}
 
-    let l_values = factorize_numeric_with_deadline_check(&symbolic, a_upper, signs, par, deadline)?;
-    Ok((symbolic, l_values))
+pub(super) fn check_ldl_stop(
+    deadline: Option<Instant>,
+    ctx: Option<&SolveContext>,
+) -> Result<(), LdlError> {
+    if deadline.is_some_and(|d| Instant::now() >= d)
+        || ctx.is_some_and(|c| {
+            matches!(
+                c.check_cancel_and_deadline(),
+                Err(StopReason::Cancelled | StopReason::DeadlineExceeded)
+            )
+        })
+    {
+        return Err(LdlError::DeadlineExceeded);
+    }
+    Ok(())
 }
 
 fn run_numeric_factorization(
@@ -260,6 +273,7 @@ fn run_numeric_factorization(
     a_upper: SparseColMatRef<'_, usize, f64>,
     signs: Option<&[i8]>,
     par: faer::Par,
+    scratch: StackReq,
 ) -> Result<Vec<f64>, LdlError> {
     #[cfg(test)]
     {
@@ -274,10 +288,7 @@ fn run_numeric_factorization(
         dynamic_regularization_epsilon: LDLT_REG_EPSILON,
     };
     let mut l_values = vec![0.0f64; symbolic.len_val()];
-    let mut mem = MemBuffer::new(StackReq::any_of(&[
-        symbolic.factorize_numeric_ldlt_scratch::<f64>(par, Default::default()),
-        symbolic.solve_in_place_scratch::<f64>(1, par),
-    ]));
+    let mut mem = MemBuffer::new(scratch);
     let stack = MemStack::new(&mut mem);
     symbolic
         .factorize_numeric_ldlt(
@@ -299,19 +310,12 @@ fn factorize_numeric_with_deadline_check(
     signs: Option<&[i8]>,
     par: faer::Par,
     deadline: Option<Instant>,
+    scratch: StackReq,
+    ctx: Option<&SolveContext>,
 ) -> Result<Vec<f64>, LdlError> {
-    if let Some(dl) = deadline {
-        if Instant::now() >= dl {
-            return Err(LdlError::DeadlineExceeded);
-        }
-    }
-
-    let result = run_numeric_factorization(symbolic, a_upper, signs, par);
-    if let Some(dl) = deadline {
-        if Instant::now() >= dl {
-            return Err(LdlError::DeadlineExceeded);
-        }
-    }
+    check_ldl_stop(deadline, ctx)?;
+    let result = run_numeric_factorization(symbolic, a_upper, signs, par, scratch);
+    check_ldl_stop(deadline, ctx)?;
     result
 }
 
@@ -639,6 +643,7 @@ pub fn factorize_quasidefinite_with_cached_perm_budget_par(
         symbolic,
         l_values,
         perm: perm.to_vec(),
+        _numeric_lease: None,
         n,
         par,
     })
@@ -656,33 +661,87 @@ pub fn factorize_quasidefinite_pre_permuted_cached_par(
     cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
     par: faer::Par,
 ) -> Result<LdlFactorizationAmd, LdlError> {
-    if let Some(d) = deadline {
-        if Instant::now() >= d {
-            return Err(LdlError::DeadlineExceeded);
-        }
-    }
-    let n = pre_permuted_mat.nrows;
-    let signs = extract_diagonal_signs(
-        n,
-        &pre_permuted_mat.col_ptr,
-        &pre_permuted_mat.row_ind,
-        &pre_permuted_mat.values,
-    );
-    let (symbolic, l_values) = do_numeric_factorize_with_cache(
+    Ok(pre_permuted_attempt(
         pre_permuted_mat,
-        Some(&signs),
+        perm,
         deadline,
         max_l_nnz,
         cached_symbolic,
         par,
+        None,
+    )?
+    .expect("no ledger reservation without a context"))
+}
+
+fn numeric_bytes(
+    n: usize,
+    perm_len: usize,
+    len_val: usize,
+    scratch: StackReq,
+) -> Option<(usize, usize)> {
+    use std::alloc::Layout;
+    let values = Layout::array::<f64>(len_val).ok()?.size();
+    let signs = Layout::array::<i8>(n).ok()?.size();
+    let perm = Layout::array::<usize>(perm_len).ok()?.size();
+    let work = signs.checked_add(scratch.layout().ok()?.size())?;
+    let retained = values.checked_add(perm)?;
+    Some((values.checked_add(work.max(perm))?, retained))
+}
+
+/// None denotes a refused byte reservation. The independent L-entry cap
+/// continues to report WouldExceedBudget with its original entry counts.
+pub(super) fn pre_permuted_attempt(
+    mat: &CscMatrix,
+    perm: &[usize],
+    deadline: Option<Instant>,
+    max_l_nnz: Option<usize>,
+    cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
+    par: faer::Par,
+    ctx: Option<&SolveContext>,
+) -> Result<Option<LdlFactorizationAmd>, LdlError> {
+    check_ldl_stop(deadline, ctx)?;
+    let upper = csc_upper_to_faer_upper(mat);
+    let analysis = checked_symbolic(upper, max_l_nnz, cached_symbolic);
+    check_ldl_stop(deadline, ctx)?;
+    let symbolic = analysis?;
+    let n = mat.nrows;
+    let scratch = symbolic.factorize_numeric_ldlt_scratch::<f64>(par, Default::default());
+    let mut reservation = if let Some(parent) = ctx {
+        let attempt = parent.child(ScopeBudget::new());
+        let Some((peak, held)) = numeric_bytes(n, perm.len(), symbolic.len_val(), scratch) else {
+            attempt.record_stop(StopReason::MemoryBudgetExceeded);
+            return Ok(None);
+        };
+        match attempt.try_reserve_memory(peak) {
+            Ok(lease) => Some((lease, held)),
+            Err(StopReason::MemoryBudgetExceeded) => return Ok(None),
+            Err(_) => return Err(LdlError::DeadlineExceeded),
+        }
+    } else {
+        None
+    };
+    let signs = extract_diagonal_signs(n, &mat.col_ptr, &mat.row_ind, &mat.values);
+    let l_values = factorize_numeric_with_deadline_check(
+        &symbolic,
+        upper,
+        Some(&signs),
+        par,
+        deadline,
+        scratch,
+        ctx,
     )?;
-    Ok(LdlFactorizationAmd {
+    drop(signs);
+    if let Some((lease, held)) = &mut reservation {
+        lease.shrink(*held);
+    }
+    Ok(Some(LdlFactorizationAmd {
         symbolic,
         l_values,
         perm: perm.to_vec(),
         n,
         par,
-    })
+        _numeric_lease: reservation.map(|(lease, _)| lease),
+    }))
 }
 
 impl LdlFactorizationAmd {
@@ -1520,5 +1579,22 @@ mod tests {
             );
         }
         let _ = band; // suppress unused warning
+    }
+
+    #[test]
+    fn numeric_ledger_rejects_impossible_layouts_and_sums() {
+        let empty = StackReq::EMPTY;
+        let max = isize::MAX as usize;
+        assert_eq!(numeric_bytes(1, 1, 1, StackReq::OVERFLOW), None);
+        assert_eq!(numeric_bytes(max + 1, 0, 0, empty), None);
+        assert_eq!(numeric_bytes(0, usize::MAX, 0, empty), None);
+        assert_eq!(
+            numeric_bytes(0, 0, usize::MAX / size_of::<f64>() + 1, empty),
+            None
+        );
+        assert_eq!(numeric_bytes(max, 0, 1, StackReq::new::<u8>(max)), None);
+        // With no scratch and one sign, the permutation sets the peak.
+        let held = size_of::<f64>() + size_of::<usize>();
+        assert_eq!(numeric_bytes(1, 1, 1, empty), Some((held, held)));
     }
 }

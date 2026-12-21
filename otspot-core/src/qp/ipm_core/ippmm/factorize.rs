@@ -9,8 +9,8 @@ use crate::qp::problem::QpProblem;
 use faer::Par;
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_pre_permuted_cached_par, factorize_kkt_with_cached_perm_par, KktConfig, KktError,
-    KktFactor,
+    factorize_kkt_pre_permuted_cached_par_with_context, factorize_kkt_with_cached_perm_par,
+    KktConfig, KktError, KktFactor,
 };
 use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
@@ -45,6 +45,7 @@ fn start_factorize_timer() -> std::time::Instant {
 
 /// 反復間で sparsity 不変な構造を保持する。
 pub(super) struct FactorizeCaches {
+    memory: otspot_num::SolveContext,
     pub(super) original: AugmentedKktCache,
     amd_perm: Option<Vec<usize>>,
     aug_permuted: Option<AugmentedKktCache>,
@@ -53,8 +54,18 @@ pub(super) struct FactorizeCaches {
 }
 
 impl FactorizeCaches {
-    pub(super) fn new(q: &CscMatrix, a_ext: &CscMatrix) -> Self {
+    #[cfg(test)]
+    fn new(q: &CscMatrix, a_ext: &CscMatrix) -> Self {
+        Self::in_context(q, a_ext, otspot_num::SolveContext::default())
+    }
+
+    pub(super) fn in_context(
+        q: &CscMatrix,
+        a_ext: &CscMatrix,
+        memory: otspot_num::SolveContext,
+    ) -> Self {
         Self {
+            memory,
             original: build_augmented_cache(q, a_ext),
             amd_perm: None,
             aug_permuted: None,
@@ -112,6 +123,9 @@ pub(super) fn factorize_kkt_with_retry(
     caches: &mut FactorizeCaches,
 ) -> FactorizeOutcome {
     // 不定 Q 用に rho_retry を inertia_correction で下限し、Q+ρI を初回から PSD に。
+    let stopped = |memory: &otspot_num::SolveContext| {
+        ctx.timeout_ctx.should_stop() || memory.check_cancel_and_deadline().is_err()
+    };
     let mut rho_retry = ctx.rho_matrix.max(ctx.inertia_correction);
     let ldl_reg_ceiling = LDL_REG_CEILING.max(ctx.inertia_correction);
     let mut delta_retry = ctx.delta_matrix;
@@ -124,7 +138,7 @@ pub(super) fn factorize_kkt_with_retry(
     let mut used_iterative = false;
 
     for _retry in 0..LDL_REG_RETRY_MAX {
-        if ctx.timeout_ctx.should_stop() {
+        if stopped(&caches.memory) {
             return FactorizeOutcome::Timeout;
         }
         let schur = prepare_factorization(ctx, caches, rho_retry, delta_retry);
@@ -135,7 +149,7 @@ pub(super) fn factorize_kkt_with_retry(
         let perm = caches.amd_perm.as_ref().unwrap();
         let t_factor = start_factorize_timer();
         let factor_result = if use_pre_permuted {
-            factorize_kkt_pre_permuted_cached_par(
+            factorize_kkt_pre_permuted_cached_par_with_context(
                 caches.aug_permuted.as_ref().unwrap().matrix(),
                 mat_for_factor,
                 perm,
@@ -144,6 +158,7 @@ pub(super) fn factorize_kkt_with_retry(
                 Some(ctx.n),
                 caches.symbolic_cholesky.clone(),
                 ctx.par,
+                &caches.memory,
             )
         } else {
             // Schur / DD / (DD からの) 通常経路の wrapper は内部で
@@ -159,6 +174,9 @@ pub(super) fn factorize_kkt_with_retry(
             )
         };
         let iter_factorize = t_factor.elapsed();
+        if stopped(&caches.memory) {
+            return FactorizeOutcome::Timeout;
+        }
         let iter_factorize_ns = iter_factorize.as_nanos();
         #[cfg(test)]
         trace_assembly_timing(
@@ -228,6 +246,9 @@ pub(super) fn factorize_kkt_with_retry(
 
     // 第3防御: identity perm + 大きな delta で再試行。
     if fac_opt.is_none() {
+        if stopped(&caches.memory) {
+            return FactorizeOutcome::Timeout;
+        }
         caches.amd_perm = None;
         caches.aug_permuted = None;
         caches.symbolic_cholesky = None;
@@ -269,6 +290,9 @@ pub(super) fn factorize_kkt_with_retry(
         }
     }
 
+    if stopped(&caches.memory) {
+        return FactorizeOutcome::Timeout;
+    }
     match fac_opt {
         Some(factor) => FactorizeOutcome::Ok {
             factor,

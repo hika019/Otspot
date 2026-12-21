@@ -1108,6 +1108,14 @@ fn qp_problem_objective(src: &QpProblem, x: &[f64]) -> f64 {
 /// triplets, so peak memory tracks the problem's total `nnz` rather than
 /// `n * m` over `m` constraints of `n` variables.
 pub fn solve_qp_problem_as_qcqp(src: &QpProblem, opts: &ConicOptions) -> QcqpResult {
+    solve_qp_problem_as_qcqp_in_context(src, opts, opts.kkt_context(None))
+}
+
+pub(crate) fn solve_qp_problem_as_qcqp_in_context(
+    src: &QpProblem,
+    opts: &ConicOptions,
+    memory: otspot_num::SolveContext,
+) -> QcqpResult {
     // Same up-front stop check as `solve_qcqp` (PR #25 review INLINE-N): this
     // is the sibling entry point `qp::qcqp_route::solve_qcqp_via_conic`'s
     // convex-bridge attempt calls into, and it runs `qp_problem_to_conic`
@@ -1127,7 +1135,7 @@ pub fn solve_qp_problem_as_qcqp(src: &QpProblem, opts: &ConicOptions) -> QcqpRes
             }
         }
     };
-    let res: ConicResult = solve_socp(&conic, opts);
+    let res: ConicResult = super::solve_socp_in_context(&conic, opts, memory);
     let x = res.x[..src.num_vars].to_vec();
     let objective = qp_problem_objective(src, &x);
     QcqpResult {
