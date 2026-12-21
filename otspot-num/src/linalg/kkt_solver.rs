@@ -391,7 +391,7 @@ impl PreconditionedMinres {
             };
         }
 
-        // Continue refinement down to the existing relative roundoff floor.
+        /// Allow for accumulated f64 rounding in the sparse products before stopping IR.
         const IR_FLOOR: f64 = 1e-14;
         ws.ensure_ir_size(n);
         let b = residual::Norm::of(rhs).ok_or(KktError::DidNotConverge)?;

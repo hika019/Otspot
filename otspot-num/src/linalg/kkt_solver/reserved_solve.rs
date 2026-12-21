@@ -147,6 +147,14 @@ pub(super) fn select(
     }
 }
 
+/// After pivot clamping defeats both direct precisions, target three more
+/// decimal digits than the inexact Newton solve on the original conic matrix.
+const MINRES_LAST_RESORT_TOL: f64 = 1e-10;
+
+/// Permit a second residual correction if the first loses accuracy to
+/// cancellation, bounding the recovery cost at three Krylov solves per RHS.
+const MINRES_LAST_RESORT_IR: usize = 2;
+
 enum Fallback {
     Budget { ir: usize },
     DirectRetriesExhausted,
@@ -177,10 +185,9 @@ fn fallback(
     reason: Fallback,
 ) -> Result<KktFactor, KktError> {
     check(deadline, ctx)?;
-    // Preserve the tighter conic recovery target and two refinement rounds.
     let (eta, ir) = match reason {
         Fallback::Budget { ir } => (MINRES_INEXACT_NEWTON_ETA, ir),
-        Fallback::DirectRetriesExhausted => (1e-10, 2),
+        Fallback::DirectRetriesExhausted => (MINRES_LAST_RESORT_TOL, MINRES_LAST_RESORT_IR),
     };
     let solver = if let Some(ctx) = ctx {
         PreconditionedMinres::with_context(k, n_top, eta, ir, deadline, ctx)?
