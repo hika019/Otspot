@@ -616,8 +616,8 @@ pub(super) fn visit_border_pattern(blk: &Blocks, mut f: impl FnMut(usize, Border
 
 impl Scaling {
     /// Orthant diagonal of `W^2` (`w_i^2`), one entry per orthant row.
-    pub(super) fn orthant_w2_values(&self) -> Vec<f64> {
-        self.l_w.iter().map(|w| w * w).collect()
+    pub(super) fn orthant_w2_values(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.l_w.iter().map(|w| w * w)
     }
 
     /// Values of the rank-1-border representation's *dynamic* entries, in
@@ -643,14 +643,13 @@ impl Scaling {
     /// `O(eps * sqrt(kappa))` error, *provided each `aux` is eliminated after
     /// its cone's `dz` rows* (eliminating it first reconstitutes the dense
     /// Schur complement); `kkt::aux_behind_last_dz` enforces that order.
-    pub(super) fn border_values(&self, blk: &Blocks) -> Vec<f64> {
+    pub(super) fn visit_border_values(&self, blk: &Blocks, mut emit: impl FnMut(f64)) {
         const SQRT_2: f64 = std::f64::consts::SQRT_2;
-        let mut out = Vec::new();
         for (bi, &d) in blk.soc.iter().enumerate() {
             let sc = &self.soc[bi];
             let eta = sc.eta;
             for _ in 0..d {
-                out.push(-eta * eta);
+                emit(-eta * eta);
             }
             for k in 0..d {
                 // `(eta * wbar) * sqrt(2)`, not `(eta * sqrt(2)) * wbar`:
@@ -660,10 +659,16 @@ impl Scaling {
                 // representable; the reordered form saturates only when the
                 // entry itself leaves the range (sentinel:
                 // `border_values_sqrt2_factor_applied_last`).
-                out.push((eta * sc.wbar[k]) * SQRT_2);
+                emit((eta * sc.wbar[k]) * SQRT_2);
             }
-            out.push(eta * SQRT_2);
+            emit(eta * SQRT_2);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn border_values(&self, blk: &Blocks) -> Vec<f64> {
+        let mut out = Vec::new();
+        self.visit_border_values(blk, |v| out.push(v));
         out
     }
 }

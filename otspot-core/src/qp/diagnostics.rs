@@ -99,12 +99,12 @@ pub struct AttemptCounts {
     pub kkt_health_probes: u64,
     /// `factorize_kkt_*` の試行回数 (retry 1 回 = 1 試行)。
     pub kkt_factorize_attempts: u64,
-    /// `AugmentedKktCache::materialize` (元順序構築) 呼び出し回数。pre-permuted
-    /// 経路では 1 factorize 試行につき元順序 + 置換済みの 2 構築が発生する
+    /// `AugmentedKktCache::materialize` (元順序対角更新) 呼び出し回数。pre-permuted
+    /// 経路では 1 factorize 試行につき元順序 + 置換済みの 2 更新が発生する
     /// (review R1: 構築点を別カウントにし、総計は [`Self::materialize_total_calls`]
     /// で導出する。経路混在を無視した固定倍率は取らない)。
     pub materialize_original_calls: u64,
-    /// `PermutedAugmentedKkt::materialize` (置換済み構築) 呼び出し回数。
+    /// `AugmentedKktCache::materialize` (置換済み対角更新) 呼び出し回数。
     /// pre-permuted 経路でのみ増加し、Schur / DD-LDL では 0 のまま。
     pub materialize_permuted_calls: u64,
     /// `build_schur_system` 呼び出し回数。

@@ -4,7 +4,7 @@ use super::state::{
     LDL_FALLBACK_DELTA_MIN, LDL_REG_CEILING, LDL_REG_GROWTH, LDL_REG_RETRY_MAX, REG_LIMIT_MIN,
 };
 use crate::qp::diagnostics::with_ippmm_sink;
-use crate::qp::ipm_core::kkt::{build_schur_system, AugmentedKktCache, PermutedAugmentedKkt};
+use crate::qp::ipm_core::kkt::{build_augmented_cache, build_schur_system, AugmentedKktCache};
 use crate::qp::problem::QpProblem;
 use faer::Par;
 use otspot_num::linalg::amd::amd_with_deadline;
@@ -45,15 +45,17 @@ fn start_factorize_timer() -> std::time::Instant {
 
 /// 反復間で sparsity 不変な構造を保持する。
 pub(super) struct FactorizeCaches {
-    pub(super) amd_perm: Option<Vec<usize>>,
-    pub(super) aug_permuted: Option<PermutedAugmentedKkt>,
-    pub(super) symbolic_cholesky:
+    pub(super) original: AugmentedKktCache,
+    amd_perm: Option<Vec<usize>>,
+    aug_permuted: Option<AugmentedKktCache>,
+    symbolic_cholesky:
         Option<std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>>,
 }
 
 impl FactorizeCaches {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(q: &CscMatrix, a_ext: &CscMatrix) -> Self {
         Self {
+            original: build_augmented_cache(q, a_ext),
             amd_perm: None,
             aug_permuted: None,
             symbolic_cholesky: None,
@@ -67,7 +69,6 @@ impl FactorizeCaches {
 pub(super) enum FactorizeOutcome {
     Ok {
         factor: KktFactor,
-        aug_mat: CscMatrix,
         d_inv: Option<Vec<f64>>,
         /// この 1 iteration で発生した regularization retry 回数 (健全性プローブ失敗含む)。
         retry_count: u32,
@@ -85,7 +86,6 @@ pub(super) enum FactorizeOutcome {
 pub(super) struct FactorizeContext<'a> {
     pub problem: &'a QpProblem,
     pub a_ext: &'a CscMatrix,
-    pub aug_cache: &'a AugmentedKktCache,
     pub sigma_vec: &'a [f64],
     pub is_eq_ext: &'a [bool],
     pub s: &'a [f64],
@@ -102,10 +102,9 @@ pub(super) struct FactorizeContext<'a> {
     pub kkt_cfg: KktConfig,
 }
 
-struct PreparedFactorization {
+struct SchurSystem {
     matrix: CscMatrix,
-    pre_permuted: Option<CscMatrix>,
-    d_inv: Option<Vec<f64>>,
+    d_inv: Vec<f64>,
 }
 
 pub(super) fn factorize_kkt_with_retry(
@@ -117,7 +116,6 @@ pub(super) fn factorize_kkt_with_retry(
     let ldl_reg_ceiling = LDL_REG_CEILING.max(ctx.inertia_correction);
     let mut delta_retry = ctx.delta_matrix;
     let mut fac_opt: Option<KktFactor> = None;
-    let mut aug_mat_opt: Option<CscMatrix> = None;
     let mut d_inv_opt: Option<Vec<f64>> = None;
 
     // 計測変数 (常時収集、prof flag 不要)。
@@ -129,19 +127,17 @@ pub(super) fn factorize_kkt_with_retry(
         if ctx.timeout_ctx.should_stop() {
             return FactorizeOutcome::Timeout;
         }
-        let prepared = prepare_factorization(ctx, caches, rho_retry, delta_retry);
-        let mat_for_factor = prepared.matrix;
-        if let Some(d_inv) = prepared.d_inv {
-            d_inv_opt = Some(d_inv);
-        }
-        let pre_permuted_opt = prepared.pre_permuted;
-        let use_pre_permuted = pre_permuted_opt.is_some();
+        let schur = prepare_factorization(ctx, caches, rho_retry, delta_retry);
+        let mat_for_factor = schur
+            .as_ref()
+            .map_or_else(|| caches.original.matrix(), |system| &system.matrix);
+        let use_pre_permuted = !ctx.use_schur && !ctx.kkt_cfg.dd_ldl;
         let perm = caches.amd_perm.as_ref().unwrap();
         let t_factor = start_factorize_timer();
         let factor_result = if use_pre_permuted {
             factorize_kkt_pre_permuted_cached_par(
-                pre_permuted_opt.as_ref().unwrap(),
-                &mat_for_factor,
+                caches.aug_permuted.as_ref().unwrap().matrix(),
+                mat_for_factor,
                 perm,
                 ctx.timeout_ctx.deadline,
                 &ctx.kkt_cfg,
@@ -154,7 +150,7 @@ pub(super) fn factorize_kkt_with_retry(
             // `permute_sym_upper` を実行するため factor_us 窓に置換コピーを
             // 含む (pre-permuted 経路との境界差 — diagnostics.rs doc に明記)。
             factorize_kkt_with_cached_perm_par(
-                &mat_for_factor,
+                mat_for_factor,
                 perm,
                 ctx.timeout_ctx.deadline,
                 &ctx.kkt_cfg,
@@ -188,7 +184,7 @@ pub(super) fn factorize_kkt_with_retry(
                     let t_probe = std::time::Instant::now();
                     let probe_ok = probe_ldl_health(
                         &f,
-                        &mat_for_factor,
+                        mat_for_factor,
                         ctx.r_d_pmm,
                         ctx.r_p_pmm,
                         ctx.s,
@@ -212,7 +208,7 @@ pub(super) fn factorize_kkt_with_retry(
                 }
                 used_iterative = f.is_iterative();
                 fac_opt = Some(f);
-                aug_mat_opt = Some(mat_for_factor);
+                d_inv_opt = schur.map(|system| system.d_inv);
                 break;
             }
             Err(KktError::DeadlineExceeded) => {
@@ -233,10 +229,12 @@ pub(super) fn factorize_kkt_with_retry(
     // 第3防御: identity perm + 大きな delta で再試行。
     if fac_opt.is_none() {
         caches.amd_perm = None;
+        caches.aug_permuted = None;
+        caches.symbolic_cholesky = None;
         let delta_fallback = LDL_FALLBACK_DELTA_MIN.max(rho_retry).max(delta_retry);
         let t_asm_fb = std::time::Instant::now();
-        let aug_mat_fb = ctx
-            .aug_cache
+        let aug_mat_fb = caches
+            .original
             .materialize(ctx.sigma_vec, rho_retry, delta_fallback);
         let asm_fb_us = t_asm_fb.elapsed().as_micros() as u64;
         #[cfg(test)]
@@ -244,7 +242,7 @@ pub(super) fn factorize_kkt_with_retry(
         let identity_perm: Vec<usize> = (0..aug_mat_fb.nrows()).collect();
         let t_fb = std::time::Instant::now();
         let fb_result = factorize_kkt_with_cached_perm_par(
-            &aug_mat_fb,
+            aug_mat_fb,
             &identity_perm,
             ctx.timeout_ctx.deadline,
             &ctx.kkt_cfg,
@@ -265,17 +263,15 @@ pub(super) fn factorize_kkt_with_retry(
             Ok(f) => {
                 used_iterative = f.is_iterative();
                 fac_opt = Some(f);
-                aug_mat_opt = Some(aug_mat_fb);
             }
             Err(KktError::DeadlineExceeded) => return FactorizeOutcome::Timeout,
             Err(_) => {}
         }
     }
 
-    match (fac_opt, aug_mat_opt) {
-        (Some(factor), Some(aug_mat)) => FactorizeOutcome::Ok {
+    match fac_opt {
+        Some(factor) => FactorizeOutcome::Ok {
             factor,
-            aug_mat,
             d_inv: d_inv_opt,
             retry_count,
             used_iterative,
@@ -290,10 +286,10 @@ fn prepare_factorization(
     caches: &mut FactorizeCaches,
     rho_retry: f64,
     delta_retry: f64,
-) -> PreparedFactorization {
+) -> Option<SchurSystem> {
     // 元順序組み立てを assembly の排他的計時・count 側計数へ積む。
     let t_asm = std::time::Instant::now();
-    let (matrix, d_inv) = if ctx.use_schur {
+    let schur = if ctx.use_schur {
         let (matrix, d_inv) = build_schur_system(
             &ctx.problem.q,
             ctx.a_ext,
@@ -301,14 +297,16 @@ fn prepare_factorization(
             rho_retry,
             delta_retry,
         );
-        (matrix, Some(d_inv))
+        Some(SchurSystem { matrix, d_inv })
     } else {
-        (
-            ctx.aug_cache
-                .materialize(ctx.sigma_vec, rho_retry, delta_retry),
-            None,
-        )
+        caches
+            .original
+            .materialize(ctx.sigma_vec, rho_retry, delta_retry);
+        None
     };
+    let matrix = schur
+        .as_ref()
+        .map_or_else(|| caches.original.matrix(), |system| &system.matrix);
     let asm_us = t_asm.elapsed().as_micros() as u64;
     #[cfg(test)]
     if !ctx.use_schur {
@@ -340,19 +338,16 @@ fn prepare_factorization(
     let use_pre_permuted = !ctx.use_schur && !ctx.kkt_cfg.dd_ldl;
     if use_pre_permuted && caches.aug_permuted.is_none() {
         let t_perm = std::time::Instant::now();
-        caches.aug_permuted = Some(ctx.aug_cache.permute(perm));
+        caches.aug_permuted = Some(caches.original.permute(perm));
         let perm_us = t_perm.elapsed().as_micros() as u64;
         #[cfg(test)]
         trace_assembly_timing(AssemblyTimingKind::Permutation, perm_us);
         with_ippmm_sink(|s| s.ipm.assembly_us += perm_us);
     }
-    let pre_permuted = use_pre_permuted
-        .then(|| materialize_permuted_in_assembly(ctx, caches, rho_retry, delta_retry));
-    PreparedFactorization {
-        matrix,
-        pre_permuted,
-        d_inv,
+    if use_pre_permuted {
+        materialize_permuted_in_assembly(ctx, caches, rho_retry, delta_retry);
     }
+    schur
 }
 
 /// R1: 置換済み (AMD 順序) cache の materialize。行列組み立てであり数値分解
@@ -364,21 +359,20 @@ fn prepare_factorization(
 /// 一致する。
 fn materialize_permuted_in_assembly(
     ctx: &FactorizeContext<'_>,
-    caches: &FactorizeCaches,
+    caches: &mut FactorizeCaches,
     rho_retry: f64,
     delta_retry: f64,
-) -> CscMatrix {
+) {
     let permuted_cache = caches
         .aug_permuted
-        .as_ref()
+        .as_mut()
         .expect("caller が permute 後にのみ呼ぶ (use_pre_permuted 経路)");
     let t_perm_mat = std::time::Instant::now();
-    let pre_permuted = permuted_cache.materialize(ctx.sigma_vec, rho_retry, delta_retry);
+    permuted_cache.materialize(ctx.sigma_vec, rho_retry, delta_retry);
     let perm_mat_us = t_perm_mat.elapsed().as_micros() as u64;
     #[cfg(test)]
     trace_assembly_timing(AssemblyTimingKind::PermutedMaterialize, perm_mat_us);
     with_ippmm_sink(|s| s.record_materialize_permuted(perm_mat_us));
-    pre_permuted
 }
 
 /// (A) ||K·sol−rhs||/||rhs|| ≤ 1e-3 (LDL 大破綻 sanity, eps 独立)
@@ -497,7 +491,6 @@ mod r1_materialize_accounting_tests {
     struct Fixture {
         problem: QpProblem,
         a_ext: CscMatrix,
-        aug_cache: crate::qp::ipm_core::kkt::AugmentedKktCache,
         sigma_vec: Vec<f64>,
         is_eq_ext: Vec<bool>,
         s: Vec<f64>,
@@ -523,12 +516,10 @@ mod r1_materialize_accounting_tests {
         .unwrap();
         let (a_ext, _b_ext, m_ext, _m_orig, _n_lb, is_eq_ext) =
             build_extended_constraints(&problem);
-        let aug_cache = crate::qp::ipm_core::kkt::build_augmented_cache(&problem.q, &a_ext);
         Fixture {
             r_d_pmm: vec![1.0, 1.0],
             problem,
             a_ext,
-            aug_cache,
             sigma_vec: vec![1.0; m_ext],
             is_eq_ext,
             s: vec![1.0; m_ext],
@@ -561,7 +552,7 @@ mod r1_materialize_accounting_tests {
         FactorizeCaches,
     ) {
         let timeout_ctx = TimeoutCtx::new(None, None, None);
-        let mut caches = FactorizeCaches::new();
+        let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
         let cfg = KktConfig {
             dd_ldl,
             ..KktConfig::default()
@@ -578,7 +569,6 @@ mod r1_materialize_accounting_tests {
             let ctx = FactorizeContext {
                 problem: &fx.problem,
                 a_ext: &fx.a_ext,
-                aug_cache: &fx.aug_cache,
                 sigma_vec: &sigma_vec,
                 is_eq_ext: &fx.is_eq_ext,
                 s: &fx.s,
@@ -774,5 +764,95 @@ mod r1_materialize_accounting_tests {
             c.kkt_health_probes, LDL_REG_RETRY_MAX as u64,
             "プローブ拒否 10 回 = retry 回数と一致"
         );
+    }
+
+    #[test]
+    fn identity_fallback_drops_rejected_ordering() {
+        let fx = fixture(false);
+        let (out, _, caches) = factorize_once(&fx, false, false, 0.);
+        assert!(matches!(out, FactorizeOutcome::Ok { .. }));
+        assert!(caches.amd_perm.is_none());
+        assert!(caches.aug_permuted.is_none());
+        assert!(caches.symbolic_cholesky.is_none());
+    }
+
+    #[test]
+    fn schur_retry_cannot_pair_inverse_with_augmented_fallback() {
+        let mut fx = fixture(true);
+        // A_ext^T A_ext = diag(3,2). With D=I and rho at its ceiling the first Schur
+        // matrix vanishes, while the fallback changes the constraint diagonal.
+        fx.problem
+            .q
+            .values_mut()
+            .copy_from_slice(&[-3. - LDL_REG_CEILING, -2. - LDL_REG_CEILING]);
+        fx.sigma_vec.fill(1. - 1e-4);
+        let (out, rec, _) = run(&fx, true, false, LDL_REG_CEILING, false);
+        assert!(rec.counts.kkt_schur_builds > 0);
+        assert_eq!(rec.counts.materialize_original_calls, 1);
+        assert!(matches!(out, FactorizeOutcome::Ok { d_inv: None, .. }));
+    }
+
+    #[test]
+    fn retained_factors_survive_cancel_and_diagonal_refresh() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let fx = fixture(true);
+        let live = TimeoutCtx::new(None, None, None);
+        let stopped = TimeoutCtx::new(None, None, Some(Arc::new(AtomicBool::new(true))));
+        let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
+        let mut ctx = FactorizeContext {
+            problem: &fx.problem,
+            a_ext: &fx.a_ext,
+            sigma_vec: &fx.sigma_vec,
+            is_eq_ext: &fx.is_eq_ext,
+            s: &fx.s,
+            r_d_pmm: &fx.r_d_pmm,
+            r_p_pmm: &fx.r_p_pmm,
+            rho_matrix: 1.,
+            delta_matrix: 1.,
+            inertia_correction: 0.,
+            use_schur: false,
+            timeout_ctx: &live,
+            par: Par::Seq,
+            n: fx.problem.num_vars,
+            kkt_cfg: KktConfig::default(),
+        };
+        let mut factors = Vec::new();
+        // Force the iterative backend by allowing only one entry of L.
+        for (rho, dd_ldl, max_l_nnz) in [
+            (1., false, 100),
+            (2., true, 100),
+            (3., false, 1),
+            (4., false, 100),
+        ] {
+            ctx.rho_matrix = rho;
+            ctx.kkt_cfg.dd_ldl = dd_ldl;
+            ctx.kkt_cfg.max_l_nnz = max_l_nnz;
+            ctx.timeout_ctx = &stopped;
+            assert!(matches!(
+                factorize_kkt_with_retry(&ctx, &mut caches),
+                FactorizeOutcome::Timeout
+            ));
+            ctx.timeout_ctx = &live;
+            let FactorizeOutcome::Ok {
+                mut factor,
+                used_iterative,
+                ..
+            } = factorize_kkt_with_retry(&ctx, &mut caches)
+            else {
+                panic!("failed to factor regular fixture");
+            };
+            assert_eq!(used_iterative, max_l_nnz == 1);
+            factor.set_iterative_tol(1e-12);
+            factors.push((rho, factor));
+        }
+        // Independently formed K e_0 with A_ext = [1 0; -I; I].
+        for (rho, factor) in factors {
+            let mut x = [0.; 7];
+            factor
+                .solve(&[1. + rho, 0., 1., -1., 0., 1., 0.], &mut x)
+                .unwrap();
+            assert!((x[0] - 1.).abs() < 1e-10);
+            assert!(x[1..].iter().all(|v| v.abs() < 1e-10));
+        }
     }
 }

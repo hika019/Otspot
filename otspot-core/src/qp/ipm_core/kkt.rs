@@ -142,149 +142,62 @@ pub(crate) fn collapse_extended_dual(
     result
 }
 
-/// augmented KKT の構造キャッシュ。`materialize` で σ/δ_p/δ_d だけ書き換えて反復間共有する。
+/// A solve owns one CSC per ordering. Dynamic slots always use original indices.
 pub(crate) struct AugmentedKktCache {
-    col_ptr: Vec<usize>,
-    row_ind: Vec<usize>,
-    /// Q off-diag + A^T + Q diag + constraint diag placeholder。反復毎に対角を書き換える。
-    static_values: Vec<f64>,
+    matrix: CscMatrix,
+    q_diag: std::sync::Arc<[f64]>,
     diag_var_slot: Vec<usize>,
-    /// 制約 k ∈ 0..m_ext の対角 slot (values[slot] = -(σ_k + δ_d) で上書き)
     diag_con_slot: Vec<usize>,
-    n: usize,
-    m_ext: usize,
 }
 
 impl AugmentedKktCache {
-    /// 反復毎に呼ぶ: σ/δ_p/δ_d を template に反映した CscMatrix を返す。
-    /// O(nnz + n + m_ext) — sort/compress を行わないため `from_triplets` より大幅に速い。
-    pub(crate) fn materialize(&self, sigma_vec: &[f64], delta_p: f64, delta_d: f64) -> CscMatrix {
-        debug_assert_eq!(sigma_vec.len(), self.m_ext);
-        let mut values = self.static_values.clone();
-        for j in 0..self.n {
-            values[self.diag_var_slot[j]] += delta_p;
-        }
-        for k in 0..self.m_ext {
-            values[self.diag_con_slot[k]] = -(sigma_vec[k] + delta_d);
-        }
-        let total = self.n + self.m_ext;
-        CscMatrix::from_raw_parts(
-            total,
-            total,
-            self.col_ptr.clone(),
-            self.row_ind.clone(),
-            values,
-        )
+    pub(crate) fn matrix(&self) -> &CscMatrix {
+        &self.matrix
     }
 
-    /// AMD 置換を適用した permuted aug_mat キャッシュを生成する。
-    /// 1 回計算しておき、`PermutedAugmentedKkt::materialize` を反復毎に呼ぶ。
-    /// permute_sym_upper の sort/compress を回避する (BOYD2 で 15-20ms/call 削減)。
-    pub(crate) fn permute(&self, perm: &[usize]) -> PermutedAugmentedKkt {
-        let total = self.n + self.m_ext;
+    /// Reset from Q rather than accumulating regularization across retries.
+    pub(crate) fn materialize(
+        &mut self,
+        sigma_vec: &[f64],
+        delta_p: f64,
+        delta_d: f64,
+    ) -> &CscMatrix {
+        debug_assert_eq!(sigma_vec.len(), self.diag_con_slot.len());
+        let values = self.matrix.values_mut();
+        for (&slot, &base) in self.diag_var_slot.iter().zip(self.q_diag.iter()) {
+            values[slot] = base + delta_p;
+        }
+        for (&slot, &sigma) in self.diag_con_slot.iter().zip(sigma_vec) {
+            values[slot] = -(sigma + delta_d);
+        }
+        &self.matrix
+    }
+
+    /// Permute once. Each upper-triangular column ends with its diagonal,
+    /// including the reserved zeros, regardless of the current regularization.
+    pub(crate) fn permute(&self, perm: &[usize]) -> Self {
+        let total = self.matrix.ncols();
         debug_assert_eq!(perm.len(), total);
-
-        let mut inv_perm = vec![0usize; total];
-        for (k, &i) in perm.iter().enumerate() {
-            inv_perm[i] = k;
-        }
-
-        let nnz = self.row_ind.len();
-        let mut perm_entries: Vec<(usize, usize, usize)> = Vec::with_capacity(nnz); // (new_row, new_col, orig_slot)
-        for col in 0..total {
-            let cs = self.col_ptr[col];
-            let ce = self.col_ptr[col + 1];
-            let new_col_for_orig_col = inv_perm[col];
-            for s in cs..ce {
-                let row = self.row_ind[s];
-                let new_row = inv_perm[row];
-                let new_col = new_col_for_orig_col;
-                let (r, c) = if new_row <= new_col {
-                    (new_row, new_col)
-                } else {
-                    (new_col, new_row)
-                };
-                perm_entries.push((r, c, s));
-            }
-        }
-        perm_entries.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-
-        let mut new_col_ptr = Vec::with_capacity(total + 1);
-        let mut new_row_ind = Vec::with_capacity(nnz);
-        let mut new_static_values = Vec::with_capacity(nnz);
-        let mut orig_slot_for_new_slot = Vec::with_capacity(nnz);
-        let mut new_diag_var_slot = vec![usize::MAX; self.n];
-        let mut new_diag_con_slot = vec![usize::MAX; self.m_ext];
-
-        new_col_ptr.push(0);
-        let mut cur_col = 0usize;
-        for &(r, c, orig_s) in &perm_entries {
-            while cur_col < c {
-                new_col_ptr.push(new_row_ind.len());
-                cur_col += 1;
-            }
-            let new_slot = new_row_ind.len();
-            new_row_ind.push(r);
-            new_static_values.push(self.static_values[orig_s]);
-            orig_slot_for_new_slot.push(orig_s);
-            if r == c {
-                let orig_idx = perm[c];
-                if orig_idx < self.n {
-                    new_diag_var_slot[orig_idx] = new_slot;
-                } else {
-                    new_diag_con_slot[orig_idx - self.n] = new_slot;
-                }
-            }
-        }
-        while cur_col < total {
-            new_col_ptr.push(new_row_ind.len());
-            cur_col += 1;
-        }
-
-        debug_assert!(new_diag_var_slot.iter().all(|&s| s != usize::MAX));
-        debug_assert!(new_diag_con_slot.iter().all(|&s| s != usize::MAX));
-
-        PermutedAugmentedKkt {
-            col_ptr: new_col_ptr,
-            row_ind: new_row_ind,
-            static_values: new_static_values,
-            diag_var_slot: new_diag_var_slot,
-            diag_con_slot: new_diag_con_slot,
-            n: self.n,
-            m_ext: self.m_ext,
-        }
-    }
-}
-
-/// AMD 置換済みキャッシュ。`permute_sym_upper` を事前計算しておき再因子化コストを削減する。
-pub(crate) struct PermutedAugmentedKkt {
-    col_ptr: Vec<usize>,
-    row_ind: Vec<usize>,
-    static_values: Vec<f64>,
-    diag_var_slot: Vec<usize>,
-    diag_con_slot: Vec<usize>,
-    n: usize,
-    m_ext: usize,
-}
-
-impl PermutedAugmentedKkt {
-    pub(crate) fn materialize(&self, sigma_vec: &[f64], delta_p: f64, delta_d: f64) -> CscMatrix {
-        debug_assert_eq!(sigma_vec.len(), self.m_ext);
-        let mut values = self.static_values.clone();
-        for j in 0..self.n {
-            values[self.diag_var_slot[j]] += delta_p;
-        }
-        for k in 0..self.m_ext {
-            values[self.diag_con_slot[k]] = -(sigma_vec[k] + delta_d);
-        }
-        let total = self.n + self.m_ext;
-        CscMatrix::from_raw_parts(
+        let (cols, rows, values) = otspot_num::linalg::amd::permute_sym_upper(
             total,
-            total,
-            self.col_ptr.clone(),
-            self.row_ind.clone(),
-            values,
-        )
+            self.matrix.col_ptr(),
+            self.matrix.row_ind(),
+            self.matrix.values(),
+            perm,
+        );
+        let mut slots = vec![0; total];
+        for (j, &original) in perm.iter().enumerate() {
+            let slot = cols[j + 1] - 1;
+            debug_assert_eq!(rows[slot], j);
+            slots[original] = slot;
+        }
+        let diag_con_slot = slots.split_off(self.q_diag.len());
+        Self {
+            matrix: CscMatrix::from_raw_parts(total, total, cols, rows, values),
+            q_diag: self.q_diag.clone(),
+            diag_var_slot: slots,
+            diag_con_slot,
+        }
     }
 }
 
@@ -375,14 +288,15 @@ pub(crate) fn build_augmented_cache(q: &CscMatrix, a_ext: &CscMatrix) -> Augment
     debug_assert!(diag_var_slot.iter().all(|&s| s != usize::MAX));
     debug_assert!(diag_con_slot.iter().all(|&s| s != usize::MAX));
 
+    let q_diag = diag_var_slot
+        .iter()
+        .map(|&slot| static_values[slot])
+        .collect();
     AugmentedKktCache {
-        col_ptr,
-        row_ind,
-        static_values,
+        matrix: CscMatrix::from_raw_parts(total, total, col_ptr, row_ind, static_values),
+        q_diag,
         diag_var_slot,
         diag_con_slot,
-        n,
-        m_ext,
     }
 }
 
@@ -845,5 +759,165 @@ mod tests {
         let cts = vec![CT::Le, CT::Ge, CT::Eq];
         let collapsed = collapse_extended_dual(&dual_ext, 3, &cts);
         assert_eq!(collapsed, vec![1.0, -2.0, 3.0]);
+    }
+    #[test]
+    fn augmented_materialize_reuses_csc_and_preserves_residuals() {
+        use std::mem::size_of_val;
+
+        #[derive(Default, Debug)]
+        struct Copies {
+            structure_count: usize,
+            structure_bytes: usize,
+            value_count: usize,
+            value_bytes: usize,
+        }
+
+        fn pointers(matrix: &CscMatrix) -> [*const (); 3] {
+            [
+                matrix.col_ptr().as_ptr().cast(),
+                matrix.row_ind().as_ptr().cast(),
+                matrix.values().as_ptr().cast(),
+            ]
+        }
+
+        impl Copies {
+            fn observe(&mut self, source: [*const (); 3], matrix: &CscMatrix) {
+                let current = pointers(matrix);
+                for (idx, bytes) in [size_of_val(matrix.col_ptr()), size_of_val(matrix.row_ind())]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if source[idx] != current[idx] {
+                        self.structure_count += 1;
+                        self.structure_bytes += bytes;
+                    }
+                }
+                if source[2] != current[2] {
+                    self.value_count += 1;
+                    self.value_bytes += size_of_val(matrix.values());
+                }
+            }
+        }
+
+        // The missing Q[1,1] is a structural diagonal even when rho returns to zero.
+        let q = upper_tri_csc(2, &[(0, 0, 2.), (0, 1, -1.)]);
+        let a = CscMatrix::from_triplets(&[0, 1, 1], &[0, 0, 1], &[3., 4., -2.], 2, 2).unwrap();
+        let mut cache = build_augmented_cache(&q, &a);
+        let perm = [3, 1, 0, 2];
+        let mut permuted = cache.permute(&perm);
+        let mut copies = [Copies::default(), Copies::default()];
+        let mut baseline = Copies::default();
+        // Compare to the live templates, never to a freed allocation's address.
+        let templates = [pointers(cache.matrix()), pointers(permuted.matrix())];
+        const UPDATES: usize = 128;
+        for iter in 0..UPDATES {
+            let rho = if iter % 2 == 0 { 0. } else { 0.25 };
+            let delta = (iter % 3) as f64 / 8.;
+            let sigma = [0., iter as f64 / 16.];
+            let original = cache.materialize(&sigma, rho, delta);
+            let reordered = permuted.materialize(&sigma, rho, delta);
+            let cloned = original.clone();
+            baseline.observe(templates[0], &cloned);
+
+            let dense = [
+                [2. + rho, -1., 3., 4.],
+                [-1., rho, 0., -2.],
+                [3., 0., -delta, 0.],
+                [4., -2., 0., -(sigma[1] + delta)],
+            ];
+            for (idx, (mat, order)) in [(original, [0, 1, 2, 3]), (reordered, perm)]
+                .into_iter()
+                .enumerate()
+            {
+                copies[idx].observe(templates[idx], mat);
+                let mut seen_diag = [false; 4];
+                for (col, seen) in seen_diag.iter_mut().enumerate() {
+                    let (rows, vals) = mat.column(col);
+                    for (&row, &val) in rows.iter().zip(vals) {
+                        *seen |= row == col;
+                        assert_eq!(val.to_bits(), dense[order[row]][order[col]].to_bits());
+                    }
+                }
+                assert!(seen_diag.into_iter().all(|v| v));
+                for x in [[1., -2., 3., -4.], [0., 1., 0., 1.]] {
+                    let mut kx = [0.; 4];
+                    otspot_num::linalg::minres::matvec_sym_upper(
+                        mat,
+                        &order.map(|j| x[j]),
+                        &mut kx,
+                    );
+                    for i in 0..4 {
+                        let rhs = dense[order[i]]
+                            .iter()
+                            .zip(x)
+                            .map(|(a, b)| a * b)
+                            .sum::<f64>();
+                        assert_eq!(kx[i] - rhs, 0.);
+                    }
+                }
+            }
+        }
+        assert_eq!(baseline.structure_count, 2 * UPDATES);
+        assert_eq!(
+            baseline.structure_bytes,
+            (5 + 8) * size_of::<usize>() * UPDATES
+        );
+        assert_eq!(baseline.value_count, UPDATES);
+        assert_eq!(baseline.value_bytes, 8 * size_of::<f64>() * UPDATES);
+        for c in copies {
+            assert_eq!(
+                (
+                    c.structure_count,
+                    c.structure_bytes,
+                    c.value_count,
+                    c.value_bytes
+                ),
+                (0, 0, 0, 0),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_augmented_caches_isolate_equal_nnz_different_patterns() {
+        let q = upper_tri_csc(2, &[(0, 0, 3.), (1, 1, 4.)]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for column in 0..2 {
+                let q = &q;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    // The only constraint couples to a different variable per worker.
+                    let a = CscMatrix::from_triplets(&[0], &[column], &[2.], 1, 2).unwrap();
+                    let mut cache = build_augmented_cache(q, &a);
+                    let perm = [2, 1, 0];
+                    let mut permuted = cache.permute(&perm);
+                    let x = [1., 2., 3.];
+                    for step in 0..128 {
+                        let rho = (step + column) as f64 / 8.;
+                        let sigma = [1. + column as f64];
+                        let mut rhs = [
+                            3. + rho,
+                            2. * (4. + rho),
+                            2. * x[column] - 3. * (sigma[0] + rho),
+                        ];
+                        rhs[column] += 2. * x[2];
+                        for (matrix, order) in [
+                            (cache.materialize(&sigma, rho, rho), [0, 1, 2]),
+                            (permuted.materialize(&sigma, rho, rho), perm),
+                        ] {
+                            let mut actual = [0.; 3];
+                            otspot_num::linalg::minres::matvec_sym_upper(
+                                matrix,
+                                &order.map(|j| x[j]),
+                                &mut actual,
+                            );
+                            assert_eq!(actual, order.map(|i| rhs[i]));
+                        }
+                    }
+                });
+            }
+        });
     }
 }

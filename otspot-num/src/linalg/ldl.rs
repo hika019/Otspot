@@ -23,8 +23,8 @@ use faer::sparse::linalg::cholesky::{
 };
 use faer::sparse::linalg::SupernodalThreshold;
 #[cfg(test)]
-use faer::sparse::Triplet;
-use faer::sparse::{SparseColMat, SymbolicSparseColMat};
+use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use std::sync::Arc;
 use std::time::Instant;
 #[cfg(test)]
@@ -148,30 +148,11 @@ impl LdlFactorizationAmd {
 
 // ── Internal helpers ───────────────────────────────────────────────────────────
 
-/// 上三角 CscMatrix を faer SparseColMat（上三角）に変換する。
-///
-/// 上三角エントリ (i, j) with i ≤ j をそのまま faer 形式に変換する。
-/// 高レベル API に Side::Upper で渡すために使用する。
-///
-/// CSC は既に列優先・行昇順で整列されている前提なので、triplet を経由せず
-/// SymbolicSparseColMat::new_checked + SparseColMat::new で直接構築する。
-/// `try_new_from_triplets` の sort/compress を回避し、BOYD2 で 5ms → ~1ms 級。
-pub(super) fn csc_upper_to_faer_upper(mat: &CscMatrix) -> SparseColMat<usize, f64> {
+/// Borrow the sorted upper CSC in place. Only the factors outlive this view.
+pub(super) fn csc_upper_to_faer_upper(mat: &CscMatrix) -> SparseColMatRef<'_, usize, f64> {
     let n = mat.nrows;
-    let symbolic =
-        SymbolicSparseColMat::new_checked(n, n, mat.col_ptr.clone(), None, mat.row_ind.clone());
-    SparseColMat::new(symbolic, mat.values.clone())
-}
-
-/// 上三角 CscMatrix を所有権ごと faer SparseColMat（上三角）へ変換する（コピーなし）。
-///
-/// `csc_upper_to_faer_upper` との数値挙動はビット単位で同一（同じ buffer 内容が
-/// faer 側に渡るだけ）。毎回構築される行列をムーブで渡せる呼び出し側
-/// (AAT 直接法の再構築ループ等) で 3 storage の per-call clone を消す目的。
-fn csc_upper_to_faer_upper_owned(mat: CscMatrix) -> SparseColMat<usize, f64> {
-    let n = mat.nrows;
-    let symbolic = SymbolicSparseColMat::new_checked(n, n, mat.col_ptr, None, mat.row_ind);
-    SparseColMat::new(symbolic, mat.values)
+    let symbolic = SymbolicSparseColMatRef::new_checked(n, n, mat.col_ptr(), None, mat.row_ind());
+    SparseColMatRef::new(symbolic, mat.values())
 }
 
 /// 対角要素の符号ベクトルを抽出する（LdltRegularization sign-aware 用）。
@@ -203,7 +184,7 @@ pub(crate) fn extract_diagonal_signs(
 /// Side::Upper で渡すため a_upper は上三角 faer SparseColMat であること。
 /// SymmetricOrdering::Identity: AMD は外部で処理済みのため faer 内部では行わない。
 pub(super) fn build_symbolic_hl(
-    a_upper: &SparseColMat<usize, f64>,
+    a_upper: SparseColMatRef<'_, usize, f64>,
 ) -> Result<SymbolicCholesky<usize>, LdlError> {
     factorize_symbolic_cholesky(
         a_upper.symbolic(),
@@ -236,7 +217,7 @@ fn do_numeric_factorize(
     do_numeric_factorize_with_cache(mat, signs, deadline, max_l_nnz, None, par)
 }
 
-/// `do_numeric_factorize` の借用引数版（faer 変換時に 3 storage をコピー）。
+/// Reuse symbolic analysis only for the same pre-permuted pattern.
 fn do_numeric_factorize_with_cache(
     mat: &CscMatrix,
     signs: Option<&[i8]>,
@@ -246,38 +227,9 @@ fn do_numeric_factorize_with_cache(
     par: faer::Par,
 ) -> Result<(Arc<SymbolicCholesky<usize>>, Vec<f64>), LdlError> {
     let a_upper = csc_upper_to_faer_upper(mat);
-    do_numeric_factorize_from_upper(a_upper, signs, deadline, max_l_nnz, cached_symbolic, par)
-}
-
-/// `do_numeric_factorize_with_cache` の所有権引数版。
-///
-/// 変換は buffer ムーブのみで、借用版と数値挙動はビット単位で同一。
-fn do_numeric_factorize_owned(
-    mat: CscMatrix,
-    signs: Option<&[i8]>,
-    deadline: Option<Instant>,
-    max_l_nnz: Option<usize>,
-    cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
-    par: faer::Par,
-) -> Result<(Arc<SymbolicCholesky<usize>>, Vec<f64>), LdlError> {
-    let a_upper = csc_upper_to_faer_upper_owned(mat);
-    do_numeric_factorize_from_upper(a_upper, signs, deadline, max_l_nnz, cached_symbolic, par)
-}
-
-/// 数値因子化コア。`cached_symbolic` が `Some` のときは `build_symbolic_hl` を
-/// skip して numeric 因子化のみ実行する。pattern 不変な IPM 反復で symbolic
-/// コストを削れる。
-fn do_numeric_factorize_from_upper(
-    a_upper: SparseColMat<usize, f64>,
-    signs: Option<&[i8]>,
-    deadline: Option<Instant>,
-    max_l_nnz: Option<usize>,
-    cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
-    par: faer::Par,
-) -> Result<(Arc<SymbolicCholesky<usize>>, Vec<f64>), LdlError> {
     let symbolic: Arc<SymbolicCholesky<usize>> = match cached_symbolic {
         Some(s) => s,
-        None => Arc::new(build_symbolic_hl(&a_upper)?),
+        None => Arc::new(build_symbolic_hl(a_upper)?),
     };
 
     // symbolic 完了後・numeric 前に L_nnz チェック (memory budget)。
@@ -299,21 +251,13 @@ fn do_numeric_factorize_from_upper(
         }
     }
 
-    let owned_signs = signs.map(|s| s.to_vec());
-    let l_values = factorize_numeric_with_deadline_check(
-        &symbolic,
-        &a_upper,
-        owned_signs.as_deref(),
-        par,
-        deadline,
-    )?;
-
+    let l_values = factorize_numeric_with_deadline_check(&symbolic, a_upper, signs, par, deadline)?;
     Ok((symbolic, l_values))
 }
 
 fn run_numeric_factorization(
     symbolic: &SymbolicCholesky<usize>,
-    a_upper: &SparseColMat<usize, f64>,
+    a_upper: SparseColMatRef<'_, usize, f64>,
     signs: Option<&[i8]>,
     par: faer::Par,
 ) -> Result<Vec<f64>, LdlError> {
@@ -338,7 +282,7 @@ fn run_numeric_factorization(
     symbolic
         .factorize_numeric_ldlt(
             &mut l_values,
-            a_upper.rb(),
+            a_upper,
             faer::Side::Upper,
             regularization,
             par,
@@ -351,7 +295,7 @@ fn run_numeric_factorization(
 
 fn factorize_numeric_with_deadline_check(
     symbolic: &SymbolicCholesky<usize>,
-    a_upper: &SparseColMat<usize, f64>,
+    a_upper: SparseColMatRef<'_, usize, f64>,
     signs: Option<&[i8]>,
     par: faer::Par,
     deadline: Option<Instant>,
@@ -512,7 +456,7 @@ fn is_q_psd_by_cholesky_impl(
     let shift = (shift_factor * fp_threshold).max(shift_factor * f64::EPSILON);
     let q_shifted = upper_tri_with_diag_shift(&q_upper, shift);
     let a_upper = csc_upper_to_faer_upper(&q_shifted);
-    let symbolic = match build_symbolic_hl(&a_upper) {
+    let symbolic = match build_symbolic_hl(a_upper) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -534,7 +478,7 @@ fn is_q_psd_by_cholesky_impl(
 
             let result = simplicial::factorize_simplicial_numeric_ldlt::<usize, f64>(
                 &mut l_values,
-                a_upper.rb(),
+                a_upper,
                 reg,
                 simp_sym,
                 stack,
@@ -564,7 +508,7 @@ fn is_q_psd_by_cholesky_impl(
 
             let result = symbolic.factorize_numeric_ldlt(
                 &mut l_values,
-                a_upper.rb(),
+                a_upper,
                 faer::Side::Upper,
                 reg,
                 faer::Par::Seq,
@@ -618,19 +562,9 @@ pub fn factorize_budget(mat: &CscMatrix, max_l_nnz: usize) -> Result<LdlFactoriz
     })
 }
 
-/// `factorize` の所有権引数版。`factorize(&mat)` と結果はビット単位で同一で、
-/// 変換時の 3 storage コピーが発生しない。毎回構築した行列をムーブで渡す
-/// 呼び出し側用。
+/// Consume the input and release its buffers after factorization.
 pub fn factorize_owned(mat: CscMatrix) -> Result<LdlFactorization, LdlError> {
-    let n = mat.nrows;
-    let (symbolic, l_values) =
-        do_numeric_factorize_owned(mat, None, None, None, None, DEFAULT_PAR)?;
-    Ok(LdlFactorization {
-        symbolic,
-        l_values,
-        n,
-        par: DEFAULT_PAR,
-    })
+    factorize(&mat)
 }
 
 /// `factorize_budget` の所有権引数版。`factorize_budget(&mat, max_l_nnz)` と
@@ -640,15 +574,7 @@ pub fn factorize_budget_owned(
     mat: CscMatrix,
     max_l_nnz: usize,
 ) -> Result<LdlFactorization, LdlError> {
-    let n = mat.nrows;
-    let (symbolic, l_values) =
-        do_numeric_factorize_owned(mat, None, None, Some(max_l_nnz), None, DEFAULT_PAR)?;
-    Ok(LdlFactorization {
-        symbolic,
-        l_values,
-        n,
-        par: DEFAULT_PAR,
-    })
+    factorize_budget(&mat, max_l_nnz)
 }
 
 /// `factorize` の per-call parallelism 指定版。
@@ -708,7 +634,7 @@ pub fn factorize_quasidefinite_with_cached_perm_budget_par(
     let perm_mat = CscMatrix::from_raw_parts(n, n, new_col_ptr, new_row_ind, new_values);
     let signs = extract_diagonal_signs(n, &perm_mat.col_ptr, &perm_mat.row_ind, &perm_mat.values);
     let (symbolic, l_values) =
-        do_numeric_factorize_owned(perm_mat, Some(&signs), deadline, max_l_nnz, None, par)?;
+        do_numeric_factorize(&perm_mat, Some(&signs), deadline, max_l_nnz, par)?;
     Ok(LdlFactorizationAmd {
         symbolic,
         l_values,
@@ -720,7 +646,8 @@ pub fn factorize_quasidefinite_with_cached_perm_budget_par(
 
 /// AMD 置換適用済みの行列を受け取る per-call parallelism + symbolic キャッシュ版。
 /// `cached_symbolic` が `Some` のときは `build_symbolic_hl` を skip して再利用する。
-/// caller は `factor.symbolic_arc()` で取得して次回呼び出しに渡せる。
+/// 同一の置換と CSC 構造（次元・列境界・行番号と格納順）で値だけを更新する場合に限り
+/// `factor.symbolic_arc()` を渡せる。置換や構造が変わった場合は `None` を渡す。
 pub fn factorize_quasidefinite_pre_permuted_cached_par(
     pre_permuted_mat: &CscMatrix,
     perm: &[usize],
@@ -797,6 +724,89 @@ mod tests {
             }
         }
         CscMatrix::from_raw_parts(n, n, col_ptr, row_ind, values)
+    }
+
+    #[test]
+    fn faer_input_reuses_all_csc_buffers() {
+        use std::mem::size_of_val;
+
+        let mut mat = upper_tri_csc(2, &[(0, 0, 4.), (0, 1, 0.), (1, 1, -2.)]);
+        let mut copies = 0;
+        let mut bytes = 0;
+        for step in 0..100 {
+            mat.values_mut()[1] = f64::from(step) / 100.;
+            let view = csc_upper_to_faer_upper(&mat);
+            let pattern = view.symbolic();
+            for (same, size) in [
+                (
+                    std::ptr::eq(pattern.col_ptr(), mat.col_ptr()),
+                    size_of_val(mat.col_ptr()),
+                ),
+                (
+                    std::ptr::eq(pattern.row_idx(), mat.row_ind()),
+                    size_of_val(mat.row_ind()),
+                ),
+                (
+                    std::ptr::eq(view.val(), mat.values()),
+                    size_of_val(mat.values()),
+                ),
+            ] {
+                if !same {
+                    copies += 1;
+                    bytes += size;
+                }
+            }
+        }
+        assert_eq!((copies, bytes), (0, 0), "CSC buffer copies and bytes");
+    }
+
+    #[test]
+    fn cached_ldl_factors_survive_value_updates_and_input_drop() {
+        // Original K = [[4, a], [a, -2]], stored in reversed order.
+        let mut mat = upper_tri_csc(2, &[(0, 0, -2.), (0, 1, 0.), (1, 1, 4.)]);
+        let factor = |m: &CscMatrix, plan| {
+            factorize_quasidefinite_pre_permuted_cached_par(
+                m,
+                &[1, 0],
+                None,
+                None,
+                plan,
+                DEFAULT_PAR,
+            )
+            .unwrap()
+        };
+        let first = factor(&mat, None);
+        let plan = first.symbolic_arc();
+        for step in 1..=100 {
+            let a = f64::from(step) / 100.;
+            mat.values_mut()[1] = a;
+            let current = factor(&mat, Some(Arc::clone(&plan)));
+            assert!(Arc::ptr_eq(&plan, &current.symbolic_arc()));
+            assert_eq!(mat.values(), &[-2., a, 4.]);
+            let mut x = [0.; 2];
+            current.solve(&[4. - a, a + 2.], &mut x);
+            assert!((x[0] - 1.).abs() <= 8. * f64::EPSILON);
+            assert!((x[1] + 1.).abs() <= 8. * f64::EPSILON);
+        }
+        drop(mat);
+        let mut x = [0.; 2];
+        first.solve(&[8., 6.], &mut x);
+        assert_eq!(x, [2., -3.]);
+
+        // Both workers solve the original diag(4, -2) with private outputs.
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (rhs, expected) in [([-12., 4.], [-3., -2.]), ([2., -8.], [0.5, 4.])] {
+                let first = &first;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    let mut solution = [0.; 2];
+                    first.solve(&rhs, &mut solution);
+                    assert_eq!(solution, expected);
+                });
+            }
+        });
     }
 
     /// `factorize_owned` / `factorize_budget_owned` は借用版と L 因子・solve 解が
