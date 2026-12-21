@@ -28,6 +28,12 @@ jobs:
       - name: Tests (QP diagnostics, synthetic)
         run: cargo nextest run --release --features parallel -p otspot-core --test qp_diag_real_solve --test-threads 3
 
+      - name: Verify conic certificates in original coordinates
+        run: |
+          python3 scripts/test_conic_verify.py
+          cargo build --release --features parallel --example solve_cbf
+          python3 scripts/test_conic_dump.py target/release/examples/solve_cbf
+
   test-integration:
     name: Tests (integration, real data)
     runs-on: ubuntu-latest

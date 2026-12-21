@@ -41,7 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conic_harness import (classify, default_binary, binary_provenance,
-                           solve_one)  # noqa: E402
+                           parse_runner_args, solve_one)  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -80,6 +80,7 @@ def manifest_covers_request(manifest: dict, scales: set, seeds: set,
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    verify = getattr(args, "verify_certificate", False)
     suite = Path(args.suite_root)
     run_root = Path(args.run_root)
     run_root.mkdir(parents=True, exist_ok=True)
@@ -119,6 +120,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     problems = [p for p in problems
                 if p["scale"] in scales and p["seed"] in seeds
                 and p["family"] in fams]
+    if verify and not problems:
+        print("[sweep] no problems selected for certificate verification", file=sys.stderr)
+        return 2
     print(f"[sweep] {len(problems)} problems; binary={prov['path']} "
           f"sha256={str(prov['sha256'])[:12]}…")
     measure_solve = HERE / "measure_solve.py"
@@ -128,7 +132,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         binary=binary, measure_solve=measure_solve,
                         run_root=run_root, unit_prefix="cnsweep",
                         mem_max=args.mem_max, ext_timeout=args.timeout,
-                        eps=args.eps)
+                        eps=args.eps, verify_certificate=verify)
         rec.update({"problem": p["problem"], "family": p["family"],
                     "scale": p["scale"], "seed": p["seed"],
                     "nnz": p["nnz"], "n_vars": p["n_vars"],
@@ -157,10 +161,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "measure_contract": "v2 (issue 156): 終了後 sleep なし wall / メモリ指標分離 "
                             "(cgroup charge peak vs process maxrss) / 証拠階層 OOM 分類",
         "binary": prov, "binary_provenance_note":
-            "Rust 側は無変更 (本 branch は python/harness のみ)。バイナリは "
-            "conic/cbf/otspot-num 最終更新 commit 以降のビルドを指す "
-            "(sha256 + mtime + repo_commit で識別)。",
-        "options": {"eps": args.eps, "ext_timeout_s": args.timeout,
+            "sha256 は実行ファイル、repo_commit は計測時の作業ツリーの HEAD を示す。",
+        "options": {"eps": args.eps, "verify_certificate": verify,
+                    "ext_timeout_s": args.timeout,
                     "jobs": args.jobs, "mem_max": args.mem_max,
                     "obj_tol_rel": tol_rel, "obj_tol_abs": tol_abs},
         "total_wall_s": round(total_s, 1),
@@ -170,7 +173,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     with jsonl.open("w") as f:
         f.write(json.dumps({"_meta": header}, ensure_ascii=False) + "\n")
         for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.write(json.dumps(r, ensure_ascii=False, allow_nan=not verify) + "\n")
 
     csv_path = Path(args.csv)
     # メモリ 2 指標は分離列 (issue 156 計測契約 v2)。peak_rss_bytes なる
@@ -248,8 +251,7 @@ def main() -> int:
     ap.add_argument("--obj-tol-rel", type=float, default=1e-5)
     ap.add_argument("--obj-tol-abs", type=float, default=1e-8)
     ap.add_argument("--skip-generate", action="store_true")
-    args = ap.parse_args()
-    return cmd_run(args)
+    return cmd_run(parse_runner_args(ap))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ sidecar (run.env) と solve_cbf の CSV 行を突合してバグフロンティ�
 
 分類 (混同禁止 — 「解が出た」と「収束した」、「TIMEOUT」と「非収束」を潰さない):
   OK                  solve_cbf=Optimal かつ 予測目的値と許容差内
+  CERTIFICATE_FAILED   --verify-certificate で Optimal の証明書を検証できない
   OBJ_MISMATCH        Optimal だが予測目的値と不一致 (④収束したが値が違う)
   NO_OPT_PROOF        SuboptimalSolution / LocallyOptimal 相当
                       (③実行可能解あり ≠ ④最適性証明なし)
@@ -29,6 +30,8 @@ sidecar (run.env) と solve_cbf の CSV 行を突合してバグフロンティ�
 from __future__ import annotations
 
 import hashlib
+import math
+import tempfile
 import subprocess
 import sys
 from pathlib import Path
@@ -103,9 +106,26 @@ def binary_provenance(binary: Path, repo: Path) -> dict:
     return prov
 
 
+def parse_runner_args(parser):
+    """Share the opt-in flag and solve_cbf's open (0, 1) tolerance domain."""
+    parser.add_argument("--verify-certificate", action="store_true",
+                        help="solve_cbf --dump の元座標証明書を独立検証する")
+    args = parser.parse_args()
+    if args.verify_certificate:
+        try:
+            eps = float(args.eps)
+        except ValueError:
+            parser.error("--eps must be numeric")
+        if not 0 < eps < 1:
+            parser.error("--eps must be finite and in (0, 1)")
+    return args
+
+
 def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
               run_root: Path, unit_prefix: str, mem_max: str,
-              ext_timeout: float, eps: float) -> dict:
+              ext_timeout: float, eps: float, verify_certificate: bool = False,
+              original: Path | None = None, permutation_seed: int | None = None,
+              row_scale: float = 1., objective_scale: float = 1.) -> dict:
     """1 問題を measure_solve.py 経由で解いて記録 dict を返す。
 
     メモリ・終了関係のフィールドは計測契約 v2 (issue 156) で分離:
@@ -114,10 +134,17 @@ def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
     は process_maxrss_bytes の互換コピーで、異なる指標の max ではない。
     """
     run_dir = run_root / name
+    dump_args = []
+    if verify_certificate:
+        # Isolate both the certificate and the measurement sidecars per attempt.
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(dir=run_dir, prefix="verify-"))
+        dump_root = run_dir / "dump"
+        dump_args = ["--dump", str(dump_root)]
     cmd = [sys.executable, str(measure_solve), "--run-dir", str(run_dir),
            "--unit-name", f"{unit_prefix}-{name[:40]}",
            "--mem-max", mem_max, "--ext-timeout", str(ext_timeout),
-           "--", str(binary), "--eps", str(eps), str(cbf)]
+           "--", str(binary), "--eps", str(eps), *dump_args, str(cbf)]
     subprocess.run(cmd, capture_output=True)
     env = _read_env(run_dir / "run.env")
     rec = {
@@ -150,12 +177,27 @@ def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
             parts = line.split(",")
             if len(parts) == 5 and parts[0] == name:
                 rec["solver_status"] = parts[1]
-                try:
-                    rec["objective"] = float(parts[2])
-                except ValueError:
-                    pass
+                rec["objective"] = _float(parts[2])
                 rec["solver_iters"] = _int(parts[3])
                 rec["solver_time_s"] = _float(parts[4])
+    if verify_certificate:
+        from conic_verify import verify_certificate as verify
+        dump = dump_root / cbf.stem / "dump.txt.unscaled"
+        rec["certificate_dump"] = str(dump)
+        if rec["run_class"] == "OK":
+            rec["certificate"] = verify(
+                cbf, dump, status=rec["solver_status"] or "",
+                objective=rec["objective"], eps=float(eps), original=original,
+                permutation_seed=permutation_seed, row_scale=row_scale,
+                objective_scale=objective_scale)
+        else:
+            rec["certificate"] = {
+                "verified": False, "reason": rec["run_class"],
+                "metrics": {}, "eps": float(eps)}
+        # Non-finite CSV fields are evidence for the verifier, never JSON numbers.
+        for key in ("objective", "solver_time_s"):
+            if rec[key] is not None and not math.isfinite(rec[key]):
+                rec[key] = None
     return rec
 
 
@@ -181,19 +223,21 @@ def classify(rec: dict, expected: float | None, tol_rel: float,
     if cls is None and st != "Optimal":
         return f"SOLVER_UNKNOWN_{st}", None
     obj = rec["objective"]
-    if st == "Optimal" and obj is None:
-        return "SOLVER_UNKNOWN_no_objective", None
+    rel = None
     if expected is not None and obj is not None:
-        denom = max(1.0, abs(expected))
-        rel = abs(obj - expected) / denom
-        if cls is not None:
-            return cls, rel
-        ok = rel <= tol_rel or abs(obj - expected) <= tol_abs
-        return ("OK" if ok else "OBJ_MISMATCH"), rel
-    # 比較不能 (オラクルまたは solver 値が欠損)。失敗状態はそのまませる。
+        rel = abs(obj - expected) / max(1.0, abs(expected))
+        if "certificate" in rec and not math.isfinite(rel):
+            rel = None
     if cls is not None:
-        return cls, None
-    return "NO_ORACLE", None
+        return cls, rel
+    if "certificate" in rec and not rec["certificate"]["verified"]:
+        return "CERTIFICATE_FAILED", rel
+    if obj is None:
+        return "SOLVER_UNKNOWN_no_objective", None
+    if expected is None:
+        return "NO_ORACLE", None
+    ok = rel is not None and (rel <= tol_rel or abs(obj - expected) <= tol_abs)
+    return ("OK" if ok else "OBJ_MISMATCH"), rel
 
 
 def _read_env(path: Path) -> dict:
