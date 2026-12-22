@@ -365,6 +365,17 @@ def apply_permutation(doc: CbfDoc, seed: int) -> CbfDoc:
     return out
 
 
+def reverse_constraint_blocks(doc: CbfDoc) -> CbfDoc:
+    """Reverse the CON block order without permuting any cone internally."""
+    out = _clone(doc)
+    out.con_blocks.reverse()
+    rows = [doc.m - hi + j for _, lo, hi in doc.con_row_blocks()
+            for j in range(hi - lo)]
+    out.a_coord = {(rows[r], c): v for (r, c), v in doc.a_coord.items()}
+    out.b_coord = {rows[r]: v for r, v in doc.b_coord.items()}
+    return out
+
+
 def scale_objective(doc: CbfDoc, alpha: float) -> CbfDoc:
     """目的係数を alpha 倍 (alpha > 0)。最適値は alpha 倍が予測。"""
     if alpha <= 0:

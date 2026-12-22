@@ -125,6 +125,7 @@ def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
               run_root: Path, unit_prefix: str, mem_max: str,
               ext_timeout: float, eps: float, verify_certificate: bool = False,
               original: Path | None = None, permutation_seed: int | None = None,
+              reverse_blocks: bool = False,
               row_scale: float = 1., objective_scale: float = 1.) -> dict:
     """1 問題を measure_solve.py 経由で解いて記録 dict を返す。
 
@@ -188,7 +189,8 @@ def solve_one(*, name: str, cbf: Path, binary: Path, measure_solve: Path,
             rec["certificate"] = verify(
                 cbf, dump, status=rec["solver_status"] or "",
                 objective=rec["objective"], eps=float(eps), original=original,
-                permutation_seed=permutation_seed, row_scale=row_scale,
+                permutation_seed=permutation_seed, reverse_blocks=reverse_blocks,
+                row_scale=row_scale,
                 objective_scale=objective_scale)
         else:
             rec["certificate"] = {

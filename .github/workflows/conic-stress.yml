@@ -1,0 +1,66 @@
+name: Conic stress
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conic-stress
+  cancel-in-progress: false
+
+env:
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  RAYON_NUM_THREADS: "1"
+
+jobs:
+  strict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        scale: [1000, 10000, 100000, 1000000]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and check harness
+        run: |
+          mkdir -p stress
+          echo "$GITHUB_SHA scale=${{ matrix.scale }} expected=8" > stress/request.txt
+          python3 -m pip install numpy scipy cvxpy clarabel
+          python3 -m pip freeze > stress/packages.txt
+          python3 scripts/test_conic_gate.py
+          python3 scripts/test_conic_verify.py
+          cargo build --locked --release --features parallel --example solve_cbf
+      - name: Run strict sweep (four families, two seeds)
+        shell: bash
+        run: |
+          # Per-process address-space ceiling also covers generation and verification.
+          ulimit -v $((12 * 1024 * 1024))
+          set +e
+          timeout -k 30s 190m python3 -u scripts/run_conic_sweep.py \
+            --mode strict --scales "${{ matrix.scale }}" --seeds 1,2 \
+            --families socp_ball,socp_portfolio,qcqp_ball,qcqp_portfolio \
+            --suite-root stress/suite --run-root stress/runs \
+            --jsonl stress/out.jsonl --csv stress/out.csv --table-out stress/summary.md \
+            --jobs 1 --oracle-time-limit 180 --timeout 1000 --mem-max 12G --eps 1e-6 \
+            2>&1 | tee stress/run.log
+          rc=$?
+          echo "$rc" > stress/exit.code
+          exit "$rc"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: conic-stress-${{ matrix.scale }}
+          path: stress/
+          retention-days: 14
+          if-no-files-found: error

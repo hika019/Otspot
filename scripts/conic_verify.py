@@ -103,11 +103,17 @@ def _read_dump(path: Path, doc: CbfDoc):
 
 
 def _inverse(base: CbfDoc, doc: CbfDoc, point, seed: int | None,
-             row_scale: float, objective_scale: float):
+             row_scale: float, objective_scale: float, reverse_blocks: bool):
+    expected_blocks = base.con_blocks[::-1] if reverse_blocks else base.con_blocks
     if (doc.n, doc.m, doc.var_blocks, doc.con_blocks, doc.maximize) != (
-            base.n, base.m, base.var_blocks, base.con_blocks, base.maximize):
+            base.n, base.m, base.var_blocks, expected_blocks, base.maximize):
         raise ValueError("original and transformed layouts differ")
-    if seed is None:
+    if reverse_blocks:
+        if seed is not None:
+            raise ValueError("cannot combine block and within-block permutations")
+        cols = range(doc.n)
+        rows = [i for _, lo, hi in reversed(doc.con_row_blocks()) for i in range(lo, hi)]
+    elif seed is None:
         cols, rows = range(doc.n), range(doc.m)
     else:
         if has_var_side_cones(base):
@@ -137,7 +143,8 @@ def _inverse(base: CbfDoc, doc: CbfDoc, point, seed: int | None,
     z0 = [_finite(z[i] * (row_scale if i >= doc.n else 1.) / objective_scale)
           for i in slots]
     y0 = [_finite(y_by_slot[slots[i]] * (row_scale if i >= doc.n else 1.)
-                  / objective_scale) for i in eq]
+                  / objective_scale) for kind, lo, hi in _blocks(base)
+          if kind == "L=" for i in range(lo, hi)]
     return [x[j] for j in cols], y0, s0, z0, _finite(obj / objective_scale)
 
 
@@ -254,7 +261,7 @@ def _check(doc: CbfDoc, point, objective: float) -> dict:
 def verify_certificate(cbf: Path, dump: Path, *, status: str, objective: float | None,
                        eps: float, original: Path | None = None,
                        permutation_seed: int | None = None, row_scale: float = 1.,
-                       objective_scale: float = 1.) -> dict:
+                       objective_scale: float = 1., reverse_blocks: bool = False) -> dict:
     """Return a JSON-safe diagnostic. Only a complete Optimal witness can pass."""
     result = {"verified": False, "reason": "", "metrics": {}, "eps": None}
     try:
@@ -268,7 +275,7 @@ def verify_certificate(cbf: Path, dump: Path, *, status: str, objective: float |
         _finite(objective)
         if _finite(row_scale) <= 0 or _finite(objective_scale) <= 0:
             raise ValueError("scales must be positive")
-        if original is None and (permutation_seed is not None or row_scale != 1.
+        if original is None and (reverse_blocks or permutation_seed is not None or row_scale != 1.
                                  or objective_scale != 1.):
             raise ValueError("missing original CBF for inverse transformation")
         doc = _problem(cbf)
@@ -277,7 +284,8 @@ def verify_certificate(cbf: Path, dump: Path, *, status: str, objective: float |
         metrics["solved"] = _check(doc, point, objective)
         if original is not None:
             base = _problem(original)
-            point0 = _inverse(base, doc, point, permutation_seed, row_scale, objective_scale)
+            point0 = _inverse(base, doc, point, permutation_seed, row_scale, objective_scale,
+                              reverse_blocks)
             metrics["original"] = _check(base, point0, _finite(objective / objective_scale))
         failures = [f"{scope}.{key}" for scope, values in metrics.items()
                     for key, value in values.items() if key.endswith("_rel") and value > eps]

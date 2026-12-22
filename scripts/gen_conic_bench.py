@@ -447,10 +447,10 @@ def parse_positive_int_list(raw: str, what: str) -> list[int]:
     for s in raw.split(","):
         if not s.strip():
             raise ValueError(f"--{what}: empty entry in {raw!r}")
-        v = int(float(s))
-        if v <= 0:
+        v = float(s)
+        if not v.is_integer() or v <= 0:
             raise ValueError(f"--{what}: not a positive integer: {s!r}")
-        vals.append(v)
+        vals.append(int(v))
     return vals
 
 
@@ -461,6 +461,8 @@ def main() -> int:
                     help="制約 nnz 予算のリスト (1000000 は smoke 用に 1 問のみ)")
     ap.add_argument("--seeds", default="1,2")
     ap.add_argument("--families", default=",".join(FAMILIES))
+    ap.add_argument("--full-grid", action="store_true",
+                    help="10^6 以上でも全 family × seed を生成する")
     ap.add_argument("--no-reference", action="store_true",
                     help="cvxpy オラクルを省略 (manifest の objective は null)")
     ap.add_argument("--no-verify", action="store_true",
@@ -469,6 +471,8 @@ def main() -> int:
     ap.add_argument("--oracle-worker", action="store_true",
                     help=argparse.SUPPRESS)  # oracle_objective の内部起動専用
     args = ap.parse_args()
+    if not math.isfinite(args.oracle_time_limit) or args.oracle_time_limit <= 0:
+        ap.error("--oracle-time-limit must be finite and positive")
     if args.oracle_worker:
         # 生成側の副作用 (out の stale 削除) に触れる前に分岐する。
         return _oracle_worker_run(args.oracle_time_limit)
@@ -500,7 +504,7 @@ def main() -> int:
         for seed in seeds:
             for fam in fams:
                 # 10^6 は通路確認の smoke — 1 問のみ (予算指示)。
-                if budget >= 1_000_000 and problems and any(
+                if not args.full_grid and budget >= 1_000_000 and any(
                         p["scale"] == budget for p in problems):
                     continue
                 name = f"{fam}_s{seed}_b{budget}"
@@ -534,6 +538,7 @@ def main() -> int:
                 problems.append({
                     "problem": name, "family": fam, "scale": budget,
                     "seed": seed, "file": f"{name}.cbf",
+                    "sha256": hashlib.sha256(text.encode()).hexdigest(),
                     "n_vars": doc.n, "n_con_rows": doc.m, "nnz": doc.nnz,
                     "n_cones": sum(1 for k, _, _ in doc.con_row_blocks()
                                    if k in ("Q", "QR")),
