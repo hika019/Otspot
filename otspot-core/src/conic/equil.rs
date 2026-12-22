@@ -47,7 +47,7 @@ pub(super) struct Equilibrator {
 
 impl Equilibrator {
     /// Identity scaling (no-op): `d = e_a = e_g = 1`, `sigma_c = 1`.
-    fn identity(n: usize, p: usize, m: usize) -> Self {
+    pub(super) fn identity(n: usize, p: usize, m: usize) -> Self {
         Equilibrator {
             d: vec![1.0; n],
             e_a: vec![1.0; p],
@@ -292,6 +292,13 @@ impl Equilibrator {
         }
     }
 
+    pub(super) fn unscale_point(&self, x: &mut [f64], y: &mut [f64], z: &mut [f64], s: &mut [f64]) {
+        self.unscale_x(x);
+        self.unscale_y(y);
+        self.unscale_z(z);
+        self.unscale_s(s);
+    }
+
     /// Maps a `ConicResult` computed on the scaled problem back to
     /// `problem`'s original space: `x`, `y`, `z`, `s` are unscaled, the
     /// objective is *recomputed* from `problem.c` and the unscaled `x`
@@ -309,16 +316,12 @@ impl Equilibrator {
         tol: f64,
         mut res: ConicResult,
     ) -> ConicResult {
-        self.unscale_x(&mut res.x);
-        self.unscale_y(&mut res.y);
-        self.unscale_z(&mut res.z);
-        self.unscale_s(&mut res.s);
-        res.objective = problem
-            .c
-            .iter()
-            .zip(&res.x)
-            .map(|(a, b)| a * b)
-            .sum::<f64>();
+        self.unscale_point(&mut res.x, &mut res.y, &mut res.z, &mut res.s);
+        res.objective = if res.status == SolveStatus::Optimal {
+            super::optimality::dot(&problem.c, &res.x)
+        } else {
+            problem.c.iter().zip(&res.x).map(|(a, b)| a * b).sum()
+        };
 
         if let Some((y, z)) = &mut res.infeas_cert {
             self.unscale_y(y);

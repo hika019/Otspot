@@ -9,6 +9,7 @@ mod ipm;
 mod kkt;
 mod misocp;
 mod nonconvex;
+mod optimality;
 mod qcqp;
 mod qcqp_classify;
 mod qcqp_fbbt;
@@ -447,7 +448,7 @@ fn solve_socp_in_context(
     }
     let eq = equil::Equilibrator::compute(problem);
     let scaled = eq.scale_problem(problem);
-    let res = ipm::solve_in_context(&scaled, opts, true, memory.clone());
+    let res = ipm::solve_in_context(&scaled, opts, true, memory.clone(), (problem, &eq));
     #[cfg(test)]
     test_maybe_cancel_after_ipm_solve(opts);
     let mut res = eq.unscale_result(problem, opts.tol, res);
