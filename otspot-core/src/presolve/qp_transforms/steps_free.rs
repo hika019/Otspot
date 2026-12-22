@@ -1,26 +1,27 @@
 //! QP presolve step 7: free-variable substitution via singleton Eq rows.
 
-use super::helpers::{apply_fixed_variable, col_has_structural_q, skip_step};
+use super::helpers::{
+    apply_fixed_variable, can_shift_column, col_has_structural_q, exact_ratio, singleton, skip_step,
+};
 use super::state::{QpPostsolveStep, QpPresolveResult, Workspace};
 use crate::qp::QpProblem;
 use crate::tolerances::ZERO_TOL;
 
 /// Step 7: free-variable substitution via Eq rows (restricted to Q-zero columns so we
 /// don't have to update Q with a rank-1 term).
-/// O(n*m) inner scan — caller must respect the deadline.
 pub(super) fn step7_free_var(
     prob: &QpProblem,
     ws: &mut Workspace,
-    deadline: Option<std::time::Instant>,
+    control: Option<otspot_num::SolveControl<'_>>,
 ) -> Result<(), QpPresolveResult> {
     if skip_step(7) {
         return Ok(());
     }
     let n = prob.num_vars;
-    let m = prob.num_constraints;
+    let control = control.unwrap_or_default();
     for j in 0..n {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Ok(());
+        if control.check().is_err() {
+            return Err(QpPresolveResult::no_reduction(prob));
         }
         if ws.removed_cols[j] {
             continue;
@@ -34,39 +35,46 @@ pub(super) fn step7_free_var(
             continue;
         }
 
-        // Only Eq singleton rows are eligible.
-        let singleton_eq_rows: Vec<(usize, f64)> = (0..m)
-            .filter_map(|i| {
-                if ws.removed_rows[i] {
-                    return None;
-                }
-                if prob.constraint_types[i] != crate::problem::ConstraintType::Eq {
-                    return None;
-                }
-                let active: Vec<_> = ws.row_entries[i]
-                    .iter()
-                    .filter(|&&(jj, v)| !ws.removed_cols[jj] && v != 0.0)
-                    .collect();
-                (active.len() == 1 && active[0].0 == j && active[0].1.abs() >= ZERO_TOL)
-                    .then_some((i, active[0].1))
-            })
-            .collect();
-
-        if singleton_eq_rows.is_empty() {
-            continue;
+        let (rows, values) = prob.a.column(j);
+        for (&i, &a_ij) in rows.iter().zip(values) {
+            if ws.removed_rows[i]
+                || prob.constraint_types[i] != crate::problem::ConstraintType::Eq
+                || a_ij.abs() < ZERO_TOL
+            {
+                continue;
+            }
+            // Rows are column-sorted. Only their last live column can be a
+            // singleton. Trim permanently dead suffixes once, then scan each
+            // eligible row at most once as j increases.
+            let row = &mut ws.row_entries[i];
+            while row
+                .last()
+                .is_some_and(|&(k, v)| ws.removed_cols[k] || v == 0.)
+            {
+                row.pop();
+            }
+            if row.last().map(|e| e.0) != Some(j) {
+                continue;
+            }
+            if singleton(row.iter().filter(|&&(k, v)| !ws.removed_cols[k] && v != 0.)).is_none() {
+                continue;
+            }
+            let Some(val) = exact_ratio(ws.b[i], a_ij) else {
+                break;
+            };
+            if !can_shift_column(prob, ws, j, val) {
+                break;
+            }
+            apply_fixed_variable(j, val, prob, ws)?;
+            ws.removed_cols[j] = true;
+            ws.removed_rows[i] = true;
+            ws.postsolve_stack.push(QpPostsolveStep::SingletonRow {
+                row: i,
+                col: j,
+                val,
+            });
+            break;
         }
-
-        let (i, a_ij) = singleton_eq_rows[0];
-        let val = ws.b[i] / a_ij;
-
-        apply_fixed_variable(j, val, prob, ws);
-        ws.removed_cols[j] = true;
-        ws.removed_rows[i] = true;
-        ws.postsolve_stack.push(QpPostsolveStep::SingletonRow {
-            row: i,
-            col: j,
-            val,
-        });
     }
     Ok(())
 }

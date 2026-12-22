@@ -1214,3 +1214,343 @@ fn count_block_components_micro_offdiag_couples_variables() {
         "micro off-diagonal Q must couple the two variables into a single block"
     );
 }
+
+#[test]
+fn singleton_column_requires_a_finite_minimizing_endpoint() {
+    // min x with x + y <= -1, y >= 0 admits x -> -infinity, never x = 0.
+    let prob = make_qp(
+        &[1],
+        &[1],
+        &[2.],
+        2,
+        vec![1., 0.],
+        &[0, 0],
+        &[0, 1],
+        &[1., 1.],
+        1,
+        vec![-1.],
+        vec![(f64::NEG_INFINITY, 2.), (0., 1.)],
+        vec![ConstraintType::Le],
+    );
+    let mut ws = Workspace::from_problem(&prob);
+    expect_ok(
+        step3_singleton_col(&prob, &mut ws, None),
+        "unbounded direction",
+    );
+    assert!(!ws.removed_cols[0]);
+}
+
+#[test]
+fn singleton_column_respects_small_opposing_objective() {
+    // With y=0 and x in [0,1e14], x=1e14 costs -10, x=0 costs zero.
+    let prob = make_qp(
+        &[1],
+        &[1],
+        &[2.],
+        2,
+        vec![-1e-13, 0.],
+        &[0, 0],
+        &[0, 1],
+        &[1., 1.],
+        1,
+        vec![1e14],
+        vec![(0., 1e14), (0., 1.)],
+        vec![ConstraintType::Le],
+    );
+    let mut ws = Workspace::from_problem(&prob);
+    expect_ok(
+        step3_singleton_col(&prob, &mut ws, None),
+        "opposing objective",
+    );
+    assert!(!ws.removed_cols[0]);
+}
+
+#[test]
+fn free_singletons_ignore_equalities_emptied_during_the_step() {
+    // The duplicate x=2 becomes empty after the first pivot. y=3 is still eligible.
+    let free = (f64::NEG_INFINITY, f64::INFINITY);
+    let prob = make_qp(
+        &[],
+        &[],
+        &[],
+        2,
+        vec![0.; 2],
+        &[0, 1, 2],
+        &[0, 0, 1],
+        &[1.; 3],
+        3,
+        vec![2., 2., 3.],
+        vec![free; 2],
+        vec![ConstraintType::Eq; 3],
+    );
+    let mut ws = Workspace::from_problem(&prob);
+    expect_ok(step7_free_var(&prob, &mut ws, None), "empty duplicate");
+    assert_eq!(ws.removed_rows, [true, false, true]);
+    assert_eq!(ws.removed_cols, [true, true]);
+    assert_eq!(ws.b[1], 0.);
+}
+
+#[test]
+fn singleton_sign_at_the_coefficient_threshold_is_conservative() {
+    let a = crate::tolerances::ZERO_TOL;
+    let prob = make_qp(
+        &[],
+        &[],
+        &[],
+        1,
+        vec![0.],
+        &[0],
+        &[0],
+        &[a],
+        1,
+        vec![0.],
+        vec![(0., 1e14)],
+        vec![ConstraintType::Le],
+    );
+    let mut ws = Workspace::from_problem(&prob);
+    expect_ok(step3_singleton_col(&prob, &mut ws, None), "threshold");
+    assert!(!ws.removed_cols[0]);
+}
+
+#[test]
+fn singletons_never_commit_an_infinite_quotient() {
+    let free = (f64::NEG_INFINITY, f64::INFINITY);
+    let prob = make_qp(
+        &[],
+        &[],
+        &[],
+        2,
+        vec![1.; 2],
+        &[0, 1],
+        &[0, 1],
+        &[0.5; 2],
+        2,
+        vec![f64::MAX; 2],
+        vec![free; 2],
+        vec![ConstraintType::Eq, ConstraintType::Ge],
+    );
+    let mut ws = Workspace::from_problem(&prob);
+    expect_ok(
+        super::steps_basic::step2_singleton_row(&prob, &mut ws),
+        "step2 overflow",
+    );
+    expect_ok(step7_free_var(&prob, &mut ws, None), "step7 overflow");
+    expect_ok(
+        step9_singleton_ineq_to_bound(&prob, &mut ws, None),
+        "step9 overflow",
+    );
+    assert_eq!(ws.removed_rows, [false; 2]);
+    assert_eq!(ws.removed_cols, [false; 2]);
+    assert_eq!(ws.bounds, [free; 2]);
+    assert!(ws.postsolve_stack.steps.is_empty());
+}
+
+#[test]
+fn free_singletons_match_full_scan_for_every_three_by_three_support() {
+    let free = (f64::NEG_INFINITY, f64::INFINITY);
+    let x = [1., 2., 4.];
+    for bits in 0..512 {
+        let has = |i: usize, j: usize| bits & (1 << (3 * i + j)) != 0;
+        let mut rows = vec![];
+        let mut cols = vec![];
+        let mut rhs = vec![0.; 3];
+        for (i, b) in rhs.iter_mut().enumerate() {
+            for (j, &v) in x.iter().enumerate() {
+                if has(i, j) {
+                    rows.push(i);
+                    cols.push(j);
+                    *b += v;
+                }
+            }
+        }
+        let p = make_qp(
+            &[],
+            &[],
+            &[],
+            3,
+            vec![0.; 3],
+            &rows,
+            &cols,
+            &vec![1.; rows.len()],
+            3,
+            rhs,
+            vec![free; 3],
+            vec![ConstraintType::Eq; 3],
+        );
+        let mut ws = Workspace::from_problem(&p);
+        let mut live = [true; 3];
+        let mut used = [false; 3];
+        let mut expected = vec![];
+        for _ in 0..3 {
+            for j in 0..3 {
+                if !live[j] {
+                    continue;
+                }
+                if let Some(i) = (0..3).find(|&i| {
+                    !used[i] && has(i, j) && (0..3).all(|k| k == j || !live[k] || !has(i, k))
+                }) {
+                    live[j] = false;
+                    used[i] = true;
+                    expected.push((i, j, x[j]));
+                }
+            }
+            expect_ok(step7_free_var(&p, &mut ws, None), "full scan");
+            let actual: Vec<_> = ws
+                .postsolve_stack
+                .steps
+                .iter()
+                .map(|step| match *step {
+                    QpPostsolveStep::SingletonRow { row, col, val } => (row, col, val),
+                    _ => panic!("unexpected transform"),
+                })
+                .collect();
+            assert_eq!(actual, expected, "support {bits}");
+            assert_eq!(ws.removed_rows, used);
+            assert_eq!(ws.removed_cols, live.map(|v| !v));
+        }
+    }
+}
+
+#[test]
+fn singleton_cancellation_discards_the_partial_journal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Stop(AtomicUsize);
+    impl otspot_num::kkt::Cancellation for Stop {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) > 0
+        }
+    }
+    let free = (f64::NEG_INFINITY, f64::INFINITY);
+    for eq in [false, true] {
+        let sense = if eq {
+            ConstraintType::Eq
+        } else {
+            ConstraintType::Le
+        };
+        let bounds = if eq { free } else { (1., 5.) };
+        let prob = make_qp(
+            &[],
+            &[],
+            &[],
+            2,
+            vec![1.; 2],
+            &[0, 1],
+            &[0, 1],
+            &[1.; 2],
+            2,
+            vec![2., 4.],
+            vec![bounds; 2],
+            vec![sense; 2],
+        );
+        let mut ws = Workspace::from_problem(&prob);
+        let stop = Stop(AtomicUsize::new(0));
+        let control = Some(otspot_num::SolveControl {
+            deadline: None,
+            cancel: Some(&stop),
+        });
+        let result = if eq {
+            step7_free_var(&prob, &mut ws, control)
+        } else {
+            step3_singleton_col(&prob, &mut ws, control)
+        }
+        .expect_err("cancel after one transform");
+        assert_eq!(ws.removed_cols, [true, false]);
+        assert!(!result.was_reduced);
+        assert_eq!(result.reduced.b, prob.b);
+        assert_eq!(result.obj_offset, 0.);
+        assert!(result.postsolve_stack.steps.is_empty());
+    }
+}
+
+#[test]
+fn singleton_pivots_do_not_clamp_away_contradictions() {
+    for (sense, a, b) in [
+        (ConstraintType::Le, 1e6, 0.),
+        (ConstraintType::Eq, 1e14, 1e14 - 1.),
+        (ConstraintType::Le, 1e14, 1e14 - 1.),
+        (ConstraintType::Le, 2f64.powi(46), 2f64.powi(46) - 1.),
+    ] {
+        let p = make_qp(
+            &[0],
+            &[0],
+            &[2.],
+            1,
+            vec![0.],
+            &[0],
+            &[0],
+            &[a],
+            1,
+            vec![b],
+            vec![(1., 1.)],
+            vec![sense],
+        );
+        let out = run_qp_presolve_phase1(&p, &SolverOptions::default());
+        assert_eq!(out.presolve_status, QpPresolveStatus::Infeasible);
+    }
+}
+
+#[test]
+fn singleton_does_not_round_a_feasible_rhs_into_infeasibility() {
+    // (2^27-1)(2^27+1) + 1 = 2^54 exactly. A rounded product loses the unit.
+    let n = 1_u64 << 27;
+    let b = (n * n) as f64;
+    let p = make_qp(
+        &[1],
+        &[1],
+        &[2.],
+        2,
+        vec![1., 0.],
+        &[0, 0],
+        &[0, 1],
+        &[(n - 1) as f64, 1.],
+        1,
+        vec![b],
+        vec![((n + 1) as f64, (n + 2) as f64), (1., 2.)],
+        vec![ConstraintType::Le],
+    );
+    let out = run_qp_presolve_phase1(&p, &SolverOptions::default());
+    assert_eq!(out.presolve_status, QpPresolveStatus::Feasible);
+    assert_eq!(out.reduced.num_vars, 2);
+    assert!(!super::helpers::exact_rhs_shift(1., 1., -b));
+    assert!(!super::helpers::exact_rhs_shift(b, -1., 1.));
+}
+
+#[test]
+fn singleton_objective_overflow_rolls_back_the_reduction() {
+    let p = make_qp(
+        &[],
+        &[],
+        &[],
+        1,
+        vec![2.],
+        &[0],
+        &[0],
+        &[1.],
+        1,
+        vec![f64::MAX],
+        vec![(0., f64::INFINITY)],
+        vec![ConstraintType::Eq],
+    );
+    let out = run_qp_presolve_phase1(&p, &SolverOptions::default());
+    assert!(!out.was_reduced);
+    assert_eq!(out.obj_offset, 0.);
+    assert!(out.postsolve_stack.steps.is_empty());
+
+    let p = make_qp(
+        &[],
+        &[],
+        &[],
+        1,
+        vec![2.],
+        &[],
+        &[],
+        &[],
+        0,
+        vec![],
+        vec![(f64::MAX * 0.75, f64::MAX)],
+        vec![],
+    );
+    let out = run_qp_presolve_phase1(&p, &SolverOptions::default());
+    assert_eq!(out.reduced.num_vars, 1);
+    assert_eq!(out.obj_offset, 0.);
+}
