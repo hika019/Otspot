@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3882 testcases, 45 ignored
+# totals: 3883 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -12,6 +12,7 @@ otspot-core	basis::eta::tests::test_eta_needs_refactor	active
 otspot-core	basis::eta::tests::test_eta_single_update	active
 otspot-core	basis::eta::tests::test_eta_sparse_from_sparse_vec	active
 otspot-core	basis::eta::tests::test_eta_sparse_uses_supplied_pivot_element_verbatim	active
+otspot-core	basis::lu::tests::stopped_final_probe_cannot_publish_a_factor	active
 otspot-core	basis::lu::tests::test_lu_1x1	active
 otspot-core	basis::lu::tests::test_lu_20x20_sparse	active
 otspot-core	basis::lu::tests::test_lu_3x3	active

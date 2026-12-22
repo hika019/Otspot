@@ -35,12 +35,16 @@ pub(crate) struct LuFactorization {
     pub(crate) n: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static STOP_AFTER_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl LuFactorization {
-    /// deadline 付き LU 分解。入口・symbolic 後・numeric 後の境界チェック
-    /// (修正前から据え置き) に加え、deadline ドライブの stop closure を
+    /// deadline 付き LU 分解。入口・symbolic 後・numeric 後・probe 後の境界に加え、
+    /// deadline ドライブの stop closure を
     /// faer の simplicial numeric LU へ渡して列頭で中断可能にする
-    /// (issue 137)。clock read は列あたり 1 回で、m=30000 の最悪列時間
-    /// ~0.2–0.3s (issue 126 実測外挿) に対して検出不能なコスト。
+    /// (issue 137)。停止の確認間隔は列の処理時間に依存する。
     pub(crate) fn factorize_timed(
         a: &CscMatrix,
         basis: &[usize],
@@ -62,7 +66,7 @@ impl LuFactorization {
     /// 従来の `factorize_timed` は `Instant::now() >= deadline` のみで
     /// `cancel_flag`・メモリ予算・work budget と非連動だった。本関数は入口・
     /// CSC 再構築後・symbolic LU 後・scratch 確保前 (RAII [`otspot_num::MemoryLease`])・
-    /// simplicial numeric LU の各列頭 (`ctx.charge_work(1)`)・probe 確保前で
+    /// simplicial numeric LU の各列頭 (`ctx.charge_work(1)`)・probe 確保前と終了後で
     /// `ctx` を照会する。
     ///
     /// 非協調境界: `factorize_symbolic_lu` 内部および単一列演算の途中は
@@ -81,7 +85,9 @@ impl LuFactorization {
             return Err(SolverError::DeadlineExceeded);
         }
 
-        let (col_ptr, row_ind, values) = build_basis_csc(a, basis, m)?;
+        let csc = build_basis_csc(a, basis, m);
+        ctx.check().map_err(|_| SolverError::DeadlineExceeded)?;
+        let (col_ptr, row_ind, values) = csc?;
         if !values.iter().all(|v| v.is_finite()) {
             ctx.record_stop(StopReason::NumericalError);
             return Err(SolverError::SingularBasis { step: 0 });
@@ -97,14 +103,12 @@ impl LuFactorization {
             supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
             ..Default::default()
         };
-        let symbolic = factorize_symbolic_lu(a_sym, symbolic_params).map_err(|_| {
+        let symbolic = factorize_symbolic_lu(a_sym, symbolic_params);
+        ctx.check().map_err(|_| SolverError::DeadlineExceeded)?;
+        let symbolic = symbolic.map_err(|_| {
             ctx.record_stop(StopReason::NumericalError);
             SolverError::SingularBasis { step: 0 }
         })?;
-
-        if ctx.check().is_err() {
-            return Err(SolverError::DeadlineExceeded);
-        }
 
         let a_num = SparseColMatRef::<'_, usize, f64>::new(a_sym, &values);
         let mut numeric = NumericLu::<usize, f64>::new();
@@ -123,6 +127,8 @@ impl LuFactorization {
             Default::default(),
             &|| ctx.charge_work(1).is_err(),
         );
+        ctx.check_cancel_and_deadline()
+            .map_err(|_| SolverError::DeadlineExceeded)?;
         numeric_result.map_err(|e| match e {
             LuError::Cancelled => SolverError::DeadlineExceeded,
             LuError::SymbolicSingular { index } => {
@@ -135,10 +141,6 @@ impl LuFactorization {
             }
         })?;
 
-        if ctx.check_cancel_and_deadline().is_err() {
-            return Err(SolverError::DeadlineExceeded);
-        }
-
         let mut probe = vec![0.0_f64; m];
         probe[0] = 1.0;
         let probe_req = symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
@@ -150,6 +152,12 @@ impl LuFactorization {
         let probe_lu = LuRef::new_unchecked(&symbolic, &numeric);
         let probe_mat = MatMut::from_column_major_slice_mut(&mut probe, m, 1);
         probe_lu.solve_in_place_with_conj(Conj::No, probe_mat, Par::Seq, probe_stack);
+        #[cfg(test)]
+        if STOP_AFTER_PROBE.replace(false) {
+            ctx.cancel();
+        }
+        ctx.check_cancel_and_deadline()
+            .map_err(|_| SolverError::DeadlineExceeded)?;
         if !probe.iter().all(|v| v.is_finite()) {
             ctx.record_stop(StopReason::NumericalError);
             return Err(SolverError::SingularBasis { step: 0 });
@@ -164,7 +172,7 @@ impl LuFactorization {
 
     /// 分解本体。`stop` が Some のとき faer が simplicial numeric LU の
     /// 各列頭で照会し、`true` なら `LuError::Cancelled` が返り
-    /// `SolverError::DeadlineExceeded` へ写る。`deadline` は上記 3 点の
+    /// `SolverError::DeadlineExceeded` へ写る。`deadline` は各段階の
     /// 境界チェック用。stop closure を分離したのは、テストが実時間に
     /// 依存しない回数ベースの決定論的中断で sentinel を書けるようにする
     /// ため (issue 137)。
@@ -182,8 +190,11 @@ impl LuFactorization {
             return Err(SolverError::DeadlineExceeded);
         }
 
-        let (col_ptr, row_ind, values) = build_basis_csc(a, basis, m)?;
-
+        let csc = build_basis_csc(a, basis, m);
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(SolverError::DeadlineExceeded);
+        }
+        let (col_ptr, row_ind, values) = csc?;
         if !values.iter().all(|v| v.is_finite()) {
             return Err(SolverError::SingularBasis { step: 0 });
         }
@@ -206,13 +217,13 @@ impl LuFactorization {
             supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
             ..Default::default()
         };
-        let symbolic = factorize_symbolic_lu(a_sym, symbolic_params)
-            .map_err(|_| SolverError::SingularBasis { step: 0 })?;
+        let symbolic = factorize_symbolic_lu(a_sym, symbolic_params);
 
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(SolverError::DeadlineExceeded);
         }
 
+        let symbolic = symbolic.map_err(|_| SolverError::SingularBasis { step: 0 })?;
         let a_num = SparseColMatRef::<'_, usize, f64>::new(a_sym, &values);
 
         let mut numeric = NumericLu::<usize, f64>::new();
@@ -237,15 +248,15 @@ impl LuFactorization {
                 stop,
             ),
         };
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(SolverError::DeadlineExceeded);
+        }
+
         numeric_result.map_err(|e| match e {
             LuError::Cancelled => SolverError::DeadlineExceeded,
             LuError::SymbolicSingular { index } => SolverError::SingularBasis { step: index },
             _ => SolverError::SingularBasis { step: 0 },
         })?;
-
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(SolverError::DeadlineExceeded);
-        }
 
         // 数値 singularity post-check: faer の partial pivoting は 0 pivot を
         // 許容して進む (LuError::SymbolicSingular は pivot 不在ケースのみ raise)
@@ -261,6 +272,15 @@ impl LuFactorization {
         let probe_lu = LuRef::new_unchecked(&symbolic, &numeric);
         let probe_mat = MatMut::from_column_major_slice_mut(&mut probe, m, 1);
         probe_lu.solve_in_place_with_conj(Conj::No, probe_mat, Par::Seq, probe_stack);
+        #[cfg(test)]
+        let deadline = if STOP_AFTER_PROBE.replace(false) {
+            Some(Instant::now())
+        } else {
+            deadline
+        };
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(SolverError::DeadlineExceeded);
+        }
         if !probe.iter().all(|v| v.is_finite()) {
             return Err(SolverError::SingularBasis { step: 0 });
         }
@@ -366,6 +386,22 @@ pub(crate) fn solve_btran_cached(lu: &LuFactorization, rhs: &mut [f64], scratch:
 mod tests {
     use super::*;
     use crate::basis::test_utils::*;
+
+    #[test]
+    fn stopped_final_probe_cannot_publish_a_factor() {
+        let a = CscMatrix::identity(2);
+        let ctx = SolveContext::root(ScopeBudget::new());
+        STOP_AFTER_PROBE.set(true);
+        let stopped = LuFactorization::factorize_with_context(&a, &[0, 1], &ctx);
+        assert!(matches!(stopped, Err(SolverError::DeadlineExceeded)));
+        assert_eq!(ctx.stop_reason(), Some(StopReason::Cancelled));
+        assert_eq!(ctx.memory_used_bytes(), 0);
+
+        STOP_AFTER_PROBE.set(true);
+        let expired = LuFactorization::factorize_inner(&a, &[0, 1], None, None);
+        assert!(matches!(expired, Err(SolverError::DeadlineExceeded)));
+        assert!(LuFactorization::factorize_timed(&a, &[0, 1], None).is_ok());
+    }
 
     #[test]
     fn test_lu_identity() {

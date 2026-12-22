@@ -1,0 +1,60 @@
+"""Instrument only an isolated workspace copy for the #126 nextest probe."""
+from pathlib import Path
+import shutil
+import sys
+
+here = Path(__file__).resolve().parent
+public = len(sys.argv) > 2
+root = Path(sys.argv[2]).resolve() if public else here.parents[1]
+out = Path(sys.argv[1]).resolve()
+out.mkdir()
+for f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+    shutil.copy(root / f, out)
+for d in [root / "src", *root.glob("otspot-*")]:
+    if d.is_dir():
+        shutil.copytree(d, out / d.name, ignore=shutil.ignore_patterns("target", ".venv"))
+(out / "data").symlink_to(here.parents[1] / "data", target_is_directory=True)
+(out / "tests").mkdir()
+probe = (here / "probe.rs").read_text()
+guard = "#[cfg(any())]" if public else ""
+(out / "tests/numeric126.rs").write_text(probe.replace("#[cfg(instrument)]", guard))
+if public:
+    sys.exit()
+core = out / "otspot-core/src"
+
+
+def insert(file, token, body):
+    src = file.read_text()
+    assert token in src
+    file.write_text(src.replace(token, body, 1))
+
+
+def append(file, body):
+    with file.open("a") as f:
+        f.write("\n" + body + "\n")
+
+
+lu = core / "basis/lu.rs"
+key = "let symbolic = factorize_symbolic_lu(a_sym, symbolic_params);"
+insert(lu, key, "fire(ctx, 0); " + key)
+insert(lu, "&|| ctx.charge_work(1).is_err(),", """&|| match ctx.charge_work(1) {
+    Err(_) => true, Ok(col) => { fire(ctx, col as usize); false }
+},""")
+key = "Ok(LuFactorization {"
+insert(lu, key, """if let Ok(mut b) = BASIS.lock() {
+    if b.as_ref().is_none_or(|p| p.nnz() < values.len()) {
+        *b = Some(CscMatrix::from_raw_parts(m, m, col_ptr, row_ind, values));
+    }
+}
+""" + key)
+append(lu, (here / "latency.rs").read_text())
+append(core / "lib.rs", "pub use basis::lu::latency;")
+fac = core / "qp/ipm_core/ippmm/factorize.rs"
+key = "fac_opt = Some(f);"
+insert(fac, key, """if use_pre_permuted {
+    snapshot(ctx, mat_for_factor, caches.aug_permuted.as_ref().unwrap().matrix(),
+             perm, &f, rho_retry, delta_retry);
+}
+""" + key)
+append(fac, (here / "snapshot.rs").read_text())
+insert(core / "options.rs", "pub(crate) schur_hint:", "pub schur_hint:")
