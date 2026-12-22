@@ -30,7 +30,15 @@ def check_inputs(manifest):
     ids = {x["id"] for x in rows}
     require(len(ids) == len(rows) == len({x["sha256"] for x in rows}), "duplicate input")
     keep = {x["id"] for x in rows if x["split"] == "holdout"}
-    require(keep == set(manifest["holdout"]["ids"]), "holdout drift")
+    holdout = manifest["holdout"]
+    require(holdout["execute"] is False and len(keep) == len(holdout["ids"]) == 4
+            and keep == set(holdout["ids"]), "holdout drift")
+    used = holdout["previously_measured"]
+    for row in rows:
+        require(row["split"] in ("tuning", "holdout"), "unknown split")
+        if row["split"] == "holdout":
+            require(row["id"] not in used and row["sha256"] not in used.values(),
+                    f"previously measured holdout: {row['id']}")
     for suite in manifest["tuning"]:
         problems = json.loads(Path(suite, "manifest.json").read_text())["problems"]
         index = {x["id"]: x for x in rows if x["split"] == "tuning"

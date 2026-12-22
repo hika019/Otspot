@@ -3,7 +3,7 @@
 [評価計画 #132](https://github.com/hika019/Otspot/issues/132) の [基準測定 #178](https://github.com/hika019/Otspot/issues/178)。
 [計測 MVP #121](https://github.com/hika019/Otspot/issues/121) と [計測契約 v2 #156](https://github.com/hika019/Otspot/issues/156) に従い、
 `0d3deac` と `99c2c227` のバイナリを後者の生成器・ハーネスで比較した。
-入力を求解前に固定した。[manifest](manifest.json) に環境、SHA-256、予算、[入力表](inputs.csv) に集合と参照値、
+調整用34件を求解前に固定した。[manifest](manifest.json) に環境、SHA-256、予算、[入力表](inputs.csv) に集合と参照値、
 [実測表](measurements.csv) に版・問題別の結果を保存した。空欄は未取得または対象外。
 
 ## 調整用の測定
@@ -41,8 +41,19 @@ MVP は既定の目的値許容差 1e-5 で照合した。QP 単体の CHECKED[n
 ## 未使用の外部集合
 
 [CBLIB](https://cblib.zib.de/) の [配布一覧](https://cblib.zib.de/download/all/) から既存の取得対象と重ならない4件を固定した。
-取得 URL は `source` に ID と `.cbf.gz` を連結する。圧縮・展開後のハッシュと CBF ヘッダだけを確認し、求解・調整に使っていない。
-`10_0_4_w` は整数変数を含む MISOCP、`chainsing-1000-2` は QR、`nql90` と `qssp90` は Q を含む連続 SOCP。
+初版の `nql90` は [KKT の比較測定](../kkt-context-contracts.md#L159) に使用済みで、保存入力の展開後 SHA-256 も一致した。
+このため同系統の `nql180` に交換し、調整用の測定後に外部集合を再固定した。
+manifest の `tuning_locked_utc` は調整用の初回固定時刻、`locked_utc` は改訂した入力表の固定時刻。
+調整用34件とその実測68件は変更していない。
+
+再選定では旧4件と候補について、全ローカル Git 参照・reflog の履歴、`data/`、保存した測定記録を ID と SHA-256 で検索した。
+別名も検出するため、手元の CBF は圧縮されていれば展開し、そのバイト列の SHA-256 を照合した。
+配布一覧や取得記録を除くと、採用4件の求解・調整履歴は確認範囲にない。今回もハッシュと CBF ヘッダだけを確認した。
+取得時は `source` に ID と `.cbf.gz` を連結し、圧縮時の `gz_sha256` と展開後の `sha256` を入力表と照合する。
+集計器は `previously_measured` の ID または展開後ハッシュに一致する外部入力を拒否する。
+この一覧には上記の KKT 測定で確認した `nql90` と `qssp60` を登録した。過去の使用例すべてを網羅していないため、候補の追加時には同じ履歴調査を行う。
+
+`10_0_4_w` は整数変数を含む MISOCP、`chainsing-1000-2` は QR、`nql180` と `qssp90` は Q を含む連続 SOCP。
 CBF v1 の対応候補であり、整数問題は連続錐向け検証器の対象外。独立な既知最適値は取得していない。
 4件の取得失敗・欠損・重複は各0件。データ本体は同梱しない。利用条件は配布元の「Our free and open license policy」に従う。
 

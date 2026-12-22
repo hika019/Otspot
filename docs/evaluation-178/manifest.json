@@ -1,5 +1,5 @@
 {
-  "locked_utc": "Tue Dec 22 06:03:53 UTC 2026",
+  "locked_utc": "Tue Dec 22 06:28:20 UTC 2026",
   "schema": 2,
   "tuning": {
     "mvp": {
@@ -41,11 +41,15 @@
     "ids": [
       "10_0_4_w",
       "chainsing-1000-2",
-      "nql90",
+      "nql180",
       "qssp90"
     ],
     "license": "https://cblib.zib.de/",
-    "execute": false
+    "execute": false,
+    "previously_measured": {
+      "nql90": "348013c4525f7ec975fe74b290b830d00885b65c1cf0bfdacc8c2825316d2ac1",
+      "qssp60": "323f1048083aa9b1dbaffcc02ea33c57642fdea542a60ac54564d99cd08a3cc3"
+    }
   },
   "revisions": {
     "baseline": {
@@ -131,5 +135,6 @@
     "conic_oracle_timeout_s": 180,
     "poll_interval_ms": 20
   },
-  "input_table_sha256": "de76343d1eac527db14c89fe7fb9c01672dfafbbecf272d49c7d31e92ba1bb41"
+  "input_table_sha256": "ba0bbe6e33f886e3d97a6bc06a18f3be3c9096994c9fe4f77afd80086403db2c",
+  "tuning_locked_utc": "Tue Dec 22 06:03:53 UTC 2026"
 }
