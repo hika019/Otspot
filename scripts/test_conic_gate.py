@@ -31,7 +31,6 @@ class Gate(unittest.TestCase):
         self.assertEqual({(p["seed"], p["family"]) for p in rows},
                          {(s, f) for s in (1, 2) for f in gen.FAMILIES})
 
-
     def run_case(self, *, mode="strict", rows=None, status="Optimal", certificate=True,
                  verify=False, objective=2., solver=None, **options):
         root = self.root
@@ -44,9 +43,7 @@ class Gate(unittest.TestCase):
             row.update(fields)
             content = row.pop("content", str(i))
             (root / row["file"]).write_text(content)
-            if row.get("without_sha", False):
-                del row["without_sha"]
-            else:
+            if not row.pop("without_sha", False):
                 row.setdefault("sha256", hashlib.sha256(content.encode()).hexdigest())
             problems.append(row)
         manifest = dict(crosscheck=dict(tol_rel=1e-4, tol_abs=1e-7), problems=problems)
@@ -75,6 +72,15 @@ class Gate(unittest.TestCase):
             code = sweep.cmd_run(args)
         self.records = list(map(json.loads, output.read_text().splitlines())) if output.exists() else []
         return code
+
+    def test_generator_failure_cannot_use_a_complete_old_manifest(self):
+        with patch.object(sweep.subprocess, "run",
+                          side_effect=sweep.subprocess.CalledProcessError(1, ["gen"])) as launch:
+            self.assertEqual(self.run_case(skip_generate=False, oracle_time_limit=7.), 2)
+        command = launch.call_args.args[0]
+        self.assertIn("--full-grid", command)
+        self.assertEqual(float(command[command.index("--oracle-time-limit") + 1]), 7.)
+        self.assertFalse(self.records)
 
     def test_strict_success_requires_certificate(self):
         self.assertEqual(self.run_case(), 0)
@@ -137,7 +143,6 @@ class Gate(unittest.TestCase):
                 self.assertEqual(self.run_case(**case), 2)
                 self.assertEqual(self.records, [])
 
-
     def test_reversed_blocks_restore_equality_order_and_cone_coordinates(self):
         from cbflib import CbfDoc, emit_cbf
         from conic_verify import verify_certificate
@@ -157,7 +162,7 @@ class Gate(unittest.TestCase):
         cbf.write_text(emit_cbf(variant))
         point = self.root / "dump"
         h = 1 / math.sqrt(2)  # Dump encodes QR heads in ordinary SOC coordinates.
-        point.write_text(dump((2, 3), (-2, -1), (2, 3, 5*h, -h, 1, 0, 2, 1, 0),
+        point.write_text(dump((2, 3), (-2, -1), (2, 3, 5 * h, -h, 1, 0, 2, 1, 0),
                               (0, 0, 0, 0, 0, 2, 0, 0, 1), obj=8))
         result = verify_certificate(cbf, point, status="Optimal", objective=8,
                                     eps=1e-6, original=orig, **transform)

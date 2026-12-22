@@ -422,6 +422,7 @@ def cbf2cvxpy(doc: CbfDoc):
     if has_var_side_cones(doc):
         raise CbfError("オラクルは VAR 側 Q/QR 円錐入力を構築前に reject "
                        "(自由変数化は別問題を解くことになる)")
+    from itertools import groupby
     import cvxpy as cp
     import numpy as np
     from scipy.sparse import coo_matrix
@@ -447,26 +448,35 @@ def cbf2cvxpy(doc: CbfDoc):
         elif kind == "L=":
             cons.append(x[v] == 0)
     inv = 1.0 / math.sqrt(2.0)
-    for kind, start, end in doc.con_row_blocks():
-        if kind == "F":
+    def group_key(block):
+        kind, start, end = block
+        return kind, end - start
+
+    for (kind, size), blocks in groupby(doc.con_row_blocks(), group_key):
+        if kind == "QR":
+            # Share the affine expression across equal-sized consecutive cones.
+            # Each column is one cone, with its own norm and right-hand side.
+            spans = list(blocks)
+            start, end = spans[0][1], spans[-1][2]
+            data = cp.reshape(Ax[start:end], (size, len(spans)), order="F")
+            u, v = data[0:1, :], data[1:2, :]
+            diff = (u - v) * inv
+            tail = cp.vstack([data[2:, :], diff]) if size > 2 else diff
+            cons.append(cp.norm(tail, axis=0, keepdims=True) <= (u + v) * inv)
             continue
-        if kind == "L+":
-            cons.append(Ax[start:end] >= 0)
-        elif kind == "L-":
-            cons.append(Ax[start:end] <= 0)
-        elif kind == "L=":
-            cons.append(Ax[start:end] == 0)
-        elif kind == "Q":
-            head = Ax[start]
-            if end - start > 1:
-                cons.append(cp.norm(Ax[start + 1:end]) <= head)
-            else:
-                cons.append(head >= 0)
-        elif kind == "QR":
-            u, v = Ax[start], Ax[start + 1]
-            w = Ax[start + 2:end]
-            tail = cp.hstack([w, (u - v) * inv])
-            cons.append(cp.norm(tail) <= (u + v) * inv)
+        for _, start, end in blocks:
+            if kind == "L+":
+                cons.append(Ax[start:end] >= 0)
+            elif kind == "L-":
+                cons.append(Ax[start:end] <= 0)
+            elif kind == "L=":
+                cons.append(Ax[start:end] == 0)
+            elif kind == "Q":
+                head = Ax[start]
+                if end - start > 1:
+                    cons.append(cp.norm(Ax[start + 1:end]) <= head)
+                else:
+                    cons.append(head >= 0)
     cvec = np.zeros(doc.n)
     for v, val in doc.obj_a.items():
         cvec[v] = val

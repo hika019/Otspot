@@ -39,6 +39,7 @@ jobs:
           python3 -m pip install numpy scipy cvxpy clarabel
           python3 -m pip freeze > stress/packages.txt
           python3 scripts/test_conic_gate.py
+          python3 scripts/test_qr_batch.py
           python3 scripts/test_conic_verify.py
           cargo build --locked --release --features parallel --example solve_cbf
       - name: Run strict sweep (four families, two seeds)
