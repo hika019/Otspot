@@ -4,7 +4,18 @@
 [固定集合の比較](cumulative.md) は [#178](../evaluation-178/README.md) の34問と外部4問を使用。
 [規模別の全件表](stress.csv) は生成32問と、そのうち16問の変換96件を別々に数える。固定集合の円錐16問と生成32問の先頭16問は同じ入力なので通算しない。
 
-## 検証結果
+## 初回評価後の再検証（#205・#206）
+
+修正版 `419aabe050` を初回と同じ入力で再検証した。release parallel、1ジョブ、許容差 1e−6、上限1,000秒・12 GiB。外部の連続3問はすべて元座標の証明書に合格した。既知目的値はなく、分類は `NO_ORACLE`。MISOCP 1問は引き続き対象外。
+
+- `nql180` の第2反復では、予測方向の線形系の相対残差は 1.40e−4 だったが、同じ分解を使った修正方向では 1.0085 に達した。残差検査で不合格になった段を捨て、同じ反復点から両方向を再計算する。修正後は24反復・14.930秒で Optimal、相対ギャップ 4.243e−7、相対相補性残差 4.201e−7。原因調査に用いたため今後は回帰試験として扱う。
+- `qcqp_ball_s2_b1000__objx05` では、目的係数の最大絶対値を1にした場合にもギャップと相補性の両方が合格するようにした。入力単位の検査も維持し、目的係数がすべてゼロなら従来の絶対尺度を使う。17→18反復（0.004秒）。元の単位で相対ギャップは 1.208e−7、相対相補性残差は 1.209e−7 になった。
+
+生成32問は32/32合格（552反復・206.399秒）、変換96件は95/96から96/96合格（1,301反復・1.440秒）。いずれも終了コード0。
+[初回の表](stress.csv)と全128件の入力 SHA-256 が一致し、解のダンプが変わったのは上記の変換1件だけだった。
+外部を含む131回で時間切れ・OOM kill は0件。ローカル実行で、手動 CI は未実施。
+
+## 初回の検証結果
 
 **生成32問はすべて厳格検証に合格した。** 全体の経過時間は246.3秒。表の各行は8件の反復数と内部求解秒の合計、各ピークと証明書相対残差の最大値。
 [#153](https://github.com/hika019/Otspot/issues/153) の `qcqp_ball_s2_b100000` も15反復、2.476秒で合格した。
@@ -46,6 +57,14 @@
 元座標の検証器と参照計算は CBF の読み取りを共有する。変換後の問題にも独立に参照計算を行い、目的値の予測と照合する。
 [検証式と判定](../../scripts/README-bench-infra.md) に従い、許容差は 1e−6。参照目的値の照合は別に相対 1e−4、絶対 1e−7。
 
+### 別ソルバーによる照合（#132）
+
+[固定した円錐16問](../evaluation-178/inputs.csv)を [SCS に直接渡すスクリプト](scs_check.py) で再計算した。
+CBF の読み取りは共有する。CVXPY は経由せず、回転錐を (u+v, u−v, √2 w) の標準錐に写し、SCS のスラックとして与えた。
+[全16問](scs.csv)が solved、合計6,850反復。SCS の目的値と参照値 r の差を |差| / max(1, |r|) で比較した。
+最大値は Clarabel に対し 1.872e−6、統合版の証明書取得時の目的値に対し 1.830e−6。どちらも照合閾値 1e−4 以内だった。
+この比較は目的値に限る。証明書の合否は引き続き元座標で 1e−6 を適用する。
+
 ## 表の読み方
 
 - `a_nnz` は実際の制約行列 A の非零数。密度はこれを mn で割った値。円錐数と最大次元は CON 側の Q と QR を数える。
@@ -72,6 +91,31 @@ systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 \
 (cd "$root/stress" && python3 "$here/stress.py")
 ```
 
+SCS の照合は上記の `prepare.sh` 実行後に行う。Python 3.12、SCS 3.2.11、NumPy 2.4.6、SciPy 1.17.1。
+各問の絶対・相対許容差は 1e−6、上限1,000秒、逐次実行。測定用 VM では自動検出時に SIGILL が発生したため OpenBLAS の CPU 設定を固定した。
+
+```bash
+OPENBLAS_CORETYPE=NEHALEM OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 "$here/scs_check.py" "$root/cumulative" > "$root/scs.csv"
+```
+
+再検証には上記の `prepare.sh` と生成済みの `stress/suite` を使う。初回の結果を残すため、出力先を分ける。
+リポジトリのルートで次を実行する。
+
+```bash
+export OPENBLAS_CORETYPE=NEHALEM
+again="$root/recheck"
+mkdir -p "$again/cumulative/"{bin/current,runs/current} "$again/stress"
+for input in mvp conic holdout; do
+  ln -s "$root/cumulative/$input" "$again/cumulative/"
+done
+ln -s "$root/stress/suite" "$again/stress/"
+cargo build --locked --release --features parallel --example solve_cbf
+cp "${CARGO_TARGET_DIR:-target}/release/examples/solve_cbf" "$again/cumulative/bin/current/"
+(cd "$again/cumulative" && python3 "$here/holdout.py" current)
+(cd "$again/stress" && bash "$here/stress.sh" && python3 "$here/stress.py")
+```
+
 再実行時は最初から回転錐の一括処理を使用する。参照値の末尾や所要時間は変わり得る。
 `cumulative.sh` は旧版の不合格も含めて終了コードを返す。記録は `runs/exit.txt` と `runs/cumulative.csv` に残る。
 `stress.sh` は2種類の検証の終了コードをそれぞれ `exit.code` に保存する。
@@ -91,3 +135,14 @@ systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 \
 | [#127 前処理](https://github.com/hika019/Otspot/blob/5037b697102374b4f53a254c2edaf6a7bcf85bea/docs/presolve-contracts.md) | QP で接続する係数に探索を限定。合成5問の前処理12.024→4.291 ms、求解65.927→57.944 ms。復元は27.89→34.58 µs。全ルール一律の省略は不採用。 |
 
 各設計の測定範囲を超える一般化、全経路の共通化、任意の悪条件行列に対する保証は保留する。これらの実測から Lean による証明の成立は判定しない。
+
+### 採否の前提と残課題
+
+- #121 の基準は [#156](https://github.com/hika019/Otspot/pull/165) で wall・RSS・cgroup の測定を分離後、#178 で固定した。
+  `eedaa1f3` と統合後の `d19a334f` は求解コード・Cargo.lock が同一。計測スクリプトは [記録した版](cumulative.json) を参照する。
+- [#118](https://github.com/hika019/Otspot/pull/143) は通常経路で対象ループの需要が乏しく、FTRAN の最適化を見送った。
+  [#157](https://github.com/hika019/Otspot/pull/166) で旧経路に到達する境界例を129/2,340件確認し、旧経路の復活を見送り標準形の閾値を修正した。
+- [#147](https://github.com/hika019/Otspot/pull/168) の伝播対象を認証済み二次行に限定し、[#155](https://github.com/hika019/Otspot/pull/161) で微小係数を保持した。
+  [#154](https://github.com/hika019/Otspot/pull/162) に従い、枝刈りには主目的値と独立に認証した下界を使う。
+- [#78 の再試行](https://github.com/hika019/Otspot/pull/200) と [#153 の錐計算](https://github.com/hika019/Otspot/pull/160) は個別検証を参照。
+  初回評価の外部数値エラーは [#205](https://github.com/hika019/Otspot/issues/205)、目的の単位を戻した際の残差超過は [#206](https://github.com/hika019/Otspot/issues/206) で調査し、冒頭に再検証結果を示した。
