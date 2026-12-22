@@ -52,7 +52,7 @@ pub(super) fn step8_parallel_row(
         if stop() {
             return Ok(());
         }
-        if ws.removed_rows[i] || ws.b_comp[i] != 0. {
+        if ws.removed_rows[i] || ws.substituted_rows[i] || ws.b_comp[i] != 0. {
             continue;
         }
         if !index.push(

@@ -170,6 +170,9 @@ pub(crate) struct PresolveState {
     pub(crate) col_entries: Vec<Vec<(usize, f64)>>,
     pub(crate) b: Vec<f64>,
     pub(crate) b_dd: Vec<twofloat::TwoFloat>,
+    // Compensated sums do not bound earlier division or coefficient rounding.
+    pub(crate) substituted_rows: Vec<bool>,
+    pub(crate) substituted_cols: Vec<bool>,
     pub(crate) bounds: Vec<(f64, f64)>,
     pub(crate) orig_bounds: Vec<(f64, f64)>,
     pub(crate) constraint_types: Vec<ConstraintType>,
@@ -232,6 +235,8 @@ impl PresolveState {
             row_entries,
             col_entries,
             b: problem.b.clone(),
+            substituted_rows: vec![false; m],
+            substituted_cols: vec![false; n],
             b_dd: problem
                 .b
                 .iter()
@@ -291,6 +296,7 @@ impl PresolveState {
         for k in 0..self.col_entries[j].len() {
             let (row, coeff) = self.col_entries[j][k];
             if !self.removed_rows[row] && Some(row) != skip {
+                self.substituted_rows[row] |= value != 0. || self.orig_bounds[j] != (0., 0.);
                 self.sub_rhs(row, coeff, value);
             }
         }
@@ -315,6 +321,9 @@ impl PresolveState {
     /// CSC input has strictly ordered rows. Keep each coordinate unique
     /// and copy the same rounded value to both views, even for subnormals.
     pub(crate) fn add_to_entry(&mut self, i: usize, j: usize, delta: f64) {
+        // Mark even underflowed products, whose rounded delta may be zero.
+        self.substituted_rows[i] = true;
+        self.substituted_cols[j] = true;
         if delta == 0. {
             return;
         }

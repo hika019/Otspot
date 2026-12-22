@@ -26,13 +26,10 @@ fn problem(n: usize, rows: &[Equation<'_>]) -> QpProblem {
     .unwrap()
 }
 
-fn check(p: &QpProblem, consistent: bool, count: usize) {
+fn rank_decision(p: &QpProblem) -> (bool, usize) {
     let mut removed = vec![false; p.num_constraints];
-    assert_eq!(
-        equality_constraint_qr(p, &mut removed, &SolverOptions::default()),
-        consistent
-    );
-    assert_eq!(removed.iter().filter(|&&x| x).count(), count);
+    let consistent = equality_constraint_qr(p, &mut removed, &SolverOptions::default());
+    (consistent, removed.iter().filter(|&&x| x).count())
 }
 
 #[test]
@@ -40,10 +37,9 @@ fn near_dependency_does_not_relax_the_feasible_set() {
     // det = 2^-40, so the first two equations force x=y=0.
     let a = &[(0, 1.), (1, 1.)][..];
     let b = &[(0, 1.), (1, 1. + 2f64.powi(-40))][..];
-    check(
-        &problem(2, &[(a, 0., 1.), (b, 0., 1.), (a, 0., 1.)]),
-        true,
-        2,
+    assert_eq!(
+        rank_decision(&problem(2, &[(a, 0., 1.), (b, 0., 1.), (a, 0., 1.)])),
+        (true, 2)
     );
 }
 
@@ -52,10 +48,9 @@ fn near_dependency_with_distinct_rhs_is_feasible() {
     // x=-2^40, y=2^40.
     let a = &[(0, 1.), (1, 1.)][..];
     let b = &[(0, 1.), (1, 1. + 2f64.powi(-40))][..];
-    check(
-        &problem(2, &[(a, 0., 1.), (b, 1., 1.), (a, 0., 1.)]),
-        true,
-        2,
+    assert_eq!(
+        rank_decision(&problem(2, &[(a, 0., 1.), (b, 1., 1.), (a, 0., 1.)])),
+        (true, 2)
     );
 }
 
@@ -64,33 +59,34 @@ fn narrow_band_does_not_imply_an_equality() {
     let row = &[(0, 1.)][..];
     let mut p = problem(1, &[(row, 1., 1.), (row, 1., 1.)]);
     p.b[1] += 2f64.powi(-40);
-    check(&p, true, 0);
+    assert_eq!(rank_decision(&p), (true, 0));
 }
 
 #[test]
 fn exact_rhs_gap_even_below_old_tolerance_is_a_contradiction() {
     let row = &[(0, 1.)][..];
-    check(
-        &problem(1, &[(row, 1., 1.), (row, 1. + 2f64.powi(-40), 1.)]),
-        false,
-        0,
+    assert_eq!(
+        rank_decision(&problem(
+            1,
+            &[(row, 1., 1.), (row, 1. + 2f64.powi(-40), 1.)]
+        )),
+        (false, 0)
     );
 }
 
 #[test]
 fn non_unit_opposites_and_rational_dependency() {
     // 3x+6y=9, 5x+10y=15; the dependency multiplier is 5/3.
-    check(
-        &problem(
+    assert_eq!(
+        rank_decision(&problem(
             2,
             &[
                 (&[(0, 3.), (1, 6.)], 9., 2.),
                 (&[(0, 5.), (1, 10.)], 15., 4.),
                 (&[(1, 1.)], 1., 1.),
             ],
-        ),
-        true,
-        2,
+        )),
+        (true, 2)
     );
 }
 
@@ -104,7 +100,7 @@ fn sparse_chain_above_dense_limit() {
         .take(2 * (n - 1))
         .map(|x| (&x[..], 0., 1.))
         .collect();
-    check(&problem(n, &rows), true, 2 * (n - 1));
+    assert_eq!(rank_decision(&problem(n, &rows)), (true, 2 * (n - 1)));
 }
 
 #[test]
@@ -285,7 +281,7 @@ fn nonzero_tiny_pivot_is_independent_on_free_variables() {
     p.a.values_mut()[4..]
         .iter_mut()
         .for_each(|v| *v *= 2f64.powi(-50));
-    check(&p, true, 2);
+    assert_eq!(rank_decision(&p), (true, 2));
     let result = run_qp_presolve_phase2(
         QpPresolveResult::no_reduction(&p),
         &SolverOptions::default(),
@@ -301,10 +297,9 @@ fn witness_overflow_keeps_the_unverified_pair() {
     // Subtracting unit size from 2^200 needs more than 128 bits.
     let a = &[(0, 1.), (1, 1.)][..];
     let b = &[(0, 1.), (1, 2f64.powi(200))][..];
-    check(
-        &problem(2, &[(a, 0., 1.), (b, 1., 1.), (a, 0., 1.)]),
-        true,
-        2,
+    assert_eq!(
+        rank_decision(&problem(2, &[(a, 0., 1.), (b, 1., 1.), (a, 0., 1.)])),
+        (true, 2)
     );
 }
 

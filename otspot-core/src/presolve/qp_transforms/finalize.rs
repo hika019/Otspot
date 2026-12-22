@@ -65,9 +65,11 @@ pub(super) fn build_result(
     }
 
     let mut b_new = vec![0.0f64; m_new];
+    let mut substituted_rows = vec![false; m_new];
     for i in 0..m {
         if let Some(ii) = row_map[i] {
             b_new[ii] = ws.b[i];
+            substituted_rows[ii] = ws.substituted_rows[i] || ws.b_comp[i] != 0.;
         }
     }
 
@@ -123,6 +125,7 @@ pub(super) fn build_result(
         is_diagonal_q: detected_diagonal_q,
         block_components: detected_block_components,
         ruiz_scaler: ruiz_scaler_opt,
+        substituted_rows,
         rank_source,
         pass_limit_hit,
     }

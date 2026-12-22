@@ -385,7 +385,11 @@ pub(super) fn step12_dependent_equations(
     // the span of other rows may still bind through its slack, so it is never
     // removed here. Empty Eq rows belong to step 3a.
     let mut candidates: Vec<(usize, Vec<(usize, f64)>)> = (0..st.b.len())
-        .filter(|&i| !st.removed_rows[i] && st.constraint_types[i] == ConstraintType::Eq)
+        .filter(|&i| {
+            !st.removed_rows[i]
+                && !st.substituted_rows[i]
+                && st.constraint_types[i] == ConstraintType::Eq
+        })
         .map(|i| (i, st.active_row_entries(i)))
         .filter(|(_, entries)| !entries.is_empty())
         .collect();

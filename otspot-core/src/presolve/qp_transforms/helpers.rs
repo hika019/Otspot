@@ -74,6 +74,8 @@ pub(super) fn apply_fixed_variable(j: usize, val: f64, prob: &QpProblem, ws: &mu
     for idx in col_start..col_end {
         let row = prob.a.row_ind()[idx];
         if row < m && !ws.removed_rows[row] {
+            // A zero Kahan correction says nothing about a rounded product or divisor.
+            ws.substituted_rows[row] |= val != 0. || prob.bounds[j] != (0., 0.);
             let delta = -prob.a.values()[idx] * val;
             kahan_add(&mut ws.b[row], &mut ws.b_comp[row], delta);
         }

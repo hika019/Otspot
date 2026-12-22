@@ -30,7 +30,7 @@ pub(super) fn step9_parallel_row(
             return Ok(());
         }
         // The rounded RHS alone cannot decide a compensated equality.
-        if st.removed_rows[i] || st.b_dd[i].lo() != 0. {
+        if st.removed_rows[i] || st.substituted_rows[i] || st.b_dd[i].lo() != 0. {
             continue;
         }
         if !index.push(
@@ -76,6 +76,7 @@ pub(super) fn step10_dup_dom_col(
                 return Ok(());
             }
             if st.removed_cols[j]
+                || st.substituted_cols[j]
                 || !st.c[j].is_finite()
                 || (st.bounds[j].1 == f64::INFINITY) != absorber
             {

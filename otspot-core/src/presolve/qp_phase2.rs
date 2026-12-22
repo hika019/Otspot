@@ -264,6 +264,10 @@ pub fn run_qp_presolve_phase2(
     }
     let mut result = phase1_result;
     result.rank_source = None;
+    if any_removed {
+        let mut mask = removed_rows_phase2.iter();
+        result.substituted_rows.retain(|_| !*mask.next().unwrap());
+    }
     result.reduced = reduced_new;
     result.was_reduced |= any_removed;
     if let Some(map) = recovery.map {
@@ -387,6 +391,10 @@ fn rank_input<'a>(
 ) -> Option<pairs::Input<'a>> {
     let p = &result.reduced;
     let (m, n) = (p.num_constraints, p.num_vars);
+    let substituted = &result.substituted_rows;
+    if !substituted.is_empty() && substituted.len() != m {
+        return None;
+    }
     let row_scale = result
         .postsolve_stack
         .steps
@@ -396,7 +404,10 @@ fn rank_input<'a>(
             _ => None,
         });
     let Some((a, b)) = result.rank_source.as_ref() else {
-        return (result.ruiz_scaler.is_none() && row_scale.is_none()).then(|| p.into());
+        return (result.ruiz_scaler.is_none() && row_scale.is_none()).then(|| pairs::Input {
+            substituted,
+            ..p.into()
+        });
     };
     if b.len() != m || a.ncols() != n {
         return None;
@@ -433,6 +444,7 @@ fn rank_input<'a>(
         a,
         b,
         types: &p.constraint_types,
+        substituted,
     })
 }
 

@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3812 testcases, 45 ignored
+# totals: 3816 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -917,6 +917,8 @@ otspot-core	presolve::qp_transforms::helpers::tests::is_diagonal_q_relative_thre
 otspot-core	presolve::qp_transforms::steps_parallel::exact_tests::qp_nearly_parallel_rows_still_constrain_distinct_points	active
 otspot-core	presolve::qp_transforms::steps_parallel::exact_tests::qp_pending_rhs_compensation_prevents_deletion	active
 otspot-core	presolve::qp_transforms::steps_parallel::exact_tests::qp_subnormal_terms_are_not_deleted_by_ratio_underflow	active
+otspot-core	presolve::qp_transforms::steps_parallel::exact_tests::qp_substitution_rounding_is_not_a_rank_contradiction	active
+otspot-core	presolve::qp_transforms::steps_parallel::exact_tests::qp_substitution_rounding_is_not_an_equality_contradiction	active
 otspot-core	presolve::qp_transforms::steps_parallel::exact_tests::qp_tighter_inequality_survives_even_one_ulp_apart	active
 otspot-core	presolve::qp_transforms::steps_parallel::stop_sentinels::tests::step8_per_row_stop_checks_bound_the_mid_bucket_leak	active
 otspot-core	presolve::qp_transforms::tests::test_apply_fixed_variable_kahan_accumulation_matches_dd	active
@@ -1117,8 +1119,10 @@ otspot-core	presolve::transforms_dominance::exact_tests::lp_dominance_respects_l
 otspot-core	presolve::transforms_dominance::exact_tests::lp_independent_equations_with_one_ulp_pivot_gap_are_not_inconsistent	active
 otspot-core	presolve::transforms_dominance::exact_tests::lp_order_uses_exact_cross_products_even_when_rounded_rhs_ties	active
 otspot-core	presolve::transforms_dominance::exact_tests::lp_proportional_pair_needs_matching_direction_and_unlimited_capacity	active
+otspot-core	presolve::transforms_dominance::exact_tests::lp_rounded_coefficient_update_is_not_a_column_certificate	active
 otspot-core	presolve::transforms_dominance::exact_tests::lp_same_lhs_distinct_rhs_cannot_be_rounded_to_an_equality	active
 otspot-core	presolve::transforms_dominance::exact_tests::lp_strongest_survivor_is_invariant_under_row_permutation_and_rescaling	active
+otspot-core	presolve::transforms_dominance::exact_tests::lp_substitution_rounding_is_not_an_equality_contradiction	active
 otspot-core	presolve::transforms_dominance::proportional::tests::cancellation_inside_long_pair_skips_unverified_reduction	active
 otspot-core	presolve::transforms_dominance::proportional::tests::collision_forces_full_support_and_coefficient_verification	active
 otspot-core	presolve::transforms_dominance::proportional::tests::exact_product_order_resolves_rounding_and_exponent_extremes	active

@@ -7,6 +7,7 @@ pub(super) struct Input<'a> {
     pub(super) a: &'a CscMatrix,
     pub(super) b: &'a [f64],
     pub(super) types: &'a [ConstraintType],
+    pub(super) substituted: &'a [bool],
 }
 
 impl<'a> From<&'a QpProblem> for Input<'a> {
@@ -15,6 +16,7 @@ impl<'a> From<&'a QpProblem> for Input<'a> {
             a: &p.a,
             b: &p.b,
             types: &p.constraint_types,
+            substituted: &[],
         }
     }
 }
@@ -61,7 +63,11 @@ impl<'a> Rows<'a> {
                 if !val.is_finite() {
                     return None;
                 }
-                if !removed[r] && p.types[r] == ConstraintType::Le && val != 0. {
+                if !removed[r]
+                    && !p.substituted.get(r).copied().unwrap_or(false)
+                    && p.types[r] == ConstraintType::Le
+                    && val != 0.
+                {
                     index[r].start -= 1;
                     entries[index[r].start] = (j, val);
                 }

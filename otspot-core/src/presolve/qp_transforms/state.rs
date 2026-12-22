@@ -71,6 +71,7 @@ pub struct QpPresolveResult {
     /// Number of independent variable blocks (1 = not separable).
     pub block_components: usize,
     pub ruiz_scaler: Option<RuizScaler>,
+    pub(crate) substituted_rows: Vec<bool>,
     /// Move the pre-scaling constraints into Phase 2 for exact rank proofs.
     pub(crate) rank_source: Option<(otspot_num::sparse::CscMatrix, Vec<f64>)>,
     /// `true` when phase-1's fixpoint loop exhausted `presolve_max_pass`
@@ -99,6 +100,7 @@ impl QpPresolveResult {
             is_diagonal_q: false,
             block_components: 1,
             ruiz_scaler: None,
+            substituted_rows: Vec::new(),
             rank_source: None,
             pass_limit_hit: false,
         }
@@ -123,6 +125,7 @@ pub(super) struct Workspace {
     pub(super) c: Vec<f64>,
     pub(super) b: Vec<f64>,
     pub(super) c_comp: Vec<f64>,
+    pub(super) substituted_rows: Vec<bool>,
     pub(super) b_comp: Vec<f64>,
     pub(super) bounds: Vec<(f64, f64)>,
     pub(super) removed_cols: Vec<bool>,
@@ -152,6 +155,7 @@ impl Workspace {
             c: prob.c.clone(),
             b: prob.b.clone(),
             c_comp: vec![0.0; n],
+            substituted_rows: vec![false; m],
             b_comp: vec![0.0; m],
             bounds: prob.bounds.clone(),
             removed_cols: vec![false; n],

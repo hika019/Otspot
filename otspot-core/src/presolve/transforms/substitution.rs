@@ -63,6 +63,7 @@ pub(super) fn eliminate_variable_via_eq_row(
     let c_orig = st.c[j];
 
     for &(i, a_ij) in &col_orig_entries {
+        st.substituted_rows[i] = true;
         st.sub_rhs(i, a_ij, piv_b / pivot);
         for &(k_col, a_pk) in &piv_others {
             let delta = -a_ij * a_pk / pivot;
@@ -70,6 +71,13 @@ pub(super) fn eliminate_variable_via_eq_row(
         }
     }
 
+    // A previously rounded cost can be zero even though its exact
+    // contribution survives substitution into the remaining columns.
+    if c_orig != 0.0 || st.substituted_cols[j] {
+        for &(k_col, _) in &piv_others {
+            st.substituted_cols[k_col] = true;
+        }
+    }
     if c_orig != 0.0 {
         st.obj_offset += c_orig * piv_b / pivot;
         for &(k_col, a_pk) in &piv_others {

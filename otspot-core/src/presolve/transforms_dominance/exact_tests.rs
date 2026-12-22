@@ -150,3 +150,44 @@ fn lp_dominance_respects_live_cancel_during_index_build() {
     assert_eq!(st.removed_rows, [false, false]);
     assert!(st.postsolve_stack.is_empty());
 }
+
+#[test]
+fn lp_substitution_rounding_is_not_an_equality_contradiction() {
+    // 3z=1, x+y+w-z=0, 3(x+y+w)=1. x=z=1/3, y=w=0 is feasible.
+    let a = CscMatrix::from_triplets(
+        &[0, 1, 1, 1, 1, 2, 2, 2],
+        &[3, 0, 1, 2, 3, 0, 1, 2],
+        &[3., 1., 1., 1., -1., 3., 3., 3.],
+        3,
+        4,
+    )
+    .unwrap();
+    let p = LpProblem::new_general(
+        vec![0.; 4],
+        a,
+        vec![1., 0., 1.],
+        vec![ConstraintType::Eq; 3],
+        vec![(0., f64::INFINITY); 4],
+        None,
+    )
+    .unwrap();
+    let flags = crate::presolve::PresolveFlags {
+        enable_parallel_row: true,
+        ..crate::presolve::PresolveFlags::all_off()
+    };
+    let result = crate::presolve::run_presolve_with_flags(&p, None, 1, None, flags);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn lp_rounded_coefficient_update_is_not_a_column_certificate() {
+    // x+y=1 and (1+2^-55)x+y=1 require x=0, y=1 even when x is cheaper.
+    let mut st = state([1.; 4], [1.; 2], ConstraintType::Eq);
+    st.c[0] = 0.;
+    st.add_to_entry(1, 0, 2f64.powi(-55));
+    assert_eq!(st.coeff(1, 0), 1.);
+    let mut fixed = 0;
+    step10_dup_dom_col(&mut st, &mut fixed, Default::default()).unwrap();
+    assert_eq!(fixed, 0);
+    assert_eq!(st.bounds, [(0., f64::INFINITY); 2]);
+}

@@ -61,3 +61,65 @@ fn qp_subnormal_terms_are_not_deleted_by_ratio_underflow() {
     assert!(step8_parallel_row(&p, &mut ws, &SolverOptions::default()).is_ok());
     assert_eq!(ws.removed_rows, [false, false]);
 }
+
+fn rounded_fixed_equations(opposites: bool) -> QpProblem {
+    let mut rows = vec![];
+    let mut cols = vec![];
+    let mut vals = vec![];
+    let mut b = vec![];
+    let base: &[[f64; 3]] = if opposites {
+        &[[1., 1., 1.], [1., -1., 1.], [3., 1., 3.]]
+    } else {
+        &[[1., 1., 1.], [3., 3., 3.]]
+    };
+    for row in base {
+        for s in [1., -1.].into_iter().take(if opposites { 2 } else { 1 }) {
+            for (j, &v) in row.iter().enumerate() {
+                rows.push(b.len());
+                cols.push(j);
+                vals.push(s * v);
+            }
+            b.push(0.);
+        }
+    }
+    let q = CscMatrix::from_triplets(&[0, 1, 2], &[0, 1, 2], &[1.; 3], 3, 3).unwrap();
+    let a = CscMatrix::from_triplets(&rows, &cols, &vals, b.len(), 3).unwrap();
+    let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); 3];
+    bounds[2] = (0.1, 0.1);
+    let sense = if opposites {
+        ConstraintType::Le
+    } else {
+        ConstraintType::Eq
+    };
+    QpProblem::new(q, vec![0.; 3], a, b.clone(), bounds, vec![sense; b.len()]).unwrap()
+}
+
+#[test]
+fn qp_substitution_rounding_is_not_an_equality_contradiction() {
+    // (-z,0,z) satisfies both equations for every real z, including binary64 0.1.
+    let p = rounded_fixed_equations(false);
+    let result = crate::presolve::run_qp_presolve_phase1(&p, &SolverOptions::default());
+    assert_eq!(
+        result.presolve_status,
+        crate::presolve::qp_transforms::QpPresolveStatus::Feasible
+    );
+}
+
+#[test]
+fn qp_substitution_rounding_is_not_a_rank_contradiction() {
+    // The third equation is twice the first plus the second before z is fixed.
+    let p = rounded_fixed_equations(true);
+    for use_ruiz_scaling in [false, true] {
+        let opts = SolverOptions {
+            use_ruiz_scaling,
+            ..Default::default()
+        };
+        let first = crate::presolve::run_qp_presolve_phase1(&p, &opts);
+        let result = crate::presolve::run_qp_presolve_phase2(first, &opts);
+        assert_eq!(
+            result.presolve_status,
+            crate::presolve::qp_transforms::QpPresolveStatus::Feasible
+        );
+        assert_eq!(result.reduced.num_constraints, 6);
+    }
+}
