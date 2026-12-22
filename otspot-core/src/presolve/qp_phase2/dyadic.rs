@@ -1,6 +1,6 @@
 //! Bounded exact arithmetic on binary64 input. Overflow leaves a row undecided.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct Dyadic(i128, i32);
+pub(in crate::presolve) struct Dyadic(i128, i32);
 
 impl Dyadic {
     pub const ZERO: Self = Self(0, 0);

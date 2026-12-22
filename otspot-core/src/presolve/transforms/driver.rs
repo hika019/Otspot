@@ -132,6 +132,12 @@ pub(crate) fn run_presolve_controlled(
             }};
         }
 
+        // Prove dependencies before substitutions can round coefficients.
+        // Later passes still exclude rows with uncertain provenance.
+        if flags.enable_dependent_eq {
+            run_or_stop!(step12_dependent_equations(&mut st, deadline));
+        }
+
         run_or_stop!(step1_fixed_variable(&mut st, deadline));
         run_or_stop!(step2_singleton_row(&mut st, deadline));
         run_or_stop!(step2b_forcing_row(&mut st, deadline));
@@ -178,13 +184,6 @@ pub(crate) fn run_presolve_controlled(
                 deadline
             ));
         }
-        // Rank discovery is the most expensive step; it runs last in the pass
-        // so the cheap transforms shrink the Eq system before elimination,
-        // and row removals feed back into the next pass's fixpoint.
-        if flags.enable_dependent_eq {
-            run_or_stop!(step12_dependent_equations(&mut st, deadline));
-        }
-
         let curr_removed = st.removed_cols.iter().filter(|&&r| r).count()
             + st.removed_rows.iter().filter(|&&r| r).count();
         let reduction = curr_removed - prev_removed;

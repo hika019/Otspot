@@ -2172,3 +2172,60 @@ mod step12_dependent_eq {
         );
     }
 }
+
+#[test]
+fn step12_proves_the_input_identity_before_substitution() {
+    use super::driver::run_presolve_with_flags;
+    use super::state::PresolveFlags;
+    // (z+y+w=3) + (x+y=2) - (z+x=1) gives 2y+w=4. A tiny
+    // additional x coefficient survives in the original system.
+    for extra in [0., f64::EPSILON / 8.] {
+        // Triplet assembly would drop the sub-tolerance coefficient.
+        let a = CscMatrix::from_raw_parts(
+            4,
+            4,
+            vec![0, 2, 5, 8, 10],
+            vec![0, 1, 0, 1, 2, 1, 2, 3, 1, 3],
+            vec![1., 1., 1., extra, 1., 1., 1., 2., 1., 1.],
+        );
+        assert_eq!(a.mat_vec_mul(&[0., 1., 0., 0.]).unwrap()[1], extra);
+        let lp = LpProblem::new_general(
+            vec![0.; 4],
+            a,
+            vec![1., 3., 2., 4.],
+            vec![ConstraintType::Eq; 4],
+            vec![(0., f64::INFINITY); 4],
+            None,
+        )
+        .unwrap();
+        let result = run_presolve_with_flags(&lp, None, 1, None, PresolveFlags::default()).unwrap();
+        let dependent = result
+            .postsolve_stack
+            .iter()
+            .filter(|s| matches!(s, PostsolveStep::DependentEquation { .. }))
+            .count();
+        assert_eq!(dependent, usize::from(extra == 0.));
+    }
+}
+
+#[test]
+fn step12_matches_only_exact_augmented_residuals() {
+    // x=2^54 and x=1 leave the same constant as y=2^54 and y=1.
+    // A binary64 subtraction loses the unit, hiding a change from 1 to 0.
+    let big = 2_f64.powi(54);
+    for last in [1., 0.] {
+        let mut st = make_state(
+            vec![0.; 2],
+            &[0, 1, 2, 3],
+            &[0, 0, 1, 1],
+            &[1.; 4],
+            4,
+            2,
+            vec![big, 1., big, last],
+            vec![ConstraintType::Eq; 4],
+            vec![(0., f64::INFINITY); 2],
+        );
+        super::dependent_eq::step12_dependent_equations(&mut st, None).unwrap();
+        assert_eq!(st.removed_rows, [false, false, false, last == 1.]);
+    }
+}

@@ -12,7 +12,7 @@
 //! 7. Free-variable substitution (R15)
 //! 8. Free singleton column (R5)
 //!    9–11 live in `transforms_dominance.rs` (parallel row / dup-dom col / dual fixing).
-//! 12. Dependent Eq rows (rank discovery, `dependent_eq.rs`).
+//! 12. Dependent Eq rows (`dependent_eq.rs`), run before Step 1 to preserve exact input.
 
 mod bounds;
 mod dependent_eq;

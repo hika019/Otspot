@@ -1,7 +1,8 @@
 //! Step 12: retain an equality unless elimination against retained rows
-//! reduces every coefficient and the RHS to exact zero in binary64.
+//! reduces every coefficient and the RHS to exact zero.
 
 use super::state::{PostsolveStep, PresolveState, PresolveStatus};
+use crate::presolve::qp_phase2::dyadic::Dyadic;
 use crate::presolve::transforms_dominance::proportional::products;
 use crate::problem::ConstraintType;
 
@@ -33,11 +34,13 @@ fn eliminate(value: f64, ratio: f64, basis: f64) -> Option<f64> {
 
 struct BasisRow {
     entries: Vec<(usize, f64)>,
-    rhs: f64,
+    rhs: Dyadic,
+    pivot: f64,
 }
 
 enum Verdict {
     Dependent,
+    Constant(Dyadic),
     Independent(usize, BasisRow),
 }
 
@@ -72,7 +75,7 @@ impl ElimTracker {
     fn reduce(
         &mut self,
         entries: &[(usize, f64)],
-        mut rhs: f64,
+        rhs: f64,
         pivot_at: &[usize],
         basis: &[BasisRow],
     ) -> Option<Verdict> {
@@ -81,6 +84,7 @@ impl ElimTracker {
         if !rhs.is_finite() {
             return None;
         }
+        let mut rhs = Dyadic::from_finite(rhs);
         for &(col, val) in entries {
             if !val.is_finite() || self.stamp[col] == self.generation {
                 return None;
@@ -89,7 +93,7 @@ impl ElimTracker {
             self.w[col] = val;
         }
 
-        // Each pivot is exactly one and its row excludes all earlier pivots.
+        // A basis row excludes all earlier pivots.
         // Any pivot reintroduced by an update is therefore strictly later.
         loop {
             let mut eliminated = false;
@@ -104,6 +108,7 @@ impl ElimTracker {
                 }
                 eliminated = true;
                 let row = &basis[slot];
+                let ratio = exact_divide(ratio, row.pivot)?;
                 for &(j, a) in &row.entries {
                     self.touch(j);
                     if work_over_budget(self.touched.len(), entries.len()) {
@@ -112,7 +117,7 @@ impl ElimTracker {
                     self.w[j] = eliminate(self.w[j], ratio, a)?;
                 }
                 debug_assert_eq!(self.w[col], 0.);
-                rhs = eliminate(rhs, ratio, row.rhs)?;
+                rhs = rhs.add(Dyadic::from_finite(ratio).mul(row.rhs)?.neg())?;
             }
             if !eliminated {
                 break;
@@ -126,20 +131,30 @@ impl ElimTracker {
             }
         }
         if pivot_col == usize::MAX {
-            return (rhs == 0.).then_some(Verdict::Dependent);
+            return Some(if rhs == Dyadic::ZERO {
+                Verdict::Dependent
+            } else {
+                Verdict::Constant(rhs)
+            });
         }
+        // Retain the unscaled pivot row. Normalizing each entry separately
+        // would lose exact cancellations such as 0.88 / 0.88 times 0.12.
         let pivot = self.w[pivot_col];
-        let rhs = exact_divide(rhs, pivot)?;
-        let mut norm = Vec::with_capacity(self.touched.len());
+
+        let mut residual = Vec::with_capacity(self.touched.len());
         for &col in &self.touched {
             let value = self.w[col];
             if value != 0. {
-                norm.push((col, exact_divide(value, pivot)?));
+                residual.push((col, value));
             }
         }
         Some(Verdict::Independent(
             pivot_col,
-            BasisRow { entries: norm, rhs },
+            BasisRow {
+                entries: residual,
+                rhs,
+                pivot,
+            },
         ))
     }
 }
@@ -173,12 +188,18 @@ pub(super) fn step12_dependent_equations(
     let mut tracker = ElimTracker::new(n);
     let mut pivot_at = vec![usize::MAX; n];
     let mut basis = Vec::new();
+    // Keep a witness for [0 | rhs] even when rhs is nonzero. Only a
+    // second identical residual can cancel it; never infer infeasibility.
+    let mut constant = None;
     for (row, entries) in candidates {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Ok(());
         }
         match tracker.reduce(&entries, st.b[row], &pivot_at, &basis) {
-            Some(Verdict::Dependent) => {
+            Some(Verdict::Constant(rhs)) if constant != Some(rhs) => {
+                constant = Some(rhs);
+            }
+            Some(Verdict::Dependent | Verdict::Constant(_)) => {
                 st.removed_rows[row] = true;
                 st.postsolve_stack
                     .push(PostsolveStep::DependentEquation { orig_row: row });

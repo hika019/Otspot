@@ -66,7 +66,7 @@ fn test_record_qr_row_examined() {
 }
 
 mod budget;
-mod dyadic;
+pub(super) mod dyadic;
 mod pairs;
 mod rank;
 use budget::Budget;
