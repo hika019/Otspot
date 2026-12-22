@@ -46,8 +46,9 @@ pub(crate) fn solve_with_iterative_refinement(
 
     let rhs_inf = rhs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
     let resid_skip_threshold = rhs_inf * IR_RESID_SKIP_REL;
-    let mut residual = vec![0.0_f64; aug_dim];
-    let mut correction = vec![0.0_f64; aug_dim];
+    let len = aug_dim.checked_mul(2).ok_or(KktError::WouldExceedMemory)?;
+    let mut work = fac.workspace(len, deadline)?;
+    let (residual, correction) = work.as_mut_slice().split_at_mut(aug_dim);
     let validate = |candidate: &[f64], work: &mut [f64]| match fac
         .verify_direction(aug_mat, rhs, candidate, work, deadline)
     {
@@ -55,7 +56,7 @@ pub(crate) fn solve_with_iterative_refinement(
         Err(KktError::DidNotConverge) => Ok(false),
         Err(error) => Err(error),
     };
-    let mut verified = validate(sol, &mut residual)?;
+    let mut verified = validate(sol, residual)?;
     if !primary_ok && verified {
         // A stale augmented matrix must not certify the rejected primary.
         return Err(KktError::DidNotConverge);
@@ -68,7 +69,7 @@ pub(crate) fn solve_with_iterative_refinement(
         correction.fill(0.);
         // A direct solve can miss the relative tolerance for a tiny correction
         // RHS. Only the combined direction is eligible for acceptance.
-        match fac.solve_with_deadline(&residual, &mut correction, deadline) {
+        match fac.solve_with_deadline(residual, correction, deadline) {
             Ok(()) | Err(KktError::DidNotConverge) => {}
             Err(error) => return Err(error),
         }
@@ -81,14 +82,14 @@ pub(crate) fn solve_with_iterative_refinement(
         for i in 0..aug_dim {
             correction[i] += sol[i];
         }
-        if any_nonfinite(&correction) {
+        if any_nonfinite(correction) {
             break;
         }
-        let trial_ok = validate(&correction, &mut residual)?;
+        let trial_ok = validate(correction, residual)?;
         if verified && !trial_ok {
             break;
         }
-        sol.copy_from_slice(&correction);
+        sol.copy_from_slice(correction);
         verified = trial_ok;
     }
     if verified {
@@ -958,6 +959,61 @@ mod tests {
                 Err(KktError::DeadlineExceeded)
             ));
             assert_eq!(direction, [0., -2., -2.]);
+            assert_eq!(ctx.stop_reason(), None);
+        }
+    }
+
+    #[test]
+    fn refinement_reserves_two_vectors_and_releases_on_return() {
+        use otspot_num::linalg::kkt_solver::{
+            factorize_kkt_with_cached_perm_par_with_context, KktConfig,
+        };
+        use otspot_num::{ScopeBudget, SolveContext};
+        let k = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2., -4.], 2, 2).unwrap();
+        let bytes = 2 * size_of::<[f64; 2]>();
+        for dd_ldl in [false, true] {
+            let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(1 << 20));
+            let fac = factorize_kkt_with_cached_perm_par_with_context(
+                &k,
+                &[0, 1],
+                None,
+                &KktConfig {
+                    dd_ldl,
+                    ..Default::default()
+                },
+                faer::Par::Seq,
+                &ctx,
+            )
+            .unwrap();
+            let run = |steps, deadline| {
+                let mut sol = [0.; 2];
+                super::solve_with_iterative_refinement(
+                    &fac,
+                    &k,
+                    &[2., 8.],
+                    &mut sol,
+                    steps,
+                    deadline,
+                )?;
+                assert_eq!(sol, [1., -2.]);
+                Ok::<_, KktError>(())
+            };
+            let mut busy = ctx
+                .try_reserve_memory(ctx.remaining_memory_bytes().unwrap() - bytes + 1)
+                .unwrap();
+            run(0, None).unwrap();
+            assert!(matches!(run(1, None), Err(KktError::WouldExceedMemory)));
+            assert_eq!(ctx.remaining_memory_bytes(), Some(bytes - 1));
+            assert!(matches!(
+                run(1, Some(std::time::Instant::now())),
+                Err(KktError::DeadlineExceeded)
+            ));
+            busy.shrink(busy.bytes() - 1);
+            run(1, None).unwrap();
+            assert_eq!(ctx.remaining_memory_bytes(), Some(bytes));
+            assert_eq!(ctx.memory_peak_bytes(), 1 << 20);
+            drop((busy, fac));
+            assert_eq!(ctx.memory_used_bytes(), 0);
             assert_eq!(ctx.stop_reason(), None);
         }
     }

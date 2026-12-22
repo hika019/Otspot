@@ -183,7 +183,50 @@ pub enum KktFactor {
     DirectDd(crate::linalg::ldl_dd::LdlFactorizationDdAmd),
 }
 
+/// Temporary vectors charged to the factor's solve context until dropped.
+pub struct KktWorkspace {
+    values: Vec<f64>,
+    _lease: Option<crate::MemoryLease>,
+}
+
+impl KktWorkspace {
+    pub fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.values
+    }
+}
+
 impl KktFactor {
+    fn context(&self) -> Option<&crate::SolveContext> {
+        let verification = match self {
+            Self::Direct(f) => &f.verification,
+            Self::DirectDd(f) => &f.verification,
+        };
+        verification.as_ref()?.ctx.as_ref()
+    }
+
+    /// Reserve before allocating. A failed attempt leaves the parent usable.
+    pub fn workspace(
+        &self,
+        len: usize,
+        deadline: Option<Instant>,
+    ) -> Result<KktWorkspace, KktError> {
+        let ctx = self.context();
+        check(deadline, ctx)?;
+        let layout =
+            std::alloc::Layout::array::<f64>(len).map_err(|_| KktError::WouldExceedMemory)?;
+        let lease = crate::linalg::verification::reserve(ctx, layout.size())?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(len)
+            .map_err(|_| KktError::WouldExceedMemory)?;
+        values.resize(len, 0.);
+        check(deadline, ctx)?;
+        Ok(KktWorkspace {
+            values,
+            _lease: lease,
+        })
+    }
+
     /// Validate a refined or Schur-recovered direction in the augmented system,
     /// respecting the factor's live cancellation and both deadlines.
     pub fn verify_direction(
@@ -194,11 +237,7 @@ impl KktFactor {
         work: &mut [f64],
         deadline: Option<Instant>,
     ) -> Result<(), KktError> {
-        let verification = match self {
-            Self::Direct(f) => &f.verification,
-            Self::DirectDd(f) => &f.verification,
-        };
-        let check_stop = || check(deadline, verification.as_ref().and_then(|v| v.ctx.as_ref()));
+        let check_stop = || check(deadline, self.context());
         check_stop()?;
         let result = residual::verify(
             k,

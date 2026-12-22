@@ -1141,16 +1141,18 @@ impl ConicFactor {
     ) -> Result<(), KktError> {
         match &self.scale {
             None => self.factor.solve_with_deadline(rhs, sol, deadline),
-            Some((d, original)) => original.solve(rhs, sol, deadline, |sol| {
-                let scaled_rhs: Vec<f64> = rhs.iter().zip(d).map(|(&r, &di)| r * di).collect();
-                let mut scaled_sol = vec![0.0; rhs.len()];
-                self.factor
-                    .solve_with_deadline(&scaled_rhs, &mut scaled_sol, deadline)?;
-                for (o, (&s, &di)) in sol.iter_mut().zip(scaled_sol.iter().zip(d)) {
-                    *o = s * di;
-                }
-                Ok(())
-            }),
+            Some((d, original)) => {
+                original.solve_with_scratch(rhs, sol, deadline, |sol, scaled_rhs| {
+                    for ((out, &r), &di) in scaled_rhs.iter_mut().zip(rhs).zip(d) {
+                        *out = r * di;
+                    }
+                    self.factor.solve_with_deadline(scaled_rhs, sol, deadline)?;
+                    for (out, &di) in sol.iter_mut().zip(d) {
+                        *out *= di;
+                    }
+                    Ok(())
+                })
+            }
         }
     }
 }

@@ -757,3 +757,33 @@ fn symbolic_cap_rejects_dense_order_without_retaining_any_storage() {
     assert_eq!(ctx.memory_used_bytes(), 0);
     assert_eq!(ctx.stop_reason(), None);
 }
+
+#[test]
+fn workspace_lease_outlives_factor_and_honors_ancestor_cancellation() {
+    let root = budget(1 << 20);
+    let child = root.child(ScopeBudget::new());
+    let f = factor(&matrix(), &child, None).unwrap();
+    let held = root.memory_used_bytes();
+    assert!(matches!(
+        f.workspace(usize::MAX, None),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(root.memory_used_bytes(), held);
+    let mut first = f.workspace(4, None).unwrap();
+    first.as_mut_slice().fill(1.);
+    let mut second = f.workspace(4, None).unwrap();
+    assert_eq!(second.as_mut_slice(), &[0.; 4]);
+    let bytes = size_of::<[f64; 4]>();
+    assert_eq!(root.memory_used_bytes(), held + 2 * bytes);
+    root.cancel();
+    assert!(matches!(
+        f.workspace(1, None),
+        Err(KktError::DeadlineExceeded)
+    ));
+    drop((f, second));
+    assert_eq!(root.memory_used_bytes(), bytes);
+    assert_eq!(first.as_mut_slice(), &[1.; 4]);
+    drop(first);
+    assert_eq!(root.memory_used_bytes(), 0);
+    assert_eq!(child.memory_used_bytes(), 0);
+}
