@@ -10,6 +10,7 @@ pub(super) fn step5_bounds_tightening(
     deadline: Option<std::time::Instant>,
 ) -> Result<(), PresolveStatus> {
     let m = st.b.len();
+    let mut entries = Vec::new();
     for i in 0..m {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Ok(());
@@ -18,7 +19,7 @@ pub(super) fn step5_bounds_tightening(
             continue;
         }
         let ct = st.constraint_types[i];
-        let entries = st.active_row_entries(i);
+        st.gather_row(i, &mut entries);
         if entries.is_empty() {
             continue;
         }
@@ -68,11 +69,12 @@ pub(super) fn revert_redundant_added_bounds(st: &mut PresolveState) {
     let mut implied_lb = vec![f64::NEG_INFINITY; n];
     let mut implied_ub = vec![f64::INFINITY; n];
 
+    let mut entries = Vec::new();
     for i in 0..m {
         if st.removed_rows[i] {
             continue;
         }
-        let entries = st.active_row_entries(i);
+        st.gather_row(i, &mut entries);
         if entries.is_empty() {
             continue;
         }

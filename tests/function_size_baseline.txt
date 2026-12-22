@@ -3,7 +3,6 @@ otspot-core/src/conic/ipm.rs	solve_in_context	176	328
 otspot-core/src/conic/misocp.rs	solve_misocp	455	262
 otspot-core/src/conic/nonconvex.rs	global_core	1991	361
 otspot-core/src/presolve/postsolve.rs	run_postsolve_for_options	264	233
-otspot-core/src/presolve/qp_phase2.rs	equality_constraint_qr	125	235
 otspot-core/src/qp/ipm_core/ippmm/iter.rs	solve_ippmm_inner_confined	121	710
 otspot-core/src/qp/postsolve/postprocess/dual_ir.rs	try_dual_only_ir	27	392
 otspot-core/src/qp/postsolve/refine/kkt_iterative/extended.rs	refine_kkt_extended_precision	135	323

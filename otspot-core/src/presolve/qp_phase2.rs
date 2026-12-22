@@ -1,10 +1,9 @@
-//! QP presolve Phase 2: equality-constraint redundancy elimination, near-zero Q
-//! off-diagonal pruning, and row-norm constraint preconditioning.
+//! QP presolve Phase 2: certified sparse equality reduction and row preconditioning.
 
 use super::qp_transforms::{QpPostsolveStep, QpPresolveResult, QpPresolveStatus};
 use crate::options::SolverOptions;
 use crate::qp::QpProblem;
-use crate::tolerances::{DROP_TOL, SCALING_SIGMA_FLOOR, ZERO_TOL};
+use crate::tolerances::{SCALING_SIGMA_FLOOR, ZERO_TOL};
 use otspot_num::sparse::CscMatrix;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -12,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 // Test-only observability, entirely `#[cfg(test)]` (definition and every
 // call site below), so it has zero footprint in production builds. Counts
 // how many of `run_qp_presolve_phase2`'s 5 `cancellable`-guarded tail steps
-// (q_preserved clone / equality_constraint_qr / CSC rebuild /
+// (q_preserved clone / rank reduction / CSC rebuild /
 // constraint_precond / QpProblem::new) actually ran; mirrors
 // `qp_transforms::driver`'s `STEPS_EXECUTED_TOTAL`.
 //
@@ -66,312 +65,50 @@ fn test_record_qr_row_examined() {
     }
 }
 
-/// Stop (cancel flag or deadline) is honored once per examined work item of
-/// `equality_constraint_qr`'s three row passes, so the post-stop work leak is
-/// one row. The pair-test loop is the unbounded one -- O(Σ bucket²) candidate
-/// comparisons before its first existing check -- and at step8's measured
-/// rate for bucket-shaped row scans on IS_LASSO_300-class data (~0.24ms per
-/// row against a 2240-row bucket) a per-row `Instant::now()` adds < 0.1% step
-/// overhead while bounding the leak to ~1ms; sampling every K rows would
-/// reintroduce a K-row leak for no measurable gain at that rate.
-#[inline]
-fn qr_stop_requested(opts: &SolverOptions) -> bool {
-    opts.external_stop_requested()
-}
-
-/// Minimum ratio of rows to columns for equality-constraint QR elimination.
-/// Elimination cost is O(mn²) and only pays off in strongly over-determined
-/// systems (m > n * ROW_OVERDETERMINED_RATIO).
-const ROW_OVERDETERMINED_RATIO: usize = 2;
-
-/// Pivot candidate is treated as zero when its absolute value falls below this
-/// threshold during partial-pivot Gaussian elimination.
-const PIVOT_CANDIDATE_ZERO_TOL: f64 = 1e-10;
+mod budget;
+pub(super) mod dyadic;
+mod pairs;
+mod rank;
+use budget::Budget;
 
 /// A row's max absolute coefficient must exceed `1.0 + SCALE_EXCESS_TOL` to
 /// trigger per-row normalisation; rows near 1.0 are left unscaled.
 const SCALE_EXCESS_TOL: f64 = 1e-10;
 
-/// Maximum `m * n` product before equality-constraint QR elimination is skipped.
-///
-/// QR elimination is O(mn²); at 10⁸ the dense multiply already takes ~seconds for
-/// typical n~10³ problems.  Problems this size are unlikely to have large numbers of
-/// Le-Le equality pairs anyway, so the skip is loss-free in practice.
-const QR_SKIP_SIZE_THRESHOLD: usize = 100_000_000;
-
-/// Quantisation factor for RHS hashing in the Le-Le equality pair detector.
-///
-/// `|b[i]| * RHS_HASH_QUANTIZE` is rounded to `i64` so that rows whose RHS values
-/// agree within ~1e-9 relative hash into the same bucket.  Collisions between truly
-/// distinct rows are harmless — the exact comparison below the bucket lookup rejects
-/// non-pairs.  The value 1e9 was chosen so that the quantisation error (~1e-9) is
-/// well below `ZERO_TOL` (1e-12 × scale) for typical RHS magnitudes.
-const RHS_HASH_QUANTIZE: f64 = 1e9;
-
-/// Detect Le-Le pairs that form an equality (A\[j,*\] = -A\[i,*\] and b\[j\] = -b\[i\]) and
-/// drop redundant equality rows via partial-pivot Gaussian elimination. Only runs when
-/// `m > 2n` since the elimination cost is O(mn²).
-///
-/// Returns `false` if elimination proves the equality system inconsistent: a row whose
-/// coefficients reduce to (numerically) zero against the chosen pivot rows must also have
-/// its RHS reduce to zero, or the pivot rows' equalities jointly contradict it and the
-/// system has no solution (the same argument as checking `rank([A|b]) > rank(A)`, applied
-/// incrementally as pivots are chosen). `removed_rows` reflects only rows confirmed
-/// consistent to drop; on `false` the caller must not trust it and must treat the problem
-/// as infeasible. Also returns `true` (leaving `removed_rows` at its all-`false` initial
-/// state) when cancelled mid-elimination -- cancellation proves nothing either way, and the
-/// caller's `cancellable` wrapper is solely responsible for discarding the result.
-#[must_use]
-fn equality_constraint_qr(
-    prob: &QpProblem,
-    removed_rows: &mut [bool],
-    opts: &SolverOptions,
-) -> bool {
-    use std::collections::hash_map::DefaultHasher;
-    use std::collections::BTreeMap;
-    use std::hash::{Hash, Hasher};
-
-    let n = prob.num_vars;
-    let m = prob.num_constraints;
-
-    if m * n > QR_SKIP_SIZE_THRESHOLD || m <= n * ROW_OVERDETERMINED_RATIO || n == 0 {
-        return true;
-    }
-
-    // Restrict pair detection to Le rows; pairing Eq/Ge rows with Le would corrupt the problem.
-    let mut row_entries: Vec<Vec<(usize, f64)>> = vec![vec![]; m];
-    for j in 0..n {
-        // See `qr_stop_requested`: these three passes (scan, grouping, pair
-        // test) run before the elimination loop's own stop check, and the
-        // pair test is O(Σ bucket²) -- unbounded relative to a deadline that
-        // expires mid-pass (the same shape as step8's bucket leak; see
-        // `step8_stop_requested`'s derivation). Leak bound after a stop: one
-        // work item.
-        #[cfg(test)]
-        test_record_qr_row_examined();
-        if qr_stop_requested(opts) {
-            return true;
-        }
-        let start = prob.a.col_ptr()[j];
-        let end = prob.a.col_ptr()[j + 1];
-        for k in start..end {
-            let row = prob.a.row_ind()[k];
-            if !removed_rows[row]
-                && matches!(
-                    prob.constraint_types[row],
-                    crate::problem::ConstraintType::Le
-                )
-            {
-                row_entries[row].push((j, prob.a.values()[k]));
-            }
-        }
-    }
-
-    // Hash-bucket rows by (nnz, column-pattern, |b|) so pair candidates stay in small groups.
-    let col_pattern_hash = |entries: &[(usize, f64)]| -> u64 {
-        let mut h = DefaultHasher::new();
-        for &(col, _) in entries {
-            col.hash(&mut h);
-        }
-        h.finish()
-    };
-
-    // BTreeMap, not HashMap: iteration order must be deterministic (key-sorted),
-    // since it fixes the `eq_pos_rows` order and therefore which row wins ties
-    // during pivot selection below. A HashMap's per-process random seed would
-    // make "which redundant row gets dropped" — and which one this function's
-    // consistency check flags — vary across runs of identical input.
-    let mut groups: BTreeMap<(usize, u64, i64), Vec<usize>> = BTreeMap::new();
-    for i in 0..m {
-        #[cfg(test)]
-        test_record_qr_row_examined();
-        if qr_stop_requested(opts) {
-            return true;
-        }
-        if removed_rows[i] || row_entries[i].is_empty() {
-            continue;
-        }
-        let ch = col_pattern_hash(&row_entries[i]);
-        let bk = (prob.b[i].abs() * RHS_HASH_QUANTIZE).round() as i64;
-        groups
-            .entry((row_entries[i].len(), ch, bk))
-            .or_default()
-            .push(i);
-    }
-
-    let mut eq_pos_rows: Vec<usize> = Vec::new();
-    let mut paired = vec![false; m];
-    let mut pair_partner: Vec<usize> = vec![usize::MAX; m];
-
-    for group in groups.values() {
-        for &i in group {
-            #[cfg(test)]
-            test_record_qr_row_examined();
-            if qr_stop_requested(opts) {
-                return true;
-            }
-            if paired[i] {
-                continue;
-            }
-            for &j in group {
-                if j <= i || paired[j] {
-                    continue;
-                }
-                let entries_i = &row_entries[i];
-                let entries_j = &row_entries[j];
-                let b_i = prob.b[i];
-
-                if (b_i + prob.b[j]).abs() > ZERO_TOL * (1.0 + b_i.abs()) {
-                    continue;
-                }
-                if rows_are_negated_pair(entries_i, entries_j) {
-                    eq_pos_rows.push(i);
-                    paired[i] = true;
-                    paired[j] = true;
-                    pair_partner[i] = j;
-                    break;
-                }
-            }
-        }
-    }
-
-    let m_eq = eq_pos_rows.len();
-    if m_eq == 0 {
-        return true;
-    }
-
-    // Dense Aeq (m_eq × n) for partial-pivot Gaussian elimination, plus the
-    // matching RHS column — tracked through the identical row operations so a
-    // dropped row's consistency with the pivot rows can be verified, not just
-    // its coefficients' linear dependence.
-    let mut aeq = vec![vec![0.0f64; n]; m_eq];
-    for (row_idx, &orig_row) in eq_pos_rows.iter().enumerate() {
-        for &(col, val) in &row_entries[orig_row] {
-            aeq[row_idx][col] = val;
-        }
-    }
-    let beq: Vec<f64> = eq_pos_rows
-        .iter()
-        .map(|&orig_row| prob.b[orig_row])
-        .collect();
-
-    let mut pivot_rows: Vec<bool> = vec![false; m_eq];
-    let mut pivot_count = 0usize;
-    let mut used_pivot_col = vec![false; n];
-    let mut work = aeq.clone();
-    let mut b_work = beq.clone();
-    // Running bound on the magnitude of quantities that have been combined
-    // (added/subtracted) into each `b_work[k]` so far, mirroring the standard
-    // floating-point backward-error bound for summation: the rounding error
-    // in a chain of subtractions is O(unit-roundoff) times the sum of the
-    // operand magnitudes, not of the final (possibly cancelled-down) value.
-    // Seeded with `|beq[k]|` and grown by `|factor| * b_scale[max_row]` at
-    // every elimination step below, so it tracks exactly the same row
-    // operations as `b_work` and ends up scaled to the pivot RHS magnitudes
-    // that actually cancelled to produce the final residual.
-    let mut b_scale: Vec<f64> = beq.iter().map(|b| b.abs()).collect();
-
-    for col in 0..n {
-        // O(m_eq * n) per column, checked once per outer iteration (cheap
-        // next to that cost). `return`, not `break`: a row not yet visited
-        // hasn't been *proven* dependent on the pivots found so far, so the
-        // drop pass below would relax the problem, not just skip work.
-        // Returns `true` (unproven, not inconsistent): the caller's
-        // `cancellable` wrapper re-checks `external_stop_requested()` itself
-        // and discards this call's result regardless of what it returns.
-        if opts.external_stop_requested() {
-            return true;
-        }
-        let mut max_val = 0.0f64;
-        let mut max_row = usize::MAX;
-        for row in 0..m_eq {
-            if pivot_rows[row] {
-                continue;
-            }
-            let v = work[row][col].abs();
-            if v > max_val {
-                max_val = v;
-                max_row = row;
-            }
-        }
-
-        if max_row == usize::MAX || max_val < PIVOT_CANDIDATE_ZERO_TOL || used_pivot_col[col] {
-            continue;
-        }
-
-        pivot_rows[max_row] = true;
-        used_pivot_col[col] = true;
-        pivot_count += 1;
-
-        let pivot = work[max_row][col];
-        for k in 0..m_eq {
-            if k == max_row {
-                continue;
-            }
-            let factor = work[k][col] / pivot;
-            if factor.abs() < DROP_TOL {
-                continue;
-            }
-            #[allow(clippy::needless_range_loop)]
-            for c in 0..n {
-                let delta = factor * work[max_row][c];
-                work[k][c] -= delta;
-            }
-            b_work[k] -= factor * b_work[max_row];
-            b_scale[k] += factor.abs() * b_scale[max_row];
-        }
-
-        if pivot_count >= n {
-            break;
-        }
-    }
-
-    // Non-pivot rows are only redundant if their RHS is implied by the same
-    // combination of pivot rows that annihilated their coefficients: after the
-    // row operations above, `b_work[row_idx]` is `b[orig_row]` minus that exact
-    // combination of the pivot rows' `b`. A nonzero residual means the pivot
-    // rows' equalities are jointly inconsistent with `orig_row`'s equality —
-    // the elimination coefficients used to get here are themselves the Farkas
-    // combination proving the whole equality system has no solution.
-    //
-    // The threshold is relative to `b_scale[row_idx]`, not `beq[row_idx]`:
-    // a dependent row whose RHS is small (or zero) can still be produced by
-    // cancelling large pivot RHS values (e.g. `4e12 - 4e12`), and the IEEE-754
-    // rounding noise left behind scales with the magnitudes that cancelled,
-    // not with the tiny result. Scaling by `beq[row_idx].abs()` alone (as
-    // before) let that noise exceed the threshold and falsely report
-    // Infeasible on a system with an exact solution (codex PR#32 review).
-    for (row_idx, &orig_row) in eq_pos_rows.iter().enumerate() {
-        if pivot_rows[row_idx] {
-            continue;
-        }
-        let scale = 1.0 + b_scale[row_idx];
-        if b_work[row_idx].abs() > ZERO_TOL * scale {
-            return false;
-        }
-        removed_rows[orig_row] = true;
-        let partner = pair_partner[orig_row];
-        if partner != usize::MAX {
-            removed_rows[partner] = true;
-        }
-    }
-    true
+// Legacy test entry point. Production distinguishes exhaustion from success.
+#[cfg(test)]
+fn equality_constraint_qr(p: &QpProblem, removed: &mut [bool], opts: &SolverOptions) -> bool {
+    rank::reduce(p.into(), removed, &mut Budget::new(opts, p.a.nnz())).unwrap_or(true)
 }
 
-/// True when two same-length row entry slices are exact sign-negated matches
-/// under a purely relative tolerance (never pairing same-sign tiny entries).
-fn rows_are_negated_pair(a: &[(usize, f64)], b: &[(usize, f64)]) -> bool {
-    a.iter().zip(b.iter()).all(|((c1, v1), (c2, v2))| {
-        *c1 == *c2
-            && ((*v1 == 0.0 && *v2 == 0.0)
-                || ((*v1 > 0.0) != (*v2 > 0.0)
-                    && (v1 + v2).abs() <= ZERO_TOL * v1.abs().max(v2.abs())))
-    })
+#[cfg(test)]
+fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
+    precondition_rows(a, b, || Some(())).unwrap()
+}
+
+// The maximum magnitude is a nonzero reference on every scaled row.
+// The effective ratio need not equal the rounded reciprocal (e.g. 1/1000).
+fn proportional_scale(value: f64, pivot: f64, scale: f64) -> bool {
+    use super::transforms_dominance::proportional::products;
+    if scale == 1. || value == 0. {
+        return true;
+    }
+    let scaled = value * scale;
+    let reference = pivot * scale;
+    scaled.is_finite()
+        && scaled != 0.
+        && reference.is_finite()
+        && reference > 0.
+        && products(scaled, pivot, value, reference).is_eq()
 }
 
 /// Normalise constraint rows by `σ_i = max|A[i,*]|⁻¹` (capped at `SCALING_SIGMA_FLOOR`).
 /// Improves KKT-matrix conditioning. Returns per-row scales for dual unscaling.
-fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
+fn precondition_rows(
+    a: &mut CscMatrix,
+    b: &mut [f64],
+    mut tick: impl FnMut() -> Option<()>,
+) -> Option<Vec<f64>> {
     let m = a.nrows();
     let n = a.ncols();
 
@@ -380,6 +117,7 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
         let start = a.col_ptr()[col];
         let end = a.col_ptr()[col + 1];
         for k in start..end {
+            tick()?;
             let row = a.row_ind()[k];
             let v = a.values()[k].abs();
             if v > row_max[row] {
@@ -390,7 +128,7 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
 
     // SCALING_SIGMA_FLOOR caps the per-stage amplification at 1e3 so total
     // amp (phase1·phase2·Ruiz) stays within the IPM's achievable scaled tolerance.
-    let sigmas: Vec<f64> = row_max
+    let mut sigmas: Vec<f64> = row_max
         .iter()
         .map(|&mx| {
             if mx > 1.0 + SCALE_EXCESS_TOL {
@@ -403,13 +141,28 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
 
     let has_any = sigmas.iter().any(|&s| (s - 1.0).abs() > ZERO_TOL);
     if !has_any {
-        return sigmas;
+        return Some(sigmas);
+    }
+
+    // Validate the entire augmented row before writing any scaled values.
+    for (&v, &row) in a.values().iter().zip(a.row_ind()) {
+        tick()?;
+        if !proportional_scale(v, row_max[row], sigmas[row]) {
+            sigmas[row] = 1.;
+        }
+    }
+    for ((scale, &pivot), &rhs) in sigmas.iter_mut().zip(&row_max).zip(b.iter()) {
+        tick()?;
+        if !proportional_scale(rhs, pivot, *scale) {
+            *scale = 1.;
+        }
     }
 
     for col in 0..n {
         let start = a.col_ptr()[col];
         let end = a.col_ptr()[col + 1];
         for k in start..end {
+            tick()?;
             let row = a.row_ind()[k];
             a.values_mut()[k] *= sigmas[row];
         }
@@ -419,19 +172,10 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
         b[i] *= sigmas[i];
     }
 
-    sigmas
+    Some(sigmas)
 }
 
-/// Runs `work`, honoring cancellation both before and after -- not just
-/// before. The remaining `work` closures are single O(problem-size) passes
-/// (q clone, CSC rebuild, preconditioning, `QpProblem::new`), so checking
-/// before/after bounds the post-stop leak to one such pass; the one pass
-/// whose cost is unbounded relative to problem size -- `equality_constraint_qr`'s
-/// Le-Le pair test -- now checks the stop internally per row (see
-/// `qr_stop_requested`). Checking only beforehand would let a cancellation
-/// requested *during* a pass go unnoticed until the caller's next unrelated
-/// check (or never, if there isn't one) -- Python's `Model.solve()`
-/// signal-poll loop stays blocked in `handle.join()` for all of that.
+/// Poll before and after each transactional stage, including library calls.
 fn cancellable<T>(opts: &SolverOptions, work: impl FnOnce() -> T) -> Option<T> {
     if opts.external_stop_requested() {
         return None;
@@ -443,27 +187,38 @@ fn cancellable<T>(opts: &SolverOptions, work: impl FnOnce() -> T) -> Option<T> {
     Some(result)
 }
 
-/// Run Phase 2 of QP presolve on a Phase-1 result: redundant-equality removal,
-/// near-zero Q pruning, and row-norm preconditioning.
+/// Remove proven dependent equality pairs and precondition the remaining rows.
 pub fn run_qp_presolve_phase2(
     phase1_result: QpPresolveResult,
     opts: &SolverOptions,
 ) -> QpPresolveResult {
+    let mut result = phase2(phase1_result, opts);
+    // The witness is needed only for this attempt, including on rollback.
+    // rank_input refuses a second proof on scaled rows without their source.
+    result.rank_source = None;
+    result
+}
+
+fn phase2(phase1_result: QpPresolveResult, opts: &SolverOptions) -> QpPresolveResult {
     let prob = &phase1_result.reduced;
     let n = prob.num_vars;
     let m = prob.num_constraints;
 
-    if n == 0 || m == 0 {
+    if n == 0
+        || m == 0
+        || !prob.quadratic_constraints.is_empty()
+        || prob.a.ncols() != n
+        || prob.a.nrows() != m
+        || prob.b.len() != m
+        || prob.constraint_types.len() != m
+    {
         return phase1_result;
     }
 
-    // Coefficient magnitude alone cannot make a Q term semantically zero: the
-    // complete objective may simply be expressed in correspondingly small units.
-    // Wrapped in `cancellable` (not a bare check-then-clone): this is the
-    // former entry check 0821b27d dropped when it added the equality_
-    // constraint_qr wrapper below, and Q's clone cost scales with its own
-    // nnz, not just m/n, so it deserves the same pre+post guard as every
-    // other O(problem-size) step in this function.
+    let mut budget = Budget::new(opts, prob.a.nnz());
+    if budget.tail(&phase1_result).is_none() {
+        return phase1_result;
+    }
     let q_preserved = match cancellable(opts, || prob.q.clone()) {
         Some(q) => q,
         None => return phase1_result,
@@ -472,20 +227,23 @@ pub fn run_qp_presolve_phase2(
     test_record_phase2_step_executed();
 
     let (removed_rows_phase2, eq_consistent) = match cancellable(opts, || {
-        let mut removed = vec![false; m];
-        let consistent = equality_constraint_qr(prob, &mut removed, opts);
-        (removed, consistent)
-    }) {
+        let mut removed = budget.filled(m, false)?;
+        let consistent = if m > n.saturating_mul(2) {
+            reduce_common(&phase1_result, &mut removed, &mut budget)?
+        } else {
+            true
+        };
+        budget.tick()?;
+        Some((removed, consistent))
+    })
+    .flatten()
+    {
         Some(r) => r,
         None => return phase1_result,
     };
     #[cfg(test)]
     test_record_phase2_step_executed();
 
-    // `equality_constraint_qr` proved the equality system inconsistent (a
-    // dropped row's RHS residual against its pivot combination exceeded
-    // ZERO_TOL) -- not "cancelled", which `cancellable` above already
-    // handles by discarding the whole call and returning `phase1_result`.
     if !eq_consistent {
         return QpPresolveResult {
             presolve_status: QpPresolveStatus::Infeasible,
@@ -493,77 +251,22 @@ pub fn run_qp_presolve_phase2(
         };
     }
 
-    let any_removed = removed_rows_phase2.iter().any(|&b| b);
-
-    // Reuse the map outside this scope for row_scales / row_map syncing too.
-    let new_row_map: Vec<Option<usize>> = {
-        let mut map = vec![None; m];
-        let mut idx = 0usize;
-        for i in 0..m {
-            if !removed_rows_phase2[i] {
-                map[i] = Some(idx);
-                idx += 1;
-            }
-        }
-        map
+    let Some((a_new, b_new, new_row_map)) =
+        cancellable(opts, || rebuild(prob, &removed_rows_phase2, &mut budget)).flatten()
+    else {
+        return phase1_result;
     };
-
-    // CSC rebuild (or, when nothing was removed, the equivalent plain clone):
-    // O(nnz(A)) either way, and previously ran unconditionally once the
-    // equality_constraint_qr call above returned `Some` -- a cancellation
-    // requested in that exact window went unnoticed until this function's
-    // own return. `cancellable`'s `Option<Option<_>>` collapses via
-    // `.flatten()`: cancellation (outer `None`) and a failed transactional
-    // rebuild (inner `None`) both mean "bail out with `phase1_result`
-    // unchanged", so they share the one early-return below.
-    let (a_new, b_new) = match cancellable(opts, || {
-        if any_removed {
-            let m_new = new_row_map.iter().filter(|o| o.is_some()).count();
-
-            let mut trip_rows: Vec<usize> = Vec::new();
-            let mut trip_cols: Vec<usize> = Vec::new();
-            let mut trip_vals: Vec<f64> = Vec::new();
-            for j in 0..n {
-                let start = prob.a.col_ptr()[j];
-                let end = prob.a.col_ptr()[j + 1];
-                for k in start..end {
-                    let row = prob.a.row_ind()[k];
-                    if let Some(ii) = new_row_map[row] {
-                        trip_rows.push(ii);
-                        trip_cols.push(j);
-                        trip_vals.push(prob.a.values()[k]);
-                    }
-                }
-            }
-            let a_out = if trip_rows.is_empty() {
-                Some(CscMatrix::new(m_new, n))
-            } else {
-                // Phase 2 is transactional: a failed rebuild must retain the valid
-                // Phase-1 problem, never replace its constraints with a zero matrix.
-                CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m_new, n).ok()
-            };
-
-            let b_out: Vec<f64> = (0..m)
-                .filter(|&i| !removed_rows_phase2[i])
-                .map(|i| prob.b[i])
-                .collect();
-
-            a_out.map(|a| (a, b_out))
-        } else {
-            Some((prob.a.clone(), prob.b.clone()))
-        }
-    })
-    .flatten()
-    {
-        Some(pair) => pair,
-        None => return phase1_result,
-    };
+    let any_removed = b_new.len() != m;
     #[cfg(test)]
     test_record_phase2_step_executed();
 
     let mut a_precond = a_new;
     let mut b_precond = b_new;
-    let sigmas = match cancellable(opts, || constraint_precond(&mut a_precond, &mut b_precond)) {
+    let sigmas = match cancellable(opts, || {
+        precondition_rows(&mut a_precond, &mut b_precond, || budget.tick())
+    })
+    .flatten()
+    {
         Some(s) => s,
         None => return phase1_result,
     };
@@ -571,10 +274,13 @@ pub fn run_qp_presolve_phase2(
     test_record_phase2_step_executed();
 
     let reduced_new = match cancellable(opts, || {
-        let constraint_types_new: Vec<crate::problem::ConstraintType> = (0..m)
-            .filter(|&i| !removed_rows_phase2[i])
-            .map(|i| prob.constraint_types[i])
-            .collect();
+        let mut constraint_types_new = Vec::with_capacity(b_precond.len());
+        for (i, &removed) in removed_rows_phase2.iter().enumerate() {
+            budget.tick()?;
+            if !removed {
+                constraint_types_new.push(prob.constraint_types[i]);
+            }
+        }
         let c_clone = prob.c.clone();
         let bounds_clone = prob.bounds.clone();
         QpProblem::new(
@@ -585,52 +291,244 @@ pub fn run_qp_presolve_phase2(
             bounds_clone,
             constraint_types_new,
         )
-    }) {
-        Some(Ok(p)) => p,
-        Some(Err(_)) | None => return phase1_result,
+        .ok()
+    })
+    .flatten()
+    {
+        Some(p) => p,
+        None => return phase1_result,
     };
     #[cfg(test)]
     test_record_phase2_step_executed();
 
-    let mut result = QpPresolveResult {
-        reduced: reduced_new,
-        was_reduced: phase1_result.was_reduced || any_removed,
-        ..phase1_result
+    let Some(recovery) = stage_recovery(
+        &phase1_result,
+        &new_row_map,
+        any_removed,
+        sigmas,
+        &mut budget,
+    ) else {
+        return phase1_result;
     };
-
-    // When Phase 2 drops rows, compose the phase1 row_map with new_row_map, and
-    // contract any phase1 LargeCoeffRowScale entries to match the new row indexing —
-    // otherwise postsolve maps reduced duals through stale indices and applies wrong scales.
-    if any_removed {
-        for entry in result.row_map.iter_mut() {
-            if let Some(phase1_i) = *entry {
-                *entry = if phase1_i < new_row_map.len() {
-                    new_row_map[phase1_i]
-                } else {
-                    None
-                };
-            }
-        }
-        for step in result.postsolve_stack.steps.iter_mut() {
-            if let QpPostsolveStep::LargeCoeffRowScale { row_scales } = step {
-                if row_scales.len() == m {
-                    let compacted: Vec<f64> = (0..m)
-                        .filter(|&i| !removed_rows_phase2[i])
-                        .map(|i| row_scales[i])
-                        .collect();
-                    *row_scales = compacted;
-                }
-            }
-        }
+    if budget.tick().is_none() {
+        return phase1_result;
     }
+    let mut result = phase1_result;
+    if any_removed {
+        let mut mask = removed_rows_phase2.iter();
+        result.substituted_rows.retain(|_| !*mask.next().unwrap());
+    }
+    result.reduced = reduced_new;
+    result.was_reduced |= any_removed;
+    if let Some(map) = recovery.map {
+        result.row_map = map;
+    }
+    if let (Some(scaler), Some(e)) = (&mut result.ruiz_scaler, recovery.e) {
+        scaler.e = e;
+    }
+    result.postsolve_stack.steps = recovery.steps;
+    result
+}
 
-    let has_precond_scaling = sigmas.iter().any(|&s| (s - 1.0).abs() > ZERO_TOL);
-    if has_precond_scaling {
-        result
-            .postsolve_stack
-            .push(QpPostsolveStep::LargeCoeffRowScale { row_scales: sigmas });
+struct Recovery {
+    map: Option<Vec<Option<usize>>>,
+    e: Option<Vec<f64>>,
+    steps: Vec<QpPostsolveStep>,
+}
+
+fn stage_recovery(
+    phase1: &QpPresolveResult,
+    map: &[Option<usize>],
+    changed: bool,
+    sigmas: Vec<f64>,
+    budget: &mut Budget<'_>,
+) -> Option<Recovery> {
+    let compact = |s: &[f64], budget: &mut Budget<'_>| {
+        if s.len() != map.len() {
+            return None;
+        }
+        let mut out = budget.vector(sigmas.len())?;
+        for (entry, &value) in map.iter().zip(s) {
+            budget.tick()?;
+            if entry.is_some() {
+                out.push(value);
+            }
+        }
+        Some(out)
+    };
+    let mut result = Recovery {
+        map: None,
+        e: None,
+        steps: Vec::new(),
+    };
+    if changed {
+        let mut composed = budget.vector(phase1.row_map.len())?;
+        for &old in &phase1.row_map {
+            budget.tick()?;
+            composed.push(match old {
+                Some(i) => *map.get(i)?,
+                None => None,
+            });
+        }
+        result.map = Some(composed);
+        if let Some(scaler) = &phase1.ruiz_scaler {
+            result.e = Some(compact(&scaler.e, budget)?);
+        }
     }
     result
+        .steps
+        .try_reserve_exact(phase1.postsolve_stack.steps.len().checked_add(1)?)
+        .ok()?;
+    for step in &phase1.postsolve_stack.steps {
+        budget.tick()?;
+        result.steps.push(match step {
+            QpPostsolveStep::LargeCoeffRowScale { row_scales } => {
+                QpPostsolveStep::LargeCoeffRowScale {
+                    row_scales: compact(row_scales, budget)?,
+                }
+            }
+            other => other.clone(),
+        });
+    }
+    if sigmas.iter().any(|&s| (s - 1.).abs() > ZERO_TOL) {
+        result
+            .steps
+            .push(QpPostsolveStep::LargeCoeffRowScale { row_scales: sigmas });
+    }
+    Some(result)
+}
+
+type Rebuilt = (CscMatrix, Vec<f64>, Vec<Option<usize>>);
+
+fn rebuild(prob: &QpProblem, removed: &[bool], budget: &mut Budget<'_>) -> Option<Rebuilt> {
+    let mut map = Vec::with_capacity(removed.len());
+    let mut b = Vec::with_capacity(removed.len());
+    for (i, &drop) in removed.iter().enumerate() {
+        budget.tick()?;
+        map.push((!drop).then_some(b.len()));
+        if !drop {
+            b.push(prob.b[i])
+        }
+    }
+    let n = prob.num_vars;
+    let a =
+        super::qp_transforms::restrict_matrix(&prob.a, &map, None, b.len(), n, || budget.tick())?;
+    Some((a, b, map))
+}
+
+pub(super) fn can_retain(p: &QpProblem) -> bool {
+    if p.num_vars == 0 || p.num_constraints <= p.num_vars.saturating_mul(2) {
+        return false;
+    }
+    let bytes =
+        p.a.nnz()
+            .saturating_mul(size_of::<(usize, f64)>())
+            .saturating_add(
+                p.num_vars
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(p.b.len().saturating_mul(size_of::<f64>()));
+    bytes <= budget::BYTE_LIMIT
+}
+
+/// The scaled proof must certify the entire raw removal set. Intersecting
+/// masks could remove just one half when the pairing changed.
+fn reduce_common(
+    result: &QpPresolveResult,
+    removed: &mut [bool],
+    budget: &mut Budget<'_>,
+) -> Option<bool> {
+    let raw = rank_input(result, budget)?;
+    if !rank::reduce(raw, removed, budget)? {
+        return Some(false);
+    }
+    if result.rank_source.is_some() && removed.iter().any(|&v| v) {
+        let mut scaled = budget.filled(removed.len(), false)?;
+        let input = pairs::Input {
+            substituted: &result.substituted_rows,
+            ..(&result.reduced).into()
+        };
+        // Scaling alone cannot prove an original contradiction.
+        let mut certified = rank::reduce(input, &mut scaled, budget)?;
+        for (&drop, proven) in removed.iter().zip(scaled) {
+            budget.tick()?;
+            if drop && !proven {
+                certified = false;
+                break;
+            }
+        }
+        if !certified {
+            removed.fill(false);
+        }
+    }
+    Some(true)
+}
+
+// Phase 1 may round away an independent coefficient or perturb an implied
+// RHS during scaling. Prove dependence on the pre-scaling rows, and check
+// the replay because callers may edit the public reduced problem.
+fn rank_input<'a>(
+    result: &'a QpPresolveResult,
+    budget: &mut Budget<'_>,
+) -> Option<pairs::Input<'a>> {
+    let p = &result.reduced;
+    let (m, n) = (p.num_constraints, p.num_vars);
+    let substituted = &result.substituted_rows;
+    if !substituted.is_empty() && substituted.len() != m {
+        return None;
+    }
+    let row_scale = result
+        .postsolve_stack
+        .steps
+        .iter()
+        .find_map(|step| match step {
+            QpPostsolveStep::LargeCoeffRowScale { row_scales } => Some(row_scales),
+            _ => None,
+        });
+    let Some((a, b)) = result.rank_source.as_ref() else {
+        return (result.ruiz_scaler.is_none() && row_scale.is_none()).then(|| pairs::Input {
+            substituted,
+            ..p.into()
+        });
+    };
+    if b.len() != m || a.ncols() != n {
+        return None;
+    }
+    let (e, d) = match (&result.ruiz_scaler, row_scale) {
+        (Some(s), None) if s.d.len() == n => (&s.e, Some(&s.d)),
+        (None, Some(e)) => (e, None),
+        _ => return None,
+    };
+    if e.len() != m {
+        return None;
+    }
+    for i in 0..m {
+        budget.tick()?;
+        if !(e[i] > 0. && e[i].is_finite()) || e[i] * b[i] != p.b[i] {
+            return None;
+        }
+    }
+    for j in 0..n {
+        budget.tick()?;
+        let scale = d.map_or(1., |v| v[j]);
+        if !(scale > 0. && scale.is_finite()) || a.col_ptr()[j + 1] != p.a.col_ptr()[j + 1] {
+            return None;
+        }
+        for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
+            budget.tick()?;
+            let i = a.row_ind()[k];
+            if p.a.row_ind()[k] != i || e[i] * a.values()[k] * scale != p.a.values()[k] {
+                return None;
+            }
+        }
+    }
+    Some(pairs::Input {
+        a,
+        b,
+        types: &p.constraint_types,
+        substituted,
+    })
 }
 
 #[cfg(test)]
@@ -827,114 +725,6 @@ mod tests {
              (num_constraints < 6), confirming the fixture's `any_removed=true` \
              premise the loop above depends on; got {}",
             phase2.reduced.num_constraints
-        );
-    }
-
-    /// `cancel_flag` firing *mid-elimination* (not preset before
-    /// `equality_constraint_qr` starts, which the entry check above already
-    /// covers) exercises the in-loop check specifically, and its
-    /// correctness requirement: on cancellation, `equality_constraint_qr`
-    /// must `return` (abort the whole function), not `break` the column
-    /// loop and fall through to "drop every row that never became a pivot".
-    /// A row that never got a chance to compete for a pivot (because
-    /// elimination stopped partway through the columns) has not been
-    /// *proven* linearly dependent on the pivots found so far -- treating
-    /// it as redundant anyway would silently drop a real constraint
-    /// (relaxing the problem), not just skip an optimization.
-    ///
-    /// n=600 distinct single-variable equalities (`x_i <= c_i` /
-    /// `-x_i <= -c_i`, one Le-Le pair per variable, no duplicates): each
-    /// falls into its own presolve pairing group (`nnz=1`, distinct column
-    /// per group), so `m_eq = n = 600`, and the O(m_eq * n) dense
-    /// elimination per column is O(n^3) total -- large enough to still be
-    /// mid-loop when `cancel_flag` fires ~5ms in.
-    ///
-    /// Sentinel: reverting the in-loop check's `return` back to `break`
-    /// makes this test fail (`removed_count` becomes nonzero: the
-    /// truncated pivot set makes every not-yet-visited row look
-    /// non-pivot/redundant and drops it, even though `equality_constraint_qr`
-    /// never proved any of them dependent). Confirmed by reverting and
-    /// re-running.
-    #[test]
-    fn test_equality_constraint_qr_mid_loop_cancel_aborts_without_dropping_rows() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        // Chain structure (x_i + x_{i+1} = 5), not n independent
-        // single-variable pairs: the latter makes every row already-diagonal
-        // (disjoint columns), so the elimination factor is always exactly
-        // zero and skipped -- finishes in microseconds, never catching a
-        // mid-loop cancel. Overlapping columns force genuine O(m_eq * n)
-        // work per pivot, taking long enough (ms) for the spawned thread's
-        // cancel to land mid-elimination. `copies` duplicate chains so
-        // `m = 2 * copies * (n-1) > n * ROW_OVERDETERMINED_RATIO` (a single
-        // copy alone sits just under `2n`, under the threshold).
-        let n = 600usize;
-        let copies = 3usize;
-        let m = 2 * copies * (n - 1);
-        let mut trip_rows = Vec::with_capacity(2 * m);
-        let mut trip_cols = Vec::with_capacity(2 * m);
-        let mut trip_vals = Vec::with_capacity(2 * m);
-        let mut b = Vec::with_capacity(m);
-        for copy in 0..copies {
-            for i in 0..(n - 1) {
-                let pos_row = 2 * (copy * (n - 1) + i);
-                let neg_row = pos_row + 1;
-                trip_rows.push(pos_row);
-                trip_cols.push(i);
-                trip_vals.push(1.0);
-                trip_rows.push(pos_row);
-                trip_cols.push(i + 1);
-                trip_vals.push(1.0);
-                b.push(5.0);
-                trip_rows.push(neg_row);
-                trip_cols.push(i);
-                trip_vals.push(-1.0);
-                trip_rows.push(neg_row);
-                trip_cols.push(i + 1);
-                trip_vals.push(-1.0);
-                b.push(-5.0);
-            }
-        }
-        let a = CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m, n).unwrap();
-        let q_idx: Vec<usize> = (0..n).collect();
-        let q = CscMatrix::from_triplets(&q_idx, &q_idx, &vec![2.0; n], n, n).unwrap();
-        let prob = QpProblem::new_all_le(
-            q,
-            vec![0.0; n],
-            a,
-            b,
-            vec![(f64::NEG_INFINITY, f64::INFINITY); n],
-        )
-        .unwrap();
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_setter = Arc::clone(&cancel);
-        let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(5));
-            cancel_setter.store(true, Ordering::Relaxed);
-        });
-
-        let opts = SolverOptions {
-            cancel_flag: Some(Arc::clone(&cancel)),
-            ..Default::default()
-        };
-        let mut removed = vec![false; m];
-        assert!(
-            equality_constraint_qr(&prob, &mut removed, &opts),
-            "mid-loop cancellation returns true (unproven, not inconsistent) \
-             -- the outer cancellable() wrapper is solely responsible for \
-             discarding the result"
-        );
-        setter.join().unwrap();
-
-        let removed_count = removed.iter().filter(|&&b| b).count();
-        assert_eq!(
-            removed_count, 0,
-            "mid-loop cancellation must abort equality_constraint_qr \
-             entirely (removed_rows left at its all-false initial state), \
-             not drop rows that were never proven redundant; got {removed_count} removed"
         );
     }
 
@@ -1624,3 +1414,6 @@ mod tests {
 
 #[cfg(test)]
 mod qr_stop_sentinels;
+
+#[cfg(test)]
+mod rank_tests;

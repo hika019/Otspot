@@ -998,32 +998,106 @@ fn dep_eq_pair_rejects_out_of_family_pair() {
     ));
 }
 
-/// Curated tier-1 subset of `presolve_dependent_eq_detection_sweep_budget_family`: the
-/// instances where the flag comparison measurably drops rows (populated from
-/// the detection sweep output on this machine). Each is re-solved ON vs OFF;
-/// objective agreement, feasibility including the removed dependent rows, and
-/// the known-optimal constant are all required.
+/// Clearing powers of two is exact for every coefficient in the reduced
+/// fixture. Full row rank modulo a prime proves full rank over the rationals.
+fn assert_scorpion_rank(lp: &LpProblem) {
+    // 2^31−1 is prime and a product of residues fits i64.
+    const PRIME: i64 = (1 << 31) - 1;
+    const SCALE: f64 = (1u64 << 60) as f64;
+    let mut rows = vec![vec![0i64; lp.num_vars]; lp.num_constraints];
+    for (j, range) in lp.a.col_ptr().windows(2).enumerate() {
+        for k in range[0]..range[1] {
+            let value = lp.a.values()[k] * SCALE;
+            assert!(value.abs() < i64::MAX as f64 && value.fract() == 0.);
+            rows[lp.a.row_ind()[k]][j] = (value as i64).rem_euclid(PRIME);
+        }
+    }
+    let mut basis: Vec<Option<Vec<i64>>> = vec![None; lp.num_vars];
+    let mut rank = 0;
+    for (mut row, sense) in rows.into_iter().zip(&lp.constraint_types) {
+        if *sense != ConstraintType::Eq {
+            continue;
+        }
+        for (j, slot) in basis.iter_mut().enumerate() {
+            if row[j] == 0 {
+                continue;
+            }
+            let Some(pivot) = slot else {
+                *slot = Some(row);
+                rank += 1;
+                break;
+            };
+            let a = row[j];
+            for k in j..lp.num_vars {
+                row[k] = (pivot[j] * row[k] - a * pivot[k]).rem_euclid(PRIME);
+            }
+        }
+    }
+    assert_eq!(rank, 188);
+    assert_eq!(
+        rank,
+        lp.constraint_types
+            .iter()
+            .filter(|&&s| s == ConstraintType::Eq)
+            .count()
+    );
+}
+
 #[test]
-fn presolve_dependent_eq_curated_known() {
-    const CURATED: &[&str] = &[
-        // Detected by `presolve_dependent_eq_detection_sweep_budget_family` on this machine
-        // (rows off->on): degen2 380->378, scorpion 206->183, pds-02
-        // 2177->2166, sierra 997->987, ken-07 947->898. Small/fast enough
-        // for the tier-1 budget; cre-*/ken-11 stay in the tier-2 sweep.
-        "degen2", "scorpion", "pds-02", "sierra", "ken-07",
-    ];
+fn presolve_dependent_eq_curated_known_scorpion_original_rows() {
+    let prob = parse_required(&data_dir(LP_SUBDIR), "scorpion");
+    let lp = lp_from_qp(&prob).unwrap();
+    let run = |passes, enabled| {
+        run_presolve_with_flags(
+            &lp,
+            None,
+            passes,
+            None,
+            PresolveFlags {
+                enable_dependent_eq: enabled,
+                ..PresolveFlags::default()
+            },
+        )
+        .unwrap()
+    };
+    let on = run(1, true);
+    let off = run(1, false);
+    // C0283+i, C0289+i, C0295+i, C0301+i sum to zero for i=0..5.
+    // Without rank discovery, substitutions leave six empty rows for pass 2.
+    let deleted: Vec<_> = (0..lp.num_constraints)
+        .filter(|&i| off.row_map[i].is_some() && on.row_map[i].is_none())
+        .collect();
+    assert_eq!(deleted, [12, 78, 149, 217, 278, 339]);
+    assert_eq!(
+        off.reduced_problem.num_constraints - on.reduced_problem.num_constraints,
+        6
+    );
+    let passes = SolverOptions::default().presolve_max_pass;
+    let reduced = run(passes, true).reduced_problem;
+    assert_eq!(reduced.num_constraints, 218);
+    assert_eq!(run(passes, false).reduced_problem.num_constraints, 218);
+    assert_scorpion_rank(&reduced);
+}
+
+/// Check strict reduction on the four problems where the remaining
+/// presolve passes cannot recover the same dependencies on their own.
+#[test]
+fn presolve_dependent_eq_curated_known_reduction_and_solutions() {
+    const CURATED: &[&str] = &["degen2", "scorpion", "pds-02", "sierra", "ken-07"];
     assert!(!CURATED.is_empty());
     let known = load_known();
     let mut errors: Vec<String> = Vec::new();
     for name in CURATED {
         let prob = parse_required(&data_dir(LP_SUBDIR), name);
-        let (m_off, m_on) = dependent_eq_row_delta(&prob)
-            .unwrap_or_else(|| panic!("{name}: must be an LP convertible to LpProblem"));
-        assert!(
-            m_on < m_off,
-            "{name}: curated rank-deficient instance must still lose rows to \
+        if *name != "scorpion" {
+            let (m_off, m_on) = dependent_eq_row_delta(&prob)
+                .unwrap_or_else(|| panic!("{name}: must be an LP convertible to LpProblem"));
+            assert!(
+                m_on < m_off,
+                "{name}: curated rank-deficient instance must still lose rows to \
              step12 (off={m_off} on={m_on})"
-        );
+            );
+        }
         let r = solve_on_off(&prob, 8.0);
         // Lenient status convention as in the tier-2 sweep: only ON being
         // worse than OFF is a presolve fault.

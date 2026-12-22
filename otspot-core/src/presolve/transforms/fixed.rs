@@ -21,14 +21,7 @@ pub(super) fn step1_fixed_variable(
         }
         if (lb - ub).abs() < ZERO_TOL {
             let value = lb;
-            let col_copy = st.col_entries[j].clone();
-            for (row, val) in col_copy {
-                if !st.removed_rows[row] {
-                    st.sub_rhs(row, val, value);
-                }
-            }
-            st.obj_offset += st.c[j] * value;
-            st.removed_cols[j] = true;
+            st.substitute_fixed_column(j, value, None);
             st.postsolve_stack
                 .push(PostsolveStep::FixedVariable { orig_col: j, value });
         }

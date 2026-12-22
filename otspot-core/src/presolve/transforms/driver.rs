@@ -8,10 +8,10 @@ use super::fixed::step1_fixed_variable;
 use super::forcing::step2b_forcing_row;
 use super::free::{step7_free_var_substitution, step8_free_singleton_col};
 use super::singleton::step2_singleton_row;
+use super::state::POLL_ENTRIES;
 use super::state::{PresolveFlags, PresolveResult, PresolveState, PresolveStatus};
 use crate::problem::{ConstraintType, LpProblem};
 use otspot_num::sparse::CscMatrix;
-use otspot_num::DROP_TOL;
 use otspot_num::{run_fixpoint, run_step, PipelineStop, SolveControl};
 use std::sync::atomic::AtomicBool;
 
@@ -106,7 +106,9 @@ pub(crate) fn run_presolve_controlled(
 
     let n = problem.num_vars;
     let m = problem.num_constraints;
-    let mut st = PresolveState::from_problem(problem);
+    let Some(mut st) = PresolveState::from_problem_controlled(problem, control) else {
+        return Ok(PresolveResult::no_reduction(problem));
+    };
 
     // Loop until reduction == 0. Each step removes finitely many elements.
     // `run_step` gives each transform below its own deadline/cancel check so a
@@ -128,6 +130,12 @@ pub(crate) fn run_presolve_controlled(
                 #[cfg(test)]
                 test_record_step_executed();
             }};
+        }
+
+        // Prove dependencies before substitutions can round coefficients.
+        // Later passes still exclude rows with uncertain provenance.
+        if flags.enable_dependent_eq {
+            run_or_stop!(step12_dependent_equations(&mut st, deadline));
         }
 
         run_or_stop!(step1_fixed_variable(&mut st, deadline));
@@ -159,14 +167,14 @@ pub(crate) fn run_presolve_controlled(
 
         if flags.enable_parallel_row {
             run_or_stop!(crate::presolve::transforms_dominance::step9_parallel_row(
-                &mut st, deadline
+                &mut st, control
             ));
         }
         if flags.enable_dup_dom_col {
             run_or_stop!(crate::presolve::transforms_dominance::step10_dup_dom_col(
                 &mut st,
                 &mut new_fixed_by_step5,
-                deadline
+                control
             ));
         }
         if flags.enable_dual_fixing {
@@ -176,13 +184,6 @@ pub(crate) fn run_presolve_controlled(
                 deadline
             ));
         }
-        // Rank discovery is the most expensive step; it runs last in the pass
-        // so the cheap transforms shrink the Eq system before elimination,
-        // and row removals feed back into the next pass's fixpoint.
-        if flags.enable_dependent_eq {
-            run_or_stop!(step12_dependent_equations(&mut st, deadline));
-        }
-
         let curr_removed = st.removed_cols.iter().filter(|&&r| r).count()
             + st.removed_rows.iter().filter(|&&r| r).count();
         let reduction = curr_removed - prev_removed;
@@ -210,15 +211,27 @@ pub(crate) fn run_presolve_controlled(
     // retained constraint row already bounds.
     super::bounds::revert_redundant_added_bounds(&mut st);
 
-    build_reduced_result(problem, st, n, m, pass_limit_hit)
+    build_reduced_result_controlled(problem, st, n, m, pass_limit_hit, control)
 }
 
+#[cfg(test)]
 fn build_reduced_result(
+    problem: &LpProblem,
+    st: PresolveState,
+    n: usize,
+    m: usize,
+    pass_limit_hit: bool,
+) -> Result<PresolveResult, PresolveStatus> {
+    build_reduced_result_controlled(problem, st, n, m, pass_limit_hit, SolveControl::default())
+}
+
+fn build_reduced_result_controlled(
     problem: &LpProblem,
     mut st: PresolveState,
     n: usize,
     m: usize,
     pass_limit_hit: bool,
+    control: SolveControl<'_>,
 ) -> Result<PresolveResult, PresolveStatus> {
     let mut col_map = vec![None; n];
     let mut new_col_idx = 0usize;
@@ -267,94 +280,72 @@ fn build_reduced_result(
     // both the retained original matrix and the reduced one.
     std::mem::take(&mut st.row_entries);
 
-    // Pass 1: upper-bound count of emitted entries per column (duplicates
-    // that pass 2 merges can only lower the true count). Non-finite values
-    // fail the same way `CscMatrix::from_triplets` used to, which triggers
-    // the whole-transaction rollback below. The predicate here is exactly
-    // the predicate pass 2 filters with, and no column is mutated between
-    // the passes, so pass 2 cannot discover a non-finite entry that pass 1
-    // did not already vet.
-    let mut col_bound_ptr: Vec<usize> = Vec::with_capacity(n_new + 1);
-    col_bound_ptr.push(0usize);
-    for j in 0..n {
+    // Reserve the visible nonzeros once. Canonical state columns are
+    // sorted and unique. Coalescing hand-built columns can only shrink them.
+    let mut total = 0;
+    for (j, column) in st.col_entries.iter().enumerate() {
+        if j.is_multiple_of(POLL_ENTRIES) && control.check().is_err() {
+            return Ok(PresolveResult::no_reduction(problem));
+        }
         if st.removed_cols[j] {
             continue;
         }
-        let mut count = 0usize;
-        for &(row, val) in &st.col_entries[j] {
-            if st.removed_rows[row] || val == 0.0 {
-                continue;
-            }
-            if !val.is_finite() {
+        for (k, &(row, val)) in column.iter().enumerate() {
+            if k != 0 && k.is_multiple_of(POLL_ENTRIES) && control.check().is_err() {
                 return Ok(PresolveResult::no_reduction(problem));
             }
-            count += 1;
+            if !st.removed_rows[row] && val != 0. {
+                if !val.is_finite() {
+                    return Ok(PresolveResult::no_reduction(problem));
+                }
+                total += 1;
+            }
         }
-        col_bound_ptr.push(col_bound_ptr[col_bound_ptr.len() - 1] + count);
     }
-    let total_bound = *col_bound_ptr.last().unwrap();
-
-    // Pass 2: write the output CSC directly, consuming one `col_entries`
-    // column at a time so the dual representation is released in lockstep
-    // with the new matrix being materialized. There is deliberately no
-    // triplet staging array: it used to add a second full copy of the whole
-    // matrix (and a third inside `from_triplets`' own staging) to the
-    // window where the original problem and the dual representation are
-    // still resident. The per-column scratch below is bounded by the
-    // longest single column, not by the matrix. A fully-empty result falls
-    // through the same code path (`total_bound == 0` ⇒ zero-length output
-    // arrays and an all-zero `col_ptr`).
-    let mut row_ind = vec![0usize; total_bound];
-    let mut values = vec![0.0f64; total_bound];
+    let mut row_ind = Vec::with_capacity(total);
+    let mut values = Vec::with_capacity(total);
     let mut col_ptr = Vec::with_capacity(n_new + 1);
-    col_ptr.push(0usize);
-    let mut pos = 0usize;
-    let mut scratch: Vec<(usize, f64)> = Vec::new();
-    let mut j_iter = 0usize;
-    for j in 0..n {
+    col_ptr.push(0);
+    for (j, mut column) in st.col_entries.into_iter().enumerate() {
+        if j.is_multiple_of(POLL_ENTRIES) && control.check().is_err() {
+            return Ok(PresolveResult::no_reduction(problem));
+        }
         if st.removed_cols[j] {
             continue;
         }
-        j_iter += 1;
-        debug_assert_eq!(j_iter, col_ptr.len(), "one col_ptr entry per kept column");
-        scratch.clear();
-        std::mem::swap(&mut scratch, &mut st.col_entries[j]);
-        // `pos` must be re-bounded against the pass-1 bound per column in
-        // case pass-1/2 predicates ever diverge; see the vetting note above.
-        debug_assert!(pos <= col_bound_ptr[col_ptr.len() - 1]);
-        scratch.retain(|&(row, val)| !st.removed_rows[row] && val != 0.0);
-        for entry in scratch.iter_mut() {
-            entry.0 = row_map[entry.0].unwrap();
+        if !column.is_sorted_by_key(|e| e.0) {
+            column.sort_by_key(|e| e.0);
         }
-        // `from_triplets` emitted columns sorted by row index; keep that
-        // order so downstream column scans see the identical row sequence.
-        scratch.sort_unstable_by_key(|&(row, _)| row);
-        let mut write = 0usize;
-        let mut read = 0usize;
-        while read < scratch.len() {
-            let (row, mut val) = scratch[read];
+        let mut read = 0;
+        while read < column.len() {
+            if read != 0 && read.is_multiple_of(POLL_ENTRIES) && control.check().is_err() {
+                return Ok(PresolveResult::no_reduction(problem));
+            }
+            let (row, mut val) = column[read];
             read += 1;
-            while read < scratch.len() && scratch[read].0 == row {
-                val += scratch[read].1;
+            let Some(index) = row_map[row] else {
+                continue;
+            };
+            while read < column.len() && column[read].0 == row {
+                let sum = twofloat::TwoFloat::new_add(val, column[read].1);
+                if !sum.is_valid() || sum.lo() != 0. {
+                    return Ok(PresolveResult::no_reduction(problem));
+                }
+                val = sum.hi();
                 read += 1;
             }
-            if val.abs() > DROP_TOL {
-                scratch[write] = (row, val);
-                write += 1;
+            if val != 0. {
+                row_ind.push(index);
+                values.push(val);
             }
         }
-        scratch.truncate(write);
-        for &(row, val) in &scratch {
-            row_ind[pos] = row;
-            values[pos] = val;
-            pos += 1;
-        }
         #[cfg(test)]
-        super::count_rebuild_scratch_entry(write);
-        col_ptr.push(pos);
+        super::count_rebuild_scratch_entry(values.len() - col_ptr.last().unwrap());
+        col_ptr.push(values.len());
     }
-    row_ind.truncate(pos);
-    values.truncate(pos);
+    if control.check().is_err() {
+        return Ok(PresolveResult::no_reduction(problem));
+    }
 
     let a_new = CscMatrix::from_raw_parts(m_new, n_new, col_ptr, row_ind, values);
 
@@ -700,5 +691,44 @@ mod per_step_control_tests {
             !uncapped.pass_limit_hit,
             "a generous cap that reaches the fixpoint must not report pass_limit_hit"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Interrupt(AtomicUsize);
+
+    impl otspot_num::kkt::Cancellation for Interrupt {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) >= 1
+        }
+    }
+
+    #[test]
+    fn cancellation_in_hub_setup_and_rebuild_never_publishes_partial_indices() {
+        let n = 4 * POLL_ENTRIES;
+        let rows: Vec<_> = (0..n).collect();
+        let a = CscMatrix::from_raw_parts(n, 1, vec![0, n], rows, vec![1.; n]);
+        let p = LpProblem::new(vec![1.], a, vec![3.; n]).unwrap();
+        let signal = Interrupt(AtomicUsize::new(0));
+        let control = SolveControl {
+            cancel: Some(&signal),
+            deadline: None,
+        };
+        assert!(PresolveState::from_problem_controlled(&p, control).is_none());
+        assert_eq!(signal.0.swap(0, Ordering::Relaxed), 2);
+        let mut st = PresolveState::from_problem(&p);
+        st.removed_rows[0] = true;
+        st.postsolve_stack
+            .push(super::super::state::PostsolveStep::RedundantConstraint { orig_row: 0 });
+        let out = build_reduced_result_controlled(&p, st, 1, n, false, control).unwrap();
+        assert_eq!(signal.0.load(Ordering::Relaxed), 2);
+        assert!(!out.was_reduced);
+        assert!(out.postsolve_stack.is_empty());
+        assert_eq!(out.reduced_problem.a.row_ind(), p.a.row_ind());
+        assert_eq!(out.row_map[0], Some(0));
     }
 }
