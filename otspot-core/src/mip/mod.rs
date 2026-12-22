@@ -489,10 +489,10 @@ pub fn solve_miqp_with_stats(
                     qp: qp_bt,
                     integer_vars: problem.integer_vars.clone(),
                 };
-                return solve_mip_core(&problem_bt, options, cfg, mask, None);
+                return session::solve_miqp_tree(&problem_bt, options, cfg, mask);
             }
             Some(_) => {
-                return solve_mip_core(problem, options, cfg, mask, None);
+                return session::solve_miqp_tree(problem, options, cfg, mask);
             }
         }
     }
@@ -1181,6 +1181,28 @@ fn propagate_node_bounds<R: Relaxation>(
     result
 }
 
+enum StopReason {
+    Nodes,
+    Time,
+}
+
+fn stop_reason(
+    shared: &SolverOptions,
+    cfg: &MipConfig,
+    nodes_done: usize,
+    iters: u64,
+) -> Option<StopReason> {
+    if shared.external_stop_requested() || deadline_reached(shared.deadline) {
+        Some(StopReason::Time)
+    } else if nodes_done >= cfg.max_nodes {
+        Some(StopReason::Nodes)
+    } else if cfg.max_lp_iters.is_some_and(|limit| iters >= limit) {
+        Some(StopReason::Time)
+    } else {
+        None
+    }
+}
+
 /// Node-loop stop conditions (deadline / `max_nodes` / deterministic
 /// `max_lp_iters`), checked once per popped node before any other
 /// processing. Returns `true` when the loop must stop; on stop, folds
@@ -1204,25 +1226,13 @@ fn check_stop_conditions(
     iter_t0: Instant,
     iter_before: MipStats,
 ) -> bool {
-    let stop_reason = if ctx.shared.external_stop_requested() || deadline_reached(ctx.deadline) {
-        Some(false)
-    } else if nodes_done >= ctx.cfg.max_nodes {
-        Some(true)
-    } else if ctx
-        .cfg
-        .max_lp_iters
-        .is_some_and(|limit| s.stats.lp_iters_total >= limit)
-    {
-        Some(false)
-    } else {
-        None
-    };
-    let Some(is_maxnodes) = stop_reason else {
+    let reason = stop_reason(ctx.shared, ctx.cfg, nodes_done, s.stats.lp_iters_total);
+    let Some(reason) = reason else {
         return false;
     };
     s.open_lb = s.open_lb.min(node.lower_bound);
     s.had_open = true;
-    if is_maxnodes {
+    if matches!(reason, StopReason::Nodes) {
         s.maxnodes_stop = true;
     } else {
         s.deadline_stop = true;
@@ -1501,11 +1511,28 @@ fn solve_mip_core<R: Relaxation>(
     mask: Vec<bool>,
     initial_incumbent: Option<SolverResult>,
 ) -> (SolverResult, MipStats) {
-    let (shared, integer_vars, j_to_k, root_bounds, prop_rows, stats) =
-        match prepare_search_inputs(problem, options) {
-            Ok(v) => v,
-            Err(early_return) => return *early_return,
-        };
+    let inputs = match prepare_search_inputs(problem, options) {
+        Ok(inputs) => inputs,
+        Err(early_return) => return *early_return,
+    };
+    run_search(
+        session::Session::new(problem),
+        inputs,
+        cfg,
+        mask,
+        initial_incumbent,
+    )
+}
+
+fn run_search<R: Relaxation>(
+    worker: session::Session<'_, R>,
+    inputs: PreparedSearch,
+    cfg: &MipConfig,
+    mask: Vec<bool>,
+    initial_incumbent: Option<SolverResult>,
+) -> (SolverResult, MipStats) {
+    let problem = worker.source;
+    let (shared, integer_vars, j_to_k, root_bounds, prop_rows, stats) = inputs;
     let ctx = SearchCtx {
         cfg,
         shared: &shared,
@@ -1532,7 +1559,6 @@ fn solve_mip_core<R: Relaxation>(
     }
     s.q.push(MipNode::root(root_bounds, f64::NEG_INFINITY));
 
-    let worker = session::Session::new(problem);
     while let Some(node) = s.q.pop() {
         let nodes_done = s.stats.nodes_processed;
         if matches!(

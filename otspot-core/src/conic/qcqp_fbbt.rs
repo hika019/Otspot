@@ -25,7 +25,7 @@
 //! remains the B&B relaxation's own audited arm. Rounds cap at
 //! [`ROOT_FBBT_MAX_ROUNDS`]; an unconverged box is sound, just less tight.
 
-use super::nonconvex::NonconvexQcqp;
+use super::nonconvex::{GlobalProblem, NonconvexQcqp, QuadRow};
 use crate::presolve::activity::propagate_row_bounds;
 use crate::problem::ConstraintType;
 use otspot_num::sparse::CscMatrix;
@@ -93,6 +93,10 @@ impl RootFbbtBox {
     /// no-op derivation keeps the solver path bit-identical to the seedless
     /// one).
     pub fn is_tightening(&self, qp: &NonconvexQcqp) -> bool {
+        self.tightens(qp)
+    }
+
+    pub(crate) fn tightens<R>(&self, qp: &GlobalProblem<R>) -> bool {
         self.lb
             .iter()
             .zip(&self.ub)
@@ -119,7 +123,7 @@ struct LinRow {
 /// linear parts live inside `quad[k].q` and never enter these lists —
 /// plan §4.1's warning that a quadratic row's linear part must not be fed to
 /// linear FBBT is structural here.
-fn build_lin_rows(qp: &NonconvexQcqp) -> Vec<LinRow> {
+fn build_lin_rows<R>(qp: &GlobalProblem<R>) -> Vec<LinRow> {
     let mut rows = Vec::with_capacity(qp.h_lin.len() + qp.b_eq.len());
     let gl = qp.g_lin.transpose();
     let ae = qp.a_eq.transpose();
@@ -161,10 +165,17 @@ struct DiagQuadRow {
 /// `P_ij = -P_ji` is treated as off-diagonal — conservative: such rows are
 /// rare, and misclassifying a real bilinear pair as diagonal would break the
 /// containment argument). Non-finite coefficients disqualify the row.
-fn build_diag_quad_rows(qp: &NonconvexQcqp) -> Vec<DiagQuadRow> {
+fn build_diag_quad_rows(qp: &GlobalProblem<impl QuadRow>) -> Vec<DiagQuadRow> {
     qp.quad
         .iter()
-        .filter_map(|qc| diag_terms(&qc.p, &qc.q, qc.r))
+        .filter_map(|row| {
+            let qc = row.local();
+            let mut diag = diag_terms(&qc.p, &qc.q, qc.r)?;
+            for term in &mut diag.terms {
+                term.var = row.global(term.var);
+            }
+            Some(diag)
+        })
         .collect()
 }
 
@@ -444,8 +455,12 @@ fn apply_outward(bounds: &mut [(f64, f64)], j: usize, new_lb: f64, new_ub: f64) 
 /// (a malformed problem is the route's/`global_core`'s error to report, not
 /// this function's).
 pub fn derive_root_box(qp: &NonconvexQcqp, feas_tol: f64) -> RootFbbtBox {
+    derive_box(qp, feas_tol)
+}
+
+pub(crate) fn derive_box(qp: &GlobalProblem<impl QuadRow>, feas_tol: f64) -> RootFbbtBox {
     let declared = (qp.lb.clone(), qp.ub.clone());
-    if qp.validate().is_err() {
+    if qp.validate_rows().is_err() {
         return RootFbbtBox {
             lb: declared.0,
             ub: declared.1,

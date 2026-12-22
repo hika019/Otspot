@@ -25,7 +25,7 @@
 //! Phase 0 b1 reconciliation (QPLIB_2546 divergence): see
 //! [`classify_bound_requirements`].
 
-use super::nonconvex::GQuadConstraint;
+use super::nonconvex::{GQuadConstraint, QuadRow};
 use otspot_num::sparse::CscMatrix;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,6 +50,11 @@ pub struct BoundRequirement {
 /// convention of `nonconvex::quad_pair_coeffs`, including its drop of composed
 /// zeros (`P[i][j] = -P[j][i]` cancellation).
 fn lift_coeffs(p: &CscMatrix) -> BTreeMap<(usize, usize), f64> {
+    mapped_lift(p, None)
+}
+
+fn mapped_lift(p: &CscMatrix, vars: Option<&[usize]>) -> BTreeMap<(usize, usize), f64> {
+    let global = |i: usize| vars.map_or(i, |v| v[i]);
     let cp = p.col_ptr();
     let ri = p.row_ind();
     let va = p.values();
@@ -58,7 +63,7 @@ fn lift_coeffs(p: &CscMatrix) -> BTreeMap<(usize, usize), f64> {
         for k in cp[j]..cp[j + 1] {
             let i = ri[k];
             *coeffs
-                .entry(if i <= j { (i, j) } else { (j, i) })
+                .entry((global(i.min(j)), global(i.max(j))))
                 .or_insert(0.0) += 0.5 * va[k];
         }
     }
@@ -266,10 +271,22 @@ pub fn classify_bound_requirements(
     p0: Option<&CscMatrix>,
     quad: &[GQuadConstraint],
 ) -> Result<BoundRequirement, String> {
+    classify_rows(n, p0, quad)
+}
+
+pub(crate) fn classify_rows(
+    n: usize,
+    p0: Option<&CscMatrix>,
+    quad: &[impl QuadRow],
+) -> Result<BoundRequirement, String> {
     let mut fold = BoundFold::new(n, quad.len());
     for (k, qc) in quad.iter().enumerate() {
-        check_shape(&format!("quad[{k}].p"), &qc.p, n)?;
-        let coeffs = lift_coeffs(&qc.p);
+        check_shape(
+            &format!("quad[{k}].p"),
+            &qc.local().p,
+            qc.vars().map_or(n, <[usize]>::len),
+        )?;
+        let coeffs = mapped_lift(&qc.local().p, qc.vars());
         fold.fold_constraint_row(&coeffs)?;
     }
     if let Some(p0) = p0 {
@@ -439,19 +456,29 @@ pub fn effective_bound_requirement(
     lb: &[f64],
     ub: &[f64],
 ) -> Result<BoundRequirement, String> {
+    effective_rows(n, p0, quad, lb, ub)
+}
+
+pub(crate) fn effective_rows(
+    n: usize,
+    p0: Option<&CscMatrix>,
+    quad: &[impl QuadRow],
+    lb: &[f64],
+    ub: &[f64],
+) -> Result<BoundRequirement, String> {
     if lb.len() != n {
         return Err(format!("lb length {} != n {n}", lb.len()));
     }
     if ub.len() != n {
         return Err(format!("ub length {} != n {n}", ub.len()));
     }
-    let mut req = classify_bound_requirements(n, p0, quad)?;
+    let mut req = classify_rows(n, p0, quad)?;
     let mut min_diag = vec![0.0f64; n];
     for (k, qc) in quad.iter().enumerate() {
         if !req.convex_rows[k] {
             continue;
         }
-        let coeffs = lift_coeffs(&qc.p);
+        let coeffs = mapped_lift(&qc.local().p, qc.vars());
         if !lift_has_free_support(&coeffs, lb, ub) {
             continue;
         }

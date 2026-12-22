@@ -27,6 +27,9 @@ use otspot_num::sparse::CscMatrix;
 
 use super::QpProblem;
 
+mod compact;
+use compact::{build_compact_raw, CompactProblem};
+
 pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     let deadline = resolve_deadline(options);
     let c_opts = conic_options(options, deadline);
@@ -55,13 +58,7 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
     let (nc_qp, seed) = match build_nonconvex_with_root_box(problem, g_opts.feas_tol) {
         Ok(pair) => pair,
         Err(QcqpConversionError::DenseBudgetExceeded(_)) => {
-            // Typed resource-limit refusal: the problem is structurally
-            // supported, the dense expansion's demand estimate exceeds the
-            // solver memory budget (the sizing gate inside `build_nonconvex_raw`
-            // runs on sparse input, before any dense row). `ResourceExhausted`
-            // (the `mip::parallel` refusal precedent) keeps it distinguishable
-            // from the structural `NotSupported` and the algorithmic
-            // `NumericalError` downstream.
+            // The compact rows would exceed the conversion budget.
             let mut result = SolverResult {
                 status: SolveStatus::ResourceExhausted,
                 ..SolverResult::default()
@@ -83,7 +80,7 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
             };
         }
     };
-    let global = conic::solve_global_qcqp(&nc_qp, &c_opts, &g_opts, seed.as_ref());
+    let global = conic::solve_global_compact_qcqp(&nc_qp, &c_opts, &g_opts, seed.as_ref());
     global_result_to_solver_result(global, problem.obj_offset)
 }
 
@@ -240,14 +237,9 @@ pub enum QcqpConversionError {
     /// across the pre-conversion gate move (it comes from the same
     /// `require_finite_bounds`-family message builder).
     Rejection(String),
-    /// Accepted-class refusal: the dense-conversion demand estimate of
-    /// `dense_conversion_demand_bytes` (private) exceeds the shared solver memory
-    /// budget, so performing the conversion would be an unbounded OOM rather
-    /// than a solve. The payload names the estimate, the demand formula's
-    /// inputs and the gate/budget. This is a resource-limit refusal, not a
-    /// structural statement about the problem, and surfaces as
-    /// [`SolveStatus::ResourceExhausted`] (the `mip::parallel` thread-spawn
-    /// refusal is the precedent for that mapping), never `NotSupported`.
+    /// The row expansion exceeds the shared solver memory budget. The public
+    /// adapter estimates full-dimensional rows and the global solve estimates
+    /// row-local storage. Both map to [`SolveStatus::ResourceExhausted`].
     DenseBudgetExceeded(String),
 }
 
@@ -272,9 +264,7 @@ impl std::ops::Deref for QcqpConversionError {
 }
 
 /// Byte width of one stored `f64` — a dense `q: Vec<f64>` row of length `n`
-/// is `DENSE_ROW_BYTES_PER_VAR * n` (`GQuadConstraint::q` is `Vec<f64>` by
-/// contract; a sparse `q` is a deliberate follow-up package, not this gate's
-/// concern).
+/// is `DENSE_ROW_BYTES_PER_VAR * n` in the public adapter.
 const DENSE_ROW_BYTES_PER_VAR: usize = std::mem::size_of::<f64>();
 
 /// Byte width of one `col_ptr` slot — a stored `CscMatrix` `p` keeps an
@@ -294,9 +284,7 @@ const CSC_ENTRY_BYTES: usize = std::mem::size_of::<usize>() + std::mem::size_of:
 ///   (`COL_PTR_BYTES_PER_COL * (n + 1) + CSC_ENTRY_BYTES * nnz`).
 /// - `Eq` emits the `(P, q, -b)` / `(-P, -q, b)` pair: **2x** the retained
 ///   cost above (two dense rows, two `p` CSCs), plus a per-row transient of
-///   one extra `p` — the unscaled `p` stays live while `p.clone()` and
-///   `scale_values(-1.0)` (which clones `col_ptr`/`row_ind` and collects a
-///   fresh `values`) allocate the second stored copy.
+///   one extra `p` while `scale_values(-1.0)` builds the negated half.
 ///
 /// Demand = `sum(retained) + max(single-row transient)`: transients die
 /// within their row, so only the largest can coincide with the full retained
@@ -315,7 +303,7 @@ fn dense_conversion_demand_bytes(src: &QpProblem) -> u128 {
     for k in 0..src.num_constraints {
         // `validate` already guaranteed `len == 0 || len == num_constraints`.
         let Some(qc) = has_qc
-            .then_some(&src.quadratic_constraints[k])
+            .then(|| &src.quadratic_constraints[k])
             .filter(|qc| !qc.triplets.is_empty())
         else {
             continue;
@@ -344,7 +332,7 @@ fn quad_coo_rows(src: &QpProblem) -> impl Iterator<Item = conic::CooQuadRow<'_>>
     (0..src.num_constraints)
         .filter_map(move |k| {
             has_qc
-                .then_some(src.quadratic_constraints[k].triplets.as_slice())
+                .then(|| src.quadratic_constraints[k].triplets.as_slice())
                 .filter(|t| !t.is_empty())
                 .map(|t| (src.constraint_types[k], t))
         })
@@ -430,17 +418,12 @@ pub fn nonconvex_from_qp_problem(src: &QpProblem) -> Result<NonconvexQcqp, QcqpC
 /// path must run their own `R`-finiteness check (the
 /// `global_core` effective-root-box gate is the shared backstop).
 ///
-/// The sizing gate (Gate 2 below) runs on **sparse** input data before the
-/// first dense row is allocated, and every dense path — the compat wrapper
-/// *and* the root-box route — goes through here, so no caller can densify
-/// beyond the solver memory budget. Problems within budget convert exactly
-/// as before (no behavior change); refusal is a typed resource limit
-/// (`DenseBudgetExceeded`), never a silent truncation.
+/// The public adapter checks the full-dimensional row budget before expansion.
+/// The production solve uses a separate gate on compact support.
 pub fn build_nonconvex_raw(src: &QpProblem) -> Result<NonconvexQcqp, QcqpConversionError> {
     let n = src.num_vars;
     src.validate()
         .map_err(|e| QcqpConversionError::Rejection(e.to_string()))?;
-    let p0 = (!src.is_zero_q()).then(|| src.q.clone());
 
     // Gate 2 (accepted-class blow-ups): refuse the O(n * m_q) dense expansion
     // up front when its demand estimate exceeds the solver memory budget.
@@ -459,6 +442,26 @@ pub fn build_nonconvex_raw(src: &QpProblem) -> Result<NonconvexQcqp, QcqpConvers
         )));
     }
 
+    build_rows(src, |qc, cols, vals, rhs, negate| {
+        let mut q = vec![0.0; n];
+        for (&j, &v) in cols.iter().zip(vals) {
+            q[j] = if negate { -v } else { v };
+        }
+        let p = qcqp_matrix_to_csc(qc);
+        GQuadConstraint {
+            p: if negate { p.scale_values(-1.0) } else { p },
+            q,
+            r: if negate { rhs } else { -rhs },
+        }
+    })
+}
+
+fn build_rows<R>(
+    src: &QpProblem,
+    make_row: impl Fn(&super::QcqpMatrix, &[usize], &[f64], f64, bool) -> R,
+) -> Result<conic::GlobalProblem<R>, QcqpConversionError> {
+    let n = src.num_vars;
+    let p0 = (!src.is_zero_q()).then(|| src.q.clone());
     // Row-major view of A (O(nnz)): column k of `a_rows` is row k of `src.a`,
     // giving sparse per-constraint access without densifying A.
     let a_rows = src.a.transpose();
@@ -470,100 +473,53 @@ pub fn build_nonconvex_raw(src: &QpProblem) -> Result<NonconvexQcqp, QcqpConvers
     let mut ae_c: Vec<usize> = Vec::new();
     let mut ae_v: Vec<f64> = Vec::new();
     let mut be: Vec<f64> = Vec::new();
-    let mut quad: Vec<GQuadConstraint> = Vec::new();
-    let mut gl_count = 0usize;
-    let mut ae_count = 0usize;
-
-    let has_qc = !src.quadratic_constraints.is_empty();
-    for k in 0..src.num_constraints {
-        let qmat = has_qc
-            .then(|| &src.quadratic_constraints[k])
-            .filter(|qc| qc.nnz() > 0);
-        let (row_idx, row_val) = a_rows.column(k);
-        match src.constraint_types[k] {
-            ConstraintType::Le => match qmat {
-                Some(qc) => {
-                    let mut row = vec![0.0; n];
-                    for (&j, &v) in row_idx.iter().zip(row_val) {
-                        row[j] = v;
-                    }
-                    quad.push(GQuadConstraint {
-                        p: qcqp_matrix_to_csc(qc),
-                        q: row,
-                        r: -src.b[k],
-                    });
-                }
-                None => {
-                    for (&j, &v) in row_idx.iter().zip(row_val) {
-                        gl_r.push(gl_count);
-                        gl_c.push(j);
-                        gl_v.push(v);
-                    }
-                    hl.push(src.b[k]);
-                    gl_count += 1;
-                }
-            },
-            ConstraintType::Ge => match qmat {
-                Some(qc) => {
-                    let mut row = vec![0.0; n];
-                    for (&j, &v) in row_idx.iter().zip(row_val) {
-                        row[j] = -v;
-                    }
-                    quad.push(GQuadConstraint {
-                        p: qcqp_matrix_to_csc(qc).scale_values(-1.0),
-                        q: row,
-                        r: src.b[k],
-                    });
-                }
-                None => {
-                    for (&j, &v) in row_idx.iter().zip(row_val) {
-                        gl_r.push(gl_count);
-                        gl_c.push(j);
-                        gl_v.push(-v);
-                    }
-                    hl.push(-src.b[k]);
-                    gl_count += 1;
-                }
-            },
-            ConstraintType::Eq => match qmat {
-                Some(qc) => {
-                    let mut row = vec![0.0; n];
-                    for (&j, &v) in row_idx.iter().zip(row_val) {
-                        row[j] = v;
-                    }
-                    let row_neg: Vec<f64> = row.iter().map(|v| -v).collect();
-                    let p = qcqp_matrix_to_csc(qc);
-                    quad.push(GQuadConstraint {
-                        p: p.clone(),
-                        q: row,
-                        r: -src.b[k],
-                    });
-                    quad.push(GQuadConstraint {
-                        p: p.scale_values(-1.0),
-                        q: row_neg,
-                        r: src.b[k],
-                    });
-                }
-                None => {
-                    for (&j, &v) in row_idx.iter().zip(row_val) {
-                        ae_r.push(ae_count);
-                        ae_c.push(j);
-                        ae_v.push(v);
-                    }
-                    be.push(src.b[k]);
-                    ae_count += 1;
-                }
-            },
+    let mut quad = Vec::with_capacity(
+        src.quadratic_constraints
+            .iter()
+            .zip(&src.constraint_types)
+            .filter(|(qc, _)| qc.nnz() > 0)
+            .map(|(_, sense)| 1 + usize::from(*sense == ConstraintType::Eq))
+            .sum(),
+    );
+    for (k, &sense) in src.constraint_types.iter().enumerate() {
+        let (cols, vals) = a_rows.column(k);
+        let rhs = src.b[k];
+        if let Some(qc) = src.quadratic_constraints.get(k).filter(|qc| qc.nnz() > 0) {
+            if sense != ConstraintType::Ge {
+                quad.push(make_row(qc, cols, vals, rhs, false));
+            }
+            if sense != ConstraintType::Le {
+                quad.push(make_row(qc, cols, vals, rhs, true));
+            }
+        } else if sense == ConstraintType::Eq {
+            for (&j, &v) in cols.iter().zip(vals) {
+                ae_r.push(be.len());
+                ae_c.push(j);
+                ae_v.push(v);
+            }
+            be.push(rhs);
+        } else {
+            let sign = if sense == ConstraintType::Ge {
+                -1.0
+            } else {
+                1.0
+            };
+            for (&j, &v) in cols.iter().zip(vals) {
+                gl_r.push(hl.len());
+                gl_c.push(j);
+                gl_v.push(sign * v);
+            }
+            hl.push(sign * rhs);
         }
     }
 
-    let g_lin = CscMatrix::from_triplets(&gl_r, &gl_c, &gl_v, gl_count, n)
+    let g_lin = CscMatrix::from_triplets(&gl_r, &gl_c, &gl_v, hl.len(), n)
         .map_err(|e| QcqpConversionError::Rejection(format!("G_lin build: {e:?}")))?;
-    let a_eq = CscMatrix::from_triplets(&ae_r, &ae_c, &ae_v, ae_count, n)
+    let a_eq = CscMatrix::from_triplets(&ae_r, &ae_c, &ae_v, be.len(), n)
         .map_err(|e| QcqpConversionError::Rejection(format!("A_eq build: {e:?}")))?;
     let lb = src.bounds.iter().map(|&(l, _)| l).collect();
     let ub = src.bounds.iter().map(|&(_, u)| u).collect();
-    Ok(NonconvexQcqp {
+    Ok(conic::GlobalProblem {
         n,
         p0,
         q0: src.c.clone(),
@@ -578,7 +534,7 @@ pub fn build_nonconvex_raw(src: &QpProblem) -> Result<NonconvexQcqp, QcqpConvers
 }
 
 /// Phase-2 route preparation (plan §4.1/§4.3, research doc §4 steps 2+5):
-/// build the raw [`NonconvexQcqp`], run root-stage FBBT on it, and apply the
+/// construct row-local support, run root-stage FBBT, and apply the
 /// Phase-2 acceptance rule "reject only when a bound-required variable is
 /// still non-finite after derivation" (plan §3.2 line 89) on the
 /// [`conic::effective_bound_requirement`] set — the D1 acceptance set the
@@ -591,32 +547,19 @@ pub fn build_nonconvex_raw(src: &QpProblem) -> Result<NonconvexQcqp, QcqpConvers
 /// solver. The seed is audited by [`audit_root_seed`] before it leaves here —
 /// widened/NaN boxes are rejected here rather than at `global_core`.
 ///
-/// Errors are typed like [`nonconvex_from_qp_problem`]'s: the over-budget
-/// sizing refusal from [`build_nonconvex_raw`] propagates as
-/// `DenseBudgetExceeded` (sparse, pre-dense), the Phase-2 acceptance
-/// rejection is a `Rejection` carrying the "even after root FBBT derivation"
-/// message — so the route can report the resource limit as
-/// `ResourceExhausted` and the structural refusal as `NotSupported`.
-///
-/// Rejected-class problems never reach the dense conversion: the sparse
-/// pre-gate [`sparse_root_box_rejection`] makes the identical acceptance
-/// decision from the raw COO rows in `O(input)` (PR #86's
-/// reject-from-sparse-data invariant, which the acceptance-gate move must
-/// not silently drop).
+/// The sparse pre-gate runs before the compact expansion budget check, so
+/// structurally unsupported inputs retain their original rejection reason.
 fn build_nonconvex_with_root_box(
     src: &QpProblem,
     feas_tol: f64,
-) -> Result<(NonconvexQcqp, Option<GlobalSeed>), QcqpConversionError> {
-    // The bound-requirement rejection, run BEFORE `build_nonconvex_raw`'s
-    // O(n * m_q) dense rows exist: same verdict, same message, from sparse
-    // data (docs on `sparse_root_box_rejection`).
+) -> Result<(CompactProblem, Option<GlobalSeed>), QcqpConversionError> {
     if let Some(msg) = sparse_root_box_rejection(src) {
         return Err(QcqpConversionError::Rejection(msg));
     }
-    let nc = build_nonconvex_raw(src)?;
-    let req = conic::effective_bound_requirement(nc.n, nc.p0.as_ref(), &nc.quad, &nc.lb, &nc.ub)
+    let nc = build_compact_raw(src)?;
+    let req = conic::effective_rows(nc.n, nc.p0.as_ref(), &nc.quad, &nc.lb, &nc.ub)
         .map_err(QcqpConversionError::Rejection)?;
-    let derived = conic::derive_root_box(&nc, feas_tol);
+    let derived = conic::derive_box(&nc, feas_tol);
     let bad: Vec<(usize, f64, f64)> = req
         .required
         .iter()
@@ -637,7 +580,7 @@ fn build_nonconvex_with_root_box(
             req.required.iter().filter(|b| **b).count(),
         )));
     }
-    if !derived.is_tightening(&nc) {
+    if !derived.tightens(&nc) {
         return Ok((nc, None));
     }
     let seed = GlobalSeed {
@@ -724,9 +667,7 @@ fn fbbt_derivable_support(src: &QpProblem) -> Vec<bool> {
 /// QPLIB_8585/8683/8803/8810 shape class — must be rejected in `O(input)`,
 /// not after paying `O(n * m_q)` for rows the route never uses).
 ///
-/// Returns `Some(message)` only when the full path (
-/// [`build_nonconvex_raw`] → [`conic::effective_bound_requirement`] →
-/// [`conic::derive_root_box`] → finiteness check) is guaranteed to reject
+/// Returns `Some(message)` only when the compact FBBT path is guaranteed to reject
 /// with the byte-identical [`root_box_rejection_message`]: the effective
 /// set `R` is identical by shared classification code
 /// ([`conic::effective_bound_requirement_from_coo`] over `quad_coo_rows`,
@@ -788,7 +729,7 @@ fn sparse_root_box_rejection(src: &QpProblem) -> Option<String> {
 /// message instead of turning the search into a `NotSupported("invalid
 /// global seed")` far from the cause. FBBT is refine-only by construction;
 /// this is the belt-and-braces gate the task's proof contract requires.
-fn audit_root_seed(qp: &NonconvexQcqp, seed: &GlobalSeed) -> Result<(), String> {
+fn audit_root_seed<R>(qp: &conic::GlobalProblem<R>, seed: &GlobalSeed) -> Result<(), String> {
     if seed.root_lb.len() != qp.n || seed.root_ub.len() != qp.n {
         return Err(format!(
             "derived root box length {} / {} != n {}",
@@ -2093,3 +2034,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod sparse_contract;

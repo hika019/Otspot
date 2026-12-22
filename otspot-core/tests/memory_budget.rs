@@ -1123,12 +1123,12 @@ fn qcqp_bridge_many_sparse_quad_constraints_peak_within_budget() {
 const DENSE_DCQ_N: usize = 10_000;
 const DENSE_DCQ_M: usize = 5_000;
 
-/// Peak allocation fence shared by the route's two PRE-densification gates:
+/// Peak allocation fence shared by sparse solving and two sizing checks:
 /// the Phase-2 bound gate (successor fence,
 /// `qcqp_route_rejects_dense_dcq_at_sparse_root_gate` — successor of
 /// `qcqp_route_rejects_dense_dcq_before_densifying`, deleted with its
 /// raw-message assert because Phase 2 re-judges `R` on the derived box) and
-/// the sizing gate (`qcqp_route_dense_sizing_gate_refuses_before_allocating`).
+/// the public dense adapter gate (`dense_adapter_rejects_oversized_equalities`).
 ///
 /// The retained-demand math is unchanged: the equality split emits `2*M`
 /// quad rows, each *retaining* a dense linear part (`8*N` bytes) and a
@@ -1141,9 +1141,7 @@ const DENSE_DCQ_M: usize = 5_000;
 /// post-fix (`sparse_root_box_rejection`, this machine): 1,033,578 bytes
 /// (0.99 MB) peak, 11 ms wall (the bound test's `eprintln`); the sizing
 /// refusal measures ~0.5 MB too. Budget 128 MB keeps the 1.39 GiB demands
-/// at 11.9x margin (>= 5x requirement): reverting either gate fails the
-/// peak assert, not merely runs slower, and the gated paths have 128x
-/// headroom for allocator noise (non-flaky).
+/// at 11.9x margin. The sparse solve also pays for the LP relaxation.
 const DENSE_DCQ_PEAK_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// All-free-bounds quadratic-equality bilinear DCQ (shape above). No expected
@@ -1257,28 +1255,12 @@ fn qcqp_route_rejects_dense_dcq_at_sparse_root_gate() {
 /// finite, so the bound gate passes on its all-finite fast path). The split
 /// emits `2*M = 40_000` quad rows; the retained dense demand is
 /// `2*M * (8*N + 8*(N+1) + 16*2)` = 6.40 GB (5.96 GiB), strictly above the
-/// 4 GiB `kkt_solver::memory_budget_bytes()` sizing gate, so the route must
-/// refuse with `ResourceExhausted` before allocating any of it.
+/// 4 GiB `kkt_solver::memory_budget_bytes()` sizing gate. The explicit dense
+/// adapter must refuse, while the public solver can keep each row local.
 const BUDGET_GATE_N: usize = 10_000;
 const BUDGET_GATE_M: usize = 20_000;
 
-/// Peak allocation fence for the pre-conversion sizing gate: an accepted-
-/// class problem whose dense-conversion estimate exceeds the solver memory
-/// budget must be refused with `ResourceExhausted` in `O(input)`, without
-/// materializing any dense row.
-///
-/// Measured pre-fix (RED, release, this machine): status `Optimal` after
-/// 6176.37 MB of tracked allocation in 81 s — the full 5.96 GiB dense
-/// expansion really ran, then the B&B solved it. Measured post-fix: 0.53 MB
-/// peak, 7 ms wall, `ResourceExhausted` (this test's `eprintln`).
-///
-/// **No-op failure guarantee**: removing the sizing gate makes this FAIL on
-/// the status assert alone (the pre-fix run returns `Optimal` after
-/// allocating 6176 MB, far past the 128 MB budget too) — no crash-dependent
-/// pass path.
-#[test]
-fn qcqp_route_dense_sizing_gate_refuses_before_allocating() {
-    let _serial = lock_measurement();
+fn bounded_product_equalities(pairs: usize) -> QpProblem {
     let n = BUDGET_GATE_N;
     let m = BUDGET_GATE_M;
 
@@ -1292,36 +1274,57 @@ fn qcqp_route_dense_sizing_gate_refuses_before_allocating() {
     let mut quad = Vec::with_capacity(m);
     for k in 0..m {
         let mut qc = QcqpMatrix::new(n);
-        qc.triplets.push((2 * k % n, (2 * k + 1) % n, 1.0));
-        qc.triplets.push(((2 * k + 1) % n, 2 * k % n, 1.0));
+        let i = 2 * (k % pairs);
+        qc.triplets.push((i, i + 1, 1.0));
+        qc.triplets.push((i + 1, i, 1.0));
         quad.push(qc);
     }
     problem
         .set_quadratic_constraints(quad)
         .expect("quadratic equality rows");
 
+    problem
+}
+
+#[test]
+fn dense_adapter_rejects_oversized_equalities() {
+    use otspot_core::qp::qcqp_route::{build_nonconvex_raw, QcqpConversionError};
+
+    let _serial = lock_measurement();
+    let problem = bounded_product_equalities(BUDGET_GATE_N / 2);
+    reset_peak();
+    let result = build_nonconvex_raw(&problem);
+    let peak = peak_bytes();
+    eprintln!("dense adapter refusal peak={peak} bytes");
+    assert!(matches!(
+        result,
+        Err(QcqpConversionError::DenseBudgetExceeded(_))
+    ));
+    assert!(peak <= DENSE_DCQ_PEAK_BUDGET_BYTES, "peak={peak}");
+}
+
+#[test]
+fn sparse_route_solves_oversized_equalities_within_budget() {
+    let _serial = lock_measurement();
+    /// Keep the same 6.4 GB dense demand but only ten distinct McCormick
+    /// variables. The 5,000-pair LP took 123 s on a loaded development host.
+    const SHARED_PAIRS: usize = 10;
+    let problem = bounded_product_equalities(SHARED_PAIRS);
     reset_peak();
     let r = solve_qp_with(&problem, &SolverOptions::default());
     let peak = peak_bytes();
     eprintln!(
-        "qcqp_route sizing_gate peak={peak} bytes ({:.2} MB), status={:?}",
-        peak as f64 / 1_048_576.0,
-        r.status
+        "sparse solve peak={peak} bytes, nodes={}, status={:?}",
+        r.iterations, r.status
     );
-
-    assert_eq!(
-        r.status,
-        SolveStatus::ResourceExhausted,
-        "accepted-class problem over the dense-conversion budget must report \
-         ResourceExhausted, got {:?}",
-        r.status
-    );
-    assert!(
-        peak <= DENSE_DCQ_PEAK_BUDGET_BYTES,
-        "qcqp_route sizing_gate peak {:.1} MB exceeds {:.1} MB budget (n={n}, m={m}) — \
-         the sizing gate must refuse BEFORE materializing any dense row (demand \
-         estimate is 5.96 GiB)",
-        peak as f64 / 1_048_576.0,
-        DENSE_DCQ_PEAK_BUDGET_BYTES as f64 / 1_048_576.0,
-    );
+    assert!(peak <= DENSE_DCQ_PEAK_BUDGET_BYTES, "peak={peak}");
+    // The all-zero point is feasible and the objective is identically zero.
+    assert_eq!(r.status, SolveStatus::Optimal);
+    assert_eq!(r.objective, 0.0);
+    assert_eq!(r.solution.len(), BUDGET_GATE_N);
+    assert!(r.solution.iter().all(|x| (0.0..=10.0).contains(x)));
+    for k in 0..BUDGET_GATE_M {
+        let i = 2 * (k % SHARED_PAIRS);
+        assert!((r.solution[i] * r.solution[i + 1]).abs() <= 1e-6, "row {k}");
+    }
 }
