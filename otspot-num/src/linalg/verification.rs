@@ -94,11 +94,23 @@ impl Verification {
         deadline: Option<Instant>,
         solve: impl FnOnce(&mut [f64]) -> Result<(), KktError>,
     ) -> Result<(), KktError> {
+        self.solve_with_scratch(rhs, sol, deadline, |out, _| solve(out))
+    }
+
+    /// The verifier overwrites the scratch slice after the solver returns.
+    /// Its initial contents are unspecified.
+    pub fn solve_with_scratch(
+        &self,
+        rhs: &[f64],
+        sol: &mut [f64],
+        deadline: Option<Instant>,
+        solve: impl FnOnce(&mut [f64], &mut [f64]) -> Result<(), KktError>,
+    ) -> Result<(), KktError> {
         let ctx = self.ctx.as_ref();
         check(deadline, ctx)?;
         check_dimensions(&self.matrix, rhs, sol)?;
         let run = |work: &mut [f64]| {
-            solve(sol)?;
+            solve(sol, work)?;
             check(deadline, ctx)?;
             let result = verify(&self.matrix, rhs, sol, DIRECT_REL_TOL, work);
             check(deadline, ctx)?;
@@ -150,4 +162,42 @@ pub fn probe(
         return x.iter().all(|&v| v == 0.);
     }
     x.iter().all(|v| v.abs() / scale <= 1. / f64::EPSILON)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_scratch_is_charged_separately_and_overwritten_by_verification() {
+        let k = CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap();
+        let held = size_of::<[usize; 3]>() + size_of::<[f64; 2]>();
+        let limit = held + size_of::<f64>();
+        let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(limit));
+        let v = Verification::original(&k, &ctx).unwrap();
+        let mut out = [0.];
+        v.solve_with_scratch(&[6.], &mut out, None, |sol, work| {
+            work[0] = 3.;
+            let mut other = [0.];
+            v.solve_with_scratch(&[8.], &mut other, None, |nested, scratch| {
+                assert_eq!(ctx.memory_used_bytes(), limit);
+                assert!(matches!(
+                    v.solve(&[2.], &mut [0.], None, |_| unreachable!()),
+                    Err(KktError::WouldExceedMemory)
+                ));
+                scratch[0] = f64::NAN;
+                nested[0] = 4.;
+                Ok(())
+            })?;
+            assert_eq!(ctx.memory_used_bytes(), held);
+            sol[0] = work[0];
+            work[0] = f64::NAN;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, [3.]);
+        drop(v);
+        assert_eq!(ctx.memory_used_bytes(), 0);
+        assert_eq!(ctx.stop_reason(), None);
+    }
 }

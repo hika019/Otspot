@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3761 testcases, 45 ignored
+# totals: 3764 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1393,6 +1393,7 @@ otspot-core	qp::ipm_core::solver_loop::tests::ldl_refinement_rejects_nonconverge
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_does_not_accept_unmodified_rejected_primary	active
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_preserves_verified_direction_when_combined_residual_fails	active
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_recovers_rejected_primary_on_nearly_singular_ldl	active
+otspot-core	qp::ipm_core::solver_loop::tests::refinement_reserves_two_vectors_and_releases_on_return	active
 otspot-core	qp::ipm_core::solver_loop::tests::refinement_validates_combined_direction_against_original_rhs	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_ldl_gondzio_preserves_last_accepted_direction	active
 otspot-core	qp::ipm_core::solver_loop::tests::schur_ldl_rejects_exact_reduced_solve_with_wrong_recovered_direction	active
@@ -2983,6 +2984,7 @@ otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_cap_rejects_dense_order_
 otspot-num	linalg::kkt_solver::numeric_ledger::symbolic_preflight_deadline_releases_count_workspace	active
 otspot-num	linalg::kkt_solver::numeric_ledger::verified_concurrent_calls_reserve_independently	active
 otspot-num	linalg::kkt_solver::numeric_ledger::verified_solve_cannot_reuse_busy_reservation	active
+otspot-num	linalg::kkt_solver::numeric_ledger::workspace_lease_outlives_factor_and_honors_ancestor_cancellation	active
 otspot-num	linalg::kkt_solver::residual::tests::original_equation_rejects_regularized_solution	active
 otspot-num	linalg::kkt_solver::residual::tests::symmetric_product_reflects_off_diagonal_entries_and_resets_output	active
 otspot-num	linalg::kkt_solver::residual::tests::true_residual_resists_norm_underflow_overflow_and_nonfinite_inputs	active
@@ -3052,6 +3054,7 @@ otspot-num	linalg::ruiz::tests::structurally_empty_columns_multiple_and_leading_
 otspot-num	linalg::ruiz::tests::structurally_empty_row_keeps_unit_scaling	active
 otspot-num	linalg::ruiz::tests::test_ruiz_scaler_identity	active
 otspot-num	linalg::ruiz::tests::zero_objective_keeps_finite_cost_and_no_nan_propagation	active
+otspot-num	linalg::verification::tests::nested_scratch_is_charged_separately_and_overwritten_by_verification	active
 otspot-num	pipeline::tests::fixpoint_with_context_runs_final_admitted_pass_substeps	active
 otspot-num	pipeline::tests::fixpoint_with_context_stops_mid_admitted_pass_on_cancel	active
 otspot-num	pipeline::tests::fixpoint_with_context_stops_on_mock_clock_deadline	active
