@@ -1,0 +1,217 @@
+use super::*;
+use crate::qp::QcqpMatrix;
+
+fn product_problem(n: usize, m: usize) -> QpProblem {
+    let mut qc = Vec::with_capacity(m);
+    let mut cols = Vec::with_capacity(m);
+    for k in 0..m {
+        let i = k % n;
+        let j = (i + n - 1) % n;
+        cols.push(i);
+        qc.push(QcqpMatrix {
+            n,
+            triplets: vec![(i, j, -1.0), (j, i, -1.0)],
+        });
+    }
+    let a =
+        CscMatrix::from_triplets(&(0..m).collect::<Vec<_>>(), &cols, &vec![1.0; m], m, n).unwrap();
+    let mut src = QpProblem::new(
+        CscMatrix::new(n, n),
+        vec![-1.0; n],
+        a,
+        vec![0.0; m],
+        vec![(0.0, 1.0); n],
+        vec![ConstraintType::Le; m],
+    )
+    .unwrap();
+    src.set_quadratic_constraints(qc).unwrap();
+    src.obj_offset = 3.0;
+    src
+}
+
+#[test]
+fn root_box_storage_survives_dense_rejection() {
+    let src = product_problem(100_000, 10_000);
+    // The old dense conversion would need over 16 GB. Check only its sizing gate.
+    assert!(dense_conversion_demand_bytes(&src) > 16_000_000_000);
+    let (root, _) = build_nonconvex_with_root_box(&src, 1e-6).unwrap();
+    assert_eq!(root.n, 100_000);
+    assert_eq!(root.quad.len(), 10_000);
+    assert_eq!(root.lb, vec![0.0; root.n]);
+    assert_eq!(root.ub, vec![1.0; root.n]);
+}
+
+#[test]
+fn constant_support_does_not_retain_global_column_pointers() {
+    let src = product_problem(100_000, 10_000);
+    let compact = build_compact_raw(&src).unwrap();
+    assert_eq!(compact.quad.len(), src.num_constraints);
+    for (k, row) in compact.quad.iter().enumerate() {
+        let mut expected = [k, (k + src.num_vars - 1) % src.num_vars];
+        expected.sort_unstable();
+        assert_eq!(row.vars, expected);
+        assert_eq!(row.local.p.col_ptr(), &[0, 1, 2]);
+        assert_eq!(row.local.q.len(), 2);
+    }
+}
+
+#[test]
+fn compact_hessian_gradient_and_value_match_signed_polynomials() {
+    // Dyadic coefficients give exact comparisons even after permutations.
+    let n = 9;
+    for k in 0..n {
+        let i = (k + 5) % n;
+        let j = (k + 2) % n;
+        let x: Vec<_> = (0..n).map(|a| (a as f64 - 4.0) / 2.0).collect();
+        let a = CscMatrix::from_triplets(&[0, 1, 2, 3], &[k; 4], &[2.0; 4], 4, n).unwrap();
+        let mut src = QpProblem::new(
+            CscMatrix::new(n, n),
+            vec![0.0; n],
+            a,
+            vec![3.0; 4],
+            vec![(-2.0, 2.0); n],
+            vec![
+                ConstraintType::Le,
+                ConstraintType::Ge,
+                ConstraintType::Eq,
+                ConstraintType::Le,
+            ],
+        )
+        .unwrap();
+        let row = QcqpMatrix {
+            n,
+            triplets: vec![
+                (i, j, 4.0),
+                (j, i, 4.0),
+                (i, i, -2.0),
+                (j, i, -1.0),
+                (i, j, -1.0),
+                (k, k, 1.0),
+                (k, k, -1.0),
+                (0, 0, 0.0),
+            ],
+        };
+        src.set_quadratic_constraints(vec![row.clone(), row.clone(), row, QcqpMatrix::new(n)])
+            .unwrap();
+        let dense = build_nonconvex_raw(&src).unwrap();
+        let compact = build_compact_raw(&src).unwrap();
+        assert_eq!(compact.g_lin.to_dense_rows(), dense.g_lin.to_dense_rows());
+        assert_eq!(compact.h_lin, vec![3.0]);
+        assert_eq!(compact.quad.len(), 4);
+        for (r, sign) in [1.0, -1.0, 1.0, -1.0].into_iter().enumerate() {
+            let view = &compact.quad[r];
+            assert!(view.vars.windows(2).all(|p| p[0] < p[1]));
+            let local = &view.local;
+            let mut h = vec![vec![0.0; n]; n];
+            let mut grad = vec![0.0; n];
+            let mut value = local.r;
+            for (col, &u) in view.vars.iter().enumerate() {
+                let (rows, vals) = local.p.column(col);
+                value += x[u] * local.q[col];
+                grad[u] += local.q[col];
+                for (&row, &v) in rows.iter().zip(vals) {
+                    let w = view.vars[row];
+                    h[w][u] += v;
+                    grad[w] += v * x[u];
+                    value += 0.5 * x[w] * v * x[u];
+                }
+            }
+            let mut expected_h = vec![vec![0.0; n]; n];
+            expected_h[i][i] = -2.0 * sign;
+            expected_h[i][j] = 3.0 * sign;
+            expected_h[j][i] = 3.0 * sign;
+            let mut expected_grad = vec![0.0; n];
+            expected_grad[i] = sign * (3.0 * x[j] - 2.0 * x[i]);
+            expected_grad[j] = sign * 3.0 * x[i];
+            expected_grad[k] = sign * 2.0;
+            assert_eq!(h, expected_h);
+            assert_eq!(h, dense.quad[r].p.to_dense_rows());
+            assert_eq!(grad, expected_grad);
+            assert_eq!(
+                value,
+                sign * (3.0 * x[i] * x[j] - x[i] * x[i] + 2.0 * x[k] - 3.0)
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_and_dense_global_recover_the_box_optimum() {
+    let src = product_problem(7, 11);
+    let dense = build_nonconvex_raw(&src).unwrap();
+    let compact = build_compact_raw(&src).unwrap();
+    let opts = ConicOptions::default();
+    let g = GlobalOptions::default();
+    // x_i - x_i*x_j <= 0 at all ones; -sum(x) >= -7 throughout the box.
+    for result in [
+        conic::solve_global_qcqp(&dense, &opts, &g, None),
+        conic::solve_global_compact_qcqp(&compact, &opts, &g, None),
+    ] {
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.objective + 7.0).abs() <= 1e-6);
+        assert!((result.objective - result.gap + 7.0).abs() <= 1e-6);
+        assert_eq!(result.x.len(), 7);
+        assert!(result.x.iter().all(|v| (v - 1.0).abs() <= 1e-6));
+    }
+    let result = crate::qp::solve_qp_with(&src, &SolverOptions::default());
+    assert_eq!(result.stats.route, SolveRoute::ConicQcqpNonconvex);
+    assert_eq!(result.status, SolveStatus::Optimal);
+    assert!((result.objective + 4.0).abs() <= 1e-6);
+    assert_eq!(result.solution.len(), 7);
+    for i in 0..7 {
+        let x = &result.solution;
+        assert!((x[i] - 1.0).abs() <= 1e-6);
+        assert!(x[i] - x[i] * x[(i + 6) % 7] <= 1e-6);
+    }
+}
+
+#[test]
+fn compact_gate_tracks_support_and_rejects_one_byte_short() {
+    let wide = product_problem(100_000, 100);
+    let small = product_problem(100, 100);
+    let need = compact::compact_conversion_demand_bytes(&wide);
+    assert_eq!(need, compact::compact_conversion_demand_bytes(&small));
+    assert!(need > 0 && need < dense_conversion_demand_bytes(&wide));
+    assert!(matches!(
+        compact::build_with_budget(&wide, need - 1),
+        Err(QcqpConversionError::DenseBudgetExceeded(_))
+    ));
+    assert_eq!(
+        compact::build_with_budget(&wide, need).unwrap().quad.len(),
+        100
+    );
+}
+
+#[test]
+fn compact_ge_budgets_linear_only_columns_and_negates_merged_terms() {
+    let n = 100_000;
+    let cols: Vec<_> = (0..n).collect();
+    let a = CscMatrix::from_triplets(&vec![0; n], &cols, &vec![1.0; n], 1, n).unwrap();
+    let mut src = QpProblem::new(
+        CscMatrix::new(n, n),
+        vec![0.0; n],
+        a,
+        vec![7.0],
+        vec![(0.0, 1.0); n],
+        vec![ConstraintType::Ge],
+    )
+    .unwrap();
+    src.set_quadratic_constraints(vec![QcqpMatrix {
+        n,
+        triplets: vec![(n - 1, n - 1, 3.0), (n - 1, n - 1, -1.0)],
+    }])
+    .unwrap();
+
+    // Minimum charge for the map, CSC column offsets, q and pre-dedup endpoints.
+    let floor = n * (3 * size_of::<usize>() + size_of::<f64>());
+    assert!(matches!(
+        compact::build_with_budget(&src, floor as u128 - 1),
+        Err(QcqpConversionError::DenseBudgetExceeded(_))
+    ));
+    let model = build_compact_raw(&src).unwrap();
+    let row = &model.quad[0];
+    assert_eq!(row.vars, cols);
+    assert_eq!(row.local.p.column(n - 1), (&[n - 1][..], &[-2.0][..]));
+    assert_eq!(row.local.q, vec![-1.0; n]);
+    assert_eq!(row.local.r, 7.0);
+}

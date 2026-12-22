@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3870 testcases, 45 ignored
+# totals: 3877 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1767,6 +1767,12 @@ otspot-core	qp::problem::tests::set_quadratic_constraints_valid_accepted	active
 otspot-core	qp::problem::tests::valid_qp_accepted	active
 otspot-core	qp::problem::tests::validate_catches_nonfinite_and_dim_from_direct_assignment	active
 otspot-core	qp::problem::tests::validate_matches_setter_length_invariant	active
+otspot-core	qp::qcqp_route::sparse_contract::compact_gate_tracks_support_and_rejects_one_byte_short	active
+otspot-core	qp::qcqp_route::sparse_contract::compact_ge_budgets_linear_only_columns_and_negates_merged_terms	active
+otspot-core	qp::qcqp_route::sparse_contract::compact_hessian_gradient_and_value_match_signed_polynomials	active
+otspot-core	qp::qcqp_route::sparse_contract::constant_support_does_not_retain_global_column_pointers	active
+otspot-core	qp::qcqp_route::sparse_contract::root_box_storage_survives_dense_rejection	active
+otspot-core	qp::qcqp_route::sparse_contract::sparse_and_dense_global_recover_the_box_optimum	active
 otspot-core	qp::qcqp_route::tests::audit_root_seed_rejects_widened_nan_crossed	active
 otspot-core	qp::qcqp_route::tests::circle_equality_all_free_routes_through_derived_gate	active
 otspot-core	qp::qcqp_route::tests::coo_effective_requirement_matches_materialized_root_box_gate	active
@@ -2410,11 +2416,12 @@ otspot-core::memory_budget	conic_misocp_route_peak_within_budget	active
 otspot-core::memory_budget	conic_nonconvex_route_peak_within_budget	active
 otspot-core::memory_budget	conic_single_huge_soc_peak_within_budget	active
 otspot-core::memory_budget	conic_socp_route_peak_within_budget	active
+otspot-core::memory_budget	dense_adapter_rejects_oversized_equalities	active
 otspot-core::memory_budget	lp_route_peak_within_budget	active
 otspot-core::memory_budget	qcqp_bridge_many_sparse_quad_constraints_peak_within_budget	active
-otspot-core::memory_budget	qcqp_route_dense_sizing_gate_refuses_before_allocating	active
 otspot-core::memory_budget	qcqp_route_rejects_dense_dcq_at_sparse_root_gate	active
 otspot-core::memory_budget	qp_ipm_route_peak_within_budget	active
+otspot-core::memory_budget	sparse_route_solves_oversized_equalities_within_budget	active
 otspot-core::milp_forcing_margin_sentinel	genuine_forcing_rows_still_force_endpoints_public	active
 otspot-core::milp_forcing_margin_sentinel	tiny_coefficient_redundant_row_does_not_force_endpoints	active
 otspot-core::milp_forcing_margin_sentinel	tiny_scale_forcing_mirrors_are_scale_aware	active

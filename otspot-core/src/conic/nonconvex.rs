@@ -14,6 +14,9 @@
 //! coefficient ever reaches an LP. Termination on free variables is guarded
 //! by the recession-ray gate on `Unbounded` relaxations (`global_core`).
 
+mod row;
+pub(crate) use row::{CompactRow, QuadRow};
+
 use super::{ConeSpec, ConicOptions, ConicProblem};
 use crate::problem::{ConstraintType, LpProblem, SolveStatus};
 use otspot_num::sparse::CscMatrix;
@@ -34,8 +37,11 @@ pub struct GQuadConstraint {
 /// `global_core` entry on the effective root box — the declared box refined
 /// by an optional [`GlobalSeed`] — not on the raw fields (Phase 2, plan
 /// §3.2 line 89 / §4.1).
+pub type NonconvexQcqp = GlobalProblem<GQuadConstraint>;
+
+/// Global QCQP fields shared by the public full-dimensional model and the solver's local rows.
 #[derive(Debug, Clone)]
-pub struct NonconvexQcqp {
+pub struct GlobalProblem<R> {
     /// Number of variables.
     pub n: usize,
     /// Objective matrix `P0` (symmetric, may be indefinite); `None` = linear.
@@ -43,7 +49,7 @@ pub struct NonconvexQcqp {
     /// Objective linear term.
     pub q0: Vec<f64>,
     /// Quadratic constraints.
-    pub quad: Vec<GQuadConstraint>,
+    pub quad: Vec<R>,
     /// Linear inequalities `Gl x <= hl`.
     pub g_lin: CscMatrix,
     /// rhs.
@@ -66,6 +72,15 @@ impl NonconvexQcqp {
     /// ordinary invalid-input error (mirrors `ConicProblem::validate` /
     /// `MisocpProblem::validate`, PR #25 review INLINE-S).
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_rows()
+    }
+}
+
+impl<R> GlobalProblem<R> {
+    pub(super) fn validate_rows(&self) -> Result<(), String>
+    where
+        R: QuadRow,
+    {
         let n = self.n;
         if self.q0.len() != n {
             return Err(format!("q0 length {} != n {n}", self.q0.len()));
@@ -85,7 +100,16 @@ impl NonconvexQcqp {
                 ));
             }
         }
-        for (k, qc) in self.quad.iter().enumerate() {
+        for (k, row) in self.quad.iter().enumerate() {
+            let qc = row.local();
+            let n = if let Some(vars) = row.vars() {
+                if vars.last().is_some_and(|&j| j >= n) || vars.windows(2).any(|w| w[0] >= w[1]) {
+                    return Err(format!("quad[{k}] invalid variable map"));
+                }
+                vars.len()
+            } else {
+                n
+            };
             if qc.p.nrows() != n || qc.p.ncols() != n {
                 return Err(format!(
                     "quad[{k}].p shape ({}, {}) != (n, n) = ({n}, {n})",
@@ -157,7 +181,8 @@ impl NonconvexQcqp {
         if let Some(p0) = &self.p0 {
             super::find_non_finite("p0", p0.values())?;
         }
-        for (k, qc) in self.quad.iter().enumerate() {
+        for (k, row) in self.quad.iter().enumerate() {
+            let qc = row.local();
             super::find_non_finite(&format!("quad[{k}].p"), qc.p.values())?;
             super::find_non_finite(&format!("quad[{k}].q"), &qc.q)?;
             if !qc.r.is_finite() {
@@ -293,23 +318,24 @@ fn get_entry(p: &CscMatrix, row: usize, col: usize) -> f64 {
 /// CSC nonzeros directly (`O(nnz(P))` total, ascending by construction)
 /// instead of a dense `n x n` bitset (`vec![false; n*n]` is 10 GB at
 /// `n = 100_000`).
-fn collect_pairs(qp: &NonconvexQcqp) -> Vec<(usize, usize)> {
+fn collect_pairs(qp: &GlobalProblem<impl QuadRow>) -> Vec<(usize, usize)> {
     let mut seen: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
-    let mut mark_matrix = |p: &CscMatrix| {
+    let mut mark_matrix = |p: &CscMatrix, vars: Option<&[usize]>| {
+        let global = |i: usize| vars.map_or(i, |v| v[i]);
         let cp = p.col_ptr();
         let ri = p.row_ind();
         for j in 0..p.ncols() {
             for k in cp[j]..cp[j + 1] {
                 let i = ri[k];
-                seen.insert(if i <= j { (i, j) } else { (j, i) });
+                seen.insert((global(i.min(j)), global(i.max(j))));
             }
         }
     };
     if let Some(p0) = &qp.p0 {
-        mark_matrix(p0);
+        mark_matrix(p0, None);
     }
     for qc in &qp.quad {
-        mark_matrix(&qc.p);
+        mark_matrix(&qc.local().p, qc.vars());
     }
     seen.into_iter().collect()
 }
@@ -317,9 +343,7 @@ fn collect_pairs(qp: &NonconvexQcqp) -> Vec<(usize, usize)> {
 /// `0.5 * x^T P x`.
 fn quad_val(p: &CscMatrix, x: &[f64]) -> f64 {
     let px = p.mat_vec_mul(x).expect(
-        "p.ncols() == x.len(): p is qp.p0/quad[k].p (n,n), validated by \
-             NonconvexQcqp::validate() at global_core entry; x is always qp.n \
-             long (res.x[..qp.n] truncation in global_core)",
+        "p.ncols() == x.len(): projected vector and quadratic matrix share the same support",
     );
     0.5 * x.iter().zip(&px).map(|(a, b)| a * b).sum::<f64>()
 }
@@ -1033,22 +1057,33 @@ struct StaticRelax {
     required: Vec<bool>,
 }
 
-/// `(pair_index, coeff)` for each McCormick pair with a nonzero `(1/2) x^T P
-/// x` coefficient in `p`. Mirrors the pre-fix dense formula exactly
-/// (`coeff = 0.5*d[i][i]` on the diagonal, `0.5*(d[i][j]+d[j][i])`
-/// off-diagonal): `get_entry` replaces `d[i][j]` with an `O(log deg)` sparse
-/// lookup, so the arithmetic (and its rounding) is bit-for-bit identical to
-/// the dense reference.
-fn quad_pair_coeffs(p: &CscMatrix, pairs: &[(usize, usize)]) -> Vec<(usize, f64)> {
+/// Visit only stored pairs in this row. Emit a lower-only entry too, but
+/// never double-count a symmetric pair. Add the two halves before halving.
+fn quad_pair_coeffs(
+    p: &CscMatrix,
+    vars: Option<&[usize]>,
+    pairs: &[(usize, usize)],
+) -> Vec<(usize, f64)> {
+    let global = |i: usize| vars.map_or(i, |v| v[i]);
     let mut out = Vec::new();
-    for (pi, &(i, j)) in pairs.iter().enumerate() {
-        let coeff = if i == j {
-            0.5 * get_entry(p, i, i)
-        } else {
-            0.5 * (get_entry(p, i, j) + get_entry(p, j, i))
-        };
-        if coeff != 0.0 {
-            out.push((pi, coeff));
+    for j in 0..p.ncols() {
+        let (rows, vals) = p.column(j);
+        for (&i, &v) in rows.iter().zip(vals) {
+            if v == 0.0 {
+                continue;
+            }
+            let mirror = if i == j { 0.0 } else { get_entry(p, j, i) };
+            if i > j && mirror != 0.0 {
+                continue;
+            }
+            let coeff = 0.5 * (v + mirror);
+            if coeff != 0.0 {
+                let pair = (global(i.min(j)), global(i.max(j)));
+                let pi = pairs
+                    .binary_search(&pair)
+                    .expect("all stored pairs collected");
+                out.push((pi, coeff));
+            }
         }
     }
     out
@@ -1065,17 +1100,16 @@ fn quad_pair_coeffs(p: &CscMatrix, pairs: &[(usize, usize)]) -> Vec<(usize, f64)
 /// (mis-shaped public fields / non-finite coefficients) is unreachable past
 /// `NonconvexQcqp::validate` at the `global_core` entry, which checks exactly
 /// the dimensions and finiteness the classifier reads.
-fn build_static(qp: &NonconvexQcqp) -> StaticRelax {
+fn build_static(qp: &GlobalProblem<impl QuadRow>) -> StaticRelax {
     let n = qp.n;
     let pairs = collect_pairs(qp);
     let npair = pairs.len();
     let nv = n + npair;
 
-    let req = super::qcqp_classify::classify_bound_requirements(n, qp.p0.as_ref(), &qp.quad)
-        .expect(
-            "classification reads only dimensions/coefficients validated by \
+    let req = super::qcqp_classify::classify_rows(n, qp.p0.as_ref(), &qp.quad).expect(
+        "classification reads only dimensions/coefficients validated by \
              NonconvexQcqp::validate at the global_core entry",
-        );
+    );
     // D3 emission condition "both endpoints' boxes are finite". Root finiteness
     // is node-invariant: branching only ever splits `mc_pairs` endpoints (D4),
     // which are exactly the variables with finite root bounds among boxed
@@ -1097,7 +1131,7 @@ fn build_static(qp: &NonconvexQcqp) -> StaticRelax {
     let mut c = vec![0.0; nv];
     c[..n].copy_from_slice(&qp.q0);
     if let Some(p0) = &qp.p0 {
-        for (pi, coeff) in quad_pair_coeffs(p0, &pairs) {
+        for (pi, coeff) in quad_pair_coeffs(p0, None, &pairs) {
             c[n + pi] += coeff;
         }
     }
@@ -1124,15 +1158,16 @@ fn build_static(qp: &NonconvexQcqp) -> StaticRelax {
     let mut fixed_ci = Vec::new();
     let mut fixed_vi = Vec::new();
     let mut fixed_h = Vec::new();
-    for (row, qc) in qp.quad.iter().enumerate() {
+    for (row, data) in qp.quad.iter().enumerate() {
+        let qc = data.local();
         for (j, &v) in qc.q.iter().enumerate() {
             if v != 0.0 {
                 fixed_ri.push(row);
-                fixed_ci.push(j);
+                fixed_ci.push(data.global(j));
                 fixed_vi.push(v);
             }
         }
-        for (pi, coeff) in quad_pair_coeffs(&qc.p, &pairs) {
+        for (pi, coeff) in quad_pair_coeffs(&qc.p, data.vars(), &pairs) {
             fixed_ri.push(row);
             fixed_ci.push(n + pi);
             fixed_vi.push(coeff);
@@ -1441,14 +1476,17 @@ fn push_mc(
 /// accept such an unverifiable point (conic/misocp.rs::conic_feasible is
 /// the same-shaped gate).
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn feasible(qp: &NonconvexQcqp, x: &[f64], tol: f64) -> bool {
+fn feasible(qp: &GlobalProblem<impl QuadRow>, x: &[f64], tol: f64) -> bool {
     for (k, &lbv) in qp.lb.iter().enumerate() {
         if !(lbv - tol <= x[k] && x[k] <= qp.ub[k] + tol) {
             return false;
         }
     }
-    for qc in &qp.quad {
-        let v = quad_val(&qc.p, x) + qc.q.iter().zip(x).map(|(a, b)| a * b).sum::<f64>() + qc.r;
+    for row in &qp.quad {
+        let x = row.project(x);
+        let qc = row.local();
+        let v =
+            quad_val(&qc.p, &x) + qc.q.iter().zip(x.iter()).map(|(a, b)| a * b).sum::<f64>() + qc.r;
         if !(v <= tol) {
             return false;
         }
@@ -1474,7 +1512,7 @@ fn feasible(qp: &NonconvexQcqp, x: &[f64], tol: f64) -> bool {
     true
 }
 
-fn objective(qp: &NonconvexQcqp, x: &[f64]) -> f64 {
+fn objective(qp: &GlobalProblem<impl QuadRow>, x: &[f64]) -> f64 {
     let mut o = qp.q0.iter().zip(x).map(|(a, b)| a * b).sum::<f64>();
     if let Some(p0) = &qp.p0 {
         o += quad_val(p0, x);
@@ -1498,6 +1536,15 @@ fn objective(qp: &NonconvexQcqp, x: &[f64]) -> f64 {
 /// `NotSupported` with the reason.
 pub fn solve_global_qcqp(
     qp: &NonconvexQcqp,
+    opts: &ConicOptions,
+    g: &GlobalOptions,
+    seed: Option<&GlobalSeed>,
+) -> GlobalResult {
+    global_core(qp, &[], opts, g, seed)
+}
+
+pub(crate) fn solve_global_compact_qcqp(
+    qp: &GlobalProblem<CompactRow>,
     opts: &ConicOptions,
     g: &GlobalOptions,
     seed: Option<&GlobalSeed>,
@@ -1547,7 +1594,7 @@ const GAP_CERT_SLACK: f64 = 1e-12;
 /// must have the rounded point re-checked at `tol`, not silently waved
 /// through at `1e-6` (PR #25 review, nonconvex.rs).
 fn accept(
-    qp: &NonconvexQcqp,
+    qp: &GlobalProblem<impl QuadRow>,
     integers: &[usize],
     int_tol: f64,
     x: &[f64],
@@ -1651,7 +1698,7 @@ const SEED_F_CROSSCHECK_REL_TOL: f64 = 1e-9;
 /// the independent recomputation at the rounded point. Both seed kinds share
 /// the box checks: no NaN sides, and refine-never-widen of the declared box.
 fn validate_seed(
-    qp: &NonconvexQcqp,
+    qp: &GlobalProblem<impl QuadRow>,
     integers: &[usize],
     g: &GlobalOptions,
     s: &GlobalSeed,
@@ -1746,7 +1793,7 @@ struct SeedRoot {
 /// the independent recomputation at the rounded point. (Size-only extraction
 /// from `global_core`; contract and message bytes unchanged.)
 fn apply_root_seed(
-    qp: &NonconvexQcqp,
+    qp: &GlobalProblem<impl QuadRow>,
     integers: &[usize],
     g: &GlobalOptions,
     s: &GlobalSeed,
@@ -1825,7 +1872,7 @@ fn max_abs_row_sum(m: &CscMatrix) -> f64 {
 /// enforced *directly* by the `P_k d = 0` checks, which subsume line 105
 /// wherever quadratic support exists; uncertified rays stay `NotSupported`.
 fn verify_recession_unboundedness(
-    qp: &NonconvexQcqp,
+    qp: &GlobalProblem<impl QuadRow>,
     integers: &[usize],
     static_: &StaticRelax,
     ray: &crate::problem::RayCertificate,
@@ -1914,13 +1961,15 @@ fn verify_recession_unboundedness(
         max_abs_row_sum(&qp.a_eq),
     )?;
 
-    for (k, qc) in qp.quad.iter().enumerate() {
+    for (k, row) in qp.quad.iter().enumerate() {
+        let qc = row.local();
+        let d = row.project(&d);
         let pd =
             qc.p.mat_vec_mul(&d)
-                .expect("quad[k].p is (n, n): NonconvexQcqp::validate ran at global_core entry");
+                .expect("projected direction and quadratic matrix share the same support");
         let scale = max_abs_row_sum(&qc.p);
         check_eq0(&format!("quad[{k}].p d"), &pd, scale)?;
-        let qd: f64 = qc.q.iter().zip(&d).map(|(a, b)| a * b).sum();
+        let qd: f64 = qc.q.iter().zip(d.iter()).map(|(a, b)| a * b).sum();
         let qscale = qc.q.iter().fold(0.0f64, |a: f64, &v| a.max(v.abs()));
         if qd > zero(qscale) {
             return Err(format!(
@@ -1989,14 +2038,14 @@ fn required_free_rejection(
 /// "search space fully pruned" signal -- there is no basis to trust one and
 /// distrust the other, so both defer symmetrically.
 fn global_core(
-    qp: &NonconvexQcqp,
+    qp: &GlobalProblem<impl QuadRow>,
     integers: &[usize],
     opts: &ConicOptions,
     g: &GlobalOptions,
     seed: Option<&GlobalSeed>,
 ) -> GlobalResult {
     if let Err(e) = qp
-        .validate()
+        .validate_rows()
         .and_then(|()| opts.validate())
         .and_then(|()| g.validate())
         .and_then(|()| validate_integers(qp.n, integers))
