@@ -264,3 +264,113 @@ fn dump_primal_residual_holds_for_var_lneg_slot() {
     assert!(r.comp <= 1e-6, "file-layout complementarity {}", r.comp);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn dump_test_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "otspot-cbf-layout-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ))
+}
+
+#[test]
+fn exhausted_solver_has_no_iterate_to_dump() {
+    use otspot_core::conic::solve_socp_with_context;
+    use otspot_num::{ScopeBudget, SolveContext};
+
+    let cbf = parse_cbf_str(CBF).unwrap();
+    let CbfProblem::Socp { ref problem, .. } = cbf else {
+        panic!("expected SOCP")
+    };
+    let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(0));
+    let res = solve_socp_with_context(problem, &ConicOptions::default(), &ctx);
+    assert_eq!(res.status, SolveStatus::ResourceExhausted);
+    assert!(res.x.is_empty() && res.y.is_empty() && res.z.is_empty() && res.s.is_empty());
+    let dir = dump_test_dir();
+    let req = DumpRequest {
+        c: &problem.c,
+        x: &res.x,
+        y: &res.y,
+        z: &res.z,
+        s: &res.s,
+        objective: res.objective,
+        status: "ResourceExhausted",
+        iterations: res.iterations as u64,
+        map: cbf.dump_map().unwrap(),
+    };
+    assert_eq!(
+        write_dump(&dir, &req).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(!dir.exists());
+}
+
+#[test]
+fn dump_rejects_inconsistent_dimensions_and_invalid_sources_before_writing() {
+    use otspot_io::cbf::dump::SlotValue;
+    let cbf = parse_cbf_str(CBF).unwrap();
+    let map = cbf.dump_map().unwrap();
+    let dir = dump_test_dir();
+    let req = DumpRequest {
+        c: &[1., 0., 0.],
+        x: &[0.; 3],
+        y: &[0.],
+        z: &[0.; 8],
+        s: &[0.; 8],
+        objective: 0.,
+        status: "MaxIterations",
+        iterations: 1,
+        map,
+    };
+    let reject = |bad: DumpRequest<'_>| {
+        assert_eq!(
+            write_dump(&dir, &bad).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(!dir.exists());
+    };
+    reject(DumpRequest { x: &[], ..req });
+    reject(DumpRequest { c: &[], ..req });
+    reject(DumpRequest { y: &[], ..req });
+    reject(DumpRequest { z: &[], ..req });
+    reject(DumpRequest { s: &[], ..req });
+    reject(DumpRequest {
+        s: &[0.; 9],
+        z: &[0.; 9],
+        ..req
+    });
+    let mut bad = map.clone();
+    bad.slots[2].g_row.push((3, 1.));
+    reject(DumpRequest { map: &bad, ..req });
+    for src in [
+        SlotValue::X(3),
+        SlotValue::NegY(1),
+        SlotValue::Orth(8),
+        SlotValue::Soc(0),
+    ] {
+        let mut bad = map.clone();
+        bad.slots[0].s = src;
+        reject(DumpRequest { map: &bad, ..req });
+    }
+}
+
+#[test]
+fn empty_problem_can_dump_a_zero_dimensional_solution() {
+    let dir = dump_test_dir();
+    let req = DumpRequest {
+        c: &[],
+        x: &[],
+        y: &[],
+        z: &[],
+        s: &[],
+        objective: 0.,
+        status: "Optimal",
+        iterations: 0,
+        map: &otspot_io::cbf::dump::CbfDump { slots: vec![] },
+    };
+    write_dump(&dir, &req).unwrap();
+    assert!(std::fs::read_to_string(dir.join("dump.txt.unscaled"))
+        .unwrap()
+        .contains("nx=0 ny=0 nslots=0"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

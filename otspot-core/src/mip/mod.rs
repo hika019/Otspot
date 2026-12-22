@@ -686,7 +686,6 @@ fn combine_timing(
             ipm_factorize_us: a.ipm_factorize_us.saturating_add(b.ipm_factorize_us),
             ipm_solve_us: a.ipm_solve_us.saturating_add(b.ipm_solve_us),
             ipm_reg_retries: a.ipm_reg_retries.saturating_add(b.ipm_reg_retries),
-            ipm_used_iterative: a.ipm_used_iterative || b.ipm_used_iterative,
             postsolve_map_us: a.postsolve_map_us.saturating_add(b.postsolve_map_us),
             postsolve_lsq_us: a.postsolve_lsq_us.saturating_add(b.postsolve_lsq_us),
             postsolve_recovery_us: a
@@ -839,6 +838,7 @@ pub(crate) struct SearchState {
     had_open: bool,
     proof_uncertain: bool,
     deadline_stop: bool,
+    resource_stop: bool,
     maxnodes_stop: bool,
     unbounded: bool,
     nodes_since_dive: usize,
@@ -862,6 +862,7 @@ impl SearchState {
             had_open: false,
             proof_uncertain: false,
             deadline_stop: false,
+            resource_stop: false,
             maxnodes_stop: false,
             unbounded: false,
             nodes_since_dive: 0,
@@ -965,9 +966,9 @@ enum StatusDispatch {
 }
 
 /// Dispatches on a node relaxation's `SolveStatus` before separation/branching
-/// runs. `Infeasible` prunes and learns a conflict clause; `Unbounded` and
-/// `Timeout` stop the search (folding the node's bound into the open region
-/// for `Timeout`); `MaxIterations`/`SuboptimalSolution` do the same when
+/// runs. `Infeasible` prunes and learns a conflict clause. `Unbounded`,
+/// `ResourceExhausted` and `Timeout` stop the search.
+/// `MaxIterations`/`SuboptimalSolution` do the same when
 /// `cfg.max_lp_iters` is what actually stopped this node's own solve (see the
 /// `cfg.max_lp_iters` check below); any other status proceeds to
 /// separation/branching as normal.
@@ -1006,10 +1007,10 @@ fn dispatch_relaxation_status(
             }
             StatusDispatch::Break
         }
-        SolveStatus::Timeout => {
+        SolveStatus::Timeout | SolveStatus::ResourceExhausted => {
             *open_lb = open_lb.min(node.lower_bound);
             *had_open = true;
-            *deadline_stop = true;
+            *deadline_stop = res.status == SolveStatus::Timeout;
             if q.is_diving() {
                 q.end_dive();
             }
@@ -1365,6 +1366,7 @@ fn run_node<R: Relaxation>(
             return NodeLoop::Continue;
         }
         StatusDispatch::Break => {
+            s.resource_stop = res.status == SolveStatus::ResourceExhausted;
             flush_loop_other(&mut s.stats, iter_t0, iter_before);
             return NodeLoop::Break;
         }
@@ -1519,6 +1521,7 @@ pub(crate) struct SearchOutcome {
     had_open: bool,
     unbounded: bool,
     deadline_stop: bool,
+    resource_stop: bool,
     maxnodes_stop: bool,
     proof_uncertain: bool,
 }
@@ -1532,6 +1535,7 @@ impl SearchOutcome {
             had_open: false,
             unbounded: false,
             deadline_stop: false,
+            resource_stop: false,
             maxnodes_stop: false,
             proof_uncertain: false,
         }
@@ -1543,6 +1547,7 @@ impl SearchOutcome {
             had_open: s.had_open,
             unbounded: s.unbounded,
             deadline_stop: s.deadline_stop,
+            resource_stop: s.resource_stop,
             maxnodes_stop: s.maxnodes_stop,
             proof_uncertain: s.proof_uncertain,
         }
@@ -1557,6 +1562,7 @@ impl SearchOutcome {
         self.had_open |= other.had_open;
         self.unbounded |= other.unbounded;
         self.deadline_stop |= other.deadline_stop;
+        self.resource_stop |= other.resource_stop;
         self.maxnodes_stop |= other.maxnodes_stop;
         self.proof_uncertain |= other.proof_uncertain;
     }
@@ -1580,6 +1586,7 @@ fn finalize_mip_result<R: Relaxation>(
         had_open,
         unbounded,
         deadline_stop,
+        resource_stop,
         maxnodes_stop,
         proof_uncertain,
     } = outcome;
@@ -1594,7 +1601,7 @@ fn finalize_mip_result<R: Relaxation>(
         Some(b) => open_lb.min(b),
         None => open_lb,
     };
-    let interrupted = deadline_stop || maxnodes_stop;
+    let interrupted = deadline_stop || resource_stop || maxnodes_stop;
     // Codex review (P0 follow-up): `remaining_lb == +inf` means either (a)
     // fully resolved (`open_lb` untouched, `had_open` never fired — the same
     // condition `finalize_no_incumbent` uses for `fully_resolved` below),
@@ -1615,7 +1622,9 @@ fn finalize_mip_result<R: Relaxation>(
             let proven = !proof_uncertain
                 && (fully_resolved || within_gap(inc_obj, remaining_lb, cfg.gap_tol));
             inc.solution = round_integers(inc.solution, problem.integer_vars());
-            inc.status = if proven {
+            inc.status = if resource_stop && !deadline_stop {
+                SolveStatus::ResourceExhausted
+            } else if proven {
                 let effective_lb = remaining_lb.min(inc_obj);
                 let scale = 1.0_f64.max(inc_obj.abs());
                 let gap_rel = (inc_obj - effective_lb) / scale;
@@ -1632,6 +1641,9 @@ fn finalize_mip_result<R: Relaxation>(
                 SolveStatus::SuboptimalSolution
             };
             (inc, stats)
+        }
+        None if resource_stop && !deadline_stop => {
+            (no_solution_result(SolveStatus::ResourceExhausted), stats)
         }
         None => (
             finalize_no_incumbent(interrupted, had_open, q.is_empty(), deadline_stop),

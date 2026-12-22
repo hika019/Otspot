@@ -6098,3 +6098,31 @@ fn cancel_mid_node_propagation_stops_search_without_prune() {
         "two reached nodes must share the single solve-level row-list build"
     );
 }
+
+#[test]
+fn miqp_kkt_refusal_stops_at_root() {
+    let qp = qp_problem(
+        &[2., 2.],
+        vec![0., 0.],
+        &[0, 0],
+        &[0, 1],
+        &[1., 1.],
+        1,
+        vec![3.],
+        vec![ConstraintType::Ge],
+        vec![(0., 5.); 2],
+    );
+    let problem = miqp(qp, vec![0]);
+    let mut options = opts();
+    options.presolve = false;
+    options.ipm.kkt_memory_budget_bytes = Some(0);
+    for threads in [1, 2] {
+        options.threads = threads;
+        let (result, stats) =
+            super::solve_miqp_with_stats(&problem, &options, &MipConfig::default());
+        assert_eq!(result.status, SolveStatus::ResourceExhausted);
+        assert_eq!(stats.nodes_processed, 1);
+        assert!(result.solution.is_empty());
+        assert_eq!(result.objective, f64::INFINITY);
+    }
+}

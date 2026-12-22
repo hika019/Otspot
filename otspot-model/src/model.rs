@@ -1039,18 +1039,18 @@ mod conic_bridge_sparse_builder_tests {
 /// Slices a conic solve's `x` down to the model's first `n` original columns,
 /// dropping any trailing SOC/epigraph columns `to_conic`/`append_soc` added.
 ///
-/// Trusts, rather than re-guards, `x.len() >= n`: both `solve_socp` and a
-/// non-empty `solve_misocp` result always return exactly `conic.n() = nvar`
-/// columns (`nvar >= n`, since `to_conic` only ever appends columns to the
-/// model's own `n`) -- `solve_socp` never returns a shorter or empty `x` for
-/// any status, and `solve_misocp`'s only shorter-than-`n` case is the empty
-/// no-incumbent one, which callers must check for separately (`solve_misocp`
-/// can genuinely return `x: vec![]`, unlike `solve_socp`). Checking that
-/// emptiness case at every call site and then defensively re-clamping the
-/// length here duplicated the same guarantee two different ways: whichever
-/// one drifted first (e.g. a caller forgetting the emptiness check) would
-/// have silently produced a truncated, wrong-length slice instead of failing
-/// loudly.
+/// A candidate has exactly `conic.n() = nvar` columns, with `nvar >= n`
+/// because the conic reformulation only appends columns. Callers must
+/// handle both cases where the solver returns no candidate first:
+/// - `solve_socp` exhausted the shared KKT memory budget.
+/// - `solve_misocp` finished without an incumbent.
+///
+/// An unexpectedly short, nonempty candidate is an internal error.
+/// Clamping the slice to the supplied length would hide it and return
+/// a solution missing some original variables. A later objective
+/// calculation could then silently omit their linear terms or fail
+/// during the quadratic matrix product. Enforce the length before
+/// evaluating either term.
 fn truncate_conic_solution(x: &[f64], n: usize) -> &[f64] {
     // `assert!`, not `debug_assert!`: this crate's `[profile.release]` does
     // not turn on `debug-assertions`, and the gated full-suite always runs
@@ -1061,8 +1061,8 @@ fn truncate_conic_solution(x: &[f64], n: usize) -> &[f64] {
     // carries this function's context or just the slice's generic message.
     assert!(
         x.len() >= n,
-        "conic solve returned x of length {} < model n={n}; solve_socp and a \
-         non-empty solve_misocp result are expected to always return >= n \
+        "conic solve returned x of length {} < model n={n}; a candidate from \
+         solve_socp or solve_misocp must contain all n original \
          columns -- caller must have skipped the required emptiness check",
         x.len()
     );
@@ -1129,8 +1129,8 @@ mod truncate_conic_solution_tests {
     }
 
     /// `x` shorter than `n` violates the invariant `truncate_conic_solution`'s
-    /// callers must uphold (either `solve_socp`'s `x`, which is always >= n,
-    /// or a `solve_misocp` result already checked non-empty). Must panic --
+    /// callers must uphold once they have checked for an exhausted SOCP
+    /// or a MISOCP without an incumbent. Must panic --
     /// via the leading `assert!`, unconditionally in every build profile (the
     /// trailing `&x[..n]` slice bounds check would also panic here, but only
     /// with the less specific "range end index" message) -- rather than
@@ -1263,22 +1263,6 @@ impl Model {
                 ub,
             })
         };
-        // Whether the convex-bridge result can be trusted as-is (mirrors
-        // `otspot_core::qp::qcqp_route::is_clean_convex_outcome`): a clamped
-        // (`convexity_unproven`) reformulation or a numerical failure must defer
-        // to the spatial global solver; a clamp-free Timeout counts as clean.
-        let is_clean_convex = |r: &otspot_core::conic::QcqpResult| -> bool {
-            if r.convexity_unproven {
-                return false;
-            }
-            match r.status {
-                SolveStatus::Optimal => {
-                    r.objective.is_finite() && r.x.iter().all(|v| v.is_finite())
-                }
-                SolveStatus::Infeasible | SolveStatus::Unbounded | SolveStatus::Timeout => true,
-                _ => false,
-            }
-        };
         let (status, raw_obj, solution, route) = if self.soc_constraints.is_empty() {
             if integer_vars.is_empty() {
                 // Continuous QCQP: try the convex SOCP bridge, and defer to the
@@ -1286,7 +1270,7 @@ impl Model {
                 // clamped or fails — matching `qp::qcqp_route` so the Model API
                 // never presents an approximation as a proven optimum.
                 let convex = otspot_core::conic::solve_qcqp(&qp, &opts);
-                if is_clean_convex(&convex) {
+                if use_convex_result(&convex)? {
                     (
                         convex.status,
                         convex.objective,
@@ -1344,8 +1328,7 @@ impl Model {
             self.append_soc(&mut conic, nvar, n)?;
             if integer_vars.is_empty() {
                 let r = otspot_core::conic::solve_socp(&conic, &opts);
-                let sol = truncate_conic_solution(&r.x, n).to_vec();
-                let raw = qcqp_model_raw_objective(&qp, &r.x);
+                let (sol, raw) = socp_candidate(&qp, &r)?;
                 (r.status, raw, sol, SolveRoute::ConicQcqpConvex)
             } else {
                 self.ensure_finite_integer_bounds(&integer_vars, &bounds)?;
@@ -4618,5 +4601,79 @@ mod conic_dsl_tests {
         m.minimize(1.0 * t);
         m.set_timeout(0.0);
         assert!(matches!(m.solve(), Err(ModelError::Timeout)));
+    }
+}
+
+// Match the core QCQP route. Resource exhaustion ends the solve even when
+// a clamped pivot would otherwise require the spatial solver.
+fn use_convex_result(r: &otspot_core::conic::QcqpResult) -> Result<bool, ModelError> {
+    if r.status == SolveStatus::ResourceExhausted {
+        return Err(ModelError::SolveError(SolveError::ResourceExhausted));
+    }
+    if r.convexity_unproven {
+        return Ok(false);
+    }
+    Ok(match r.status {
+        SolveStatus::Optimal => r.objective.is_finite() && r.x.iter().all(|v| v.is_finite()),
+        SolveStatus::Infeasible | SolveStatus::Unbounded | SolveStatus::Timeout => true,
+        _ => false,
+    })
+}
+
+fn socp_candidate(
+    qp: &otspot_core::conic::QcqpProblem,
+    r: &otspot_core::conic::ConicResult,
+) -> Result<(Vec<f64>, f64), ModelError> {
+    if let Some(err) = classify_status_error(r.status.clone()) {
+        return Err(err);
+    }
+    let sol = truncate_conic_solution(&r.x, qp.n).to_vec();
+    Ok((sol, qcqp_model_raw_objective(qp, &r.x)))
+}
+
+#[cfg(test)]
+mod conic_resource_tests {
+    use super::*;
+    use otspot_core::conic::{self, ConicOptions, QcqpProblem, QcqpResult};
+    use otspot_core::{ScopeBudget, SolveContext};
+
+    #[test]
+    fn exhausted_socp_skips_projection_and_objective() {
+        let qp = QcqpProblem {
+            n: 1,
+            p0: None,
+            q0: vec![1.],
+            quad: vec![],
+            g_lin: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
+            h_lin: vec![-1.],
+            a_eq: CscMatrix::new(0, 1),
+            b_eq: vec![],
+        };
+        let (problem, _, _) = conic::to_conic(&qp).unwrap();
+        let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(0));
+        let r = conic::solve_socp_with_context(&problem, &ConicOptions::default(), &ctx);
+        assert_eq!(r.status, SolveStatus::ResourceExhausted);
+        assert!(r.x.is_empty());
+        assert!(matches!(
+            socp_candidate(&qp, &r),
+            Err(ModelError::SolveError(SolveError::ResourceExhausted))
+        ));
+    }
+
+    #[test]
+    fn exhausted_qcqp_skips_spatial_fallback() {
+        for convexity_unproven in [false, true] {
+            let r = QcqpResult {
+                status: SolveStatus::ResourceExhausted,
+                objective: f64::INFINITY,
+                x: vec![],
+                iterations: 0,
+                convexity_unproven,
+            };
+            assert!(matches!(
+                use_convex_result(&r),
+                Err(ModelError::SolveError(SolveError::ResourceExhausted))
+            ));
+        }
     }
 }

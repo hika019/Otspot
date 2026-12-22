@@ -374,14 +374,7 @@ pub struct IpmOptions {
     /// Use TwoFloat (double-double, ~106-bit) LDL for KKT systems where f64 conditioning
     /// would exceed the requested accuracy.  Default: `false`.
     pub dd_ldl: bool,
-    /// MINRES iterative-refinement rounds applied after each MINRES solve.
-    /// `None` uses 0 (disabled by default; auto-Schur makes this unnecessary in practice).
-    /// Must be `<= 10`.
-    #[doc(hidden)]
-    pub minres_ir: Option<usize>,
-    /// Memory budget for KKT LDL factorization in bytes.
-    /// `None` uses the 4 GiB default.  Factorizations predicted to exceed the budget
-    /// fall back to MINRES automatically.
+    /// Shared KKT memory budget in bytes (default 4 GiB).
     #[doc(hidden)]
     pub kkt_memory_budget_bytes: Option<usize>,
     /// Extended-precision iterative refinement using TwoFloat accumulation.
@@ -395,7 +388,6 @@ impl Default for IpmOptions {
             eps: DEFAULT_IPM_EPS,
             max_correctors: DEFAULT_IPM_MAX_CORRECTORS,
             dd_ldl: false,
-            minres_ir: None,
             kkt_memory_budget_bytes: None,
             extended_ir: false,
         }
@@ -419,14 +411,6 @@ impl IpmOptions {
                 field: "ipm.max_correctors",
                 reason: "must be >= 1",
             });
-        }
-        if let Some(ir) = self.minres_ir {
-            if ir > 10 {
-                return Err(OptionsError {
-                    field: "ipm.minres_ir",
-                    reason: "must be <= 10",
-                });
-            }
         }
         Ok(())
     }
@@ -453,11 +437,6 @@ impl IpmOptions {
         }
         self.max_correctors = n;
         Ok(self)
-    }
-
-    /// Effective MINRES iterative-refinement rounds: resolves `None` to 0.
-    pub(crate) fn effective_minres_ir(&self) -> usize {
-        self.minres_ir.unwrap_or(0)
     }
 
     /// Effective KKT memory budget in bytes: resolves `None` to the built-in default (4 GiB).
@@ -1613,48 +1592,14 @@ mod tests {
     // ---- IpmOptions: new fields defaults and resolution ----------------
 
     #[test]
-    fn test_ipm_new_fields_default() {
+    fn ipm_defaults_to_standard_ldl_and_implicit_memory_limit() {
         let o = IpmOptions::default();
         assert!(!o.dd_ldl, "dd_ldl default false");
-        assert!(o.minres_ir.is_none(), "minres_ir default None");
         assert!(
             o.kkt_memory_budget_bytes.is_none(),
             "kkt_memory_budget_bytes default None"
         );
         assert!(!o.extended_ir, "extended_ir default false");
-    }
-
-    #[test]
-    fn test_ipm_effective_minres_ir_default_and_override() {
-        let o = IpmOptions::default();
-        assert_eq!(o.effective_minres_ir(), 0, "default IR = 0");
-        let o2 = IpmOptions {
-            minres_ir: Some(3),
-            ..Default::default()
-        };
-        assert_eq!(o2.effective_minres_ir(), 3);
-    }
-
-    #[test]
-    fn test_ipm_validate_minres_ir() {
-        // Default (None) and valid values
-        assert!(IpmOptions::default().validate().is_ok());
-        for ok in [0_usize, 1, 5, 10] {
-            let o = IpmOptions {
-                minres_ir: Some(ok),
-                ..Default::default()
-            };
-            assert!(o.validate().is_ok(), "minres_ir={ok} should be valid");
-        }
-        // Out of range: > 10
-        for bad in [11_usize, 100, usize::MAX] {
-            let o = IpmOptions {
-                minres_ir: Some(bad),
-                ..Default::default()
-            };
-            assert!(o.validate().is_err(), "minres_ir={bad} should be invalid");
-        }
-        // Default const upper-bound is guaranteed by const_assert next to definition.
     }
 
     #[test]

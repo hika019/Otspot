@@ -209,7 +209,7 @@ Schur 補完が dense `W²` を再構成してしまい、観点 2 の dense 丸
 | 3 | 安定 Jordan 演算（有効数字 ~8 桁の固有値分解、det 符号は Jordan 側が一次情報） | `cone.rs`: `eigen_decompose`（2x2 安定固有分解）+ `euclid_dot`（Dot2 補償、符号反転なし） | §4-3 の破れミラー対テスト（`nt_scaling_dot2_breaker_pair_is_exact` 系）。red: 素 dot で -3.56 の符号反転を観測し緑化確認済み |
 | 4 | NT scaling 全体の数値安定性（4 乗根・比・判別式の中間 overflow/underflow ゼロ化） | `cone.rs`: `nth_root_4`/`safe_ratio`/`ratio_ge_sqrt2` の指数分解、`stable_sqrt_discriminant`（2 乗展開禁止・`4ac` 通常精度）、`root_stable`（絶対スレスレ閾値 `ROOT_TOL_ABS_EPS`） | §4-1/§4-2/§4-4 sentinel（2^1200 jdet、2^1600 比、u=1/dw=1e-8 で数学的最適 1e8 を厳密 hit。red: 'W z non-finite' 他を観測） |
 | 5 | 安定 fraction-to-boundary | `step.rs`: `root_stable` の解と最大 step の同値性（誤線形化反例 w=(1,0), dw=(0,1e-8) を回帰固定）+ §4-2 の cuboid 4 乗根スケール安全化 | 同テストが赤/緑両記録。状態更新後の円錐内部性は step 上限 λ≤(1−τ)Λ の定義と更新直後の `intrinsic_residual`（有限性）で担保。Cuboid/PSD は線形 step（α≤(1−τ)λ_min/‖d‖ 型）で境界内挿を構造保証 |
-| 6 | ordering の計算量/メモリ/停止契約 | §4-5（`amd.rs` の O(n+nz)・deadline 非依存の静的 ordering と、コズレス求解側 deadline 契約の分離明文化） | `amd.rs` doc 契約 + `conic_factor_forwards_deadline_to_minres`（求解側 deadline） |
+| 6 | ordering の計算量/メモリ/停止契約 | §4-5（`amd.rs` の O(n+nz)・deadline 非依存の静的 ordering と、コズレス求解側 deadline 契約の分離明文化） | `amd.rs` doc 契約 + `conic_ldl_honors_deadlines_before_writing`（求解側 deadline） |
 
 ### 9.2 明記された残存リスク（正直な区切り）
 

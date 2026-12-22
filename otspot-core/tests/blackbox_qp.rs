@@ -1254,27 +1254,25 @@ fn hard_qp_nonfinite_coefficients_rejected_by_qpproblem_new() {
 
 /// DT + pairwise: IPM precision/refinement switches keep the same certified KKT point.
 #[test]
-fn n2_ipm_option_pairwise_flags_preserve_active_le_kkt() {
+fn n2_ldl_precision_and_refinement_preserve_active_le_kkt() {
     let qp = n2_active_le_qp();
     let defaults = SolverOptions::default();
 
     let mut extended_ir = SolverOptions::default();
     extended_ir.ipm.extended_ir = true;
 
-    let mut dd_ldl_minres_budget = SolverOptions::default();
-    dd_ldl_minres_budget.ipm.dd_ldl = true;
-    dd_ldl_minres_budget.ipm.minres_ir = Some(10);
-    dd_ldl_minres_budget.ipm.kkt_memory_budget_bytes = Some(0);
+    let mut dd_ldl_budget = SolverOptions::default();
+    dd_ldl_budget.ipm.dd_ldl = true;
+    dd_ldl_budget.ipm.kkt_memory_budget_bytes = Some(1 << 20);
 
     let mut tolerance_fast = SolverOptions::default();
     tolerance_fast.tolerance = Some(Tolerance::Fast);
     tolerance_fast.ipm.eps = 1e-12;
-    tolerance_fast.ipm.minres_ir = Some(0);
 
     let cases: [(&str, SolverOptions); 4] = [
         ("defaults", defaults),
         ("extended_ir_opt_in", extended_ir),
-        ("dd_ldl_minres_budget_boundaries", dd_ldl_minres_budget),
+        ("dd_ldl_budget_boundaries", dd_ldl_budget),
         ("tolerance_fast_overrides_ipm_eps", tolerance_fast),
     ];
 
@@ -1358,4 +1356,17 @@ fn n2_optimal_vs_infeasible_classification_boundaries() {
         SolveStatus::Infeasible,
         "classification infeasible boundary"
     );
+}
+
+#[test]
+fn n2_zero_budget_rejects_both_ldl_precisions_without_a_solution() {
+    for dd in [false, true] {
+        let mut opts = SolverOptions::default();
+        opts.ipm.dd_ldl = dd;
+        opts.ipm.kkt_memory_budget_bytes = Some(0);
+        let result = solve_qp_with(&n2_active_le_qp(), &opts);
+        assert_eq!(result.status, SolveStatus::ResourceExhausted);
+        assert!(result.solution.is_empty());
+        assert_eq!(result.objective, f64::INFINITY);
+    }
 }

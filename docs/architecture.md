@@ -10,7 +10,7 @@ solver algorithms (`otspot-core`) ──→ numerics (`otspot-num`)
 
 ## レイヤ
 
-- `otspot-num`: sparse storage、AMD、LDL/DD-LDL、MINRES、Ruiz、KKT backend、
+- `otspot-num`: sparse storage、AMD、LDL/DD-LDL、Ruiz、KKT backend、
   fixpoint制御 (`run_fixpoint`/`PipelineStop`)、timeout/cancellation。問題型には
   依存しない。
 - `otspot-core`: simplex/IPM/MIP/conic と旧公開API。presolveのtransform数学
@@ -28,7 +28,7 @@ solver algorithms (`otspot-core`) ──→ numerics (`otspot-num`)
 比例行・列の削除条件、作業領域と索引の所有権、等式のランク判定と復元については
 [Presolve の契約レビュー](presolve-contracts.md) を参照。
 
-MINRES の収束判定、KKT の因子再利用、SolveContext の資源予約と停止理由は
+KKT の残差検証と因子再利用、SolveContext の資源予約と停止理由は
 [数値計算と資源管理の契約レビュー](kkt-context-contracts.md) を参照。
 
 ## 機械ゲート

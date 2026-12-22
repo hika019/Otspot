@@ -231,7 +231,7 @@ fn box_diag_qcqp(n: usize) -> (QcqpProblem, f64) {
 /// (NumericalError) when a fill-reducing sparse LU ran on the fully dense
 /// QCQP-bridge KKT matrix (the 55eb7243-class regression); Phase 3a
 /// (conic-oom) replaced both with the sparse augmented quasidefinite system
-/// in `conic::kkt` (probe -> retry -> equilibration -> DD -> MINRES ladder,
+/// in `conic::kkt` (probe -> retry -> equilibration -> DD ladder,
 /// no dense KKT anywhere). `bench_conic_suite` is `#[ignore]`d and only runs
 /// in the non-gating heavy CI job, so this extraction keeps this numerical
 /// stress case guarded by the default CI profile.

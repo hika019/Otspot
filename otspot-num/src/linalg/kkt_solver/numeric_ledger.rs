@@ -21,7 +21,6 @@ fn factor(
         &[0, 1],
         None,
         &KktConfig::default(),
-        Some(1),
         cached.and_then(KktFactor::symbolic_arc),
         faer::Par::Seq,
         ctx,
@@ -41,49 +40,57 @@ fn expected(k: &CscMatrix) -> (usize, usize) {
     (peak, held)
 }
 
+// Two columns, three upper entries, two-vector solve.
+const CSC_TWO: usize = size_of::<[usize; 6]>() + size_of::<[f64; 3]>();
+
 #[test]
-fn exact_peak_accepts_and_one_byte_less_falls_back() {
+fn checked_ldl_exact_peak_and_one_byte_short_rollback() {
     let k = matrix();
-    let (peak, held) = expected(&k);
-    let small = budget(peak - 1);
-    let fallback = factor(&k, &small, None).unwrap();
-    assert!(fallback.is_iterative());
-    assert_eq!(small.memory_used_bytes(), 0);
-    assert_eq!(small.stop_reason(), None);
-    let root = budget(peak);
-    let f = factor(&k, &root, None).unwrap();
+    let (peak, numeric) = expected(&k);
+    let retained = numeric + CSC_TWO + size_of::<[f64; 2]>();
+    let peak = peak.max(retained);
+    let short = budget(peak - 1);
+    assert!(matches!(
+        factor(&k, &short, None),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(short.memory_used_bytes(), 0);
+    assert_eq!(short.stop_reason(), None);
+    let ctx = budget(peak);
+    let f = factor(&k, &ctx, None).unwrap();
     assert!(matches!(f, KktFactor::Direct(_)));
-    assert_eq!(root.memory_peak_bytes(), peak);
-    assert_eq!(root.memory_used_bytes(), held);
-    for solver in [&fallback, &f] {
-        let mut x = [0.; 2];
-        solver.solve(&[3., 0.], &mut x).unwrap();
-        for v in x {
-            assert!((v - 1.).abs() < 1e-10);
-        }
-    }
+    assert_eq!(ctx.memory_used_bytes(), retained);
+    assert_eq!(ctx.memory_peak_bytes(), peak);
+    let mut x = [0.; 2];
+    f.solve(&[3., 0.], &mut x).unwrap();
+    assert!(x.iter().all(|v| (v - 1.).abs() < 1e-10));
     drop(f);
-    assert_eq!(root.memory_used_bytes(), 0);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    assert_eq!(ctx.stop_reason(), None);
 }
 
 #[test]
-fn concurrent_sibling_rolls_back_and_retries_after_drop() {
+fn cached_ldl_retry_succeeds_after_busy_sibling_releases_storage() {
     let k = matrix();
-    let (peak, held) = expected(&k);
-    let root = budget(peak + held - 1);
-    let sibling = root.child(ScopeBudget::new());
+    let (peak, numeric) = expected(&k);
+    let held = numeric + CSC_TWO + size_of::<[f64; 2]>();
+    let root = budget(peak.max(held) + held - 1);
+    let child = root.child(ScopeBudget::new());
     let first = factor(&k, &root, None).unwrap();
-    let symbolic = first.symbolic_arc().unwrap();
+    let plan = first.symbolic_arc().unwrap();
     std::thread::scope(|s| {
         s.spawn(|| {
-            let denied = factor(&k, &sibling, Some(&first)).unwrap();
-            assert!(denied.is_iterative());
-            assert_eq!(sibling.memory_used_bytes(), 0);
-            assert_eq!(sibling.stop_reason(), None);
+            assert!(matches!(
+                factor(&k, &child, Some(&first)),
+                Err(KktError::WouldExceedMemory)
+            ));
+            assert_eq!(child.memory_used_bytes(), 0);
+            assert_eq!(root.memory_used_bytes(), held);
+            assert_eq!(child.stop_reason(), None);
         });
     });
+    assert_eq!(child.memory_used_bytes(), 0);
     assert_eq!(root.memory_used_bytes(), held);
-    assert_eq!(root.stop_reason(), None);
     drop(first);
     let retry = factorize_kkt_pre_permuted_cached_par_with_context(
         &k,
@@ -91,22 +98,22 @@ fn concurrent_sibling_rolls_back_and_retries_after_drop() {
         &[0, 1],
         None,
         &KktConfig::default(),
-        Some(1),
-        Some(symbolic),
+        Some(plan),
         faer::Par::Seq,
-        &sibling,
+        &child,
     )
     .unwrap();
     assert!(matches!(retry, KktFactor::Direct(_)));
     assert_eq!(root.memory_used_bytes(), held);
-    assert_eq!(sibling.memory_used_bytes(), held);
+    assert_eq!(child.memory_used_bytes(), held);
     drop(retry);
     assert_eq!(root.memory_used_bytes(), 0);
-    assert_eq!(sibling.memory_used_bytes(), 0);
+    assert_eq!(child.memory_used_bytes(), 0);
+    assert_eq!(root.stop_reason(), None);
 }
 
 #[test]
-fn stop_precedes_memory_fallback() {
+fn stop_precedes_factor_budget_denial() {
     let k = matrix();
     let root = budget(0);
     let child = root.child(ScopeBudget::new());
@@ -206,17 +213,15 @@ fn star_factor(
             max_l_nnz,
             ..Default::default()
         },
-        Some(1),
         cached.and_then(KktFactor::symbolic_arc),
         faer::Par::Seq,
         ctx,
     )
 }
 
-fn check_star_solution(factor: &mut KktFactor) {
+fn check_star_solution(factor: &KktFactor) {
     // K e_0 = 1. Recompute every component of Kx in original order.
     let mut x = [0.; STAR_N];
-    factor.set_iterative_tol(1e-12);
     factor.solve(&[1.; STAR_N], &mut x).unwrap();
     assert!((x.iter().sum::<f64>() - 1.).abs() < 1e-10);
     for &leaf in &x[1..] {
@@ -224,62 +229,72 @@ fn check_star_solution(factor: &mut KktFactor) {
     }
 }
 
-#[test]
-fn symbolic_preflight_rejects_dense_fill_but_accepts_reordered_star() {
-    let parent = SolveContext::default();
-    let mut dense = star_factor(&parent, true, STAR_ENTRIES, None).unwrap();
-    assert!(dense.is_iterative());
-    assert_eq!(parent.memory_peak_bytes(), COUNT_BYTES);
-    assert_eq!(parent.memory_used_bytes(), 0);
-    assert_eq!(parent.stop_reason(), None);
-    check_star_solution(&mut dense);
+const STAR_CSC: usize =
+    (STAR_N + 1 + STAR_ENTRIES) * size_of::<usize>() + STAR_ENTRIES * size_of::<f64>();
 
-    let mut sparse = star_factor(&parent, false, STAR_ENTRIES, None).unwrap();
-    assert!(matches!(sparse, KktFactor::Direct(_)));
-    check_star_solution(&mut sparse);
-    drop(sparse);
-    assert_eq!(parent.memory_used_bytes(), 0);
+#[test]
+fn sparse_order_solves_star_at_exact_structural_cap() {
+    let ctx = SolveContext::default();
+    let f = star_factor(&ctx, false, STAR_ENTRIES, None).unwrap();
+    assert!(matches!(f, KktFactor::Direct(_)));
+    check_star_solution(&f);
+    drop(f);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    assert_eq!(ctx.stop_reason(), None);
 }
 
 #[test]
-fn symbolic_preflight_counts_permutation_against_busy_parent_and_skips_cache_hits() {
+fn star_releases_symbolic_and_numeric_reservations_on_denial_and_retry() {
     let reference = SolveContext::default();
     let direct = star_factor(&reference, true, DENSE_ENTRIES, None).unwrap();
     assert!(matches!(direct, KktFactor::Direct(_)));
-    let peak = reference.memory_peak_bytes();
-    let retained = DENSE_ENTRIES * size_of::<f64>() + STAR_N * size_of::<usize>();
+    let numeric = DENSE_ENTRIES * size_of::<f64>() + STAR_N * size_of::<usize>();
+    let retained = numeric + STAR_CSC + STAR_N * size_of::<f64>();
     assert_eq!(reference.memory_used_bytes(), retained);
-
-    let parent = budget(peak);
+    let peak = reference.memory_peak_bytes();
+    let parent = budget(peak.max(retained + solve_bytes(&direct)));
     let child = parent.child(ScopeBudget::new());
-    // Leave enough room for L alone, one byte short of L plus its permutation.
-    let held = parent.try_reserve_memory(peak - (retained - 1)).unwrap();
-    let mut denied = star_factor(&child, true, DENSE_ENTRIES, None).unwrap();
-    assert!(denied.is_iterative());
-    assert_eq!(child.memory_peak_bytes(), COUNT_BYTES);
-    assert_eq!(parent.memory_peak_bytes(), held.bytes() + COUNT_BYTES);
-    assert_eq!(parent.memory_used_bytes(), held.bytes());
-    assert_eq!(child.memory_used_bytes(), 0);
-    assert_eq!(child.stop_reason(), None);
-    assert_eq!(parent.stop_reason(), None);
-    check_star_solution(&mut denied);
-
-    let cached = parent.child(ScopeBudget::new().with_memory_limit_bytes(retained - 1));
-    let denied = star_factor(&cached, true, DENSE_ENTRIES, Some(&direct)).unwrap();
-    assert!(denied.is_iterative());
-    assert_eq!(cached.memory_peak_bytes(), 0);
-    drop(held);
-    let mut retry = star_factor(&child, true, DENSE_ENTRIES, None).unwrap();
+    let busy = parent
+        .try_reserve_memory(parent.remaining_memory_bytes().unwrap() - (numeric - 1))
+        .unwrap();
+    // A cached plan bypasses the count. The child's numeric reservation
+    // succeeds locally before the busy parent rolls it back.
+    let scratch = direct
+        .symbolic_arc()
+        .unwrap()
+        .factorize_numeric_ldlt_scratch::<f64>(faer::Par::Seq, Default::default());
+    let numeric_peak =
+        DENSE_ENTRIES * size_of::<f64>() + STAR_N * size_of::<i8>() + scratch.size_bytes();
+    for (plan, child_peak) in [(None, COUNT_BYTES), (Some(&direct), numeric_peak)] {
+        assert!(matches!(
+            star_factor(&child, true, DENSE_ENTRIES, plan),
+            Err(KktError::WouldExceedMemory)
+        ));
+        assert_eq!(child.memory_peak_bytes(), child_peak);
+        assert_eq!(parent.memory_peak_bytes(), busy.bytes() + COUNT_BYTES);
+        assert_eq!(parent.memory_used_bytes(), busy.bytes());
+        assert_eq!(child.memory_used_bytes(), 0);
+        assert_eq!(child.stop_reason(), None);
+    }
+    let capped = parent.child(ScopeBudget::new().with_memory_limit_bytes(numeric_peak - 1));
+    assert!(matches!(
+        star_factor(&capped, true, DENSE_ENTRIES, Some(&direct)),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(capped.memory_peak_bytes(), 0);
+    drop(busy);
+    let retry = star_factor(&child, true, DENSE_ENTRIES, None).unwrap();
     assert!(matches!(retry, KktFactor::Direct(_)));
     assert_eq!(parent.memory_used_bytes(), retained);
-    check_star_solution(&mut retry);
+    check_star_solution(&retry);
     drop(retry);
+    assert_eq!(parent.stop_reason(), None);
     assert_eq!(parent.memory_used_bytes(), 0);
     assert_eq!(child.memory_used_bytes(), 0);
 }
 
 #[test]
-fn symbolic_preflight_deadline_releases_count_workspace_before_fallback() {
+fn symbolic_preflight_deadline_releases_count_workspace() {
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -329,17 +344,22 @@ fn solve_bytes(f: &KktFactor) -> usize {
 }
 
 #[test]
-fn solve_ledger_exact_boundary_and_atomic_denial_all_entry_points() {
+fn direct_solve_exact_budget_and_atomic_denial_with_and_without_deadline() {
     let ctx = budget(1 << 20);
     let f = factor(&matrix(), &ctx, None).unwrap();
     let held = ctx.memory_used_bytes();
     let work = solve_bytes(&f);
-    let mut ws = PreconditionedMinresWorkspace::new();
-    for route in 0..3 {
-        let mut solve = |out: &mut [f64]| match route {
-            0 => f.solve(&[4., -1.], out),
-            1 => f.solve_with_deadline(&[4., -1.], out, None),
-            _ => f.solve_with_deadline_and_workspace(&[4., -1.], out, None, &mut ws),
+    for use_deadline in [false, true] {
+        let solve = |out: &mut [f64]| {
+            if use_deadline {
+                f.solve_with_deadline(
+                    &[4., -1.],
+                    out,
+                    Some(Instant::now() + std::time::Duration::from_secs(1)),
+                )
+            } else {
+                f.solve(&[4., -1.], out)
+            }
         };
         let mut out = [-7., -8.];
         let mut busy = ctx
@@ -414,10 +434,17 @@ fn overlapping_solves(prepaid: bool) {
         start: Instant,
         root: Weak<SolveContext>,
         trigger: Mutex<Option<(usize, Weak<KktFactor>)>>,
+        skip_check: std::sync::atomic::AtomicBool,
     }
     impl crate::Clock for DuringSolve {
         fn now(&self) -> Instant {
             if let Some(root) = self.root.upgrade() {
+                if self
+                    .skip_check
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return self.start;
+                }
                 let fire = self
                     .trigger
                     .lock()
@@ -445,6 +472,7 @@ fn overlapping_solves(prepaid: bool) {
             start: Instant::now(),
             root: weak.clone(),
             trigger: Mutex::new(None),
+            skip_check: std::sync::atomic::AtomicBool::new(false),
         });
         clock.set(c.clone()).unwrap();
         SolveContext::root_with_clock(
@@ -465,6 +493,12 @@ fn overlapping_solves(prepaid: bool) {
         f.reserve_solve_workspace().unwrap();
     }
     let f = Arc::new(f);
+    // Verification now polls once before the direct solve acquires the prepaid slot.
+    clock
+        .get()
+        .unwrap()
+        .skip_check
+        .store(prepaid, std::sync::atomic::Ordering::Relaxed);
     *clock.get().unwrap().trigger.lock().unwrap() = Some((baseline + work, Arc::downgrade(&f)));
     let mut out = [0.; 2];
     f.solve(&[4., -1.], &mut out).unwrap();
@@ -480,38 +514,246 @@ fn overlapping_solves(prepaid: bool) {
 }
 
 #[test]
-fn solve_ledger_concurrent_calls_reserve_independently() {
+fn verified_concurrent_calls_reserve_independently() {
     overlapping_solves(false);
 }
 
 #[test]
-fn solve_ledger_concurrent_call_cannot_reuse_busy_reservation() {
+fn verified_solve_cannot_reuse_busy_reservation() {
     overlapping_solves(true);
 }
 
 #[test]
-fn solve_ledger_busy_parent_releases_direct_before_ipm_probe() {
+fn busy_parent_denies_reserved_solve_in_both_precisions_without_leaks() {
     let k = matrix();
-    let root = budget(expected(&k).0);
-    let direct = factor(&k, &root, None).unwrap();
+    let root = budget(1 << 20);
     let busy = root
         .try_reserve_memory(root.remaining_memory_bytes().unwrap())
         .unwrap();
-    let f = reserved_solve::reserve_or_fallback(
-        direct,
-        &k,
-        Some(1),
-        &KktConfig::default(),
-        None,
-        &root,
-    )
-    .unwrap();
-    assert!(f.is_iterative());
-    assert_eq!(root.memory_used_bytes(), busy.bytes());
-    assert_eq!(root.stop_reason(), None);
-    let mut out = [0.; 2];
-    f.solve(&[4., -1.], &mut out).unwrap();
-    assert!((out[0] - 1.).abs() < 1e-10 && (out[1] - 2.).abs() < 1e-10);
+    for dd_ldl in [false, true] {
+        let cfg = KktConfig {
+            dd_ldl,
+            ..Default::default()
+        };
+        assert!(matches!(
+            factorize_kkt_with_reserved_solve(
+                &k,
+                &k,
+                &[0, 1],
+                None,
+                &cfg,
+                None,
+                faer::Par::Seq,
+                &root
+            ),
+            Err(KktError::WouldExceedMemory)
+        ));
+        assert_eq!(root.memory_used_bytes(), busy.bytes());
+        assert_eq!(root.stop_reason(), None);
+    }
     drop(busy);
     assert_eq!(root.memory_used_bytes(), 0);
+}
+
+#[test]
+fn cached_permutation_honors_shared_byte_and_structural_limits_in_both_precisions() {
+    let k = matrix();
+    for dd_ldl in [false, true] {
+        let attempt = |ctx: &SolveContext, max_l_nnz| {
+            factorize_kkt_with_cached_perm_par_with_context(
+                &k,
+                &[1, 0],
+                None,
+                &KktConfig { dd_ldl, max_l_nnz },
+                faer::Par::Seq,
+                ctx,
+            )
+        };
+        let baseline = budget(1 << 20);
+        let f = attempt(&baseline, 3).unwrap();
+        let peak = baseline.memory_peak_bytes();
+        let mut out = [0.; 2];
+        f.solve(&[4., -1.], &mut out).unwrap();
+        assert_eq!(baseline.memory_peak_bytes(), peak);
+        assert!((out[0] - 1.).abs() < 1e-10 && (out[1] - 2.).abs() < 1e-10);
+        drop(f);
+        assert_eq!(baseline.memory_used_bytes(), 0);
+        for (limit, entries) in [(0, 3), (peak - 1, 3), (peak, 1)] {
+            let ctx = budget(limit);
+            assert!(matches!(
+                attempt(&ctx, entries),
+                Err(KktError::WouldExceedMemory)
+            ));
+            assert_eq!(ctx.memory_used_bytes(), 0);
+            assert_eq!(ctx.stop_reason(), None);
+        }
+    }
+}
+
+#[test]
+fn direct_precisions_solve_the_same_permuted_saddle_point_and_stop_after_cancel() {
+    // K = [[2,1],[1,-1]]. Hand-computed RHS for [1,2] and [-2,3].
+    let k = matrix();
+    for dd_ldl in [false, true] {
+        let ctx = budget(1 << 20);
+        let cfg = KktConfig {
+            dd_ldl,
+            max_l_nnz: 3,
+        };
+        let factor = factorize_kkt_with_cached_perm_par_with_context(
+            &k,
+            &[1, 0],
+            None,
+            &cfg,
+            faer::Par::Seq,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(matches!(factor, KktFactor::DirectDd(_)), dd_ldl);
+        for (rhs, answer) in [([4., -1.], [1., 2.]), ([-1., -5.], [-2., 3.])] {
+            let mut x = [0.; 2];
+            factor.solve(&rhs, &mut x).unwrap();
+            let residual = (2. * x[0] + x[1] - rhs[0]).hypot(x[0] - x[1] - rhs[1]);
+            assert!(residual < 1e-12);
+            assert!((x[0] - answer[0]).abs().max((x[1] - answer[1]).abs()) < 1e-12);
+        }
+        ctx.cancel();
+        let mut out = [7., 8.];
+        assert!(matches!(
+            factor.solve(&[1., 2.], &mut out),
+            Err(KktError::DeadlineExceeded)
+        ));
+        assert_eq!(out, [7., 8.]);
+        drop(factor);
+        assert_eq!(ctx.memory_used_bytes(), 0);
+    }
+}
+
+#[test]
+fn manually_wrapped_factors_reject_a_clamped_pivot() {
+    use crate::linalg::{ldl, ldl_dd};
+    let k = CscMatrix::from_triplets(&[0], &[0], &[1e-20], 1, 1).unwrap();
+    let factors = [
+        KktFactor::Direct(ldl::factorize_quasidefinite_with_amd(&k, None).unwrap()),
+        KktFactor::Direct(
+            ldl::factorize_quasidefinite_pre_permuted_cached_par(
+                &k,
+                &[0],
+                None,
+                None,
+                None,
+                faer::Par::Seq,
+            )
+            .unwrap(),
+        ),
+        KktFactor::DirectDd(
+            ldl_dd::factorize_quasidefinite_with_cached_perm_dd(&k, &[0], None).unwrap(),
+        ),
+    ];
+    for f in factors {
+        assert!(matches!(
+            f.solve(&[1.], &mut [0.]),
+            Err(KktError::DidNotConverge)
+        ));
+    }
+}
+
+#[test]
+fn direct_precisions_reject_wrong_dimensions_before_reserving_workspace() {
+    let k = matrix();
+    let ctx = budget(1 << 20);
+    for cfg in [
+        KktConfig::default(),
+        KktConfig {
+            dd_ldl: true,
+            ..Default::default()
+        },
+    ] {
+        let factor = factorize_kkt_with_reserved_solve(
+            &k,
+            &k,
+            &[0, 1],
+            None,
+            &cfg,
+            None,
+            faer::Par::Seq,
+            &ctx,
+        )
+        .unwrap();
+        let mut out = [7.; 3];
+        let peak = ctx.memory_peak_bytes();
+        assert!(factor.solve(&[0.; 3], &mut out).is_err());
+        assert_eq!(out, [7.; 3]);
+        assert_eq!(peak, ctx.memory_peak_bytes());
+    }
+    assert!(matches!(
+        factorize_kkt_with_cached_perm_par_with_context(
+            &CscMatrix::new(2, 1),
+            &[0, 1],
+            None,
+            &KktConfig::default(),
+            faer::Par::Seq,
+            &ctx
+        ),
+        Err(KktError::SingularOrIndefinite)
+    ));
+    assert_eq!(ctx.memory_used_bytes(), 0);
+}
+
+#[test]
+fn direction_verification_respects_live_cancel_and_expiry_after_matvec() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    #[derive(Debug)]
+    struct ExpireOnSecondPoll {
+        base: Instant,
+        armed: AtomicBool,
+        polled: AtomicBool,
+    }
+    impl crate::Clock for ExpireOnSecondPoll {
+        fn now(&self) -> Instant {
+            if self.armed.load(Ordering::SeqCst) && self.polled.swap(true, Ordering::SeqCst) {
+                self.base + Duration::from_secs(1)
+            } else {
+                self.base
+            }
+        }
+    }
+    let k = matrix();
+    for cancel in [true, false] {
+        let clock = Arc::new(ExpireOnSecondPoll {
+            base: Instant::now(),
+            armed: AtomicBool::new(false),
+            polled: AtomicBool::new(false),
+        });
+        let ctx = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(Duration::from_secs(1)),
+            clock.clone(),
+            None,
+        );
+        let f = factor(&k, &ctx, None).unwrap();
+        let mut work = [7.; 2];
+        if cancel {
+            ctx.cancel();
+        } else {
+            clock.armed.store(true, Ordering::SeqCst);
+        }
+        assert!(matches!(
+            f.verify_direction(&k, &[4., -1.], &[1., 2.], &mut work, None),
+            Err(KktError::DeadlineExceeded)
+        ));
+        assert_eq!(work, if cancel { [7.; 2] } else { [0.; 2] });
+    }
+}
+
+#[test]
+fn symbolic_cap_rejects_dense_order_without_retaining_any_storage() {
+    let ctx = SolveContext::default();
+    assert!(matches!(
+        star_factor(&ctx, true, STAR_ENTRIES, None),
+        Err(KktError::WouldExceedMemory)
+    ));
+    assert_eq!(ctx.memory_peak_bytes(), COUNT_BYTES);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    assert_eq!(ctx.stop_reason(), None);
 }

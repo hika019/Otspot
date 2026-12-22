@@ -41,7 +41,6 @@ pub enum LdlError {
     /// deadline を超過した
     DeadlineExceeded,
     /// symbolic 段階で L_nnz が事前許可量を超えた (numeric 因子化は試みていない)。
-    /// 上位層は反復法フォールバックの判断材料として用いる。
     WouldExceedBudget {
         /// symbolic 段階で実測した L の非ゼロ数
         l_nnz: usize,
@@ -114,6 +113,7 @@ pub struct LdlFactorizationAmd {
     /// factorize 時に指定された per-call parallelism。solve 時に再利用する。
     par: faer::Par,
     // Fields drop in declaration order. Release only after l_values and perm.
+    pub(super) verification: Option<Box<super::verification::Verification>>,
     ledger: Option<solve::Ledger>,
 }
 
@@ -184,7 +184,7 @@ pub(super) fn build_symbolic_hl(
 ///             symbolic は O(nnz) で速いが numeric は O(L_nnz) で BOYD2 級では分単位。
 ///             このチェックがないと numeric 中に deadline を尊重できない。
 /// `max_l_nnz`: 指定時、symbolic 完了直後の L_nnz と比較し超過なら numeric を
-///             試みず `WouldExceedBudget` を返す。上位は反復法フォールバックに使う。
+///             試みず `WouldExceedBudget` を返す。
 fn do_numeric_factorize(
     mat: &CscMatrix,
     signs: Option<&[i8]>,
@@ -618,6 +618,7 @@ pub fn factorize_quasidefinite_with_cached_perm_budget_par(
         symbolic,
         l_values,
         perm: perm.to_vec(),
+        verification: Some(super::verification::Verification::unbudgeted(mat.clone())),
         ledger: None,
         n,
         par,
@@ -636,7 +637,7 @@ pub fn factorize_quasidefinite_pre_permuted_cached_par(
     cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
     par: faer::Par,
 ) -> Result<LdlFactorizationAmd, LdlError> {
-    Ok(pre_permuted_attempt(
+    let mut factor = pre_permuted_attempt(
         pre_permuted_mat,
         perm,
         deadline,
@@ -645,7 +646,20 @@ pub fn factorize_quasidefinite_pre_permuted_cached_par(
         par,
         None,
     )?
-    .expect("no ledger reservation without a context"))
+    .expect("no ledger reservation without a context");
+    let n = pre_permuted_mat.nrows();
+    let inv = super::amd::inverse_perm(perm);
+    let (cols, rows, values) = permute_sym_upper(
+        n,
+        pre_permuted_mat.col_ptr(),
+        pre_permuted_mat.row_ind(),
+        pre_permuted_mat.values(),
+        &inv,
+    );
+    factor.verification = Some(super::verification::Verification::unbudgeted(
+        CscMatrix::from_raw_parts(n, n, cols, rows, values),
+    ));
+    Ok(factor)
 }
 
 fn numeric_bytes(
@@ -721,6 +735,7 @@ pub(super) fn pre_permuted_attempt(
         perm: perm.to_vec(),
         n,
         par,
+        verification: None,
         ledger: reservation.map(|(lease, _, attempt)| solve::Ledger::new(attempt, lease)),
     }))
 }

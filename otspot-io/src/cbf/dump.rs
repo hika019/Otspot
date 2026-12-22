@@ -26,6 +26,7 @@
 //! masquerade as a verified solve.
 
 use std::fmt::Write as _;
+use std::io::{Error, ErrorKind};
 use std::path::Path;
 
 /// Where one value (an `s` or `z` entry) of the file layout comes from.
@@ -111,7 +112,7 @@ impl CbfDump {
     /// positions `Orth(soc_offset + r)` in the conic `s`/`z` vectors
     /// (whose layout is `[orthant rows][cone rows]`). Must be called once
     /// with `soc_offset = cone.l` after assembling the problem; afterwards
-    /// no `Soc` sources remain (`write_dump` would mis-place them).
+    /// no `Soc` sources remain (`write_dump` rejects them).
     pub fn finalize(&mut self, soc_offset: usize) {
         for slot in &mut self.slots {
             if let SlotValue::Soc(r) = slot.s {
@@ -160,25 +161,54 @@ pub struct DumpResiduals {
     pub comp: f64,
 }
 
-fn pick(v: SlotValue, x: &[f64], y: &[f64], s: &[f64], z: &[f64], dual: bool) -> f64 {
-    match v {
-        SlotValue::X(j) => x[j],
-        SlotValue::NegY(e) => -y[e],
-        SlotValue::Orth(k) => {
-            if dual {
-                z[k]
-            } else {
-                s[k]
+impl DumpRequest<'_> {
+    fn validate_lengths(&self) -> std::io::Result<()> {
+        // Each equality and cone row contributes one dual slot, including
+        // VAR L+ where the primal slot reads x instead of s.
+        let (mut equalities, mut cones) = (0, 0);
+        for slot in &self.map.slots {
+            match slot.kind {
+                SlotKind::Free => {}
+                SlotKind::Lzero => equalities += 1,
+                _ => cones += 1,
+            }
+            if slot.g_row.iter().any(|&(j, _)| j >= self.c.len()) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "dump column out of range",
+                ));
             }
         }
-        SlotValue::Soc(r) => {
-            if dual {
-                z[r]
-            } else {
-                s[r]
+        for (name, actual, expected) in [
+            ("x", self.x.len(), self.c.len()),
+            ("y", self.y.len(), equalities),
+            ("s", self.s.len(), cones),
+            ("z", self.z.len(), cones),
+        ] {
+            if actual != expected {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("dump {name} length {actual}, expected {expected}"),
+                ));
             }
         }
-        SlotValue::Zero => 0.0,
+        Ok(())
+    }
+
+    fn pick(&self, src: SlotValue, cone: &[f64]) -> std::io::Result<f64> {
+        match src {
+            SlotValue::X(j) => self.x.get(j).copied(),
+            SlotValue::NegY(e) => self.y.get(e).map(|v| -v),
+            SlotValue::Orth(k) => cone.get(k).copied(),
+            SlotValue::Soc(_) => None,
+            SlotValue::Zero => Some(0.),
+        }
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid dump source {src:?}"),
+            )
+        })
     }
 }
 
@@ -197,13 +227,16 @@ fn json_f64(v: f64) -> String {
 /// `z` in the *full file layout* including `F` and `L=` slots) and
 /// `<dir>/dump-map.json` (slot kinds, sources and cone rows), with the
 /// self-check residuals in the header.
+/// Returns [`ErrorKind::InvalidInput`] before writing if a vector length or
+/// slot index disagrees with the finalized layout.
 pub fn write_dump(dir: &Path, req: &DumpRequest<'_>) -> std::io::Result<DumpResiduals> {
+    req.validate_lengths()?;
     let map = req.map;
     let mut s_file = Vec::with_capacity(map.len());
     let mut z_file = Vec::with_capacity(map.len());
     for slot in &map.slots {
-        s_file.push(pick(slot.s, req.x, req.y, req.s, req.z, false));
-        z_file.push(pick(slot.z, req.x, req.y, req.s, req.z, true));
+        s_file.push(req.pick(slot.s, req.s)?);
+        z_file.push(req.pick(slot.z, req.z)?);
     }
     let mut primal = 0.0f64;
     let mut comp = 0.0f64;

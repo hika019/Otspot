@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(collapsed, vec![1.0, -2.0, 3.0]);
     }
     #[test]
-    fn augmented_materialize_reuses_csc_and_preserves_residuals() {
+    fn augmented_cache_preserves_csc_storage_and_true_residuals() {
         use std::mem::size_of_val;
 
         #[derive(Default, Debug)]
@@ -841,7 +841,7 @@ mod tests {
                 assert!(seen_diag.into_iter().all(|v| v));
                 for x in [[1., -2., 3., -4.], [0., 1., 0., 1.]] {
                     let mut kx = [0.; 4];
-                    otspot_num::linalg::minres::matvec_sym_upper(
+                    otspot_num::linalg::kkt_solver::residual::matvec_sym_upper(
                         mat,
                         &order.map(|j| x[j]),
                         &mut kx,
@@ -879,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_augmented_caches_isolate_equal_nnz_different_patterns() {
+    fn concurrent_augmented_matvecs_isolate_equal_nnz_different_patterns() {
         let q = upper_tri_csc(2, &[(0, 0, 3.), (1, 1, 4.)]);
         let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -908,7 +908,7 @@ mod tests {
                             (permuted.materialize(&sigma, rho, rho), perm),
                         ] {
                             let mut actual = [0.; 3];
-                            otspot_num::linalg::minres::matvec_sym_upper(
+                            otspot_num::linalg::kkt_solver::residual::matvec_sym_upper(
                                 matrix,
                                 &order.map(|j| x[j]),
                                 &mut actual,
