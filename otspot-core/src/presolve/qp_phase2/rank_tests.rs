@@ -350,3 +350,138 @@ fn phase_one_rebuild_keeps_tiny_quadratic_terms() {
     let qx = after.reduced.q.mat_vec_mul(&[s, -s]).unwrap();
     assert_eq!((qx[0] - qx[1]) * s / 2., 1.);
 }
+
+#[test]
+fn scaled_collision_keeps_the_only_remaining_independent_pair() {
+    use otspot_num::linalg::ruiz::RuizScaler;
+    // In exact input coordinates subtracting the first two equations
+    // yields 2^-51 y=0. The scaled equations have identical coefficients.
+    let raw = problem(
+        2,
+        &[
+            (&[(0, 1.), (1, 3.)], 0., 1.),
+            (&[(0, 1.), (1, 3f64.next_up())], 0., 1.),
+            (&[(1, 1.)], 0., 1.),
+        ],
+    );
+    let mut scaled = raw.clone();
+    for v in scaled.a.values_mut() {
+        *v *= 0.1;
+    }
+    assert_eq!(3f64.next_up() * 0.1, 3. * 0.1);
+    let mut first = QpPresolveResult::no_reduction(&scaled);
+    let mut scaler = RuizScaler::new(2, 6);
+    scaler.e.fill(0.1);
+    first.ruiz_scaler = Some(scaler);
+    first.rank_source = Some((raw.a, raw.b));
+    let after = run_qp_presolve_phase2(first, &SolverOptions::default());
+    assert_eq!(after.presolve_status, QpPresolveStatus::Feasible);
+    assert_eq!(after.row_map, (0..6).map(Some).collect::<Vec<_>>());
+    // (-0.3..., 0.1) cancels both identical rows exactly. Only the
+    // explicitly retained y=0 pair excludes it.
+    let lhs = after.reduced.a.mat_vec_mul(&[-3. * 0.1, 0.1]).unwrap();
+    assert_eq!(lhs[..4], [0.; 4]);
+    assert!(lhs[4] > 0.);
+}
+
+#[test]
+fn scaled_underflow_cannot_erase_a_surviving_pivot_after_rank_reduction() {
+    // x=0, 4x+2^-1074 y=0 imply y=0. Multiplying the second equation by
+    // 1/4 would make (0,1) feasible after removing the explicit y=0 pair.
+    let mut p = problem(
+        2,
+        &[
+            (&[(0, 1.)], 0., 1.),
+            (&[(0, 4.), (1, 1.)], 0., 1.),
+            (&[(1, 1.)], 0., 1.),
+        ],
+    );
+    let tiny = f64::from_bits(1);
+    p.a.values_mut()[4..6].copy_from_slice(&[tiny, -tiny]);
+    let opts = SolverOptions {
+        presolve_max_pass: 0,
+        use_ruiz_scaling: false,
+        ..Default::default()
+    };
+    let first = crate::presolve::run_qp_presolve_phase1(&p, &opts);
+    let after = run_qp_presolve_phase2(first, &opts);
+    assert_eq!(after.presolve_status, QpPresolveStatus::Feasible);
+    assert_eq!(
+        after.row_map,
+        [Some(0), Some(1), Some(2), Some(3), None, None]
+    );
+    let lhs = after.reduced.a.mat_vec_mul(&[0., 1.]).unwrap();
+    assert_eq!(lhs, [0., 0., tiny, -tiny]);
+}
+
+#[test]
+fn scaled_reentry_after_interruption_has_no_reusable_raw_witness() {
+    let row = &[(0, 3.), (1, 1.)][..];
+    let p = problem(2, &[(row, 1., 1.); 3]);
+    let opts = SolverOptions {
+        presolve_max_pass: 0,
+        ..Default::default()
+    };
+    let first = crate::presolve::run_qp_presolve_phase1(&p, &opts);
+    assert!(first.rank_source.is_some() && first.ruiz_scaler.is_some());
+    let original = first.reduced.a.values().to_vec();
+    let cancelled = SolverOptions {
+        cancel_flag: Some(std::sync::Arc::new(AtomicBool::new(true))),
+        ..opts.clone()
+    };
+    let stopped = run_qp_presolve_phase2(first, &cancelled);
+    assert!(stopped.rank_source.is_none());
+    let retry = run_qp_presolve_phase2(stopped, &opts);
+    assert_eq!(retry.reduced.a.values(), original);
+    assert_eq!(retry.row_map, (0..6).map(Some).collect::<Vec<_>>());
+}
+
+#[test]
+fn scaled_only_rhs_contradiction_cannot_prove_raw_infeasibility() {
+    use otspot_num::linalg::ruiz::RuizScaler;
+    // Raw: x=3 twice. Binary64 round(0.1 * 3) differs from exact 3/1 * binary64(0.1).
+    let raw = problem(1, &[(&[(0, 1.)][..], 3., 1.); 2]);
+    let mut scaled = raw.clone();
+    for v in &mut scaled.a.values_mut()[2..] {
+        *v *= 0.1;
+    }
+    for rhs in &mut scaled.b[2..] {
+        *rhs *= 0.1;
+    }
+    let mut first = QpPresolveResult::no_reduction(&scaled);
+    let mut scaler = RuizScaler::new(1, 4);
+    scaler.e[2..].fill(0.1);
+    first.ruiz_scaler = Some(scaler);
+    first.rank_source = Some((raw.a, raw.b));
+    let after = run_qp_presolve_phase2(first, &SolverOptions::default());
+    assert_eq!(after.presolve_status, QpPresolveStatus::Feasible);
+    assert_eq!(after.row_map, [Some(0), Some(1), Some(2), Some(3)]);
+}
+
+#[test]
+fn scaled_rhs_underflow_rejects_the_whole_row_scale() {
+    // 4x=2^-1074 and its duplicate cannot be replaced with x=0.
+    let tiny = f64::from_bits(1);
+    let p = problem(1, &[(&[(0, 4.)][..], tiny, 1.); 2]);
+    let after = run_qp_presolve_phase2(
+        QpPresolveResult::no_reduction(&p),
+        &SolverOptions::default(),
+    );
+    assert_eq!(after.row_map, [Some(0), Some(1), None, None]);
+    assert_eq!(after.reduced.a.values(), [4., -4.]);
+    assert_eq!(after.reduced.b, [tiny, -tiny]);
+}
+
+#[test]
+fn scaled_rows_without_rank_deletions_keep_nonzero_rhs_and_coefficients() {
+    let tiny = f64::from_bits(1);
+    let mut p = problem(2, &[(&[(0, 4.), (1, 1.)], 0., 1.), (&[(0, 4.)], tiny, 1.)]);
+    p.a.values_mut()[4..6].copy_from_slice(&[tiny, -tiny]);
+    let after = run_qp_presolve_phase2(
+        QpPresolveResult::no_reduction(&p),
+        &SolverOptions::default(),
+    );
+    assert_eq!(after.reduced.a.values(), p.a.values());
+    assert_eq!(after.reduced.b, p.b);
+    assert!(after.postsolve_stack.steps.is_empty());
+}

@@ -1817,13 +1817,69 @@ mod step12_dependent_eq {
     }
 
     #[test]
-    fn step12_bound_aware_removes_row_when_residual_effect_bounded() {
-        // Control for the same criterion: with w in [0, 1] the bound effect
-        // 1e-10 * 1 is below DEP_EQ_BOUND_EFFECT_REL_TOL, so removal stays
-        // admissible — the fix is bound-aware, not "never remove".
-        let mut st = reviewer_state(1.0);
+    fn step12_preserves_exact_objective_on_a_bounded_residual_variable() {
+        // r2 - r0 - r1 gives 1e-10 w = 0. Thus min -w is zero.
+        // Without r2, (0,0,0,1) would be feasible with objective -1.
+        let mut st = reviewer_state(1.);
+        let lost_point = [0., 0., 0., 1.];
+        assert_eq!(st.c[3] * lost_point[3], -1.);
         step12_dependent_equations(&mut st, None).unwrap();
-        assert_eq!(count_dependent(&st), vec![2]);
+        let violates = |i| {
+            st.active_row_entries(i)
+                .iter()
+                .map(|&(j, v)| v * lost_point[j])
+                .sum::<f64>()
+                != st.b[i]
+        };
+        assert!((0..3).any(|i| !st.removed_rows[i] && violates(i)));
+        assert!(count_dependent(&st).is_empty());
+    }
+
+    #[test]
+    fn step12_one_ulp_rhs_disagreement_is_not_dependence() {
+        let mut st = lp3x3(vec![0.; 3], vec![2., 3., 5f64.next_up()]);
+        step12_dependent_equations(&mut st, None).unwrap();
+        assert!(count_dependent(&st).is_empty());
+    }
+
+    #[test]
+    fn step12_rounded_normalization_or_multiplication_cannot_prove_dependence() {
+        let eps = 2f64.powi(-27);
+        // Determinants are respectively -2^-54 and +2^-54.
+        for vals in [[3., 1., 1., 1. / 3.], [1., 1. - eps, 1. + eps, 1.]] {
+            let mut st = make_state(
+                vec![0.; 2],
+                &[0, 0, 1, 1],
+                &[0, 1, 0, 1],
+                &vals,
+                2,
+                2,
+                vec![0.; 2],
+                vec![ConstraintType::Eq; 2],
+                vec![(0., INF); 2],
+            );
+            step12_dependent_equations(&mut st, None).unwrap();
+            assert!(count_dependent(&st).is_empty(), "{vals:?}");
+        }
+    }
+
+    #[test]
+    fn step12_lost_unit_during_subtraction_cannot_justify_deletion() {
+        // r2 - 2^54 r0 + 2^54 r1 = z, but rounding 1-2^54 loses the unit.
+        let n = 2f64.powi(54);
+        let mut st = make_state(
+            vec![0.; 3],
+            &[0, 0, 1, 1, 2, 2, 2],
+            &[0, 2, 1, 2, 0, 1, 2],
+            &[1., 1., 1., 1., n, -n, 1.],
+            3,
+            3,
+            vec![0.; 3],
+            vec![ConstraintType::Eq; 3],
+            vec![(0., INF); 3],
+        );
+        step12_dependent_equations(&mut st, None).unwrap();
+        assert!(count_dependent(&st).is_empty());
     }
 
     #[test]

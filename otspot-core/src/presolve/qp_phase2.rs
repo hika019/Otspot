@@ -81,9 +81,33 @@ fn equality_constraint_qr(p: &QpProblem, removed: &mut [bool], opts: &SolverOpti
     rank::reduce(p.into(), removed, &mut Budget::new(opts, p.a.nnz())).unwrap_or(true)
 }
 
+#[cfg(test)]
+fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
+    precondition_rows(a, b, false, || Some(())).unwrap()
+}
+
+fn safe_scale(value: f64, scale: f64, require_exact: bool) -> bool {
+    use dyadic::Dyadic;
+    if scale == 1. {
+        return true;
+    }
+    let product = value * scale;
+    if !product.is_finite() || (value != 0. && product == 0.) {
+        return false;
+    }
+    !require_exact
+        || Dyadic::from_finite(value).mul(Dyadic::from_finite(scale))
+            == Some(Dyadic::from_finite(product))
+}
+
 /// Normalise constraint rows by `σ_i = max|A[i,*]|⁻¹` (capped at `SCALING_SIGMA_FLOOR`).
 /// Improves KKT-matrix conditioning. Returns per-row scales for dual unscaling.
-fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
+fn precondition_rows(
+    a: &mut CscMatrix,
+    b: &mut [f64],
+    require_exact: bool,
+    mut tick: impl FnMut() -> Option<()>,
+) -> Option<Vec<f64>> {
     let m = a.nrows();
     let n = a.ncols();
 
@@ -92,6 +116,7 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
         let start = a.col_ptr()[col];
         let end = a.col_ptr()[col + 1];
         for k in start..end {
+            tick()?;
             let row = a.row_ind()[k];
             let v = a.values()[k].abs();
             if v > row_max[row] {
@@ -102,7 +127,7 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
 
     // SCALING_SIGMA_FLOOR caps the per-stage amplification at 1e3 so total
     // amp (phase1·phase2·Ruiz) stays within the IPM's achievable scaled tolerance.
-    let sigmas: Vec<f64> = row_max
+    let mut sigmas: Vec<f64> = row_max
         .iter()
         .map(|&mx| {
             if mx > 1.0 + SCALE_EXCESS_TOL {
@@ -115,13 +140,29 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
 
     let has_any = sigmas.iter().any(|&s| (s - 1.0).abs() > ZERO_TOL);
     if !has_any {
-        return sigmas;
+        return Some(sigmas);
+    }
+
+    // Never lose a nonzero to scaling. With deletions, any rounding
+    // could also invalidate the rank proof. Reject the entire row scale.
+    for (&v, &row) in a.values().iter().zip(a.row_ind()) {
+        tick()?;
+        if !safe_scale(v, sigmas[row], require_exact) {
+            sigmas[row] = 1.;
+        }
+    }
+    for (scale, &rhs) in sigmas.iter_mut().zip(b.iter()) {
+        tick()?;
+        if !safe_scale(rhs, *scale, require_exact) {
+            *scale = 1.;
+        }
     }
 
     for col in 0..n {
         let start = a.col_ptr()[col];
         let end = a.col_ptr()[col + 1];
         for k in start..end {
+            tick()?;
             let row = a.row_ind()[k];
             a.values_mut()[k] *= sigmas[row];
         }
@@ -131,7 +172,7 @@ fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
         b[i] *= sigmas[i];
     }
 
-    sigmas
+    Some(sigmas)
 }
 
 /// Poll before and after each transactional stage, including library calls.
@@ -151,6 +192,14 @@ pub fn run_qp_presolve_phase2(
     phase1_result: QpPresolveResult,
     opts: &SolverOptions,
 ) -> QpPresolveResult {
+    let mut result = phase2(phase1_result, opts);
+    // The witness is needed only for this attempt, including on rollback.
+    // rank_input refuses a second proof on scaled rows without their source.
+    result.rank_source = None;
+    result
+}
+
+fn phase2(phase1_result: QpPresolveResult, opts: &SolverOptions) -> QpPresolveResult {
     let prob = &phase1_result.reduced;
     let n = prob.num_vars;
     let m = prob.num_constraints;
@@ -180,8 +229,7 @@ pub fn run_qp_presolve_phase2(
     let (removed_rows_phase2, eq_consistent) = match cancellable(opts, || {
         let mut removed = budget.filled(m, false)?;
         let consistent = if m > n.saturating_mul(2) {
-            let input = rank_input(&phase1_result, &mut budget)?;
-            rank::reduce(input, &mut removed, &mut budget)?
+            reduce_common(&phase1_result, &mut removed, &mut budget)?
         } else {
             true
         };
@@ -198,7 +246,6 @@ pub fn run_qp_presolve_phase2(
 
     if !eq_consistent {
         return QpPresolveResult {
-            rank_source: None,
             presolve_status: QpPresolveStatus::Infeasible,
             ..phase1_result
         };
@@ -215,7 +262,13 @@ pub fn run_qp_presolve_phase2(
 
     let mut a_precond = a_new;
     let mut b_precond = b_new;
-    let sigmas = match cancellable(opts, || constraint_precond(&mut a_precond, &mut b_precond)) {
+    let sigmas = match cancellable(opts, || {
+        precondition_rows(&mut a_precond, &mut b_precond, any_removed, || {
+            budget.tick()
+        })
+    })
+    .flatten()
+    {
         Some(s) => s,
         None => return phase1_result,
     };
@@ -263,7 +316,6 @@ pub fn run_qp_presolve_phase2(
         return phase1_result;
     }
     let mut result = phase1_result;
-    result.rank_source = None;
     if any_removed {
         let mut mask = removed_rows_phase2.iter();
         result.substituted_rows.retain(|_| !*mask.next().unwrap());
@@ -380,6 +432,33 @@ pub(super) fn can_retain(p: &QpProblem) -> bool {
             )
             .saturating_add(p.b.len().saturating_mul(size_of::<f64>()));
     bytes <= budget::BYTE_LIMIT
+}
+
+/// Both proofs use the same budget. Each proof uses only retained pivots,
+/// so keeping any extra rows cannot invalidate the common deletions.
+fn reduce_common(
+    result: &QpPresolveResult,
+    removed: &mut [bool],
+    budget: &mut Budget<'_>,
+) -> Option<bool> {
+    let raw = rank_input(result, budget)?;
+    if !rank::reduce(raw, removed, budget)? {
+        return Some(false);
+    }
+    if result.rank_source.is_some() && removed.iter().any(|&v| v) {
+        let mut scaled = budget.filled(removed.len(), false)?;
+        let input = pairs::Input {
+            substituted: &result.substituted_rows,
+            ..(&result.reduced).into()
+        };
+        // Scaling alone cannot prove an original contradiction.
+        let consistent = rank::reduce(input, &mut scaled, budget)?;
+        for (drop, proven) in removed.iter_mut().zip(scaled) {
+            budget.tick()?;
+            *drop &= consistent && proven;
+        }
+    }
+    Some(true)
 }
 
 // Phase 1 may round away an independent coefficient or perturb an implied
