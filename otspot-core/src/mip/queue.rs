@@ -70,6 +70,22 @@ impl NodeQueue {
         }
     }
 
+    pub(super) fn reserve_from(
+        &mut self,
+        local: &Self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        debug_assert!(!self.diving && !local.diving);
+        self.heap.try_reserve(local.heap.len())
+    }
+
+    /// Reserve the whole split before publishing either child.
+    pub(super) fn reserve_children(&mut self) -> Result<(), std::collections::TryReserveError> {
+        if self.diving {
+            self.dive_stack.try_reserve(2)?;
+        }
+        self.heap.try_reserve(self.dive_stack.len() + 2)
+    }
+
     /// Push a node. In dive mode the node goes on the LIFO dive stack;
     /// otherwise it is enqueued on the best-bound heap.
     pub fn push(&mut self, node: MipNode) {

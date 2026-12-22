@@ -4,6 +4,7 @@
 //! 問題は標準形 `min c^T x  s.t.  Ax {<=,>=,=} b,  x in [lb, ub]` で定義される。
 
 pub mod certificate;
+pub(crate) mod frontier;
 pub(crate) mod node_model;
 use certificate::{BoundGapCertificate, OptimalCertificate};
 

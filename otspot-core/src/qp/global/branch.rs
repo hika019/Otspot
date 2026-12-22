@@ -9,6 +9,7 @@
 
 use super::node::BBNode;
 use crate::options::QpWarmStart;
+use std::sync::Arc;
 
 /// 分枝判定下限: IPM 解 noise (eps=1e-6) や桁落ちを分枝 trigger にしない最小 box 幅。
 /// 根拠: IPM tolerance 1e-6 の数倍以上、bound 退化判定 FX_TOL (= 1e-12) より上。
@@ -42,7 +43,10 @@ pub(crate) fn select_branching_variable(node: &BBNode, x: &[f64]) -> Option<usiz
         if width <= MIN_BRANCH_BOX_WIDTH {
             continue;
         }
-        let mid = 0.5 * (lb + ub);
+        let mid = lb.midpoint(ub);
+        if !(lb < mid && mid < ub) {
+            continue;
+        }
         let xj = x[j].clamp(lb, ub);
         let dev = (xj - mid).abs() / width;
         let better = match best {
@@ -59,50 +63,60 @@ pub(crate) fn select_branching_variable(node: &BBNode, x: &[f64]) -> Option<usiz
     best.map(|(j, _, _)| j)
 }
 
-fn alpha_bb_warm_for_child(
-    warm: Option<&QpWarmStart>,
-    child_bounds: &[(f64, f64)],
-) -> Option<QpWarmStart> {
-    warm.and_then(|ws| {
-        let within =
-            ws.x.iter()
-                .zip(child_bounds.iter())
-                .all(|(&xi, &(lb, ub))| xi >= lb - 1e-8 && xi <= ub + 1e-8);
-        if within {
-            Some(ws.clone())
-        } else {
-            None
-        }
-    })
-}
-
 /// Split node: var j を split_at で 2 子に分割。
 /// split_at が [lb_j+ε, ub_j-ε] interior 外なら midpoint に fall back
 /// (= 縮退分割を避ける、片側 child が parent と同 box になる事故を防ぐ)。
-pub(crate) fn split_node(
+pub(super) fn try_split_node(
     parent: &BBNode,
     j: usize,
     split_at: f64,
     parent_warm: Option<QpWarmStart>,
     alpha_bb_warm: Option<QpWarmStart>,
-) -> (BBNode, BBNode) {
+) -> Result<(BBNode, BBNode), std::collections::TryReserveError> {
     let (lb, ub) = parent.var_bounds[j];
-    let mid = 0.5 * (lb + ub);
+    let mid = lb.midpoint(ub);
     let s = if split_at > lb + MIN_BRANCH_BOX_WIDTH && split_at < ub - MIN_BRANCH_BOX_WIDTH {
         split_at
     } else {
         mid
     };
-    let mut left = parent.var_bounds.clone();
-    left[j].1 = s;
-    let mut right = parent.var_bounds.clone();
-    right[j].0 = s;
-    let ab_warm_left = alpha_bb_warm_for_child(alpha_bb_warm.as_ref(), &left);
-    let ab_warm_right = alpha_bb_warm_for_child(alpha_bb_warm.as_ref(), &right);
-    (
-        parent.child(left, parent.lower_bound, parent_warm.clone(), ab_warm_left),
-        parent.child(right, parent.lower_bound, parent_warm, ab_warm_right),
-    )
+    debug_assert!(lb < s && s < ub);
+    let (left, right) = parent.var_bounds.split(j, (lb, s), (s, ub))?;
+    let local = parent_warm.map(Arc::new);
+    // Validate the common box once; the only remaining check is the cut.
+    let alpha = alpha_bb_warm
+        .filter(|ws| {
+            ws.x.len() == parent.var_bounds.len()
+                && ws
+                    .x
+                    .iter()
+                    .zip(parent.var_bounds.iter())
+                    .all(|(&x, &(lo, hi))| x >= lo - WARM_TOL && x <= hi + WARM_TOL)
+        })
+        .map(Arc::new);
+    let a = alpha.as_ref().filter(|w| w.x[j] <= s + WARM_TOL).cloned();
+    let b = alpha.filter(|w| w.x[j] >= s - WARM_TOL);
+    Ok((
+        parent.child(left, parent.lower_bound, local.clone(), a),
+        parent.child(right, parent.lower_bound, local, b),
+    ))
+}
+
+/// Same box feasibility allowance as the former per-child alpha-BB filter.
+const WARM_TOL: f64 = 1e-8;
+
+#[cfg(test)]
+fn split_node(
+    parent: &BBNode,
+    j: usize,
+    x: f64,
+    local: Option<QpWarmStart>,
+    alpha: Option<QpWarmStart>,
+) -> (BBNode, BBNode) {
+    let (a, b) = try_split_node(parent, j, x, local, alpha).unwrap();
+    a.var_bounds.restore().unwrap();
+    b.var_bounds.restore().unwrap();
+    (a, b)
 }
 
 #[cfg(test)]
@@ -184,4 +198,30 @@ mod tests {
         assert!(l.warm.is_some());
         assert!(r.warm.is_some());
     }
+}
+
+#[test]
+fn frontier_global_shares_warm_candidates_until_restoration() {
+    let p = BBNode::root(vec![(0., 8.); 4], -2.);
+    let warm = QpWarmStart {
+        x: vec![4.; 4],
+        y: vec![],
+        mu: 1e-6,
+    };
+    let (l, r) = try_split_node(&p, 0, 4., Some(warm.clone()), Some(warm)).unwrap();
+    drop(p);
+    assert!(!l.var_bounds.materialized() && !r.var_bounds.materialized());
+    assert!(Arc::ptr_eq(
+        l.warm.as_ref().unwrap(),
+        r.warm.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        l.alpha_bb_warm.as_ref().unwrap(),
+        r.alpha_bb_warm.as_ref().unwrap()
+    ));
+    assert_eq!(l.var_bounds.restore().unwrap()[0], (0., 4.));
+    assert_eq!(r.var_bounds.restore().unwrap()[0], (4., 8.));
+    let huge = 2f64.powi(53);
+    let n = BBNode::root(vec![(huge, huge + 2.)], -1.);
+    assert!(select_branching_variable(&n, &[huge]).is_none());
 }

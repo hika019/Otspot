@@ -5,20 +5,22 @@
 //! 最大値。`warm` は親解を子に引き継ぐためのスナップショット。
 
 use crate::options::QpWarmStart;
+use crate::problem::frontier::NodeBounds;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(crate) struct BBNode {
-    pub var_bounds: Vec<(f64, f64)>,
+    pub var_bounds: NodeBounds,
     pub lower_bound: f64,
     pub depth: usize,
-    pub warm: Option<QpWarmStart>,
-    pub alpha_bb_warm: Option<QpWarmStart>,
+    pub warm: Option<Arc<QpWarmStart>>,
+    pub alpha_bb_warm: Option<Arc<QpWarmStart>>,
 }
 
 impl BBNode {
     pub fn root(var_bounds: Vec<(f64, f64)>, lower_bound: f64) -> Self {
         Self {
-            var_bounds,
+            var_bounds: var_bounds.into(),
             lower_bound,
             depth: 0,
             warm: None,
@@ -28,16 +30,16 @@ impl BBNode {
 
     pub fn child(
         &self,
-        new_bounds: Vec<(f64, f64)>,
+        new_bounds: impl Into<NodeBounds>,
         lower_bound: f64,
-        warm: Option<QpWarmStart>,
-        alpha_bb_warm: Option<QpWarmStart>,
+        warm: Option<impl Into<Arc<QpWarmStart>>>,
+        alpha_bb_warm: Option<Arc<QpWarmStart>>,
     ) -> Self {
         Self {
-            var_bounds: new_bounds,
+            var_bounds: new_bounds.into(),
             lower_bound,
             depth: self.depth + 1,
-            warm,
+            warm: warm.map(Into::into),
             alpha_bb_warm,
         }
     }

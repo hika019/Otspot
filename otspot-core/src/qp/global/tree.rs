@@ -6,7 +6,9 @@
 //! `std::collections::BinaryHeap` (max-heap) を `Reverse` 順序で wrap。
 //! O(log n) push/pop。Phase 3 想定 ≤ 10k node では十分。
 
+use super::branch::{select_branching_variable, try_split_node};
 use super::node::BBNode;
+use crate::options::QpWarmStart;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -53,6 +55,22 @@ impl BBTree {
             pushed: 0,
             popped: 0,
         }
+    }
+    pub(super) fn expand(
+        &mut self,
+        parent: &BBNode,
+        x: &[f64],
+        warm: impl FnOnce() -> Option<QpWarmStart>,
+        alpha: Option<QpWarmStart>,
+    ) -> Result<bool, std::collections::TryReserveError> {
+        let Some(j) = select_branching_variable(parent, x) else {
+            return Ok(false);
+        };
+        self.heap.try_reserve(2)?;
+        let (left, right) = try_split_node(parent, j, x[j], warm(), alpha)?;
+        self.push(left);
+        self.push(right);
+        Ok(true)
     }
     pub fn push(&mut self, node: BBNode) {
         let seq = self.next_seq;

@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3831 testcases, 45 ignored
+# totals: 3843 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -326,6 +326,8 @@ otspot-core	lp_split::tests::join_table_rules	active
 otspot-core	lp_split::tests::plan_none_for_single_component	active
 otspot-core	lp_split::tests::plan_skips_empty_support_rows_and_warm_start	active
 otspot-core	lp_split::tests::plan_two_components_and_row_assignment	active
+otspot-core	mip::branch::integer_cover::integer_cover_excludes_singleton_and_unrepresentable_cuts	active
+otspot-core	mip::branch::integer_cover::integer_cover_matches_enumerated_points	active
 otspot-core	mip::branch::tests::branch_bounds_can_produce_empty_box_for_pruning	active
 otspot-core	mip::branch::tests::branch_bounds_floor_and_ceil	active
 otspot-core	mip::branch::tests::default_branching_is_reliability	active
@@ -529,6 +531,13 @@ otspot-core	mip::heuristics::tests::timeout_sub_mip_result_rejects_empty_solutio
 otspot-core	mip::heuristics::tests::timeout_sub_mip_result_rejects_fractional_integer_solution	active
 otspot-core	mip::heuristics::tests::timeout_sub_mip_result_rejects_non_finite_continuous_value	active
 otspot-core	mip::heuristics::tests::timeout_sub_mip_result_rejects_original_constraint_violation	active
+otspot-core	mip::node::frontier_ruiz_toggle_recomputes_basic_values_and_checks_feasibility	active
+otspot-core	mip::node::frontier_tests::frontier_dive_keeps_sparse_siblings_and_rejects_stale_basis	active
+otspot-core	mip::node::frontier_tests::frontier_interrupted_or_unsplittable_box_is_never_a_proof	active
+otspot-core	mip::node::frontier_tests::frontier_rc_seed_starts_at_the_propagated_parent	active
+otspot-core	mip::node::one_sided_tests::one_sided_rc_fix_resolves_the_only_remaining_point	active
+otspot-core	mip::node::one_sided_tests::one_sided_strong_branch_skips_empty_trial	active
+otspot-core	mip::node::one_sided_tests::one_sided_trusted_split_omits_empty_sibling	active
 otspot-core	mip::node::tests::child_increments_depth	active
 otspot-core	mip::node::tests::root_has_depth_zero	active
 otspot-core	mip::parallel::tests::a_stopped_worker_returns_every_node_it_still_holds	active
@@ -1150,6 +1159,8 @@ otspot-core	presolve::transforms_dominance::tests::noop_baseline_three_parallel_
 otspot-core	presolve::transforms_dominance::tests::parallel_row_eq_consistent_drops_one	active
 otspot-core	presolve::transforms_dominance::tests::parallel_row_eq_inconsistent_is_infeasible	active
 otspot-core	presolve::transforms_dominance::tests::parallel_row_le_keeps_tighter	active
+otspot-core	problem::frontier::tests::frontier_history_matches_dense_after_repeated_splits_and_compaction	active
+otspot-core	problem::frontier::tests::frontier_sparse_children_share_only_immutable_history	active
 otspot-core	problem::node_model::tests::bound_workspace_overwrites_poison_and_discards_unwound_attempts	active
 otspot-core	problem::tests::is_valid_bound_pair_semantics	active
 otspot-core	problem::tests::lp_empty_interval_same_inf_rejected	active
@@ -1268,6 +1279,7 @@ otspot-core	qp::global::bound_mccormick::tests::subpricing_objective_boundary_an
 otspot-core	qp::global::bound_mccormick::tests::tiny_negative_bilinear_term_is_required_for_a_valid_lower_bound	active
 otspot-core	qp::global::bound_mccormick::tests::w_interval_diag_zero_crossing	active
 otspot-core	qp::global::bound_mccormick::tests::w_interval_off_diag_sign_change	active
+otspot-core	qp::global::branch::frontier_global_shares_warm_candidates_until_restoration	active
 otspot-core	qp::global::branch::tests::dev_breaks_ties_among_equal_widths	active
 otspot-core	qp::global::branch::tests::picks_widest_box_primary_then_dev_tiebreak	active
 otspot-core	qp::global::branch::tests::returns_none_when_all_too_narrow	active

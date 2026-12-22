@@ -87,8 +87,8 @@ pub struct MipStats {
     /// Eq+UB crash-basis fallback count: crash produced bounded-infeasible start.
     pub fallback_crash_infeasible: u64,
 
-    /// Approximate bytes per node for the bounds clone: `n_vars × 2 × size_of::<f64>()`.
-    /// Gives a rough idea of per-node memory traffic regardless of node count.
+    /// Dense bounds equivalent per node: `n_vars × 2 × size_of::<f64>()`.
+    /// Shared storage on the open frontier is counted separately in profiling.
     pub approx_bounds_bytes_per_node: usize,
 
     /// Whether the feasibility pump found an initial incumbent before branch-and-bound.

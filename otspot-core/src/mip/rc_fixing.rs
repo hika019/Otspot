@@ -1,8 +1,7 @@
-//! Reduced-cost fixing on node bound boxes (driver-adjacent, moved out of
-//! the MIP driver module to keep `mod.rs` under the 2500-line size gate;
-//! pure relocation, no behaviour change).
-
+//! Reduced-cost fixings shared by both children of a MIP node.
+use crate::problem::frontier::Interval;
 use crate::problem::SolverResult;
+use std::collections::TryReserveError;
 
 /// Maximum distance from a variable value to a bound for it to be considered "at" that bound.
 ///
@@ -23,15 +22,15 @@ const BOUND_AT_TOL: f64 = 1e-8;
 /// rounded bounds are inconsistent (`ceil(lb) > floor(ub)`), the fix is skipped.
 ///
 /// `gap = incumbent_obj - lp_result.objective` (must be positive).
-/// Returns the number of variables fixed.
-pub(crate) fn reduced_cost_fixing(
+/// Return the exact sparse edits without cloning the parent box.
+pub(super) fn plan(
     lp_result: &SolverResult,
     incumbent_obj: f64,
-    node_bounds: &mut [(f64, f64)],
+    node_bounds: &[Interval],
     integer_vars: &[usize],
-) -> usize {
+) -> Result<Vec<(usize, Interval)>, TryReserveError> {
     if lp_result.reduced_costs.is_empty() || lp_result.solution.is_empty() {
-        return 0;
+        return Ok(Vec::new());
     }
     assert_eq!(
         lp_result.reduced_costs.len(),
@@ -45,11 +44,11 @@ pub(crate) fn reduced_cost_fixing(
     );
     let gap = incumbent_obj - lp_result.objective;
     if gap <= 0.0 {
-        return 0;
+        return Ok(Vec::new());
     }
     let rc = &lp_result.reduced_costs;
     let x = &lp_result.solution;
-    let mut count = 0usize;
+    let mut edits = Vec::new();
     for &j in integer_vars {
         assert!(
             j < node_bounds.len(),
@@ -69,12 +68,28 @@ pub(crate) fn reduced_cost_fixing(
         let xj = x[j];
         let rcj = rc[j];
         if (xj - lb).abs() <= BOUND_AT_TOL && rcj > gap {
-            node_bounds[j] = (int_lb, int_lb);
-            count += 1;
+            edits.try_reserve(1)?;
+            edits.push((j, (int_lb, int_lb)));
         } else if (xj - ub).abs() <= BOUND_AT_TOL && -rcj > gap {
-            node_bounds[j] = (int_ub, int_ub);
-            count += 1;
+            edits.try_reserve(1)?;
+            edits.push((j, (int_ub, int_ub)));
         }
     }
-    count
+    edits.sort_unstable_by_key(|e| e.0);
+    edits.dedup_by_key(|e| e.0);
+    Ok(edits)
+}
+
+#[cfg(test)]
+pub(super) fn reduced_cost_fixing(
+    lp_result: &SolverResult,
+    incumbent_obj: f64,
+    bounds: &mut [Interval],
+    integer_vars: &[usize],
+) -> usize {
+    let edits = plan(lp_result, incumbent_obj, bounds, integer_vars).unwrap();
+    for &(j, value) in &edits {
+        bounds[j] = value;
+    }
+    edits.len()
 }
