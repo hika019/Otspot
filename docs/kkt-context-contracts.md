@@ -22,7 +22,7 @@
 `usize::MAX / 16 + 1` 要素を 16 B ずつ予約する積は表現不能なので割当前に拒否する。
 
 停止時は下表の上から最初の該当理由を返す。親の停止と未解決の子の失敗を合流点で再確認する。
-[状態への写像](../otspot-core/src/problem/mod.rs#L237) は現状テスト用で、全経路への適用は今後の条件。
+[状態への写像](../otspot-core/src/problem/mod.rs#L237) は反復予算の消費時にも使う。
 
 | 理由 | 公開状態 | 候補・証明書 |
 |---|---|---|
@@ -35,13 +35,24 @@ ResourceExhausted で返せる情報は次のとおり。資源不足だけで O
 
 | 停止時に確認できたもの | 返却規則 |
 |---|---|
-| 検証済み候補なし | [QP](../otspot-core/src/qp/mod.rs#L185) と [MIP](../otspot-core/src/mip/parallel.rs#L365) の起動失敗に合わせて解を空、目的を +∞ とする。 |
+| 検証済み候補なし | [QP](../otspot-core/src/qp/mod.rs#L242) と [MIP](../otspot-core/src/mip/parallel.rs#L365) の起動失敗に合わせて解を空、目的を +∞ とする。 |
 | 元問題で可行性と目的を検証した候補あり | 停止状態を維持し、解と再計算した目的値を組で返せる。未検証の試行点では置き換えない。 |
 | 双対・下界・証明書あり | 元問題で独立に検証済みで対象範囲が有効なものだけ保持する。分枝中の全体下界には未処理ノードも含める。有効な上下界がそろわなければ gap は未確定とする。 |
 
 回帰検査は [予約失敗の巻き戻し](../otspot-num/src/context.rs#L1288)、
 [競合時の順位](../otspot-num/src/context.rs#L1395) と
 [LU の中断・解放](../otspot-core/src/basis/lu.rs#L875)。記号解析中の中断とメモリ上限は #116 の残課題とする。
+
+### #125 の共有範囲
+
+`SolverOptions::with_context` で取得した実行枠と反復予算は、設定を複製しても共有する。
+単体法と IP-PMM は各反復、空でない無制約 QP の直接求解は 1 回を 1 単位とする。
+LP 分割、QP 再試行・多点開始、QCQP の緩和、MILP・MIQP の子問題も同じ残量を使う。
+SOCP は `solve_socp_with_context` で実行枠を 1 つ確保し、各反復を親に計上する。
+`ConicOptions::with_context` 単独では残量の取得後に親へ消費を通知できない。
+
+補正用 LDL の数値因子と求解用作業領域は同じメモリ予算を使う。
+CSC 組み立て、記号解析、CG の配列はこの予約に含まれない。補正内部の反復、前処理の変換、探索ノードは別の単位で扱う。
 
 ### #116 の LDL 求解
 
@@ -123,10 +134,10 @@ faer の記号解析には入らなかった。AMD 順では予約ピーク 8,51
 回帰検査は [QP の値更新と再構築の比較](../otspot-core/src/qp/ipm_core/kkt.rs#L678)、
 [QP の配列再利用と残差](../otspot-core/src/qp/ipm_core/kkt.rs#L764)、
 [同じ非零数で位置が異なる QP を並行更新したときの行列積](../otspot-core/src/qp/ipm_core/kkt.rs#L882)、
-[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2383)、
-[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2429)、
-[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2494)、
-[入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L804)。
+[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2390)、
+[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2436)、
+[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2501)、
+[入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L806)。
 精度切替中の停止は今後の検査対象とする。
 [#153](https://github.com/hika019/Otspot/issues/153) の置換順と演算順を保った比較と順序変更の比較を分ける。
 

@@ -137,11 +137,11 @@ pub(crate) fn refine_kkt_extended_precision(
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
     target_pf: f64,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) -> usize {
     use crate::problem::ConstraintType;
 
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return 0;
     }
 
@@ -208,20 +208,16 @@ pub(crate) fn refine_kkt_extended_precision(
         let mut dp = DELTA_P;
         let mut dd = DELTA_D;
         let mut cur_k = k_mat; // clone だと K (nnzQ+2nnzA+n+m, 24 B/nnz) が IR 中二重常駐
-        let mut factor_result: Option<otspot_num::linalg::ldl::LdlFactorizationAmd> = None;
         let mut retries = 0usize;
         loop {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                break;
+            if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+                return 0;
             }
-            match otspot_num::linalg::ldl::factorize_quasidefinite_with_amd(&cur_k, deadline) {
-                Ok(f) => {
-                    factor_result = Some(f);
-                    break;
-                }
-                Err(_) => {
+            match crate::qp::postsolve::factor_kkt(&cur_k, opts) {
+                Ok(f) => break f,
+                Err(otspot_num::linalg::kkt_solver::KktError::SingularOrIndefinite) => {
                     if retries >= FACTOR_RETRY_MAX {
-                        break;
+                        return 0;
                     }
                     retries += 1;
                     dp *= FACTOR_RETRY_GROWTH;
@@ -263,11 +259,8 @@ pub(crate) fn refine_kkt_extended_precision(
                         }
                     }
                 }
+                Err(_) => return 0,
             }
-        }
-        match factor_result {
-            Some(f) => f,
-            None => return 0,
         }
     };
 
@@ -338,7 +331,7 @@ pub(crate) fn refine_kkt_extended_precision(
     let mut accepted = 0usize;
 
     for _iter in 0..MAX_EXTENDED_ITERS {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
 
@@ -381,7 +374,12 @@ pub(crate) fn refine_kkt_extended_precision(
 
         // Solve K * [dx; dy] = -[r_d; r_p] in f64.
         let mut sol = vec![0.0_f64; n + m];
-        factor.solve(&rhs, &mut sol);
+        if factor
+            .solve_with_deadline(&rhs, &mut sol, opts.and_then(|o| o.deadline))
+            .is_err()
+        {
+            break;
+        }
         if any_nonfinite(&sol) {
             break;
         }

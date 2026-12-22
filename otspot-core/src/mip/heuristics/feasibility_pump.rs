@@ -6,8 +6,8 @@
 //! continuous solution toward the rounded target. Convergence (x_lp ≈ x_int)
 //! yields a feasible integer point.
 
-use crate::lp::solve_lp_with;
 use crate::mip::branch::{fractionality, is_integer_feasible};
+use crate::mip::control::solve_lp as solve_lp_with;
 use crate::mip::integer_mask;
 use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};

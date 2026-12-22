@@ -705,6 +705,28 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn projected_lp_siblings_share_iteration_budget() {
+        use otspot_num::{ScopeBudget, SolveContext};
+        let lp = klee_minty_lp(12);
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(2));
+        let opts = SolverOptions {
+            presolve: false,
+            ..Default::default()
+        }
+        .with_context(&parent)
+        .unwrap();
+        let first = solve_lp_with(&lp, &opts);
+        assert_eq!(first.iterations, 2);
+        assert_eq!(parent.remaining_work(), Some(0));
+        let next = solve_lp_with(&lp, &opts.clone());
+        assert_eq!(next.status, SolveStatus::MaxIterations);
+        assert_eq!(next.iterations, 0);
+        assert!(next.solution.is_empty());
+        parent.cancel();
+        assert_eq!(solve_lp_with(&lp, &opts).status, SolveStatus::Timeout);
+    }
+
     /// SENTINEL (P2-4/max_iters plumbing, real solver end-to-end): P2-3 in the
     /// review — `SolverOptions::max_iters` must be honored by the actual
     /// dispatch chain (`solve_lp_with` → `simplex::solve_with` → whichever

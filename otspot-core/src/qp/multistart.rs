@@ -236,6 +236,9 @@ pub(crate) fn solve_qp_multistart_with_hooks(
     config: &MultiStartConfig,
     hooks: Option<&MultiStartHooks>,
 ) -> SolverResult {
+    if let Some(stop) = super::projected_stop(options) {
+        return stop;
+    }
     if config.n_starts <= 1 {
         return solve_one(problem, options, None);
     }
@@ -251,7 +254,7 @@ pub(crate) fn solve_qp_multistart_with_hooks(
     shared_opts.share_kkt_budget();
 
     // 並列度: user 指定 threads と n_starts の min、1 未満は serial。
-    let parallel = options.threads.max(1).min(config.n_starts);
+    let parallel = options.effective_threads().max(1).min(config.n_starts);
 
     // 各 start (index 0..n_starts) の (warm option) を事前確定。index 0 = cold。
     let randoms = build_random_starts(config, &problem.bounds);
@@ -270,6 +273,9 @@ pub(crate) fn solve_qp_multistart_with_hooks(
     // 並列 path では worker 内で確認、超過済なら solve せず Timeout stub を返す。
     let shortcut_enabled = hooks.is_none_or(|h| !h.disable_deadline_shortcut);
     let worker = |warm: Option<QpWarmStart>| -> SolverResult {
+        if let Some(stop) = super::projected_stop(&shared_opts) {
+            return stop;
+        }
         if shortcut_enabled && shared_opts.deadline.is_some_and(|d| Instant::now() >= d) {
             return SolverResult {
                 status: SolveStatus::Timeout,
@@ -293,7 +299,9 @@ pub(crate) fn solve_qp_multistart_with_hooks(
         warms
             .into_iter()
             .take_while(|_| {
-                !shortcut_enabled || shared_opts.deadline.is_none_or(|d| Instant::now() < d)
+                super::projected_stop(&shared_opts).is_none()
+                    && (!shortcut_enabled
+                        || shared_opts.deadline.is_none_or(|d| Instant::now() < d))
             })
             .map(worker)
             .collect()
@@ -338,11 +346,38 @@ pub(crate) fn solve_qp_multistart_with_hooks(
         }
     };
 
-    // index 順 reduce で並列実行下でも決定論的。
-    results
+    // A worker denied the last shared unit has no candidate. Its empty
+    // result must not hide the stop reason of the worker that spent it.
+    let stopped_attempt = shared_opts.remaining_work() == Some(0)
+        && results.iter().any(|r| {
+            matches!(
+                r.status,
+                SolveStatus::ResourceExhausted | SolveStatus::Timeout
+            )
+        });
+    let mut best = results
         .into_iter()
+        .filter(|r| {
+            !stopped_attempt || r.status != SolveStatus::MaxIterations || !r.solution.is_empty()
+        })
         .reduce(pick_better)
-        .unwrap_or_else(|| solve_one(problem, &shared_opts, None))
+        .unwrap_or_else(|| {
+            super::projected_stop(&shared_opts)
+                .unwrap_or_else(|| solve_one(problem, &shared_opts, None))
+        });
+    if matches!(
+        best.status,
+        SolveStatus::MaxIterations
+            | SolveStatus::Stalled
+            | SolveStatus::NumericalError
+            | SolveStatus::ResourceExhausted
+            | SolveStatus::Timeout
+    ) && shared_opts.projected_stop_status() == Some(SolveStatus::Timeout)
+    {
+        best.status = SolveStatus::Timeout;
+        best.stats.deadline_triggered = true;
+    }
+    best
 }
 
 #[cfg(test)]
@@ -438,6 +473,114 @@ mod tests {
         };
         let r = pick_better(opt.clone(), sub);
         assert_eq!(r.status, SolveStatus::Optimal);
+    }
+
+    #[test]
+    fn projected_multistart_preserves_the_last_workers_memory_failure() {
+        // min x² - 2x requires one LDL factor. Exactly one start can charge
+        // the iteration, but no start can reserve the numeric factor.
+        let problem = QpProblem::new_all_le(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![-2.],
+            CscMatrix::new(0, 1),
+            vec![],
+            vec![(f64::NEG_INFINITY, f64::INFINITY)],
+        )
+        .unwrap();
+        for (threads, cancel) in [(1, false), (2, false), (1, true), (2, true)] {
+            let parent = otspot_num::SolveContext::root(
+                otspot_num::ScopeBudget::new()
+                    .with_worker_limit(threads)
+                    .with_work_limit(1)
+                    .with_memory_limit_bytes(0),
+            );
+            let opts = SolverOptions {
+                threads,
+                presolve: false,
+                multistart: Some(MultiStartConfig {
+                    n_starts: 4,
+                    seed: 17,
+                    strategy: StartStrategy::RandomBox,
+                }),
+                ..Default::default()
+            }
+            .with_context(&parent)
+            .unwrap();
+            let result = if cancel {
+                let signal = parent.local_cancel_flag();
+                let hooks = MultiStartHooks {
+                    on_solve_enter: Arc::new(|| {}),
+                    on_solve_exit: Arc::new(move || {
+                        signal.store(true, std::sync::atomic::Ordering::Release)
+                    }),
+                    disable_deadline_shortcut: false,
+                    thread_pool_factory: None,
+                };
+                let r = solve_qp_multistart_with_hooks(
+                    &problem,
+                    &opts,
+                    opts.multistart.as_ref().unwrap(),
+                    Some(&hooks),
+                );
+                assert_eq!(r.status, SolveStatus::Timeout);
+                assert!(r.stats.deadline_triggered);
+                r
+            } else {
+                let r = crate::qp::solve_qp_with(&problem, &opts);
+                assert_eq!(r.status, SolveStatus::ResourceExhausted);
+                r
+            };
+            assert!(result.solution.is_empty());
+            assert_eq!(parent.work_used(), 1);
+            assert_eq!(parent.memory_peak_bytes(), 0);
+            drop(opts);
+            assert_eq!(parent.active_workers(), 0);
+        }
+    }
+
+    #[test]
+    fn projected_qp_multistart_spends_one_shared_iteration() {
+        let problem = QpProblem::new_all_le(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![0.],
+            CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
+            vec![-1.],
+            vec![(0., 3.)],
+        )
+        .unwrap();
+        for threads in [1, 2] {
+            let root = otspot_num::SolveContext::root(
+                otspot_num::ScopeBudget::new()
+                    .with_work_limit(1)
+                    .with_worker_limit(threads),
+            );
+            let mut opts = SolverOptions {
+                threads,
+                presolve: false,
+                multistart: Some(MultiStartConfig {
+                    n_starts: 4,
+                    seed: 17,
+                    strategy: StartStrategy::RandomBox,
+                }),
+                ..Default::default()
+            }
+            .with_context(&root)
+            .unwrap();
+            opts.threads = 4;
+            let result = crate::qp::solve_qp_with(&problem, &opts);
+            assert_eq!(root.work_used(), 1);
+            // min x² over [1,3]. A start may already certify x=1 on its last unit.
+            if result.status == SolveStatus::Optimal {
+                assert!((result.solution[0] - 1.).abs() <= opts.ipm_eps());
+                assert!((result.objective - 1.).abs() <= opts.ipm_eps());
+            } else {
+                assert_eq!(result.status, SolveStatus::MaxIterations);
+            }
+            assert!(root.memory_peak_bytes() > 0);
+            assert_eq!(root.memory_used_bytes(), 0);
+            drop(opts);
+            assert_eq!(root.active_workers(), 0);
+        }
     }
 
     /// 同 seed / 異 threads で結果完全一致 (race-free + index-ordered reduce)。

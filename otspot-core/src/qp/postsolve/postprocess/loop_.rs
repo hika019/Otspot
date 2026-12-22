@@ -12,7 +12,7 @@ pub(crate) fn run_dual_recovery_postprocess(
     problem: &QpProblem,
     view: &crate::qp::ipm_solver::outcome::ProblemView<'_>,
     result: &mut crate::problem::SolverResult,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
     comp_tol: f64,
     threads: usize,
 ) -> f64 {
@@ -26,8 +26,14 @@ pub(crate) fn run_dual_recovery_postprocess(
     );
     zero_inactive_inequality_duals(problem, result);
     project_duals_from_singleton_columns(problem, result);
-    refine_dual_projected_gradient(problem, result, eliminated_cols, deadline, threads);
-    refine_dual_worst_active_block(problem, result, eliminated_cols, deadline);
+    refine_dual_projected_gradient(
+        problem,
+        result,
+        eliminated_cols,
+        opts.and_then(|o| o.deadline),
+        threads,
+    );
+    refine_dual_worst_active_block(problem, result, eliminated_cols, opts);
 
     let pre_z = result.bound_duals.clone();
     let pre_refit_kkt = crate::qp::ipm_solver::kkt::kkt_residual_rel(

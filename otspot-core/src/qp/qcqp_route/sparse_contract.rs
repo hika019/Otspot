@@ -215,3 +215,61 @@ fn compact_ge_budgets_linear_only_columns_and_negates_merged_terms() {
     assert_eq!(row.local.q, vec![-1.0; n]);
     assert_eq!(row.local.r, 7.0);
 }
+
+#[test]
+fn compact_relaxations_spend_projected_work() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let problem = product_problem(7, 11);
+    let parent = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+    let options = SolverOptions::default().with_context(&parent).unwrap();
+    let result = solve_qcqp_via_conic(&problem, &options);
+    assert_eq!(parent.remaining_work(), Some(0));
+    assert_eq!(result.status, SolveStatus::MaxIterations);
+    assert!(result.solution.is_empty());
+}
+
+#[test]
+fn compact_qcqp_work_cutoffs_never_certify_a_feasible_problem_as_empty() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    // x=-200000 attains the box lower bound and satisfies -1e-10 x² <= -0.1.
+    let mut problem = QpProblem::new(
+        CscMatrix::new(1, 1),
+        vec![1.],
+        CscMatrix::new(1, 1),
+        vec![-0.1],
+        vec![(-2e5, 2e5)],
+        vec![ConstraintType::Le],
+    )
+    .unwrap();
+    problem
+        .set_quadratic_constraints(vec![QcqpMatrix {
+            n: 1,
+            triplets: vec![(0, 0, -2e-10)],
+        }])
+        .unwrap();
+    let solve = |limit: u64| {
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(limit.max(1)));
+        let options = SolverOptions::default().with_context(&parent).unwrap();
+        if limit == 0 {
+            parent.charge_work(1).unwrap();
+        }
+        let result = solve_qcqp_via_conic(&problem, &options);
+        assert!(parent.work_used() <= limit.max(1));
+        assert_ne!(result.status, SolveStatus::Infeasible, "limit={limit}");
+        (result, parent.work_used())
+    };
+    let (full, units) = solve(u64::MAX);
+    assert_eq!(full.status, SolveStatus::Optimal);
+    assert!(units > 0);
+    assert_eq!(solve(0).0.status, SolveStatus::MaxIterations);
+    for limit in 1..units {
+        let _ = solve(limit);
+    }
+    // The final pivot reports unconfirmed infeasibility. A fresh presolve
+    // needs permission to start even when it solves without another pivot.
+    assert_eq!(solve(units).0.status, SolveStatus::MaxIterations);
+    let (last, used) = solve(units + 1);
+    assert_eq!(used, units);
+    assert_eq!(last.status, SolveStatus::Optimal);
+    assert!((last.objective + 2e5).abs() < 1.);
+}

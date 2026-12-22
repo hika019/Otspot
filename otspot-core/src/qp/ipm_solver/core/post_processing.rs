@@ -127,7 +127,7 @@ pub(super) fn refine_post_processing(
     if allow_primal {
         let pre_x = final_sol.solution.clone();
         let pre_pres = primal_residual_rel(&view, &final_sol.solution);
-        crate::qp::refine_primal_lsq(orig_problem, final_sol, opts.deadline);
+        crate::qp::refine_primal_lsq(orig_problem, final_sol, Some(opts));
         let post_pres = primal_residual_rel(&view, &final_sol.solution);
         if post_pres > pre_pres {
             final_sol.solution = pre_x;
@@ -147,10 +147,7 @@ pub(super) fn refine_post_processing(
     );
     let mut refit_iters = 0usize;
     loop {
-        if opts
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if opts.external_stop_requested() {
             diag.note(&format!("refit-loop break: deadline at iter {refit_iters}"));
             break;
         }
@@ -158,7 +155,7 @@ pub(super) fn refine_post_processing(
 
         let pre_dual_step = final_sol.clone();
         let t = diag.tic();
-        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, opts.deadline);
+        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, Some(opts));
         diag.acc("refit.dual_lsq", t);
         let t = diag.tic();
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
@@ -170,7 +167,7 @@ pub(super) fn refine_post_processing(
             final_sol,
             eliminated_cols,
             opts.deadline,
-            opts.threads,
+            opts.effective_threads(),
         );
         diag.acc("refit.proj_grad", t);
         let t = diag.tic();
@@ -178,7 +175,7 @@ pub(super) fn refine_post_processing(
             orig_problem,
             final_sol,
             eliminated_cols,
-            opts.deadline,
+            Some(opts),
         );
         diag.acc("refit.worst_active", t);
         let post_kkt = kkt_residual_rel(
@@ -230,10 +227,7 @@ pub(super) fn refine_post_processing(
         if current_kkt <= user_eps {
             break;
         }
-        if opts
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if opts.external_stop_requested() {
             diag.note(&format!("irls-loop break: deadline at iter {irls_iters}"));
             break;
         }
@@ -247,7 +241,7 @@ pub(super) fn refine_post_processing(
             eliminated_cols,
             user_eps,
             IRLS_INNER_MAX_ITERS,
-            opts.deadline,
+            Some(opts),
         );
         diag.acc("irls.dual_lsq_irls", t);
         let t = diag.tic();
@@ -258,13 +252,13 @@ pub(super) fn refine_post_processing(
             final_sol,
             eliminated_cols,
             opts.deadline,
-            opts.threads,
+            opts.effective_threads(),
         );
         crate::qp::refine_dual_worst_active_block(
             orig_problem,
             final_sol,
             eliminated_cols,
-            opts.deadline,
+            Some(opts),
         );
         diag.acc("irls.proj+worst", t);
         let post_kkt_irls = kkt_residual_rel(
@@ -446,8 +440,8 @@ pub(super) fn refine_krylov_and_projection(
         eliminated_cols,
         KRYLOV_MAX_ITERS,
         target_pf,
-        opts.deadline,
-        opts.threads,
+        Some(opts),
+        opts.effective_threads(),
     );
     crate::qp::diagnostics::with_ippmm_sink(|s| {
         s.counts.postsolve_ir_iterations += ir_iters as u64;
@@ -471,7 +465,7 @@ pub(super) fn refine_krylov_and_projection(
                 final_sol,
                 eliminated_cols,
                 target_pf,
-                opts.deadline,
+                Some(opts),
             );
         }
     }
@@ -481,10 +475,7 @@ pub(super) fn refine_krylov_and_projection(
     if !allow_primal {
         return;
     }
-    if opts
-        .deadline
-        .is_some_and(|d| std::time::Instant::now() >= d)
-    {
+    if opts.external_stop_requested() {
         return;
     }
     let pres_post_ir = primal_residual_rel(&view, &final_sol.solution);
@@ -496,7 +487,7 @@ pub(super) fn refine_krylov_and_projection(
     );
     if pres_post_ir > user_eps && kkt_post_ir <= user_eps {
         let pre_sol2 = final_sol.clone();
-        crate::qp::refine_primal_lsq(orig_problem, final_sol, opts.deadline);
+        crate::qp::refine_primal_lsq(orig_problem, final_sol, Some(opts));
         let post_pres2 = primal_residual_rel(&view, &final_sol.solution);
         if post_pres2 < pres_post_ir {
             crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, user_eps);

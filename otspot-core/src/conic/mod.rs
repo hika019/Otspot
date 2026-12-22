@@ -17,11 +17,13 @@ mod qcqp_fbbt;
 mod tests;
 
 pub use misocp::{solve_miqcp, solve_misocp, BbOptions, MisocpProblem, MisocpResult};
-pub(crate) use nonconvex::{solve_global_compact_qcqp, CompactRow, GlobalProblem};
+#[cfg(test)]
+pub(crate) use nonconvex::solve_global_compact_qcqp;
 pub use nonconvex::{
     solve_global_miqcp, solve_global_qcqp, GQuadConstraint, GlobalOptions, GlobalResult,
     GlobalSeed, NonconvexQcqp,
 };
+pub(crate) use nonconvex::{solve_projected_compact_qcqp, CompactRow, GlobalProblem};
 pub use qcqp::{
     qcqp_from_qp_problem, solve_qcqp, solve_qp_problem_as_qcqp, to_conic, QcqpProblem, QcqpResult,
     QuadConstraint,
@@ -328,7 +330,7 @@ impl ConicOptions {
 
     /// Project a [`otspot_num::SolveContext`] onto a cloned [`ConicOptions`]
     /// without ever widening or resetting parent budgets (issue 125).
-    /// Use [`solve_socp_with_context`] to account for KKT memory under the parent.
+    /// Use [`solve_socp_with_context`] for live work, worker and KKT memory accounting.
     pub fn with_context(&self, ctx: &otspot_num::SolveContext) -> Self {
         let mut out = self.clone();
 
@@ -412,11 +414,16 @@ pub fn solve_socp_with_context(
     opts: &ConicOptions,
     parent: &otspot_num::SolveContext,
 ) -> ConicResult {
-    solve_socp_in_context(
-        problem,
-        &opts.with_context(parent),
-        opts.kkt_context(Some(parent)),
-    )
+    let opts = opts.with_context(parent);
+    let scope = opts.kkt_context(Some(parent));
+    if opts.stop_requested() {
+        return invalid_result(problem, SolveStatus::Timeout);
+    }
+    let _lease = match scope.try_acquire_workers(1) {
+        Ok(lease) => lease,
+        Err(reason) => return invalid_result(problem, SolveStatus::from_stop_reason(reason)),
+    };
+    solve_socp_in_context(problem, &opts, scope)
 }
 
 fn timed_out(memory: &otspot_num::SolveContext) -> bool {
@@ -448,6 +455,9 @@ fn solve_socp_in_context(
     // alone measured multi-second wall time before this check existed).
     if opts.stop_requested() || timed_out(&memory) {
         return invalid_result(problem, SolveStatus::Timeout);
+    }
+    if memory.remaining_work() == Some(0) {
+        return invalid_result(problem, SolveStatus::MaxIterations);
     }
     let eq = equil::Equilibrator::compute(problem);
     let scaled = eq.scale_problem(problem);
@@ -492,13 +502,18 @@ fn solve_socp_in_context(
 /// that module) so `solve_socp` can reject invalid shapes up front, ahead of
 /// equilibration's row/col sweeps.
 fn invalid_result(problem: &ConicProblem, status: SolveStatus) -> ConicResult {
+    let (n, p, m, objective) = if status == SolveStatus::ResourceExhausted {
+        (0, 0, 0, f64::INFINITY)
+    } else {
+        (problem.n(), problem.p(), problem.m(), f64::NAN)
+    };
     ConicResult {
         status,
-        objective: f64::NAN,
-        x: vec![0.0; problem.n()],
-        y: vec![0.0; problem.p()],
-        z: vec![0.0; problem.m()],
-        s: vec![0.0; problem.m()],
+        objective,
+        x: vec![0.0; n],
+        y: vec![0.0; p],
+        z: vec![0.0; m],
+        s: vec![0.0; m],
         iterations: 0,
         residuals: (0.0, 0.0, 0.0),
         primal_ray: None,
@@ -743,5 +758,54 @@ mod context_bridge_tests {
             }
             assert_eq!(parent.check(), Ok(()));
         }
+    }
+
+    #[test]
+    fn projected_socp_siblings_share_iteration_budget() {
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(2));
+        let opts = ConicOptions {
+            max_iter: 1,
+            ..Default::default()
+        };
+        let problem = min_x_at_least_one();
+        for left in [1, 0] {
+            let result = solve_socp_with_context(&problem, &opts, &parent);
+            assert_eq!(result.iterations, 1);
+            assert_eq!(parent.remaining_work(), Some(left));
+            assert_eq!(parent.memory_used_bytes(), 0);
+        }
+        let stopped = solve_socp_with_context(&problem, &opts, &parent);
+        assert_eq!(stopped.status, SolveStatus::MaxIterations);
+        assert_eq!(stopped.iterations, 0);
+        parent.cancel();
+        let cancelled = solve_socp_with_context(&problem, &opts, &parent);
+        assert_eq!(cancelled.status, SolveStatus::Timeout);
+    }
+
+    #[test]
+    fn projected_socp_zero_work_skips_ldl_reservation() {
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(0));
+        let stopped =
+            solve_socp_with_context(&min_x_at_least_one(), &ConicOptions::default(), &parent);
+        assert_eq!(stopped.status, SolveStatus::MaxIterations);
+        assert_eq!(parent.memory_peak_bytes(), 0);
+    }
+
+    #[test]
+    fn socp_worker_is_reserved_before_any_iteration_and_released() {
+        let root = SolveContext::root(ScopeBudget::new().with_worker_limit(1).with_work_limit(50));
+        let busy = root.try_acquire_workers(1).unwrap();
+        let run =
+            || solve_socp_with_context(&min_x_at_least_one(), &ConicOptions::default(), &root);
+        let denied = run();
+        assert_eq!(denied.status, SolveStatus::ResourceExhausted);
+        assert_eq!(denied.objective, f64::INFINITY);
+        assert!(denied.x.is_empty() && denied.y.is_empty());
+        assert!(denied.s.is_empty() && denied.z.is_empty());
+        assert_eq!(root.work_used(), 0);
+        assert_eq!(root.memory_peak_bytes(), 0);
+        drop(busy);
+        assert_eq!(run().status, SolveStatus::Optimal);
+        assert_eq!(root.active_workers(), 0);
     }
 }

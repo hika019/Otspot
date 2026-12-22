@@ -163,10 +163,25 @@ fn check_entry(problem: &QpProblem, options: &SolverOptions) -> Option<SolverRes
     if options.validate().is_err() {
         return Some(SolverResult::numerical_error());
     }
+    if let Some(stop) = projected_stop(options) {
+        return Some(stop);
+    }
     if let Some(cfg) = options.multistart.as_ref().filter(|cfg| cfg.n_starts >= 2) {
         return Some(multistart::solve_qp_multistart(problem, options, cfg));
     }
     None
+}
+
+/// A projected budget can be consumed by a sibling after options were cloned.
+fn projected_stop(options: &SolverOptions) -> Option<SolverResult> {
+    let status = options.projected_stop_status()?;
+    let mut result = SolverResult {
+        status,
+        objective: f64::INFINITY,
+        ..Default::default()
+    };
+    result.stats.deadline_triggered = result.status == crate::SolveStatus::Timeout;
+    Some(result)
 }
 
 /// A borrowed capability for one search thread. It cannot be sent to a sibling.

@@ -8,9 +8,9 @@ use crate::tolerances::any_nonfinite;
 pub(crate) fn refine_primal_lsq(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) {
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return;
     }
     let n = problem.num_vars;
@@ -81,12 +81,13 @@ pub(crate) fn refine_primal_lsq(
         Some(mat) => mat,
         None => return,
     };
-    let factor = match otspot_num::linalg::ldl::factorize(&aat) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(mut factor) = crate::qp::postsolve::lsq_factor(aat, opts) else {
+        return;
     };
     let mut lambda = vec![0.0_f64; m];
-    factor.solve(&target, &mut lambda);
+    if factor.solve(&target, &mut lambda).is_err() {
+        return;
+    }
     if any_nonfinite(&lambda) {
         return;
     }
@@ -94,7 +95,7 @@ pub(crate) fn refine_primal_lsq(
     const IR_PROGRESS_EPS: f64 = 1e-18;
     let mut prev_r_inf = f64::INFINITY;
     loop {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
         let mut atl_dd: Vec<TwoFloat> = vec![zero_dd; n];
@@ -132,7 +133,9 @@ pub(crate) fn refine_primal_lsq(
         }
         prev_r_inf = r_inf;
         let mut dlambda = vec![0.0_f64; m];
-        factor.solve(&r_f64, &mut dlambda);
+        if factor.solve(&r_f64, &mut dlambda).is_err() {
+            return;
+        }
         if any_nonfinite(&dlambda) {
             break;
         }

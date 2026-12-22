@@ -28,9 +28,9 @@ pub(crate) fn refine_dual_worst_active_block(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) {
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return;
     }
     let n = problem.num_vars;
@@ -151,15 +151,14 @@ pub(crate) fn refine_dual_worst_active_block(
             row_col_ptr[j + 1] = row_ind.len();
         }
         let row_csc = CscMatrix::from_raw_parts(rlen, rlen, row_col_ptr, row_ind, row_values);
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             return;
         }
-        otspot_num::linalg::ldl::factorize(&row_csc)
-            .ok()
-            .map(|factor| {
+        crate::qp::postsolve::lsq_factor(row_csc, opts)
+            .and_then(|mut factor| {
                 let mut sol = vec![0.0_f64; rlen];
-                factor.solve(&row_only_rhs, &mut sol);
-                sol
+                factor.solve(&row_only_rhs, &mut sol).ok()?;
+                Some(sol)
             })
             .filter(|sol| sol.iter().all(|v| v.is_finite()))
     };
@@ -210,7 +209,7 @@ pub(crate) fn refine_dual_worst_active_block(
     if !worst_active_dense_dim_allowed(ulen) {
         return;
     }
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return;
     }
     let mut gram = vec![0.0_f64; ulen * ulen];
@@ -277,15 +276,14 @@ pub(crate) fn refine_dual_worst_active_block(
         col_ptr[j + 1] = row_ind.len();
     }
     let gram_csc = CscMatrix::from_raw_parts(ulen, ulen, col_ptr, row_ind, values);
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return;
     }
-    let Ok(factor) = otspot_num::linalg::ldl::factorize(&gram_csc) else {
+    let Some(mut factor) = crate::qp::postsolve::lsq_factor(gram_csc, opts) else {
         return;
     };
     let mut block_sol = vec![0.0_f64; ulen];
-    factor.solve(&rhs, &mut block_sol);
-    if any_nonfinite(&block_sol) {
+    if factor.solve(&rhs, &mut block_sol).is_err() || any_nonfinite(&block_sol) {
         return;
     }
 
@@ -312,7 +310,7 @@ pub(crate) fn refine_dual_worst_active_block(
     let mut best_kkt = pre;
     let mut step = 1.0_f64;
     while step > 0.0 {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             return;
         }
         let mut tmp = result.clone();

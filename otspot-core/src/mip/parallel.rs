@@ -31,7 +31,9 @@ use super::{
     SearchCtx, SearchOutcome, SearchState,
 };
 use crate::options::{MipBranching, MipConfig, SolverOptions};
-use crate::problem::{SolveStatus, SolverResult};
+#[cfg(test)]
+use crate::problem::SolveStatus;
+use crate::problem::SolverResult;
 
 /// Marker for a *partial* worker-spawn failure in [`solve_mip_parallel`].
 ///
@@ -52,7 +54,9 @@ thread_local! {
     /// spawn without exhausting real thread limits. `None` (default) spawns
     /// normally. `thread_local` so parallel tests cannot corrupt each other's
     /// plan (same rationale as `nonconvex::RELAX_STATUS_PLAN`).
-    static SPAWN_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static SPAWN_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    // Let a worker enter its relaxation before injecting a partial spawn failure.
+    static BEFORE_FAILURE: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Nodes a worker processes between shared-pseudocost synchronisations.
@@ -300,6 +304,10 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
     // sub-MIPs already force `threads = 1` on their own options; this covers
     // the node relaxation and in-tree separation solves too.)
     shared_opts.threads = 1;
+    // A partially spawned pool must stop in-flight solves before joining.
+    // Never set the caller's cancellation flag on a local spawn failure.
+    let abort = Arc::new(AtomicBool::new(false));
+    shared_opts.extra_cancel_flags.push(Arc::clone(&abort));
 
     let ctx = SearchCtx {
         cfg,
@@ -335,6 +343,12 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
             let inject_failure = false;
 
             let handle = if inject_failure {
+                #[cfg(test)]
+                if let Some(started) = BEFORE_FAILURE.take() {
+                    started
+                        .recv_timeout(tests::WAKE_TIMEOUT)
+                        .expect("first relaxation did not start");
+                }
                 Err(std::io::Error::other("injected MILP worker spawn failure"))
             } else {
                 std::thread::Builder::new().spawn_scoped(scope, || {
@@ -348,11 +362,14 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
                     // Stop them *before* the scope joins them; unwinding or
                     // returning without this signal would wait forever because
                     // `idle` can never reach the requested worker count.
+                    abort.store(true, Ordering::Release);
                     pool.stop();
                     for handle in handles {
-                        handle
+                        // Count completed work, but don't turn our local abort into caller timeout.
+                        let (worker_stats, _) = handle
                             .join()
                             .expect("MILP branch-and-bound worker panicked");
+                        stats.merge_worker(&worker_stats);
                     }
                     return Err(WorkerSpawnFailed);
                 }
@@ -366,14 +383,17 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
     let joined = match joined {
         Ok(joined) => joined,
         Err(WorkerSpawnFailed) => {
-            return (
-                SolverResult {
-                    status: SolveStatus::ResourceExhausted,
-                    objective: f64::INFINITY,
-                    solution: vec![],
-                    ..Default::default()
-                },
+            let mut outcome = SearchOutcome::empty();
+            outcome.deadline_stop = options.external_stop_requested();
+            outcome.resource_stop = true;
+            outcome.proof_uncertain = true;
+            return finalize_mip_result(
+                problem,
+                cfg,
+                pool.into_queue(),
+                MipState::shared(incumbent),
                 stats,
+                outcome,
             );
         }
     };
@@ -507,7 +527,7 @@ mod tests {
     /// Upper bound on a condvar handoff before a test calls it a lost wakeup.
     /// Four orders of magnitude above the microsecond one actually takes, so
     /// scheduler noise cannot reach it.
-    const WAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    pub(super) const WAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// A non-finite objective must never become the shared incumbent.
     ///
@@ -696,6 +716,67 @@ mod tests {
             "a requested worker budget that cannot be created must be an explicit \
              resource-exhaustion failure, not a numerical breakdown"
         );
+    }
+
+    #[test]
+    fn partial_spawn_failure_counts_work_without_adopting_local_abort() {
+        struct Started(std::sync::mpsc::Sender<()>);
+        impl Relaxation for Started {
+            fn num_vars(&self) -> usize {
+                1
+            }
+            fn root_bounds(&self) -> &[(f64, f64)] {
+                &[(0., 1.)]
+            }
+            fn integer_vars(&self) -> &[usize] {
+                &[0]
+            }
+            fn solve(&self, _: &[(f64, f64)], opts: &SolverOptions) -> SolverResult {
+                opts.charge_iteration().unwrap();
+                self.0.send(()).unwrap();
+                let started = std::time::Instant::now();
+                while !opts.external_stop_requested() {
+                    assert!(
+                        started.elapsed() < WAKE_TIMEOUT,
+                        "worker did not receive abort"
+                    );
+                    std::thread::yield_now();
+                }
+                SolverResult {
+                    status: SolveStatus::Timeout,
+                    iterations: 1,
+                    ..Default::default()
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = otspot_num::SolveContext::root(
+            otspot_num::ScopeBudget::new()
+                .with_work_limit(2)
+                .with_worker_limit(2),
+        );
+        let opts = SolverOptions {
+            threads: 2,
+            ..Default::default()
+        }
+        .with_context(&ctx)
+        .unwrap();
+        SPAWN_FAIL_AFTER.set(Some(1));
+        BEFORE_FAILURE.set(Some(rx));
+        let (result, stats) = solve_mip_parallel(
+            &Started(tx),
+            &opts,
+            &MipConfig::default(),
+            vec![true],
+            None,
+            2,
+        );
+        SPAWN_FAIL_AFTER.set(None);
+        assert_eq!(result.status, SolveStatus::ResourceExhausted);
+        assert_eq!(stats.nodes_processed, 1);
+        assert_eq!(stats.lp_iters_total, 1);
+        assert_eq!(ctx.work_used(), 1);
+        assert!(ctx.check().is_ok());
     }
 
     #[test]

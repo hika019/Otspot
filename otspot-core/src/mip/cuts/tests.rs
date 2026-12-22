@@ -2719,3 +2719,30 @@ fn worker_discards_accepted_cut_rows_before_solving_a_sibling() {
     assert_eq!(NODE_COPIES.get(), 1);
     assert_eq!(p.lp.num_constraints, 1);
 }
+
+#[test]
+fn projected_cut_solves_share_budget_and_mock_clock() {
+    use otspot_num::{MockClock, ScopeBudget, SolveContext};
+    use std::{sync::Arc, time::Duration};
+    let clock = Arc::new(MockClock::new());
+    let ctx = SolveContext::root_with_clock(
+        ScopeBudget::new()
+            .with_timeout(Duration::from_secs(60))
+            .with_work_limit(3),
+        clock.clone(),
+        None,
+    );
+    let caller = SolverOptions::default().with_context(&ctx).unwrap();
+    let cold = solve_cut_lp_options(&caller, None, None);
+    let warm = tree_cut_warm_options(&caller, None, Some(20), vec![0]);
+    drop(caller);
+    assert_eq!(ctx.active_workers(), 1);
+    assert_eq!(cold.max_iters, Some(3));
+    assert_eq!(warm.max_iters, Some(3));
+    cold.charge_iteration().unwrap();
+    assert_eq!(warm.remaining_work(), Some(2));
+    clock.advance(Duration::from_secs(61));
+    assert!(cold.external_stop_requested() && warm.external_stop_requested());
+    drop((cold, warm));
+    assert_eq!(ctx.active_workers(), 0);
+}

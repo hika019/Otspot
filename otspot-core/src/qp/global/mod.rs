@@ -159,6 +159,9 @@ pub fn solve_qp_global_with_stats(
     if options.validate().is_err() {
         return (SolverResult::numerical_error(), GlobalStats::default());
     }
+    if let Some(stop) = super::projected_stop(options) {
+        return (stop, GlobalStats::default());
+    }
     // Presolve-independent bound-consistency guard for this separate public
     // entry: an empty box (lb > ub) is trivially infeasible and must be reported
     // before the spatial B&B touches the box (branching / α-BB clamps assume
@@ -167,13 +170,10 @@ pub fn solve_qp_global_with_stats(
         return (SolverResult::infeasible(), GlobalStats::default());
     }
     // deadline 計算: options.deadline 優先、無ければ timeout_secs から固定。
-    let deadline = options.deadline.or_else(|| {
-        options
-            .timeout_secs
-            .map(|s| Instant::now() + Duration::from_secs_f64(s))
-    });
-    let mut shared_opts = options.clone();
-    shared_opts.deadline = deadline;
+    let mut shared_opts = options
+        .materialize_deadline()
+        .unwrap_or_else(|| options.clone());
+    let deadline = shared_opts.deadline;
     shared_opts.timeout_secs = None;
     shared_opts.multistart = None;
     shared_opts.global_optimization = None;
@@ -270,7 +270,7 @@ pub fn solve_qp_global_with_stats(
     while let Some(node) = tree.pop() {
         #[cfg(test)]
         test_maybe_cancel_at_loop_top(&shared_opts);
-        if shared_opts.external_stop_requested() {
+        if shared_opts.external_stop_requested() || shared_opts.remaining_work() == Some(0) {
             fold_interrupted_node(&node, &mut search_incomplete, &mut discard_lb);
             break;
         }
@@ -393,7 +393,7 @@ fn frontier_exhausted(
 fn polish_deadline(base_opts: &SolverOptions) -> Instant {
     let now = Instant::now();
     match base_opts.deadline {
-        Some(d) if d > now => d,
+        Some(d) if d > now || base_opts.worker_lease.is_some() => d,
         _ => now + Duration::from_secs_f64(POLISH_TIMEOUT_SECS),
     }
 }
@@ -466,6 +466,7 @@ fn finalize_search_outcome(
     let halted_early = !tree.is_empty()
         || search_incomplete
         || opts.external_stop_requested()
+        || opts.remaining_work() == Some(0)
         || stats.nodes_processed >= cfg.max_nodes;
 
     if !halted_early {
@@ -596,7 +597,7 @@ fn compute_node_lower_bound(
     let (interval_lb, _) = interval_quadratic_bounds(problem, bounds);
     let mut lb = interval_lb;
     let mut ab_warm_out: Option<QpWarmStart> = None;
-    if should_prune(lb, incumbent_obj, gap_tol) {
+    if should_prune(lb, incumbent_obj, gap_tol) || super::projected_stop(base_opts).is_some() {
         return (lb, None);
     }
     if use_alpha_bb {
@@ -614,7 +615,7 @@ fn compute_node_lower_bound(
             ab_warm_out = ab_warm;
         }
     }
-    if let Some(session) = mc {
+    if let Some(session) = mc.filter(|_| super::projected_stop(base_opts).is_none()) {
         if let Some(mc_lb) = session.lower_bound(bounds, base_opts, deadline) {
             if mc_lb.is_finite() {
                 lb = lb.max(mc_lb);
@@ -856,6 +857,9 @@ impl SearchState {
         gap_tol: f64,
         relax_for_nonconvex: bool,
     ) {
+        if super::projected_stop(base_opts).is_some() {
+            return;
+        }
         if !self.incumbent_updated
             && matches!(
                 self.incumbent_result.status,
@@ -915,7 +919,7 @@ impl SearchState {
         // 明示キャンセル後は追加の solve を始めない (deadline 枯渇との区別は
         // `cancel_requested` の doc 参照)。乗数を復元できないので、呼び出し側の
         // ゲートが `FeasiblePoint` へ降格する — status は正直なまま。
-        if base_opts.cancel_requested() {
+        if base_opts.cancel_requested() || super::projected_stop(base_opts).is_some() {
             return;
         }
         // deadline は `base_opts` (呼び出し側の timeout_secs 契約) を素通しにし、

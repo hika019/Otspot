@@ -7,6 +7,9 @@
 
 pub(crate) mod branch;
 pub(crate) mod conflict;
+#[cfg(test)]
+mod context_tests;
+mod control;
 pub(crate) mod cut_pool;
 pub(crate) mod cuts;
 pub(crate) mod effort;
@@ -35,13 +38,14 @@ use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
 use otspot_num::SolveControl;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use branch::{
     branch_bounds, is_integer_feasible, select_branching_variable,
     select_branching_variable_reliability, split_integer_box, strong_branch_candidates,
     widest_splittable_integer, PseudocostState,
 };
+use control::{check_stop_conditions, stop_reason};
 use node::{layout_changes, MipNode};
 use queue::{NodeQueue, DIVE_FREQUENCY, DIVE_FREQUENCY_NO_INCUMBENT, MAX_DIVE_DEPTH};
 
@@ -257,34 +261,11 @@ pub fn solve_milp_with_stats(
             MipStats::default(),
         );
     }
-    // A preset cancel must stop the MILP route the same way a preset deadline
-    // expiry does. The root stages (bound probing, root structural presolve,
-    // FP, root cuts) never poll the flag, and the reduction can shrink the
-    // relaxation until the LP path takes its trivial-box shortcut and never
-    // reaches simplex's first-iteration cancel check — so the entry point is
-    // the earliest gate that is reliably on the route regardless of how easy
-    // the problem turned out to be.
-    if options.cancel_requested() {
-        return (
-            SolverResult {
-                status: SolveStatus::Timeout,
-                ..SolverResult::default()
-            },
-            MipStats::default(),
-        );
+    let opts_with_dl = control::search_options(options);
+    if let Some(status) = control::stopped(&opts_with_dl) {
+        return (no_solution_result(status), MipStats::default());
     }
-    // Establish a shared deadline before FP so that FP and B&B draw from the same
-    // budget.  Without this, each LP in FP gets a fresh `timeout_secs` window and
-    // `solve_mip_core` resets the clock again — allowing up to (MAX_FP_ITER + 1)×
-    // timeout consumption.  If the caller already set an explicit deadline, honour it.
-    let deadline = options.deadline.or_else(|| {
-        options
-            .timeout_secs
-            .map(|s| Instant::now() + Duration::from_secs_f64(s))
-    });
-    let mut opts_with_dl = options.clone();
-    opts_with_dl.deadline = deadline;
-    opts_with_dl.timeout_secs = None;
+    let deadline = opts_with_dl.deadline;
 
     // MILP-specific root presolve: coefficient propagation tightens integer bounds.
     // Presolve is skipped when there are no integer variables (pure LP fallback is
@@ -296,18 +277,30 @@ pub fn solve_milp_with_stats(
         // structural reduction — it can remove/renumber columns.)
         let mut tightened = problem.lp.bounds.clone();
         let presolve_t0 = std::time::Instant::now();
-        let presolve_ok = presolve::tighten_bounds_with_probing(
+        let presolve_ok = presolve::probe_with_control(
             &problem.lp.a,
             &problem.lp.b,
             &problem.lp.constraint_types,
             &mut tightened,
             &problem.integer_vars,
-            deadline,
+            SolveControl {
+                deadline,
+                cancel: Some(&opts_with_dl),
+            },
         );
         test_force_min_elapsed(presolve_t0);
         let presolve_elapsed = presolve_t0.elapsed();
         let presolve_ms = presolve_elapsed.as_secs_f64() * 1000.0;
         let presolve_us = presolve_elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        if let Some(status) = control::stopped(&opts_with_dl) {
+            return (
+                no_solution_result(status),
+                MipStats {
+                    root_probing_us: presolve_us,
+                    ..Default::default()
+                },
+            );
+        }
         let problem_bt: MilpProblem = match presolve_ok {
             None => {
                 // Infeasibility detected at presolve. Report the presolve time as
@@ -387,7 +380,7 @@ pub fn solve_milp_with_stats(
         // integer-feasible point, so the optimum is unchanged while the tree
         // shrinks. The added rows leave `num_vars` (hence `mask`) untouched.
         let cut_t0 = Instant::now();
-        let effective = if cfg.cuts {
+        let effective = if cfg.cuts && control::stopped(&opts_with_dl).is_none() {
             cuts::add_root_cuts(&problem_bt, &opts_with_dl, cfg)
         } else {
             problem_bt
@@ -453,6 +446,10 @@ pub fn solve_miqp_with_stats(
             MipStats::default(),
         );
     }
+    let options = &control::search_options(options);
+    if let Some(status) = control::stopped(options) {
+        return (no_solution_result(status), MipStats::default());
+    }
     if !problem.is_convex() {
         return (nonconvex_result(), MipStats::default());
     }
@@ -480,9 +477,21 @@ pub fn solve_miqp_with_stats(
             &problem.qp.constraint_types,
             &problem.qp.bounds,
             &mask,
+            SolveControl {
+                deadline: options.deadline,
+                cancel: Some(options),
+            },
         ) {
-            None => return (SolverResult::infeasible(), MipStats::default()),
-            Some(tightened) if tightened != problem.qp.bounds => {
+            Err(presolve::NodePropStop::Interrupted) => {
+                return (
+                    no_solution_result(SolveStatus::Timeout),
+                    MipStats::default(),
+                )
+            }
+            Err(presolve::NodePropStop::Infeasible) => {
+                return (SolverResult::infeasible(), MipStats::default())
+            }
+            Ok(tightened) if tightened != problem.qp.bounds => {
                 let mut qp_bt = problem.qp.clone();
                 qp_bt.bounds = tightened;
                 let problem_bt = MiqpProblem {
@@ -491,7 +500,7 @@ pub fn solve_miqp_with_stats(
                 };
                 return session::solve_miqp_tree(&problem_bt, options, cfg, mask);
             }
-            Some(_) => {
+            Ok(_) => {
                 return session::solve_miqp_tree(problem, options, cfg, mask);
             }
         }
@@ -556,6 +565,9 @@ fn measure_strong_branch_scores<R: Relaxation>(
     }
     trial.extend_from_slice(parent_bounds);
     for &j in candidates {
+        if control::stopped(shared).is_some() {
+            break;
+        }
         let v = parent_sol[j];
         let (down_bounds, up_bounds) = branch::branch_bounds(parent_bounds, j, v);
         if !branch::contains_integer(down_bounds[j]) || !branch::contains_integer(up_bounds[j]) {
@@ -576,9 +588,14 @@ fn measure_strong_branch_scores<R: Relaxation>(
         trial[j] = down_bounds[j];
         let r_down = solve_relaxation_with_scaling_retry(problem, &trial, down_o, down_ro);
         trial[j] = up_bounds[j];
-        let r_up = solve_relaxation_with_scaling_retry(problem, &trial, up_o, up_ro);
+        let r_up = if let Some(status) = control::stopped(shared) {
+            no_solution_result(status)
+        } else {
+            stats.strong_branch_lp_solves += 1;
+            solve_relaxation_with_scaling_retry(problem, &trial, up_o, up_ro)
+        };
         trial[j] = parent_bounds[j];
-        stats.strong_branch_lp_solves += 2;
+        stats.strong_branch_lp_solves += 1;
         stats.strong_branch_us = stats
             .strong_branch_us
             .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
@@ -640,6 +657,7 @@ fn solve_relaxation_with_scaling_retry<R: Relaxation>(
     if fast_opts.use_ruiz_scaling
         || !needs_scaled_retry(&res)
         || deadline_reached(fast_opts.deadline)
+        || control::stopped(retry_opts).is_some()
     {
         return res;
     }
@@ -664,7 +682,7 @@ fn solve_relaxation_with_scaling_retry<R: Relaxation>(
                 return res;
             }
             capped_retry_opts = retry_opts.clone();
-            capped_retry_opts.max_iters = Some(remaining);
+            capped_retry_opts.max_iters = control::limit(retry_opts, Some(remaining));
             &capped_retry_opts
         }
         None => retry_opts,
@@ -742,21 +760,18 @@ fn prepare_mip_search<R: Relaxation>(
         ..MipStats::default()
     };
 
-    let deadline = options.deadline.or_else(|| {
-        options
-            .timeout_secs
-            .map(|s| Instant::now() + Duration::from_secs_f64(s))
-    });
-    let mut shared = options.clone();
-    shared.deadline = deadline;
+    let mut shared = control::search_options(options);
     shared.share_kkt_budget();
-    shared.timeout_secs = None;
+    let deadline = shared.deadline;
     shared.multistart = None;
     shared.global_optimization = None;
 
     if problem.integer_vars().is_empty() {
         return Err(Box::new((
-            problem.solve(problem.root_bounds(), &shared),
+            match control::stopped(&shared) {
+                Some(status) => no_solution_result(status),
+                None => problem.solve(problem.root_bounds(), &shared),
+            },
             stats,
         )));
     }
@@ -859,6 +874,7 @@ pub(crate) struct SearchState {
     proof_uncertain: bool,
     deadline_stop: bool,
     resource_stop: bool,
+    work_stop: bool,
     maxnodes_stop: bool,
     unbounded: bool,
     nodes_since_dive: usize,
@@ -889,6 +905,7 @@ impl SearchState {
             proof_uncertain: false,
             deadline_stop: false,
             resource_stop: false,
+            work_stop: false,
             maxnodes_stop: false,
             unbounded: false,
             nodes_since_dive: 0,
@@ -1097,9 +1114,11 @@ fn solve_node_relaxation<R: Relaxation>(
     if let Some(ws) = node.basis() {
         node_options.warm_start = Some(ws.clone());
     }
-    if let Some(limit) = cfg.max_lp_iters {
-        node_options.max_iters = Some(limit.saturating_sub(stats.lp_iters_total));
-    }
+    node_options.max_iters = control::limit(
+        shared,
+        cfg.max_lp_iters
+            .map(|limit| limit.saturating_sub(stats.lp_iters_total)),
+    );
     let res = if node_options.use_ruiz_scaling {
         problem.solve(solve_bounds, &node_options)
     } else {
@@ -1179,69 +1198,6 @@ fn propagate_node_bounds<R: Relaxation>(
         stats.propagation_pruned += 1;
     }
     result
-}
-
-enum StopReason {
-    Nodes,
-    Time,
-}
-
-fn stop_reason(
-    shared: &SolverOptions,
-    cfg: &MipConfig,
-    nodes_done: usize,
-    iters: u64,
-) -> Option<StopReason> {
-    if shared.external_stop_requested() || deadline_reached(shared.deadline) {
-        Some(StopReason::Time)
-    } else if nodes_done >= cfg.max_nodes {
-        Some(StopReason::Nodes)
-    } else if cfg.max_lp_iters.is_some_and(|limit| iters >= limit) {
-        Some(StopReason::Time)
-    } else {
-        None
-    }
-}
-
-/// Node-loop stop conditions (deadline / `max_nodes` / deterministic
-/// `max_lp_iters`), checked once per popped node before any other
-/// processing. Returns `true` when the loop must stop; on stop, folds
-/// `node`'s bound into the open region, sets the matching stop flag, ends
-/// any active dive, and flushes `node_loop_other_us` for this iteration.
-///
-/// The `max_lp_iters` stop (Phase 1d, P1-B) is a fixed cap on this solve's
-/// own node-relaxation simplex iterations, set on RINS/RENS/local-branching
-/// sub-MIP configs (see `heuristics::SUB_MIP_MAX_LP_ITERS`) so their
-/// termination point does not depend on wall-clock timing; it is treated
-/// identically to deadline expiry.
-/// `nodes_done` is the node count `cfg.max_nodes` is compared against: the
-/// serial driver passes its own `stats.nodes_processed`; a parallel worker
-/// passes the search-wide total, so the cap bounds the whole tree rather than
-/// each worker's private share.
-fn check_stop_conditions(
-    ctx: &SearchCtx<'_>,
-    node: &MipNode,
-    s: &mut SearchState,
-    nodes_done: usize,
-    iter_t0: Instant,
-    iter_before: MipStats,
-) -> bool {
-    let reason = stop_reason(ctx.shared, ctx.cfg, nodes_done, s.stats.lp_iters_total);
-    let Some(reason) = reason else {
-        return false;
-    };
-    s.open_lb = s.open_lb.min(node.lower_bound);
-    s.had_open = true;
-    if matches!(reason, StopReason::Nodes) {
-        s.maxnodes_stop = true;
-    } else {
-        s.deadline_stop = true;
-    }
-    if s.q.is_diving() {
-        s.q.end_dive();
-    }
-    flush_loop_other(&mut s.stats, iter_t0, iter_before);
-    true
 }
 
 /// Process exactly one popped node: stop-condition checks, dive bookkeeping,
@@ -1354,10 +1310,11 @@ fn run_node<R: Relaxation>(
             return NodeLoop::Break;
         }
     }
-    if ctx.shared.external_stop_requested() {
+    if let Some(status) = control::stopped(ctx.shared) {
         s.open_lb = s.open_lb.min(node.lower_bound);
         s.had_open = true;
-        s.deadline_stop = true;
+        s.deadline_stop = status == SolveStatus::Timeout;
+        s.work_stop = status == SolveStatus::MaxIterations;
         return NodeLoop::Break;
     }
     let solve_bounds: &[(f64, f64)] = &node.var_bounds;
@@ -1381,6 +1338,19 @@ fn run_node<R: Relaxation>(
     // multiple).
     maybe_reset_separation_dry_streak(&mut s.stats);
 
+    // A completed proof can consume the last unit. An incomplete relaxation
+    // with no remaining work leaves this region open, including the last leaf.
+    if needs_scaled_retry(&res)
+        && res.status != SolveStatus::Timeout
+        && ctx.shared.remaining_work() == Some(0)
+    {
+        s.open_lb = s.open_lb.min(node.lower_bound);
+        s.had_open = true;
+        s.deadline_stop = ctx.shared.external_stop_requested();
+        s.work_stop = !s.deadline_stop;
+        flush_loop_other(&mut s.stats, iter_t0, iter_before);
+        return NodeLoop::Break;
+    }
     match dispatch_relaxation_status(
         &res,
         &node,
@@ -1491,14 +1461,15 @@ pub(crate) fn solve_mip_dispatch<R: Relaxation + Sync>(
     mask: Vec<bool>,
     initial_incumbent: Option<SolverResult>,
 ) -> (SolverResult, MipStats) {
-    if options.threads >= 2 && cfg.max_lp_iters.is_none() {
+    let threads = options.effective_threads();
+    if threads >= 2 && cfg.max_lp_iters.is_none() && control::stopped(options).is_none() {
         return parallel::solve_mip_parallel(
             problem,
             options,
             cfg,
             mask,
             initial_incumbent,
-            options.threads,
+            threads,
         );
     }
     solve_mip_core(problem, options, cfg, mask, initial_incumbent)
@@ -1582,6 +1553,7 @@ pub(crate) struct SearchOutcome {
     unbounded: bool,
     deadline_stop: bool,
     resource_stop: bool,
+    work_stop: bool,
     maxnodes_stop: bool,
     proof_uncertain: bool,
 }
@@ -1596,6 +1568,7 @@ impl SearchOutcome {
             unbounded: false,
             deadline_stop: false,
             resource_stop: false,
+            work_stop: false,
             maxnodes_stop: false,
             proof_uncertain: false,
         }
@@ -1608,6 +1581,7 @@ impl SearchOutcome {
             unbounded: s.unbounded,
             deadline_stop: s.deadline_stop,
             resource_stop: s.resource_stop,
+            work_stop: s.work_stop,
             maxnodes_stop: s.maxnodes_stop,
             proof_uncertain: s.proof_uncertain,
         }
@@ -1623,6 +1597,7 @@ impl SearchOutcome {
         self.unbounded |= other.unbounded;
         self.deadline_stop |= other.deadline_stop;
         self.resource_stop |= other.resource_stop;
+        self.work_stop |= other.work_stop;
         self.maxnodes_stop |= other.maxnodes_stop;
         self.proof_uncertain |= other.proof_uncertain;
     }
@@ -1647,6 +1622,7 @@ fn finalize_mip_result<R: Relaxation>(
         unbounded,
         deadline_stop,
         resource_stop,
+        work_stop,
         maxnodes_stop,
         proof_uncertain,
     } = outcome;
@@ -1661,7 +1637,7 @@ fn finalize_mip_result<R: Relaxation>(
         Some(b) => open_lb.min(b),
         None => open_lb,
     };
-    let interrupted = deadline_stop || resource_stop || maxnodes_stop;
+    let interrupted = deadline_stop || resource_stop || work_stop || maxnodes_stop;
     // Codex review (P0 follow-up): `remaining_lb == +inf` means either (a)
     // fully resolved (`open_lb` untouched, `had_open` never fired — the same
     // condition `finalize_no_incumbent` uses for `fully_resolved` below),
@@ -1682,6 +1658,7 @@ fn finalize_mip_result<R: Relaxation>(
             let proven = !proof_uncertain
                 && (fully_resolved || within_gap(inc_obj, remaining_lb, cfg.gap_tol));
             inc.solution = round_integers(inc.solution, problem.integer_vars());
+            inc.bound_gap_cert = None;
             inc.status = if resource_stop && !deadline_stop {
                 SolveStatus::ResourceExhausted
             } else if proven {
@@ -1697,6 +1674,8 @@ fn finalize_mip_result<R: Relaxation>(
                 SolveStatus::Optimal
             } else if deadline_stop {
                 SolveStatus::Timeout
+            } else if work_stop {
+                SolveStatus::MaxIterations
             } else {
                 SolveStatus::SuboptimalSolution
             };

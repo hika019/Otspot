@@ -135,6 +135,9 @@ pub(crate) fn crossover_dual_from_primal(
     x_star: &[f64],
     caller: &SolverOptions,
 ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    if caller.projected_stop_status().is_some() {
+        return None;
+    }
     let deadline = caller.deadline;
     let t_total = std::time::Instant::now();
     let sf = build_standard_form(problem);
@@ -153,13 +156,7 @@ pub(crate) fn crossover_dual_from_primal(
         sf.a.values().len()
     ));
 
-    let options = SolverOptions {
-        deadline,
-        warm_start: None,
-        cancel_flag: caller.cancel_flag.clone(),
-        extra_cancel_flags: caller.extra_cancel_flags.clone(),
-        ..Default::default()
-    };
+    let options = crossover_options(caller);
 
     // (1) x_star → standard-form primal x_std (variable shifts / free-var splits).
     let mut x_std = vec![0.0_f64; n_total];
@@ -229,12 +226,8 @@ pub(crate) fn crossover_dual_from_primal(
         }
     }
     let n_ext = art;
-    // tr/tc/tv are always pushed in lockstep triples (length match by construction);
-    // tv entries are either sf.a values (already finite: LpProblem/build_standard_form
-    // validate/preserve finiteness, no new arithmetic here — unlike bound_mccormick's
-    // McCormick coefficient synthesis) or the literal artificial-column 1.0; row
-    // indices come from sf.a (< m) or `i in 0..m`; col indices are `j in 0..n_total`
-    // or `art`, both < n_ext since n_ext is art's final post-loop value.
+    // Each triple copies a validated standard-form entry or appends an
+    // artificial unit column. The final artificial index gives n_ext.
     let a_ext = CscMatrix::from_triplets(&tr, &tc, &tv, m, n_ext)
         .expect("tr/tc/tv are length-matched, finite, and in-bounds by construction");
     trace_crossover(format_args!(
@@ -268,7 +261,7 @@ pub(crate) fn crossover_dual_from_primal(
         let mut seat_pivots = 0usize;
         for (_xj, j) in active {
             if options.external_stop_requested() {
-                break;
+                return None;
             }
             let (col_rows, col_vals) = a_ext.column(j);
             let mut d_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), m);
@@ -309,6 +302,9 @@ pub(crate) fn crossover_dual_from_primal(
         ));
     }
 
+    if options.projected_stop_status().is_some() {
+        return None;
+    }
     // (4) Reconcile x_B = B⁻¹b from a fresh LU (also detects a singular basis).
     let t_reconcile = std::time::Instant::now();
     let mut x_b = vec![0.0_f64; m];
@@ -326,11 +322,7 @@ pub(crate) fn crossover_dual_from_primal(
         deadline,
     )
     .ok()?;
-    for v in x_b.iter_mut() {
-        if *v < 0.0 {
-            *v = 0.0;
-        }
-    }
+    clamp_negative_basics(&mut x_b);
     trace_crossover(format_args!(
         "reconcile1 stage={:.3}s total={:.3}s",
         t_reconcile.elapsed().as_secs_f64(),
@@ -431,15 +423,14 @@ pub(crate) fn crossover_dual_from_primal(
             crossover_dual_infeasibility_detail(problem, &vertex1, &dual1)
         ));
     }
+    if options.external_stop_requested() {
+        return None;
+    }
     if df1 <= crate::qp::certificate::LP_CERT_TOL {
         return Some((vertex1, dual1, rc1));
     }
 
-    for v in x_b.iter_mut() {
-        if *v < 0.0 {
-            *v = 0.0;
-        }
-    }
+    clamp_negative_basics(&mut x_b);
     let mut pricing2 = SteepestEdgePricing::new(n_ext);
     let mut iters2 = 0usize;
     let t_phase2 = std::time::Instant::now();
@@ -462,6 +453,9 @@ pub(crate) fn crossover_dual_from_primal(
         true,
         Some(crate::qp::certificate::LP_CERT_TOL),
     );
+    if options.external_stop_requested() {
+        return None;
+    }
     match phase2 {
         SimplexOutcome::Optimal(_, mut y2) => {
             trace_crossover(format_args!(
@@ -482,7 +476,7 @@ pub(crate) fn crossover_dual_from_primal(
             )
             .is_err()
             {
-                return Some((vertex1, dual1, rc1));
+                return (!options.external_stop_requested()).then_some((vertex1, dual1, rc1));
             }
             let vertex2 = extract_solution(&sf, &basis, &x_b, &[]);
             let (dual2, rc2, _) = extract_dual_info(&sf, problem, &y2, &vertex2, &row_scale);
@@ -558,6 +552,26 @@ pub(crate) fn crossover_dual_from_primal(
             }
         }
     }
+    .filter(|_| !options.external_stop_requested())
+}
+
+fn clamp_negative_basics(x_b: &mut [f64]) {
+    for v in x_b.iter_mut() {
+        if *v < 0.0 {
+            *v = 0.0;
+        }
+    }
+}
+
+fn crossover_options(caller: &SolverOptions) -> SolverOptions {
+    SolverOptions {
+        deadline: caller.deadline,
+        cancel_flag: caller.cancel_flag.clone(),
+        extra_cancel_flags: caller.extra_cancel_flags.clone(),
+        worker_lease: caller.worker_lease.clone(),
+        solve_context: caller.solve_context.clone(),
+        ..Default::default()
+    }
 }
 
 pub(crate) fn crossover_dual_from_primal_with_dual_warm_start(
@@ -566,7 +580,7 @@ pub(crate) fn crossover_dual_from_primal_with_dual_warm_start(
     ipm_dual_prove: Option<&[f64]>,
     caller: &SolverOptions,
 ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-    if caller.external_stop_requested() {
+    if caller.stop_status().is_some() {
         return None;
     }
     let warm = ipm_dual_prove.and_then(|y_prove| {
@@ -586,6 +600,9 @@ pub(crate) fn crossover_dual_from_primal_with_dual_warm_start(
         Some((df, x_star.to_vec(), y_simplex, rc))
     });
 
+    if caller.external_stop_requested() {
+        return None;
+    }
     if let Some((df, vertex, dual, rc)) = warm.as_ref() {
         if *df <= crate::qp::certificate::LP_CERT_TOL {
             trace_crossover(format_args!("warm_ipm_dual accept df={:.3e}", df));
@@ -615,6 +632,7 @@ pub(crate) fn crossover_dual_from_primal_with_dual_warm_start(
             Some((warm_vertex, warm_dual, warm_rc))
         }
     }
+    .filter(|_| !caller.external_stop_requested())
 }
 
 #[cfg(test)]
@@ -742,6 +760,117 @@ mod crossover_tests {
             vec![(0.0, f64::INFINITY), (0.0, f64::INFINITY)],
         );
         assert_crossover_complementary(&p, &[1.0, 1.0], "degenerate");
+    }
+
+    #[test]
+    fn projected_crossover_discards_interrupted_seating_and_warm_dual() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        #[derive(Debug)]
+        struct ExpiresAfterEntry(Instant, AtomicUsize);
+        impl otspot_num::Clock for ExpiresAfterEntry {
+            fn now(&self) -> Instant {
+                if self
+                    .1
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    .is_err()
+                {
+                    self.0 + Duration::from_secs(61)
+                } else {
+                    self.0
+                }
+            }
+        }
+
+        // min 0 on [0,1]. Both x*=1 and the initial slack basis x=0 are
+        // optimal, so dual feasibility alone cannot detect interrupted seating.
+        let p = lp(
+            vec![0.],
+            &[0],
+            &[0],
+            &[1.],
+            vec![1.],
+            vec![ConstraintType::Le],
+            vec![(0., f64::INFINITY)],
+        );
+        for warm in [false, true] {
+            let clock = Arc::new(ExpiresAfterEntry(
+                Instant::now(),
+                AtomicUsize::new(usize::MAX),
+            ));
+            let ctx = otspot_num::SolveContext::root_with_clock(
+                otspot_num::ScopeBudget::new().with_timeout(Duration::from_secs(60)),
+                clock.clone(),
+                None,
+            );
+            let opts = SolverOptions::default().with_context(&ctx).unwrap();
+            // Exactly one more live read, admitting the operation.
+            clock.1.store(1, Ordering::SeqCst);
+            let candidate = if warm {
+                super::crossover_dual_from_primal_with_dual_warm_start(
+                    &p,
+                    &[1.],
+                    Some(&[0.]),
+                    &opts,
+                )
+            } else {
+                crossover_dual_from_primal(&p, &[1.], &opts)
+            };
+            assert!(candidate.is_none());
+        }
+    }
+
+    #[test]
+    fn projected_crossover_charges_the_shared_work_ledger() {
+        use otspot_num::{ScopeBudget, SolveContext};
+        // Both structural columns are zero at x*, so Phase I must remove
+        // the artificial before accepting the optimum of min x1 s.t. x1=x2.
+        let p = lp(
+            vec![1.0, 0.0],
+            &[0, 0],
+            &[0, 1],
+            &[1.0, -1.0],
+            vec![0.0],
+            vec![ConstraintType::Eq],
+            vec![(0.0, f64::INFINITY); 2],
+        );
+        let ctx = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+        let opts = SolverOptions::default().with_context(&ctx).unwrap();
+        let _ = crossover_dual_from_primal(&p, &[0.; 2], &opts);
+        assert_eq!(ctx.work_used(), 1);
+        assert!(crossover_dual_from_primal(&p, &[0.; 2], &opts).is_none());
+        assert_eq!(ctx.work_used(), 1);
+    }
+
+    #[test]
+    fn projected_crossover_respects_the_parent_clock_without_a_pivot() {
+        use otspot_num::{MockClock, ScopeBudget, SolveContext};
+        use std::{sync::Arc, time::Duration};
+        let p = lp(
+            vec![1.],
+            &[0],
+            &[0],
+            &[1.],
+            vec![1.],
+            vec![ConstraintType::Eq],
+            vec![(0., f64::INFINITY)],
+        );
+        let clock = Arc::new(MockClock::new());
+        let ctx = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(Duration::from_secs(60)),
+            clock.clone(),
+            None,
+        );
+        let opts = SolverOptions::default().with_context(&ctx).unwrap();
+        assert!(crossover_dual_from_primal(&p, &[1.], &opts).is_some());
+        clock.advance(Duration::from_secs(61));
+        assert!(crossover_dual_from_primal(&p, &[1.], &opts).is_none());
     }
 
     #[test]

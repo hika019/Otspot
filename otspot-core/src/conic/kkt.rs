@@ -851,6 +851,13 @@ fn aux_behind_last_dz(base: &KktSkeleton, blk: &Blocks, perm: &[usize]) -> Vec<u
 }
 
 impl KktCaches {
+    pub(super) fn start_iteration(&self) -> Result<(), otspot_num::StopReason> {
+        if self.memory.work_limit().is_some() {
+            self.memory.charge_work(1)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn exhausted(&self) -> bool {
         self.memory.stop_reason() == Some(otspot_num::StopReason::MemoryBudgetExceeded)
     }

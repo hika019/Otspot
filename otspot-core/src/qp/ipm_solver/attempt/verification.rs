@@ -150,3 +150,67 @@ pub(super) fn structural(outcome: &IpmOutcome) -> Option<Structural<'_>> {
         _ => None,
     }
 }
+
+/// Column scaling changes the additive unit in relative KKT residuals.
+/// A certificate in those coordinates cannot certify the restored iterate.
+pub(super) fn verify_unscaled(
+    mut result: super::SolverResult,
+    problem: &super::QpProblem,
+    eliminated_cols: &[bool],
+    options: &super::SolverOptions,
+) -> super::SolverResult {
+    if !matches!(
+        result.status,
+        SolveStatus::Optimal | SolveStatus::LocallyOptimal | SolveStatus::SuboptimalSolution
+    ) {
+        return result;
+    }
+    if !result.objective.is_finite()
+        || result.solution.len() != problem.bounds.len()
+        || result.dual_solution.len() != problem.b.len()
+        || result.bound_duals.len() != bound_dual_len(&problem.bounds)
+        || !result
+            .solution
+            .iter()
+            .chain(&result.dual_solution)
+            .chain(&result.bound_duals)
+            .all(|v| v.is_finite())
+    {
+        return super::SolverResult {
+            iterations: result.iterations,
+            ..super::SolverResult::numerical_error()
+        };
+    }
+    let view = ProblemView {
+        eliminated_cols,
+        ..ProblemView::from_problem(problem)
+    };
+    let eps = options.ipm_eps();
+    let check = |point: &super::SolverResult| {
+        let x = &point.solution;
+        let y = &point.dual_solution;
+        let z = &point.bound_duals;
+        prove_optimal(&view, x, y, z, gap_from_view(&view, x, y, z), eps)
+    };
+    let mut proof = check(&result);
+    if let Err(failure) = &proof {
+        if failure.stationarity_rel > eps && !options.external_stop_requested() {
+            let saved = result.dual_solution.clone();
+            crate::qp::refine_dual_lsq(problem, &mut result, eliminated_cols, Some(options));
+            if result.dual_solution != saved {
+                proof = check(&result);
+                if proof.is_err() {
+                    result.dual_solution = saved;
+                }
+            }
+        }
+    }
+    if proof.is_ok() && eps <= super::QP_GUARD_CATASTROPHIC_TOL {
+        return result;
+    }
+    result = super::guard_qp_optimal(result, problem, eliminated_cols);
+    if proof.is_err() && result.status != SolveStatus::NumericalError {
+        result.status = SolveStatus::Stalled;
+    }
+    result
+}
