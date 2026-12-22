@@ -1,5 +1,5 @@
 // QpPresolveResult is the canonical early-exit sentinel for QP presolve steps.
-// It is large (536 bytes) because it carries the reduced problem state, but it is
+// It is large because it carries the reduced problem state, but it is
 // a short-lived computation result never stored long-term; boxing would complicate
 // every caller without reducing peak memory.
 #![allow(clippy::result_large_err)]
@@ -27,5 +27,6 @@ mod tests;
 mod tests_per_step;
 
 pub use driver::run_qp_presolve_phase1;
+pub(super) use finalize::restrict_matrix;
 pub(crate) use state::QpPostsolveStep;
 pub use state::{QpPresolveResult, QpPresolveStatus};

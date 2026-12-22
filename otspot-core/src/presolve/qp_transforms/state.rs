@@ -71,6 +71,8 @@ pub struct QpPresolveResult {
     /// Number of independent variable blocks (1 = not separable).
     pub block_components: usize,
     pub ruiz_scaler: Option<RuizScaler>,
+    /// Move the pre-scaling constraints into Phase 2 for exact rank proofs.
+    pub(crate) rank_source: Option<(otspot_num::sparse::CscMatrix, Vec<f64>)>,
     /// `true` when phase-1's fixpoint loop exhausted `presolve_max_pass`
     /// passes without reaching a stable fixpoint. `reduced` is valid either
     /// way — this only flags that further passes might have reduced it more.
@@ -97,6 +99,7 @@ impl QpPresolveResult {
             is_diagonal_q: false,
             block_components: 1,
             ruiz_scaler: None,
+            rank_source: None,
             pass_limit_hit: false,
         }
     }

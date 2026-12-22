@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3797 testcases, 45 ignored
+# totals: 3812 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -855,6 +855,22 @@ otspot-core	presolve::postsolve::recover_removed_row_dual_tests::run_postsolve_p
 otspot-core	presolve::postsolve::recover_removed_row_dual_tests::run_postsolve_rejects_short_reduced_dual	active
 otspot-core	presolve::postsolve::recover_removed_row_dual_tests::run_postsolve_rejects_short_reduced_solution	active
 otspot-core	presolve::qp_phase2::qr_stop_sentinels::tests::qr_per_item_stop_checks_bound_the_pre_elimination_leak	active
+otspot-core	presolve::qp_phase2::rank_tests::binary_products_do_not_round_or_overflow	active
+otspot-core	presolve::qp_phase2::rank_tests::cancellation_after_a_verified_dependency_discards_entire_reduction	active
+otspot-core	presolve::qp_phase2::rank_tests::exact_rhs_gap_even_below_old_tolerance_is_a_contradiction	active
+otspot-core	presolve::qp_phase2::rank_tests::exhausted_limits_discard_verified_prefix	active
+otspot-core	presolve::qp_phase2::rank_tests::narrow_band_does_not_imply_an_equality	active
+otspot-core	presolve::qp_phase2::rank_tests::near_dependency_does_not_relax_the_feasible_set	active
+otspot-core	presolve::qp_phase2::rank_tests::near_dependency_with_distinct_rhs_is_feasible	active
+otspot-core	presolve::qp_phase2::rank_tests::non_unit_opposites_and_rational_dependency	active
+otspot-core	presolve::qp_phase2::rank_tests::nonzero_tiny_pivot_is_independent_on_free_variables	active
+otspot-core	presolve::qp_phase2::rank_tests::phase_one_rebuild_keeps_tiny_quadratic_terms	active
+otspot-core	presolve::qp_phase2::rank_tests::phase_one_rebuild_preserves_the_only_independent_coefficient	active
+otspot-core	presolve::qp_phase2::rank_tests::public_phase_one_edits_invalidate_the_unscaled_witness	active
+otspot-core	presolve::qp_phase2::rank_tests::rounded_scaling_does_not_manufacture_a_dependency	active
+otspot-core	presolve::qp_phase2::rank_tests::ruiz_recovery_certifies_original_stationarity	active
+otspot-core	presolve::qp_phase2::rank_tests::sparse_chain_above_dense_limit	active
+otspot-core	presolve::qp_phase2::rank_tests::witness_overflow_keeps_the_unverified_pair	active
 otspot-core	presolve::qp_phase2::tests::equality_constraint_qr_detects_inconsistency_amid_large_rhs_cancellation	active
 otspot-core	presolve::qp_phase2::tests::equality_constraint_qr_detects_inconsistent_nonsingleton_triple	active
 otspot-core	presolve::qp_phase2::tests::equality_constraint_qr_detects_inconsistent_nonsingleton_triple_at_1e10_scale	active
@@ -872,7 +888,6 @@ otspot-core	presolve::qp_phase2::tests::test_cancellable_rechecks_after_work_not
 otspot-core	presolve::qp_phase2::tests::test_cancellable_runs_work_when_never_cancelled	active
 otspot-core	presolve::qp_phase2::tests::test_cancellable_skips_work_when_preset_before_call	active
 otspot-core	presolve::qp_phase2::tests::test_constraint_precond_scales_large_rows	active
-otspot-core	presolve::qp_phase2::tests::test_equality_constraint_qr_mid_loop_cancel_aborts_without_dropping_rows	active
 otspot-core	presolve::qp_phase2::tests::test_equality_constraint_qr_redundant_removal	active
 otspot-core	presolve::qp_phase2::tests::test_run_qp_presolve_phase2_no_crash	active
 otspot-core	presolve::qp_phase2::tests::test_run_qp_presolve_phase2_tail_stops_at_cancellation_point	active

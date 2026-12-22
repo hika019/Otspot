@@ -71,9 +71,10 @@ pub(super) fn build_result(
         }
     }
 
-    let (Ok(a_new), Ok(q_new)) = (
-        build_reduced_a(prob, &ws, &col_map, &row_map, n, m_new, n_new),
-        build_reduced_q(prob, &ws, &col_map, n, n_new),
+    let poll = || (!opts.external_stop_requested()).then_some(());
+    let (Some(a_new), Some(q_new)) = (
+        restrict_matrix(&prob.a, &row_map, Some(&col_map), m_new, n_new, poll),
+        restrict_matrix(&prob.q, &col_map, Some(&col_map), n_new, n_new, poll),
     ) else {
         return QpPresolveResult::no_reduction(prob);
     };
@@ -98,9 +99,14 @@ pub(super) fn build_result(
 
     // Skip large-coeff rescaling when Ruiz is enabled — chaining the two makes the
     // composite amplification uncontrollable.
-    apply_large_coeff_if_needed(opts, &mut reduced, &mut ws.postsolve_stack);
+    let original = apply_large_coeff_if_needed(opts, &mut reduced, &mut ws.postsolve_stack);
 
-    let ruiz_scaler_opt = maybe_apply_ruiz(opts, &mut reduced, n_new, m_new);
+    let (ruiz_scaler_opt, raw) = match maybe_apply_ruiz(opts, &mut reduced, n_new, m_new) {
+        Some((scaler, raw)) => (Some(scaler), Some(raw)),
+        None => (None, original),
+    };
+    let rank_source =
+        raw.filter(|_| opts.presolve_phase2 && super::super::qp_phase2::can_retain(&reduced));
 
     QpPresolveResult {
         reduced,
@@ -117,89 +123,73 @@ pub(super) fn build_result(
         is_diagonal_q: detected_diagonal_q,
         block_components: detected_block_components,
         ruiz_scaler: ruiz_scaler_opt,
+        rank_source,
         pass_limit_hit,
     }
 }
 
-fn build_reduced_a(
-    prob: &QpProblem,
-    ws: &Workspace,
-    col_map: &[Option<usize>],
-    row_map: &[Option<usize>],
+/// Stable deletion preserves canonical CSC order. Re-ingesting triplets
+/// would discard nonzero coefficients below the input sparsity tolerance.
+pub(in crate::presolve) fn restrict_matrix(
+    a: &CscMatrix,
+    rows: &[Option<usize>],
+    cols: Option<&[Option<usize>]>,
+    m: usize,
     n: usize,
-    m_new: usize,
-    n_new: usize,
-) -> Result<CscMatrix, otspot_num::SolverError> {
-    let mut trip_rows: Vec<usize> = Vec::new();
-    let mut trip_cols: Vec<usize> = Vec::new();
-    let mut trip_vals: Vec<f64> = Vec::new();
-    for j in 0..n {
-        if ws.removed_cols[j] {
+    mut tick: impl FnMut() -> Option<()>,
+) -> Option<CscMatrix> {
+    if m == a.nrows() && n == a.ncols() {
+        tick()?;
+        return Some(a.clone());
+    }
+    let mut ptr = Vec::with_capacity(n.checked_add(1)?);
+    ptr.push(0);
+    let kept = |j: usize| cols.is_none_or(|map| map[j].is_some());
+    let mut nnz = 0;
+    for j in 0..a.ncols() {
+        tick()?;
+        if !kept(j) {
             continue;
         }
-        let jj = col_map[j].unwrap();
-        let start = prob.a.col_ptr()[j];
-        let end = prob.a.col_ptr()[j + 1];
-        for k in start..end {
-            let row = prob.a.row_ind()[k];
-            if ws.removed_rows[row] {
-                continue;
+        for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
+            tick()?;
+            if rows[a.row_ind()[k]].is_some() {
+                nnz += 1;
             }
-            let ii = row_map[row].unwrap();
-            trip_rows.push(ii);
-            trip_cols.push(jj);
-            trip_vals.push(prob.a.values()[k]);
+        }
+        ptr.push(nnz);
+    }
+    let mut index = Vec::with_capacity(nnz);
+    let mut values = Vec::with_capacity(nnz);
+    for j in 0..a.ncols() {
+        tick()?;
+        if !kept(j) {
+            continue;
+        }
+        for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
+            tick()?;
+            if let Some(i) = rows[a.row_ind()[k]] {
+                let v = a.values()[k];
+                if !v.is_finite() {
+                    return None;
+                }
+                index.push(i);
+                values.push(v);
+            }
         }
     }
-    if trip_rows.is_empty() {
-        Ok(CscMatrix::new(m_new, n_new))
-    } else {
-        CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m_new, n_new)
-    }
+    Some(CscMatrix::from_raw_parts(m, n, ptr, index, values))
 }
 
-fn build_reduced_q(
-    prob: &QpProblem,
-    ws: &Workspace,
-    col_map: &[Option<usize>],
-    n: usize,
-    n_new: usize,
-) -> Result<CscMatrix, otspot_num::SolverError> {
-    let mut trip_rows: Vec<usize> = Vec::new();
-    let mut trip_cols: Vec<usize> = Vec::new();
-    let mut trip_vals: Vec<f64> = Vec::new();
-    for j in 0..n {
-        if ws.removed_cols[j] {
-            continue;
-        }
-        let jj = col_map[j].unwrap();
-        let start = prob.q.col_ptr()[j];
-        let end = prob.q.col_ptr()[j + 1];
-        for k in start..end {
-            let row = prob.q.row_ind()[k];
-            if ws.removed_cols[row] {
-                continue;
-            }
-            let ii = col_map[row].unwrap();
-            trip_rows.push(ii);
-            trip_cols.push(jj);
-            trip_vals.push(prob.q.values()[k]);
-        }
-    }
-    if trip_rows.is_empty() {
-        Ok(CscMatrix::new(n_new, n_new))
-    } else {
-        CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, n_new, n_new)
-    }
-}
+type Constraints = (CscMatrix, Vec<f64>);
 
 fn apply_large_coeff_if_needed(
     opts: &SolverOptions,
     reduced: &mut QpProblem,
     postsolve_stack: &mut super::state::QpPostsolveStack,
-) {
+) -> Option<Constraints> {
     if opts.use_ruiz_scaling {
-        return;
+        return None;
     }
 
     let n_new = reduced.num_vars;
@@ -216,10 +206,12 @@ fn apply_large_coeff_if_needed(
             reduced.bounds.clone(),
             reduced.constraint_types.clone(),
         ) {
-            *reduced = p;
+            let old = std::mem::replace(reduced, p);
             postsolve_stack.push(QpPostsolveStep::LargeCoeffRowScale { row_scales: scales });
+            return Some((old.a, old.b));
         }
     }
+    None
 }
 
 fn maybe_apply_ruiz(
@@ -227,7 +219,7 @@ fn maybe_apply_ruiz(
     reduced: &mut QpProblem,
     n_new: usize,
     m_new: usize,
-) -> Option<RuizScaler> {
+) -> Option<(RuizScaler, Constraints)> {
     if !(opts.use_ruiz_scaling && n_new > 0) {
         return None;
     }
@@ -249,8 +241,8 @@ fn maybe_apply_ruiz(
         reduced.constraint_types.clone(),
     ) {
         Ok(p) => {
-            *reduced = p;
-            Some(scaler)
+            let old = std::mem::replace(reduced, p);
+            Some((scaler, (old.a, old.b)))
         }
         Err(_) => None,
     }
