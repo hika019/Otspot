@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3882 testcases, 45 ignored
+# totals: 3893 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -12,6 +12,7 @@ otspot-core	basis::eta::tests::test_eta_needs_refactor	active
 otspot-core	basis::eta::tests::test_eta_single_update	active
 otspot-core	basis::eta::tests::test_eta_sparse_from_sparse_vec	active
 otspot-core	basis::eta::tests::test_eta_sparse_uses_supplied_pivot_element_verbatim	active
+otspot-core	basis::lu::tests::stopped_final_probe_cannot_publish_a_factor	active
 otspot-core	basis::lu::tests::test_lu_1x1	active
 otspot-core	basis::lu::tests::test_lu_20x20_sparse	active
 otspot-core	basis::lu::tests::test_lu_3x3	active
@@ -966,8 +967,18 @@ otspot-core	presolve::qp_transforms::tests::test_presolve_max_pass_0_disables_it
 otspot-core	presolve::qp_transforms::tests_per_step::col_has_structural_q_detects_micro_and_explicit_zero	active
 otspot-core	presolve::qp_transforms::tests_per_step::count_block_components_micro_offdiag_couples_variables	active
 otspot-core	presolve::qp_transforms::tests_per_step::early_check_does_not_flag_bounded_empty_cols	active
+otspot-core	presolve::qp_transforms::tests_per_step::free_singletons_ignore_equalities_emptied_during_the_step	active
+otspot-core	presolve::qp_transforms::tests_per_step::free_singletons_match_full_scan_for_every_three_by_three_support	active
 otspot-core	presolve::qp_transforms::tests_per_step::phase1_bounded_empty_cols_are_feasible_not_unbounded	active
 otspot-core	presolve::qp_transforms::tests_per_step::phase1_truly_unbounded_empty_cols_still_detected	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_cancellation_discards_the_partial_journal	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_column_requires_a_finite_minimizing_endpoint	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_column_respects_small_opposing_objective	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_does_not_round_a_feasible_rhs_into_infeasibility	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_objective_overflow_rolls_back_the_reduction	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_pivots_do_not_clamp_away_contradictions	active
+otspot-core	presolve::qp_transforms::tests_per_step::singleton_sign_at_the_coefficient_threshold_is_conservative	active
+otspot-core	presolve::qp_transforms::tests_per_step::singletons_never_commit_an_infinite_quotient	active
 otspot-core	presolve::qp_transforms::tests_per_step::step10_eq_infeasible_when_required_value_outside_bounds	active
 otspot-core	presolve::qp_transforms::tests_per_step::step10_feasible_problem_returns_ok	active
 otspot-core	presolve::qp_transforms::tests_per_step::step10_le_infeasible_when_implied_ub_below_lb	active
