@@ -11,264 +11,103 @@
 //! - Step 11 Dual fixing: 列の係数が dual feasibility 方向と一致 + `c_j ≥ 0` で lb
 //!   固定 (lb=−∞ かつ c_j>0 なら Unbounded)、ub も対称。
 
-use std::collections::HashMap;
+pub(super) mod proportional;
 
 use super::transforms::{PostsolveStep, PresolveState, PresolveStatus};
 use crate::problem::ConstraintType;
 use crate::tolerances::ZERO_TOL;
-
-/// Relative tolerance for proportionality / RHS-consistency checks.
-const PROP_TOL: f64 = 1e-9;
-
-// ============================================================
-// Step 9: Parallel / duplicate row
-// ============================================================
+use otspot_num::SolveControl;
+use proportional::{products, row_choice, Index};
 
 pub(super) fn step9_parallel_row(
     st: &mut PresolveState,
-    deadline: Option<std::time::Instant>,
+    control: SolveControl<'_>,
 ) -> Result<(), PresolveStatus> {
-    let m = st.b.len();
-    // Group rows by sorted active-column pattern; only rows in the same group
-    // can possibly be parallel.
-    let mut groups: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
-    for i in 0..m {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    let mut index = Index::default();
+    let stop = || control.check().is_err();
+    for i in 0..st.b.len() {
+        if stop() {
             return Ok(());
         }
-        if st.removed_rows[i] {
+        // The rounded RHS alone cannot decide a compensated equality.
+        if st.removed_rows[i] || st.b_dd[i].lo() != 0. {
             continue;
         }
-        let entries = st.active_row_entries(i);
-        if entries.len() < 2 {
-            continue;
-        }
-        let mut cols: Vec<usize> = entries.iter().map(|&(j, _)| j).collect();
-        cols.sort_unstable();
-        groups.entry(cols).or_default().push(i);
-    }
-    for (_, rows) in groups {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if !index.push(
+            i,
+            st.row_entries[i].iter().copied(),
+            &st.removed_cols,
+            Some(st.constraint_types[i]),
+            stop,
+        ) {
             return Ok(());
         }
-        if rows.len() < 2 {
-            continue;
-        }
-        for a_idx in 0..rows.len() {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                return Ok(());
-            }
-            let i = rows[a_idx];
-            if st.removed_rows[i] {
-                continue;
-            }
-            let mut i_sorted = st.active_row_entries(i);
-            i_sorted.sort_by_key(|&(j, _)| j);
-            for b_idx in (a_idx + 1)..rows.len() {
-                let k = rows[b_idx];
-                if st.removed_rows[k] {
-                    continue;
-                }
-                let mut k_sorted = st.active_row_entries(k);
-                k_sorted.sort_by_key(|&(j, _)| j);
-                if k_sorted.len() != i_sorted.len() {
-                    continue;
-                }
-
-                // α s.t. a_i = α · a_k. Require positive (same direction).
-                let alpha = i_sorted[0].1 / k_sorted[0].1;
-                if !alpha.is_finite() || alpha.abs() < PROP_TOL || alpha <= 0.0 {
-                    continue;
-                }
-                let mut proportional = true;
-                for q in 0..i_sorted.len() {
-                    if i_sorted[q].0 != k_sorted[q].0
-                        || (i_sorted[q].1 > 0.0) != (k_sorted[q].1 > 0.0)
-                    {
-                        proportional = false;
-                        break;
-                    }
-                    let expected = alpha * k_sorted[q].1;
-                    let tol = PROP_TOL * i_sorted[q].1.abs().max(expected.abs());
-                    if (i_sorted[q].1 - expected).abs() > tol {
-                        proportional = false;
-                        break;
-                    }
-                }
-                if !proportional {
-                    continue;
-                }
-                // Mixed types (Eq+Le, Eq+Ge, etc.) are intentionally skipped.
-                // Eliminating Le/Ge rows dominated by a parallel Eq row is logically
-                // correct but produced mixed Netlib results (Netlib-109, 2026-05-29:
-                // 39 improvements, 46 regressions up to 2x). Removing these rows
-                // alters the simplex basis structure in ways that hurt convergence on
-                // network-structured instances (pilot, ken, ship families). Left as a
-                // known gap; revisit only if a basis-repair or warm-start mechanism
-                // can compensate.
-                if st.constraint_types[i] != st.constraint_types[k] {
-                    continue;
-                }
-                let bi = st.b[i];
-                let bk_scaled = alpha * st.b[k];
-                if !bk_scaled.is_finite() {
-                    continue;
-                }
-
-                match st.constraint_types[i] {
-                    ConstraintType::Eq => {
-                        let tol = PROP_TOL * (1.0 + bi.abs() + bk_scaled.abs());
-                        if (bi - bk_scaled).abs() > tol {
-                            return Err(PresolveStatus::Infeasible);
-                        }
-                        st.removed_rows[k] = true;
-                        st.postsolve_stack
-                            .push(PostsolveStep::RedundantConstraint { orig_row: k });
-                    }
-                    ConstraintType::Le => {
-                        // a_k^T x ≤ min(b_i/α, b_k); in i's frame: drop the larger b.
-                        if bi <= bk_scaled {
-                            st.removed_rows[k] = true;
-                            st.postsolve_stack
-                                .push(PostsolveStep::RedundantConstraint { orig_row: k });
-                        } else {
-                            st.removed_rows[i] = true;
-                            st.postsolve_stack
-                                .push(PostsolveStep::RedundantConstraint { orig_row: i });
-                            break; // i removed, advance outer loop
-                        }
-                    }
-                    ConstraintType::Ge => {
-                        if bi >= bk_scaled {
-                            st.removed_rows[k] = true;
-                            st.postsolve_stack
-                                .push(PostsolveStep::RedundantConstraint { orig_row: k });
-                        } else {
-                            st.removed_rows[i] = true;
-                            st.postsolve_stack
-                                .push(PostsolveStep::RedundantConstraint { orig_row: i });
-                            break;
-                        }
-                    }
-                }
-            }
-        }
     }
-    Ok(())
+    index.visit(
+        stop,
+        || {},
+        |i, k, a, b| {
+            let Some(change) = row_choice(&st.constraint_types, &st.b, i, k, a, b)
+                .map_err(|()| PresolveStatus::Infeasible)?
+            else {
+                return Ok(false);
+            };
+            let orig_row = if change { i } else { k };
+            st.removed_rows[orig_row] = true;
+            st.postsolve_stack
+                .push(PostsolveStep::RedundantConstraint { orig_row });
+            Ok(change)
+        },
+    )
 }
-
-// ============================================================
-// Step 10: Duplicate / dominated column
-// ============================================================
 
 pub(super) fn step10_dup_dom_col(
     st: &mut PresolveState,
     new_fixed: &mut usize,
-    deadline: Option<std::time::Instant>,
+    control: SolveControl<'_>,
 ) -> Result<(), PresolveStatus> {
-    let n = st.bounds.len();
-    let mut groups: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
-    for j in 0..n {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Ok(());
-        }
-        if st.removed_cols[j] {
-            continue;
-        }
-        let entries = st.active_col_entries(j);
-        if entries.is_empty() {
-            continue;
-        }
-        let mut rows: Vec<usize> = entries.iter().map(|&(i, _)| i).collect();
-        rows.sort_unstable();
-        groups.entry(rows).or_default().push(j);
-    }
-    for (_, cols) in groups {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Ok(());
-        }
-        if cols.len() < 2 {
-            continue;
-        }
-        for a_idx in 0..cols.len() {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    let mut index = Index::default();
+    let stop = || control.check().is_err();
+    // Visit unbounded absorbers first. A cheaper absorber can replace a
+    // previous one because both exchanges preserve the same row activities.
+    for absorber in [true, false] {
+        for j in 0..st.bounds.len() {
+            if stop() {
                 return Ok(());
             }
-            let j = cols[a_idx];
-            if st.removed_cols[j] {
+            if st.removed_cols[j]
+                || !st.c[j].is_finite()
+                || (st.bounds[j].1 == f64::INFINITY) != absorber
+            {
                 continue;
             }
-            let mut j_sorted = st.active_col_entries(j);
-            j_sorted.sort_by_key(|&(i, _)| i);
-            for b_idx in (a_idx + 1)..cols.len() {
-                let k = cols[b_idx];
-                if st.removed_cols[k] {
-                    continue;
-                }
-                let mut k_sorted = st.active_col_entries(k);
-                k_sorted.sort_by_key(|&(i, _)| i);
-                if k_sorted.len() != j_sorted.len() {
-                    continue;
-                }
-
-                // A[:,j] = α · A[:,k]
-                let alpha = j_sorted[0].1 / k_sorted[0].1;
-                if !alpha.is_finite() || alpha.abs() < PROP_TOL || alpha <= 0.0 {
-                    continue;
-                }
-                let mut proportional = true;
-                for q in 0..j_sorted.len() {
-                    if j_sorted[q].0 != k_sorted[q].0
-                        || (j_sorted[q].1 > 0.0) != (k_sorted[q].1 > 0.0)
-                    {
-                        proportional = false;
-                        break;
-                    }
-                    let expected = alpha * k_sorted[q].1;
-                    let tol = PROP_TOL * j_sorted[q].1.abs().max(expected.abs());
-                    if (j_sorted[q].1 - expected).abs() > tol {
-                        proportional = false;
-                        break;
-                    }
-                }
-                if !proportional {
-                    continue;
-                }
-
-                // 1 unit of A contribution costs c_j/α via x_j, c_k via x_k.
-                // The cheaper column should soak up demand; the dearer is
-                // fixable iff the cheaper has unbounded room (ub = +∞).
-                let cj_per = st.c[j] / alpha;
-                let ck = st.c[k];
-                let (_lb_j, ub_j) = st.bounds[j];
-                let (_lb_k, ub_k) = st.bounds[k];
-                let cost_tol = PROP_TOL * (1.0 + cj_per.abs() + ck.abs());
-
-                if cj_per + cost_tol < ck {
-                    // k strictly dearer ⇒ dual-fix k to its lb, provided
-                    // x_j can absorb any feasible z (ub_j = +∞).
-                    if ub_j == f64::INFINITY && fix_to_lb(st, k)? {
-                        *new_fixed += 1;
-                    }
-                } else if ck + cost_tol < cj_per {
-                    // j strictly dearer ⇒ dual-fix j to its lb.
-                    if ub_k == f64::INFINITY && fix_to_lb(st, j)? {
-                        *new_fixed += 1;
-                        break;
-                    }
-                } else {
-                    // Tie within tol: arbitrary, fix k if safe, else j.
-                    if ub_j == f64::INFINITY && fix_to_lb(st, k)? {
-                        *new_fixed += 1;
-                    } else if ub_k == f64::INFINITY && fix_to_lb(st, j)? {
-                        *new_fixed += 1;
-                        break;
-                    }
-                }
+            if !index.push(
+                j,
+                st.col_entries[j].iter().copied(),
+                &st.removed_rows,
+                None,
+                stop,
+            ) {
+                return Ok(());
             }
         }
     }
-    Ok(())
+    index.visit(
+        stop,
+        || {},
+        |j, k, a, b| {
+            if st.bounds[j].1 != f64::INFINITY {
+                return Ok(false);
+            }
+            let cost = products(st.c[j], b, st.c[k], a);
+            let change = st.bounds[k].1 == f64::INFINITY
+                && (cost.is_gt() || (cost.is_eq() && st.bounds[k].0 == f64::NEG_INFINITY));
+            if (change || !cost.is_gt()) && fix_to_lb(st, if change { j } else { k })? {
+                *new_fixed += 1;
+            }
+            Ok(change)
+        },
+    )
 }
 
 // ============================================================
@@ -719,3 +558,6 @@ mod tests {
         assert_eq!(on.reduced_problem.num_vars, 0);
     }
 }
+
+#[cfg(test)]
+mod exact_tests;

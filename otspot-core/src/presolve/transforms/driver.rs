@@ -159,14 +159,14 @@ pub(crate) fn run_presolve_controlled(
 
         if flags.enable_parallel_row {
             run_or_stop!(crate::presolve::transforms_dominance::step9_parallel_row(
-                &mut st, deadline
+                &mut st, control
             ));
         }
         if flags.enable_dup_dom_col {
             run_or_stop!(crate::presolve::transforms_dominance::step10_dup_dom_col(
                 &mut st,
                 &mut new_fixed_by_step5,
-                deadline
+                control
             ));
         }
         if flags.enable_dual_fixing {
