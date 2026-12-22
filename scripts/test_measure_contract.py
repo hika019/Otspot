@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -462,6 +463,84 @@ def test_poll_interval_resolution(td: Path) -> None:
     print("[ok] test_poll_interval_resolution")
 
 
+def test_term_cleans_slice(td: Path) -> None:
+    """coordinator だけへの TERM で実行中の scope と親 slice を片付ける。"""
+    marker = td / "term_scope"
+    code = ("import time; from pathlib import Path; "
+            "p = Path('/proc/self/cgroup').read_text().strip().split('::', 1)[1]; "
+            f"m = Path({str(marker)!r}); tmp = m.with_suffix('.tmp'); "
+            "tmp.write_text(p); tmp.rename(m); time.sleep(30)")
+    proc = subprocess.Popen([sys.executable, str(HERE / "measure_solve.py"),
+                             "--run-dir", str(td / "term"), "--unit-name", "t156-term",
+                             "--mem-max", "64M", "--", sys.executable, "-c", code])
+    scope = None
+    try:
+        deadline = time.monotonic() + 10
+        while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists(), "scope が開始しなかった"
+        scope = Path("/sys/fs/cgroup") / marker.read_text().lstrip("/")
+        assert scope.name.endswith(".scope") and scope.exists(), scope
+        assert scope.parent.match("app-otspot*.slice"), scope.parent
+        proc.terminate()
+        assert proc.wait(timeout=10) != 0
+        deadline = time.monotonic() + 2
+        while scope.parent.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not scope.exists() and not scope.parent.exists(), scope
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        # 失敗時にも、この実行が作った専用 slice だけを掃除する。
+        if scope and scope.parent.match("app-otspot*.slice") and scope.parent.exists():
+            subprocess.run(["systemctl", "--user", "stop", scope.parent.name], timeout=10)
+    print("[ok] test_term_cleans_slice")
+
+
+def test_oom_after_scope_collection(td: Path) -> None:
+    """生存中の観測がなく、scope 削除後でも単一プロセスの OOM を確定する。"""
+    from unittest.mock import patch
+
+    rdir = td / "oom_collected"
+    marker = td / "oom_scope"
+    code = ("from pathlib import Path; "
+            "p = Path('/proc/self/cgroup').read_text().strip().split('::', 1)[1]; "
+            f"Path({str(marker)!r}).write_text(p); "
+            "x = bytearray(256 * 1024 * 1024)")
+    argv = ["measure_solve.py", "--run-dir", str(rdir), "--unit-name", "t156-retained",
+            "--mem-max", "64M", "--", sys.executable, "-c", code]
+    collected = td / "scope_collected"
+
+    def wait_for_collection(cgroot: Path, _st: dict, _poll_ms: int) -> None:
+        # worker の join が終了後読取に先行する。計器は一度も読まず削除だけを待つ。
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if marker.exists() and not cgroot.exists():
+                collected.write_text(str(cgroot))
+                return
+            time.sleep(0.01)
+
+    with (patch.object(ms, "_sample_cgroup", wait_for_collection),
+          patch.object(sys, "argv", argv)):
+        ms.main()
+
+    scope = Path("/sys/fs/cgroup") / marker.read_text().lstrip("/")
+    assert collected.exists() and collected.read_text() == str(scope), scope
+    assert scope.name.endswith(".scope") and not scope.exists(), scope
+    env = dict(line.split("=", 1) for line in (rdir / "run.env").read_text().splitlines()
+               if "=" in line)
+    assert env["SCOPE_APPLIED"] == "1", env
+    assert env["RUN_CLASS"] == "MEMCG_OOM", env
+    assert env["OOM_EVIDENCE"] == "oom_kill-counter", env
+    assert env["OOM_KILL_STATUS"] == "observed" and env["OOM_KILL"] == "1", env
+    assert _i(env["EFFECTIVE_LIMIT_BYTES"]) == 64 * 1024 ** 2, env
+    assert env["CGROUP_PEAK_STATUS"] == "final", env
+    assert (_i(env["CGROUP_PEAK_BYTES"]) or 0) > 0, env
+    assert scope.parent.name.endswith(".slice") and not scope.parent.exists(), scope.parent
+    print("[ok] test_oom_after_scope_collection")
+
+
 def test_oom_between_samples(td: Path) -> None:
     """既知の上限を読み取った後、次の定期観測までに scope が消える場合。"""
     # 起動後の最初の周期に scope を観測させ、直後に短い OOM を起こす。
@@ -751,10 +830,23 @@ def main() -> int:
         if scope:
             test_file_cache_separation(td)
             test_scope_metadata_and_oom(td)
+            if shutil.which("busctl") is None:
+                print("[skip] test_term_cleans_slice (busctl 不在)")
+                print("[skip] test_oom_after_scope_collection (busctl 不在)")
+            else:
+                test_term_cleans_slice(td)
+                if any(line.split()[4] == "/sys/fs/cgroup" and
+                       "memory_localevents" in line.split()[-1].split(",")
+                       for line in Path("/proc/self/mountinfo").read_text().splitlines()):
+                    print("[skip] test_oom_after_scope_collection (memory_localevents)")
+                else:
+                    test_oom_after_scope_collection(td)
             test_oom_between_samples(td)
         else:
             print("[skip] test_file_cache_separation (scope 不在)")
             print("[skip] test_scope_metadata_and_oom (scope 不在)")
+            print("[skip] test_term_cleans_slice (scope 不在)")
+            print("[skip] test_oom_after_scope_collection (scope 不在)")
             print("[skip] test_oom_between_samples (scope 不在)")
     print("ALL GREEN")
     return 0
