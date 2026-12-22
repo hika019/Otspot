@@ -1,0 +1,140 @@
+{
+  "locked_utc": "Tue Dec 22 06:28:20 UTC 2026",
+  "schema": 2,
+  "tuning": {
+    "mvp": {
+      "tier": "ci",
+      "families": [
+        "lp",
+        "qp",
+        "milp"
+      ],
+      "scales": [
+        "small",
+        "medium",
+        "large"
+      ],
+      "seeds": [
+        1,
+        2
+      ]
+    },
+    "conic": {
+      "families": [
+        "socp_ball",
+        "socp_portfolio",
+        "qcqp_ball",
+        "qcqp_portfolio"
+      ],
+      "scales": [
+        1000,
+        10000
+      ],
+      "seeds": [
+        1,
+        2
+      ]
+    }
+  },
+  "holdout": {
+    "source": "https://cblib.zib.de/download/all/",
+    "ids": [
+      "10_0_4_w",
+      "chainsing-1000-2",
+      "nql180",
+      "qssp90"
+    ],
+    "license": "https://cblib.zib.de/",
+    "execute": false,
+    "previously_measured": {
+      "nql90": "348013c4525f7ec975fe74b290b830d00885b65c1cf0bfdacc8c2825316d2ac1",
+      "qssp60": "323f1048083aa9b1dbaffcc02ea33c57642fdea542a60ac54564d99cd08a3cc3"
+    }
+  },
+  "revisions": {
+    "baseline": {
+      "commit": "0d3deac0aa5645074eb3827588486a295a2d5593",
+      "cargo_lock": "0147cb1943a0d9390c7caf0065b60cd3e0711ae1de78a22e0afcfa4ce2a5b4f5",
+      "parser": {
+        "mps": "8ff1c7d189e64edc1b79b3767ea01a8c94274016a3ef2fcde28d76b479907b49",
+        "qps": "5a23b5bb2f111f434a613b222e0c730bffcb55c92735c193c40a69f8dd3edfce",
+        "cbf": "5398cf1a5042106f804519fca63aef5fd5f90fb5f42a65bf33c374d839d42736"
+      },
+      "binary": {
+        "milp_solve": "2293c2ab51877094bfb268471faa5320bd5b3be834818014a40ec2dcbee011e3",
+        "qps_benchmark": "523cf80b4e606327aa5844919e65ea4bab2bd3992add57bab8031e12011a2742",
+        "solve_cbf": "b2bb501bce550f2fa95bdbb7f8eb989dbd7a9a6ab065e2e6dbfda4ff375d397a"
+      }
+    },
+    "current": {
+      "commit": "99c2c2274f4316505192acb83241fcbc90b07d2b",
+      "cargo_lock": "24481263cc1034e75f2071a71d78eda6bc088db8b4f22e6350aaf0cf32a68d00",
+      "parser": {
+        "mps": "8ff1c7d189e64edc1b79b3767ea01a8c94274016a3ef2fcde28d76b479907b49",
+        "qps": "5a23b5bb2f111f434a613b222e0c730bffcb55c92735c193c40a69f8dd3edfce",
+        "cbf": "5398cf1a5042106f804519fca63aef5fd5f90fb5f42a65bf33c374d839d42736"
+      },
+      "binary": {
+        "milp_solve": "28eb1299b0319604d925144b8fb1f0dc084aa7d5d1b967ce94472479bd5ccdcd",
+        "qps_benchmark": "81fceeabdb21903865f2603a9269c8e18824db7eff671afea902b72caa920e88",
+        "solve_cbf": "348cb8c4948fc9de7de5c5b527eff94108eb19898644332ac847e701142b0707"
+      }
+    }
+  },
+  "runner_paths_at_current": {
+    "gen_measure_mvp.py": "4c14fe17cf407e4fd52f9af8b4b176a6a778c9372895a3b332a5a51a76bfdef0",
+    "measure_baseline.sh": "e857d06d410512d8d78902e4be024ad53538a60ef4596cb9d3ce2d48fd5ae475",
+    "measure_solve.py": "1284ec5ef20f7ad77b71420c1ccdb1157657e29621aa83f645abd1f847c185c0",
+    "measure_report.py": "812b9f3936a6048f480b049c7dbdcf49dcb5bc26599629edcd0519eecd9d786b",
+    "run_conic_sweep.py": "498ee75bfb8597d07cba34072107744167ff1dbdb3d19b9a0d10bc2c50e2833e",
+    "conic_harness.py": "7b8b30c7edc327ffa186197c5f1074a75c1e799bf243350d3f48dad3cfd9c6ed",
+    "gen_conic_bench.py": "b802eea794ce5d9d93926a24544f5ad94c8f6a53b0b56d576396d20a0d1bf752",
+    "cbflib.py": "73b51d44ad474f2a9d22cf8fb0b1f10dab1941cc150dc3eed3b451fd32a37379",
+    "conic_verify.py": "b3eeeea0579a74300b72e649d8346b54f482eec1001a8b21c15a529365ddfa7c"
+  },
+  "environment": {
+    "os": "Ubuntu 24.04.4 LTS",
+    "kernel": "6.8.0-155-generic",
+    "arch": "x86_64",
+    "cpu": "QEMU Virtual CPU version 2.5+",
+    "cores": 8,
+    "mem_bytes": 20971225088,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "systemd": "systemd 255 (255.4-1ubuntu8.18)",
+    "python": "3.12.3",
+    "packages": {
+      "numpy": "2.4.6",
+      "scipy": "1.17.1",
+      "cvxpy": "1.9.1",
+      "clarabel": "0.11.1"
+    }
+  },
+  "options": {
+    "profile": "release",
+    "features": [
+      "parallel"
+    ],
+    "jobs": 1,
+    "threads_mvp": 1,
+    "env": {
+      "RAYON_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1"
+    },
+    "eps": 1e-06,
+    "mvp_timeout_s": 1000,
+    "mvp_external_s": 1300,
+    "conic_external_s": 1000,
+    "kill_after_s": 10,
+    "memory_max_bytes": 12884901888,
+    "mvp_objective_rel": 1e-05,
+    "conic_objective_rel": 0.0001,
+    "conic_objective_abs": 1e-07,
+    "conic_certificate_eps": 1e-06,
+    "conic_oracle_timeout_s": 180,
+    "poll_interval_ms": 20
+  },
+  "input_table_sha256": "ba0bbe6e33f886e3d97a6bc06a18f3be3c9096994c9fe4f77afd80086403db2c",
+  "tuning_locked_utc": "Tue Dec 22 06:03:53 UTC 2026"
+}
