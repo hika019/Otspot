@@ -1,7 +1,7 @@
 //! Integer branching for MILP/MIQP branch-and-bound.
 
-use super::node::VarBounds;
 use crate::options::MipBranching;
+use crate::problem::frontier::Interval;
 
 /// Minimum observation count before a variable uses pseudocosts instead of
 /// strong branching.
@@ -273,21 +273,53 @@ fn select_most_fractional(x: &[f64], integer_mask: &[bool], tol: f64) -> Option<
 }
 
 /// Produce the down/up child bounds by branching variable `j` at value `v`.
-pub(crate) fn branch_bounds(
-    parent_bounds: &[(f64, f64)],
-    j: usize,
-    v: f64,
-) -> (VarBounds, VarBounds) {
-    let mut down = parent_bounds.to_vec();
-    down[j].1 = v.floor();
-    let mut up = parent_bounds.to_vec();
-    up[j].0 = v.ceil();
-    (down, up)
+pub(super) struct Cut<'a> {
+    parent: &'a [Interval],
+    col: usize,
+    value: Interval,
 }
 
-/// Select an integer variable whose box still spans at least two integers
-/// (`ub - lb >= 1`), preferring the widest. Used as a fallback when a node's
-/// relaxation cannot be solved.
+impl std::ops::Index<usize> for Cut<'_> {
+    type Output = Interval;
+    fn index(&self, j: usize) -> &Self::Output {
+        if j == self.col {
+            &self.value
+        } else {
+            &self.parent[j]
+        }
+    }
+}
+
+fn cuts(parent: &[Interval], col: usize, k: f64, next: f64) -> (Cut<'_>, Cut<'_>) {
+    let (l, u) = parent[col];
+    let cut = |value| Cut { parent, col, value };
+    (cut((l, k.min(u))), cut((next.max(l), u)))
+}
+
+pub(super) fn branch_bounds(parent: &[Interval], j: usize, v: f64) -> (Cut<'_>, Cut<'_>) {
+    cuts(parent, j, v.floor(), v.ceil())
+}
+
+pub(super) fn contains_integer((lb, ub): Interval) -> bool {
+    lb.ceil() <= ub.floor() && lb < f64::INFINITY && ub > f64::NEG_INFINITY
+}
+
+/// The split must admit two distinct consecutive binary64 integers.
+/// If the midpoint is not representable, leave the box unresolved.
+fn integer_cut((lb, ub): Interval) -> Option<(f64, f64)> {
+    if !lb.is_finite() || !ub.is_finite() {
+        return None;
+    }
+    let (first, last) = (lb.ceil(), ub.floor());
+    if first >= last {
+        return None;
+    }
+    let k = lb.midpoint(ub).floor().max(first).min(last - 1.);
+    let next = k + 1.;
+    (k >= first && next <= last && next - k == 1.).then_some((k, next))
+}
+
+/// Select the widest interval admitting an exact, nonempty integer split.
 pub(crate) fn widest_splittable_integer(
     bounds: &[(f64, f64)],
     integer_mask: &[bool],
@@ -298,13 +330,10 @@ pub(crate) fn widest_splittable_integer(
             continue;
         }
         let (lb, ub) = bounds[j];
-        if !lb.is_finite() || !ub.is_finite() {
+        if integer_cut((lb, ub)).is_none() {
             continue;
         }
         let width = ub - lb;
-        if width < 1.0 {
-            continue;
-        }
         if best.is_none_or(|(_, bw)| width > bw) {
             best = Some((j, width));
         }
@@ -313,14 +342,9 @@ pub(crate) fn widest_splittable_integer(
 }
 
 /// Bisect integer variable `j`'s box into two non-empty integer subranges.
-pub(crate) fn split_integer_box(bounds: &[(f64, f64)], j: usize) -> (VarBounds, VarBounds) {
-    let (lb, ub) = bounds[j];
-    let mid = (0.5 * (lb + ub)).floor().max(lb).min(ub - 1.0);
-    let mut down = bounds.to_vec();
-    down[j].1 = mid;
-    let mut up = bounds.to_vec();
-    up[j].0 = mid + 1.0;
-    (down, up)
+pub(super) fn split_integer_box(bounds: &[Interval], j: usize) -> (Cut<'_>, Cut<'_>) {
+    let (k, next) = integer_cut(bounds[j]).expect("widest_splittable_integer validated the cut");
+    cuts(bounds, j, k, next)
 }
 
 #[cfg(test)]
@@ -671,5 +695,50 @@ mod tests {
             (score - score_raw).abs() > 1e-6,
             "per-unit and raw recording must yield different scores"
         );
+    }
+}
+
+#[cfg(test)]
+mod integer_cover {
+    use super::*;
+
+    #[test]
+    fn integer_cover_excludes_singleton_and_unrepresentable_cuts() {
+        let huge = 2f64.powi(53);
+        for bounds in [
+            (0.2, 1.2),
+            (-1.2, -0.2),
+            (huge, huge + 4.),
+            (-huge - 4., -huge),
+        ] {
+            assert_eq!(
+                widest_splittable_integer(&[bounds], &[true]),
+                None,
+                "{bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_cover_matches_enumerated_points() {
+        for lo in -12..12 {
+            for hi in lo + 1..=14 {
+                let bounds = [(lo as f64 / 4., hi as f64 / 4.)];
+                let points: Vec<_> = (-3..=4)
+                    .map(f64::from)
+                    .filter(|&v| bounds[0].0 <= v && v <= bounds[0].1)
+                    .collect();
+                let split = widest_splittable_integer(&bounds, &[true]);
+                assert_eq!(split.is_some(), points.len() >= 2, "{bounds:?}");
+                if let Some(j) = split {
+                    let (a, b) = split_integer_box(&bounds, j);
+                    assert!(a[0].1 < b[0].0);
+                    assert!(points.contains(&a[0].1) && points.contains(&b[0].0));
+                    for v in points {
+                        assert_ne!(v <= a[0].1, v >= b[0].0);
+                    }
+                }
+            }
+        }
     }
 }

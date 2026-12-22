@@ -23,7 +23,8 @@ pub(crate) mod stats;
 pub(crate) mod symmetry;
 
 pub use problem::{MilpProblem, MipProblemError, MiqpProblem};
-pub(crate) use rc_fixing::reduced_cost_fixing;
+#[cfg(test)]
+use rc_fixing::reduced_cost_fixing;
 pub use stats::MipStats;
 
 use crate::options::{MipBranching, MipConfig, SolverOptions, WarmStartBasis};
@@ -41,7 +42,7 @@ use branch::{
     select_branching_variable_reliability, split_integer_box, strong_branch_candidates,
     widest_splittable_integer, PseudocostState,
 };
-use node::MipNode;
+use node::{layout_changes, MipNode};
 use queue::{NodeQueue, DIVE_FREQUENCY, DIVE_FREQUENCY_NO_INCUMBENT, MAX_DIVE_DEPTH};
 
 /// A continuous relaxation the MIP branch-and-bound driver can solve over
@@ -549,23 +550,34 @@ fn measure_strong_branch_scores<R: Relaxation>(
     let mut sb_retry_opts_cold = sb_retry_opts.clone();
     sb_retry_opts_cold.warm_start = None;
 
+    let mut trial = Vec::new();
+    if trial.try_reserve_exact(parent_bounds.len()).is_err() {
+        return scores;
+    }
+    trial.extend_from_slice(parent_bounds);
     for &j in candidates {
         let v = parent_sol[j];
         let (down_bounds, up_bounds) = branch::branch_bounds(parent_bounds, j, v);
-        let (down_o, down_ro) = if bound_layout_changes(parent_bounds, &down_bounds, j) {
+        if !branch::contains_integer(down_bounds[j]) || !branch::contains_integer(up_bounds[j]) {
+            continue;
+        }
+        let (down_o, down_ro) = if layout_changes(parent_bounds[j], down_bounds[j]) {
             (&sb_opts_cold, &sb_retry_opts_cold)
         } else {
             (&sb_opts, &sb_retry_opts)
         };
-        let (up_o, up_ro) = if bound_layout_changes(parent_bounds, &up_bounds, j) {
+        let (up_o, up_ro) = if layout_changes(parent_bounds[j], up_bounds[j]) {
             (&sb_opts_cold, &sb_retry_opts_cold)
         } else {
             (&sb_opts, &sb_retry_opts)
         };
 
         let t0 = Instant::now();
-        let r_down = solve_relaxation_with_scaling_retry(problem, &down_bounds, down_o, down_ro);
-        let r_up = solve_relaxation_with_scaling_retry(problem, &up_bounds, up_o, up_ro);
+        trial[j] = down_bounds[j];
+        let r_down = solve_relaxation_with_scaling_retry(problem, &trial, down_o, down_ro);
+        trial[j] = up_bounds[j];
+        let r_up = solve_relaxation_with_scaling_retry(problem, &trial, up_o, up_ro);
+        trial[j] = parent_bounds[j];
         stats.strong_branch_lp_solves += 2;
         stats.strong_branch_us = stats
             .strong_branch_us
@@ -752,6 +764,7 @@ fn prepare_mip_search<R: Relaxation>(
     shared.recover_warm_start_basis = true;
     shared.use_lp_crash_basis = false;
     shared.warm_start = None;
+    shared.warm_start_lp = None;
     if problem.skip_node_presolve() {
         shared.presolve = false;
     }
@@ -798,7 +811,8 @@ fn maybe_apply_tree_cut_separation<R: Relaxation>(
         .tree_cut_overhead_iters
         .saturating_add(sep_overhead_iters);
     record_separation_attempt(stats, attempted, separated.is_some());
-    if let Some(improved) = separated {
+    if let Some(mut improved) = separated {
+        improved.warm_start_basis = None;
         stats.tree_cut_rounds += 1;
         return improved;
     }
@@ -852,6 +866,12 @@ pub(crate) struct SearchState {
 }
 
 impl SearchState {
+    fn fail_frontier(&mut self, lb: f64) {
+        self.open_lb = self.open_lb.min(lb);
+        self.had_open = true;
+        self.resource_stop = true;
+    }
+
     fn new(
         stats: MipStats,
         n_int: usize,
@@ -891,7 +911,7 @@ pub(crate) enum NodeLoop {
 fn apply_node_outcome<R: Relaxation>(
     problem: &R,
     mut node: MipNode,
-    res: &SolverResult,
+    res: &mut SolverResult,
     ctx: &SearchCtx<'_>,
     s: &mut SearchState,
     is_root: bool,
@@ -919,45 +939,29 @@ fn apply_node_outcome<R: Relaxation>(
                 s.q.end_dive();
             }
         }
-        NodeAction::PushChildren {
-            node_lb,
-            down,
-            up,
-            seeds,
-            kind,
-            end_dive,
-        } => {
+        NodeAction::PushChildren { children, end_dive } => {
             if end_dive && s.q.is_diving() {
                 s.q.end_dive();
             }
-            // Push order (down first, then up) is unchanged from the
-            // pre-#111 driver: the node queue is not stable-sorted, so any
-            // reordering would itself change the traversal.
-            match kind {
-                ChildKind::Branched {
-                    jb,
-                    res_obj,
-                    jb_val,
-                    down_ws,
-                    up_ws,
-                } => {
-                    let (down_seed, up_seed) = *seeds;
-                    s.q.push(
-                        node.child_branched(down, node_lb, down_ws, jb, false, res_obj, jb_val)
-                            .with_seed(down_seed),
-                    );
-                    s.q.push(
-                        node.child_branched(up, node_lb, up_ws, jb, true, res_obj, jb_val)
-                            .with_seed(up_seed),
-                    );
-                }
-                ChildKind::Split => {
-                    let (down_seed, up_seed) = *seeds;
-                    s.q.push(node.child(down, node_lb).with_seed(down_seed));
-                    s.q.push(node.child(up, node_lb).with_seed(up_seed));
-                }
+            if s.q.reserve_children().is_err() {
+                s.fail_frontier(node.lower_bound);
+            } else {
+                let (down, up) = *children;
+                s.q.push(down);
+                s.q.push(up);
             }
         }
+        NodeAction::PushOne { child, end_dive } => {
+            if end_dive && s.q.is_diving() {
+                s.q.end_dive();
+            }
+            if s.q.reserve_children().is_err() {
+                s.fail_frontier(node.lower_bound);
+            } else {
+                s.q.push(*child);
+            }
+        }
+        NodeAction::AllocationFailed => s.fail_frontier(node.lower_bound),
     }
     flush_loop_other(&mut s.stats, iter_t0, iter_before);
 }
@@ -1090,7 +1094,7 @@ fn solve_node_relaxation<R: Relaxation>(
     if !is_root && problem.can_skip_repeated_lp_scaling() {
         node_options.use_ruiz_scaling = false;
     }
-    if let Some(ref ws) = node.warm_start {
+    if let Some(ws) = node.basis() {
         node_options.warm_start = Some(ws.clone());
     }
     if let Some(limit) = cfg.max_lp_iters {
@@ -1200,7 +1204,7 @@ fn check_stop_conditions(
     iter_t0: Instant,
     iter_before: MipStats,
 ) -> bool {
-    let stop_reason = if deadline_reached(ctx.deadline) {
+    let stop_reason = if ctx.shared.external_stop_requested() || deadline_reached(ctx.deadline) {
         Some(false)
     } else if nodes_done >= ctx.cfg.max_nodes {
         Some(true)
@@ -1282,6 +1286,10 @@ fn run_node<R: Relaxation>(
             return NodeLoop::Continue;
         }
     }
+    if node.var_bounds.restore().is_err() {
+        s.fail_frontier(node.lower_bound);
+        return NodeLoop::Break;
+    }
     let conflict_check_t0 = Instant::now();
     let node_is_conflicted = node.depth > 0 && s.conflicts.is_conflicted(&node.var_bounds);
     s.stats.conflict_us = s.stats.conflict_us.saturating_add(
@@ -1331,7 +1339,16 @@ fn run_node<R: Relaxation>(
     // (sound side only — see
     // `presolve::tighten_bounds_at_node_worklist`).
     if let Some(t) = tightened {
-        node.var_bounds = t;
+        if node.apply_propagation(t).is_err() {
+            s.fail_frontier(node.lower_bound);
+            return NodeLoop::Break;
+        }
+    }
+    if ctx.shared.external_stop_requested() {
+        s.open_lb = s.open_lb.min(node.lower_bound);
+        s.had_open = true;
+        s.deadline_stop = true;
+        return NodeLoop::Break;
     }
     let solve_bounds: &[(f64, f64)] = &node.var_bounds;
 
@@ -1390,12 +1407,25 @@ fn run_node<R: Relaxation>(
         res,
     );
 
-    apply_node_outcome(problem, node, &res, ctx, s, is_root, iter_t0, iter_before);
-    NodeLoop::Continue
+    apply_node_outcome(
+        problem,
+        node,
+        &mut res,
+        ctx,
+        s,
+        is_root,
+        iter_t0,
+        iter_before,
+    );
+    if s.resource_stop {
+        NodeLoop::Break
+    } else {
+        NodeLoop::Continue
+    }
 }
 
 /// Owned inputs a [`SearchCtx`] borrows: the per-node options template, the
-/// integer-variable index tables, the root bounds, the solve-shared node
+/// integer-variable index tables, the root snapshot for the queue, the shared
 /// propagation row lists and the seed statistics.
 type PreparedSearch = (
     SolverOptions,
@@ -1483,7 +1513,7 @@ fn solve_mip_core<R: Relaxation>(
         integer_vars: &integer_vars,
         j_to_k: &j_to_k,
         deadline: shared.deadline,
-        root_bounds: &root_bounds,
+        root_bounds: problem.root_bounds(),
         use_reliability: cfg.branching == MipBranching::Reliability,
         prop_rows: prop_rows.as_ref(),
     };
@@ -1500,10 +1530,7 @@ fn solve_mip_core<R: Relaxation>(
             s.stats.fp_incumbent_found = true;
         }
     }
-    s.q.push(MipNode::root(
-        problem.root_bounds().to_vec(),
-        f64::NEG_INFINITY,
-    ));
+    s.q.push(MipNode::root(root_bounds, f64::NEG_INFINITY));
 
     let worker = session::Session::new(problem);
     while let Some(node) = s.q.pop() {
@@ -1666,7 +1693,9 @@ fn finalize_mip_result<R: Relaxation>(
 /// Action the B&B loop should take after processing a node's outcome.
 enum NodeAction {
     /// Skip node (pruned or integer-feasible leaf). End dive when `end_dive`.
-    Skip { end_dive: bool },
+    Skip {
+        end_dive: bool,
+    },
     /// Record open lower bound (max-depth or proof-uncertain region).
     /// Mark `proof_uncertain` when `uncertain`. End dive when `end_dive`.
     OpenLb {
@@ -1674,35 +1703,15 @@ enum NodeAction {
         uncertain: bool,
         end_dive: bool,
     },
-    /// Push two child nodes. End dive when `end_dive`.
     PushChildren {
-        node_lb: f64,
-        down: Vec<(f64, f64)>,
-        up: Vec<(f64, f64)>,
-        /// Differential-propagation seeds per child `(down, up)`: columns
-        /// whose bounds differ from this node's *propagated* bounds (issue
-        /// 111, see `MipNode::prop_seed`). Boxed: the pair is passed whole
-        /// into `with_seed`, and inline it would push this variant over
-        /// clippy's `large_enum_variant` threshold.
-        seeds: Box<(Vec<usize>, Vec<usize>)>,
-        kind: ChildKind,
+        children: Box<(MipNode, MipNode)>,
         end_dive: bool,
     },
-}
-
-/// Metadata distinguishing trusted-Optimal branches from non-Optimal bisections.
-enum ChildKind {
-    /// Trusted (Optimal) branch: children carry warm-start bases and pseudocost metadata.
-    Branched {
-        jb: usize,
-        res_obj: f64,
-        /// Parent LP solution value at `jb`; used to compute per-unit pseudocost.
-        jb_val: f64,
-        down_ws: Option<WarmStartBasis>,
-        up_ws: Option<WarmStartBasis>,
+    PushOne {
+        child: Box<MipNode>,
+        end_dive: bool,
     },
-    /// Non-Optimal bisection on widest integer interval; no warm-start or metadata.
-    Split,
+    AllocationFailed,
 }
 
 /// Accumulate per-node timing and profiling counters into `stats`.
@@ -2066,7 +2075,7 @@ fn try_local_branching<R: Relaxation>(
 fn process_node_outcome<R: Relaxation>(
     problem: &R,
     node: &mut MipNode,
-    res: &SolverResult,
+    res: &mut SolverResult,
     trusted: bool,
     ctx: &SearchCtx<'_>,
     s: &mut SearchState,
@@ -2174,16 +2183,23 @@ fn process_node_outcome<R: Relaxation>(
         // End dive when it has descended MAX_DIVE_DEPTH levels below the pivot.
         let end_dive = node.depth >= dive_start_depth + MAX_DIVE_DEPTH;
 
-        // Reduced-cost fixing: tighten integer-variable bounds for children.
-        // Snapshot the parent's (propagated) bounds first: children inherit
-        // the rc fixings too, so the differential-propagation seed (issue 111)
-        // must cover them, not just the branch cut. The snapshot is one
-        // Vec copy per branching node — strictly cheaper than the full
-        // `bounds.to_vec()` restarts the propagation fixpoints already pay.
-        let prop_box = node.var_bounds.clone();
+        let mut fixed = Vec::new();
         if let Some(inc_obj) = state.incumbent_obj {
-            stats.rc_vars_fixed +=
-                reduced_cost_fixing(res, inc_obj, &mut node.var_bounds, problem.integer_vars());
+            let Ok(edits) = rc_fixing::plan(res, inc_obj, &node.var_bounds, problem.integer_vars())
+            else {
+                return NodeAction::AllocationFailed;
+            };
+            if !edits.is_empty() {
+                if fixed.try_reserve_exact(edits.len()).is_err() {
+                    return NodeAction::AllocationFailed;
+                }
+                fixed.extend(edits.iter().map(|&(j, _)| j));
+                if node.var_bounds.apply(edits).is_err() {
+                    return NodeAction::AllocationFailed;
+                }
+                stats.rc_vars_fixed += fixed.len();
+                res.warm_start_basis = None;
+            }
         }
 
         // Select branching variable and compute child bounds.
@@ -2210,34 +2226,24 @@ fn process_node_outcome<R: Relaxation>(
                 .as_micros()
                 .min(u128::from(u64::MAX)) as u64,
         );
-        let (down, up) = branch_bounds(&node.var_bounds, jb, res.solution[jb]);
-        let down_seed = bound_diff_cols(&prop_box, &down);
-        let up_seed = bound_diff_cols(&prop_box, &up);
-        let child_ws = res.warm_start_basis.clone();
-        let down_ws = if bound_layout_changes(&node.var_bounds, &down, jb) {
-            None
-        } else {
-            child_ws.clone()
-        };
-        let up_ws = if bound_layout_changes(&node.var_bounds, &up, jb) {
-            None
-        } else {
-            child_ws
-        };
-        NodeAction::PushChildren {
-            node_lb,
-            down,
-            up,
-            seeds: Box::new((down_seed, up_seed)),
-            kind: ChildKind::Branched {
-                jb,
-                res_obj: res.objective,
-                jb_val: res.solution[jb],
-                down_ws,
-                up_ws,
-            },
-            end_dive,
+        let v = res.solution[jb];
+        if !v.is_finite() || v.ceil() - v.floor() != 1. {
+            return NodeAction::OpenLb {
+                node_lb,
+                uncertain: true,
+                end_dive: true,
+            };
         }
+        let (down, up) = branch_bounds(&node.var_bounds, jb, v);
+        node.split(
+            jb,
+            (down[jb], up[jb]),
+            node_lb,
+            Some((res.objective, v)),
+            res.warm_start_basis.take(),
+            fixed,
+            end_dive,
+        )
     } else {
         // Non-Optimal relaxation: bisect on the widest integer interval.
         let node_lb = node.lower_bound;
@@ -2250,19 +2256,15 @@ fn process_node_outcome<R: Relaxation>(
             Some(jb) => {
                 let end_dive = node.depth >= dive_start_depth + MAX_DIVE_DEPTH;
                 let (down, up) = split_integer_box(&node.var_bounds, jb);
-                // No incumbent/rc-fixing on this path: the seed is exactly
-                // the bisected column (child bounds are parent bounds + cut).
-                NodeAction::PushChildren {
+                node.split(
+                    jb,
+                    (down[jb], up[jb]),
                     node_lb,
-                    seeds: Box::new((
-                        bound_diff_cols(&node.var_bounds, &down),
-                        bound_diff_cols(&node.var_bounds, &up),
-                    )),
-                    down,
-                    up,
-                    kind: ChildKind::Split,
+                    None,
+                    None,
+                    Vec::new(),
                     end_dive,
-                }
+                )
             }
             None => NodeAction::OpenLb {
                 node_lb,
@@ -2356,35 +2358,6 @@ fn round_integers(mut sol: Vec<f64>, integer_vars: &[usize]) -> Vec<f64> {
         sol[j] = sol[j].round();
     }
     sol
-}
-
-/// Columns whose bounds differ between `parent` and `child` (issue 111
-/// differential-propagation seed). Exact comparison, not a `ZERO_TOL`
-/// epsilon: child bounds are produced by *assignment* (branch cuts, rc
-/// fixings), never by arithmetic, so any real change shows up bit-exactly,
-/// and a spurious sub-`ZERO_TOL` difference in the seed only adds a row to
-/// the initial frontier — extra work, never a missed row.
-fn bound_diff_cols(parent: &[(f64, f64)], child: &[(f64, f64)]) -> Vec<usize> {
-    parent
-        .iter()
-        .zip(child)
-        .enumerate()
-        .filter_map(|(j, (p, c))| (p != c).then_some(j))
-        .collect()
-}
-
-/// Returns `true` when tightening var `j`'s bound changes the standard-form
-/// column layout vs the parent. An infinite bound becoming finite (ub: ∞→boxed,
-/// or lb: free→lower-bounded) changes the number of structural columns or adds
-/// a UB constraint row, making the parent basis index-incompatible.
-fn bound_layout_changes(
-    parent_bounds: &[(f64, f64)],
-    child_bounds: &[(f64, f64)],
-    j: usize,
-) -> bool {
-    let (p_lb, p_ub) = parent_bounds[j];
-    let (c_lb, c_ub) = child_bounds[j];
-    (p_ub.is_infinite() && c_ub.is_finite()) || (p_lb.is_infinite() && c_lb.is_finite())
 }
 
 /// A result carrying no usable solution, tagged with `status`.

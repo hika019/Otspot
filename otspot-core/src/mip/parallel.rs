@@ -186,17 +186,21 @@ impl SharedPool {
 
     /// Move everything `q` holds into the shared pool. `q` must not be diving
     /// (a dive stack is private to its worker for the duration of the dive).
-    fn drain_from(&self, q: &mut NodeQueue) {
+    fn drain_from(&self, q: &mut NodeQueue) -> bool {
         debug_assert!(!q.is_diving(), "a dive stack is never published");
         if q.is_empty() {
-            return;
+            return true;
         }
         let mut guard = lock(&self.inner);
+        if guard.queue.reserve_from(q).is_err() {
+            return false;
+        }
         while let Some(node) = q.pop() {
             guard.queue.push(node);
         }
         drop(guard);
         self.available.notify_all();
+        true
     }
 
     /// The next node to process, blocking while other workers are still
@@ -304,7 +308,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         integer_vars: &integer_vars,
         j_to_k: &j_to_k,
         deadline: shared_opts.deadline,
-        root_bounds: &root_bounds,
+        root_bounds: problem.root_bounds(),
         use_reliability: cfg.branching == MipBranching::Reliability,
         prop_rows: prop_rows.as_ref(),
     };
@@ -317,10 +321,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         }
     }
     let pool = SharedPool::new(threads);
-    pool.push(MipNode::root(
-        problem.root_bounds().to_vec(),
-        f64::NEG_INFINITY,
-    ));
+    pool.push(MipNode::root(root_bounds, f64::NEG_INFINITY));
     let pseudocosts = Mutex::new(PseudocostState::new(integer_vars.len()));
 
     let joined = std::thread::scope(|scope| {
@@ -468,8 +469,10 @@ fn run_worker<R: Relaxation>(
             pool.stop();
             break;
         }
-        if !s.q.is_diving() {
-            pool.drain_from(&mut s.q);
+        if !s.q.is_diving() && !pool.drain_from(&mut s.q) {
+            s.fail_frontier(s.q.best_lower_bound().unwrap_or(f64::NEG_INFINITY));
+            pool.stop();
+            break;
         }
     }
 
@@ -479,7 +482,9 @@ fn run_worker<R: Relaxation>(
     // Hand back every node still held locally so the finalizer's remaining
     // lower bound covers this worker's unexplored region too.
     s.q.end_dive();
-    pool.drain_from(&mut s.q);
+    if !pool.drain_from(&mut s.q) {
+        s.fail_frontier(s.q.best_lower_bound().unwrap_or(f64::NEG_INFINITY));
+    }
     let outcome = SearchOutcome::from(&s);
     (s.stats, outcome)
 }

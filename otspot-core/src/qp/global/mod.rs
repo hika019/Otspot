@@ -39,7 +39,6 @@ use bound::{
 };
 use bound_alpha_bb::{alpha_bb_lower_bound, gershgorin_alpha};
 use bound_mccormick::McCormickSession;
-use branch::{select_branching_variable, split_node};
 use node::BBNode;
 use pruning::{should_prune, within_gap};
 use tree::BBTree;
@@ -237,13 +236,17 @@ pub fn solve_qp_global_with_stats(
 
     let mut tree = BBTree::new();
 
-    // root 分枝。分枝不能 (= 全変数 infinite bound or width <= MIN_BRANCH_BOX_WIDTH)
-    // のとき: 下界が incumbent と gap_tol 以内なら proof 済み、
-    // そうでなければ証明不能 → LocallyOptimal (= 大域証明できない)。
+    // 分割不能な根も下界で判定する。
     let root_node = BBNode::root(root_bounds, root_lb);
-    let root_x = state.incumbent_sol.clone();
-    match select_branching_variable(&root_node, &root_x) {
-        None => {
+    match tree.expand(
+        &root_node,
+        &state.incumbent_sol,
+        || state.build_warm(),
+        None,
+    ) {
+        Ok(true) => {}
+        Err(_) => return frontier_exhausted(state, stats, root_lb),
+        Ok(false) => {
             let result = finalize_unbranchable_root(
                 state,
                 problem,
@@ -256,16 +259,9 @@ pub fn solve_qp_global_with_stats(
             );
             return (result, stats);
         }
-        Some(j) => {
-            let warm = state.build_warm();
-            let (l, r) = split_node(&root_node, j, root_x[j], warm, None);
-            tree.push(l);
-            tree.push(r);
-        }
     }
 
-    // 深さ上限超過、または local solve が unusable (Infeasible 以外) で discard した
-    // node があるか。どちらも未探索領域を残すため queue 空だけでは完全探索と言えない。
+    // 未解決の部分木はキューを空にしても下界の集計に含める。
     let mut search_incomplete = false;
     // 上記で discard した node の node_lb の min を保持する。これが未探索領域の下界に
     // なるため remaining_lb に畳み込む必要がある。
@@ -289,6 +285,9 @@ pub fn solve_qp_global_with_stats(
             continue;
         }
 
+        if node.var_bounds.restore().is_err() {
+            return frontier_exhausted(state, stats, discard_lb.min(node.lower_bound));
+        }
         // 自前で再計算した lb (Phase 4/5: interval + α-BB + McCormick の max) で tight 化、再 prune
         let (local_lb, ab_warm_for_children) = compute_node_lower_bound(
             problem,
@@ -300,7 +299,7 @@ pub fn solve_qp_global_with_stats(
             mc.as_mut(),
             Some(state.incumbent_obj),
             cfg.gap_tol,
-            node.alpha_bb_warm.clone(),
+            node.alpha_bb_warm.as_deref().cloned(),
         );
         let node_lb = local_lb.max(node.lower_bound);
         if should_prune(node_lb, Some(state.incumbent_obj), cfg.gap_tol) {
@@ -314,7 +313,7 @@ pub fn solve_qp_global_with_stats(
         }
 
         let res =
-            solve_local_upper_bound(&local, &node.var_bounds, &shared_opts, node.warm.as_ref());
+            solve_local_upper_bound(&local, &node.var_bounds, &shared_opts, node.warm.as_deref());
         if !is_node_result_usable(&res, problem, user_eps) {
             if !node_discard_is_conclusive(&res.status) {
                 // 「box に解があるか不明」なだけで空の証明ではないため、node_lb を
@@ -331,21 +330,23 @@ pub fn solve_qp_global_with_stats(
             state.update_incumbent(&res);
         }
 
-        // 分枝
-        if node.depth + 1 > cfg.max_depth {
-            // 深さ上限超過 → 子を展開しない = unproven region 残存。
-            // この node の lb を discard_lb に畳み込む (remaining_lb に反映する)。
-            search_incomplete = true;
-            discard_lb = discard_lb.min(node_lb);
-            continue;
+        if node.depth < cfg.max_depth {
+            match tree.expand(
+                &node,
+                &res.solution,
+                || build_warm_from(&res),
+                ab_warm_for_children,
+            ) {
+                Ok(true) => continue,
+                Err(_) => {
+                    return frontier_exhausted(state, stats, discard_lb.min(node.lower_bound))
+                }
+                Ok(false) => {}
+            }
         }
-        if let Some(j) = select_branching_variable(&node, &res.solution) {
-            let warm = build_warm_from(&res);
-            let (left, right) = split_node(&node, j, res.solution[j], warm, ab_warm_for_children);
-            tree.push(left);
-            tree.push(right);
-        }
-        // 分枝不能 (= node 内で x* が midpoint 一致) → leaf 確定、proof は incumbent 比で取れる
+        // Neither a depth limit nor an unrepresentable split proves a leaf.
+        search_incomplete = true;
+        discard_lb = discard_lb.min(node_lb);
     }
 
     // B&B incumbent の sub-box dual を元問題に整合させる (bound comp 修復)。
@@ -367,6 +368,18 @@ pub fn solve_qp_global_with_stats(
         user_eps,
     );
     (result, stats)
+}
+
+// A popped best-bound node also bounds every node still in the heap.
+fn frontier_exhausted(
+    mut state: SearchState,
+    mut stats: GlobalStats,
+    lb: f64,
+) -> (SolverResult, GlobalStats) {
+    stats.remaining_lb = lb;
+    state.incumbent_result.status = SolveStatus::ResourceExhausted;
+    state.incumbent_result.bound_gap_cert = None;
+    (state.incumbent_result, stats)
 }
 
 /// polish solve (`polish_incumbent_duals` の再解) が使う deadline。
