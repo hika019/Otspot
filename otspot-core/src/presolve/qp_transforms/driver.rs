@@ -95,10 +95,10 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
         run_or_stop!(step1_fix_var(prob, &mut ws));
         run_or_stop!(step2_singleton_row(prob, &mut ws));
         run_or_stop!(step9_singleton_ineq_to_bound(prob, &mut ws, deadline));
-        run_or_stop!(step3_singleton_col(prob, &mut ws, deadline));
+        run_or_stop!(step3_singleton_col(prob, &mut ws, Some(control)));
         run_or_stop!(step4_empty(prob, &mut ws));
         run_or_stop!(step5_redundant(prob, &mut ws));
-        run_or_stop!(step7_free_var(prob, &mut ws, deadline));
+        run_or_stop!(step7_free_var(prob, &mut ws, Some(control)));
         run_or_stop!(step8_parallel_row(prob, &mut ws, opts));
         run_or_stop!(step10_implied_bounds(prob, &mut ws, deadline));
         run_or_stop!(step11_dual_fixing(prob, &mut ws));

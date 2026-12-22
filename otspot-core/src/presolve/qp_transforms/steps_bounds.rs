@@ -1,6 +1,6 @@
 //! QP presolve steps 9–11: singleton-ineq→bound, implied-bound tightening, dual fixing.
 
-use super::helpers::{col_has_structural_q, skip_step};
+use super::helpers::{col_has_structural_q, exact_ratio, singleton, skip_step};
 use super::state::{QpPostsolveStep, QpPresolveResult, Workspace};
 use crate::presolve::activity::propagate_row_bounds;
 use crate::problem::ConstraintType;
@@ -37,19 +37,17 @@ pub(super) fn step9_singleton_ineq_to_bound(
         if ct == ConstraintType::Eq {
             continue;
         }
-        let active: Vec<(usize, f64)> = ws.row_entries[i]
-            .iter()
-            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
-            .copied()
-            .collect();
-        if active.len() != 1 {
+        let Some((j, a_ij)) = singleton(
+            ws.row_entries[i]
+                .iter()
+                .copied()
+                .filter(|&(j, v)| !ws.removed_cols[j] && v != 0.0),
+        ) else {
             continue;
-        }
-        let (j, a_ij) = active[0];
-        if a_ij.abs() < ZERO_TOL {
+        };
+        let Some(rhs) = exact_ratio(ws.b[i], a_ij) else {
             continue;
-        }
-        let rhs = ws.b[i] / a_ij;
+        };
         let (lb, ub) = ws.bounds[j];
 
         let (new_lb, new_ub) = match ct {
@@ -73,14 +71,10 @@ pub(super) fn step9_singleton_ineq_to_bound(
         if new_lb > new_ub + ZERO_TOL {
             return Err(QpPresolveResult::infeasible(prob));
         }
-        let (final_lb, final_ub) = if new_lb > new_ub {
-            let mid = new_lb + 0.5 * (new_ub - new_lb);
-            let clamped = if lb <= ub { mid.clamp(lb, ub) } else { mid };
-            (clamped, clamped)
-        } else {
-            (new_lb, new_ub)
-        };
-        ws.bounds[j] = (final_lb, final_ub);
+        if new_lb > new_ub {
+            continue;
+        }
+        ws.bounds[j] = (new_lb, new_ub);
         ws.removed_rows[i] = true;
         ws.postsolve_stack
             .push(QpPostsolveStep::SingletonIneqToBound { row: i, col: j, ct });
@@ -98,6 +92,9 @@ pub(super) fn step10_implied_bounds(
 ) -> Result<(), QpPresolveResult> {
     const DENSE_ROW_THRESHOLD: usize = 500;
     const IMPLIED_BOUND_SANITY: f64 = 1e8;
+    if skip_step(10) {
+        return Ok(());
+    }
     let mut impl_bounds: Vec<(f64, f64)> = ws.bounds.clone();
 
     let m = prob.num_constraints;
@@ -204,7 +201,11 @@ pub(super) fn step11_dual_fixing(
             continue;
         };
 
-        ws.obj_offset += ws.c[j] * val;
+        let offset = ws.obj_offset + ws.c[j] * val;
+        if !offset.is_finite() {
+            continue;
+        }
+        ws.obj_offset = offset;
         ws.bounds[j] = (val, val);
         ws.removed_cols[j] = true;
         ws.postsolve_stack

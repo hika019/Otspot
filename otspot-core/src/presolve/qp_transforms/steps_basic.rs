@@ -1,6 +1,9 @@
 //! QP presolve steps 1-4: fix variables, singleton row/column, empty row/column.
 
-use super::helpers::{apply_fixed_variable, col_has_structural_q, skip_step};
+use super::helpers::{
+    apply_fixed_variable, can_shift_column, col_has_structural_q, exact_ratio, exact_rhs_shift,
+    singleton, skip_step,
+};
 use super::state::{QpPostsolveStep, QpPresolveResult, Workspace};
 use crate::qp::QpProblem;
 use crate::tolerances::ZERO_TOL;
@@ -19,7 +22,7 @@ pub(super) fn step1_fix_var(prob: &QpProblem, ws: &mut Workspace) -> Result<(), 
         if lb > ub + ZERO_TOL {
             return Err(QpPresolveResult::infeasible(prob));
         }
-        if (lb - ub).abs() < ZERO_TOL {
+        if lb == ub && lb.is_finite() {
             let val = lb;
             // Skip substitution that would blow up b — the IPM will handle the
             // tightly-bounded variable instead.
@@ -32,10 +35,10 @@ pub(super) fn step1_fix_var(prob: &QpProblem, ws: &mut Workspace) -> Result<(), 
                     .map(|k| (prob.a.values()[k] * val).abs())
                     .fold(0.0f64, f64::max)
             };
-            if max_b_change > LARGE_B_THRESHOLD {
+            if max_b_change > LARGE_B_THRESHOLD || !can_shift_column(prob, ws, j, val) {
                 continue;
             }
-            apply_fixed_variable(j, val, prob, ws);
+            apply_fixed_variable(j, val, prob, ws)?;
             ws.removed_cols[j] = true;
             ws.postsolve_stack
                 .push(QpPostsolveStep::FixedVar { idx: j, val });
@@ -44,7 +47,7 @@ pub(super) fn step1_fix_var(prob: &QpProblem, ws: &mut Workspace) -> Result<(), 
     Ok(())
 }
 
-/// Step 2: singleton rows — Eq fixes the variable, Le/Ge tightens bounds.
+/// Step 2 fixes singleton equalities. Step 9 handles inequalities.
 pub(super) fn step2_singleton_row(
     prob: &QpProblem,
     ws: &mut Workspace,
@@ -52,137 +55,88 @@ pub(super) fn step2_singleton_row(
     if skip_step(2) {
         return Ok(());
     }
-    let m = prob.num_constraints;
-    for i in 0..m {
-        if ws.removed_rows[i] {
+    // Even rejected substitutions may scan the entire column. Limit
+    // validation to one matrix worth of entries per pass.
+    let mut budget = prob.a.nnz();
+    for i in 0..prob.num_constraints {
+        if ws.removed_rows[i] || prob.constraint_types[i] != crate::problem::ConstraintType::Eq {
             continue;
         }
-        let active: Vec<(usize, f64)> = ws.row_entries[i]
-            .iter()
-            .filter(|&&(j, v)| !ws.removed_cols[j] && v != 0.0)
-            .copied()
-            .collect();
-        if active.len() != 1 {
+        let Some((j, a_ij)) = singleton(
+            ws.row_entries[i]
+                .iter()
+                .copied()
+                .filter(|&(j, v)| !ws.removed_cols[j] && v != 0.),
+        ) else {
             continue;
-        }
-        let (j, a_ij) = active[0];
-        if a_ij.abs() < ZERO_TOL {
+        };
+        let Some(val) = exact_ratio(ws.b[i], a_ij) else {
             continue;
-        }
-        if prob.constraint_types[i] == crate::problem::ConstraintType::Eq {
-            let val = ws.b[i] / a_ij;
-            let (lb, ub) = ws.bounds[j];
-            if val >= lb - ZERO_TOL && val <= ub + ZERO_TOL {
-                let val = val.clamp(lb, ub);
-                apply_fixed_variable(j, val, prob, ws);
-                ws.removed_cols[j] = true;
-                ws.removed_rows[i] = true;
-                ws.postsolve_stack.push(QpPostsolveStep::SingletonRow {
-                    row: i,
-                    col: j,
-                    val,
-                });
-            }
-            continue;
-        }
-        let val_raw = ws.b[i] / a_ij;
+        };
         let (lb, ub) = ws.bounds[j];
-
-        let val = val_raw.clamp(lb, ub);
-        if (val - lb).abs() < ZERO_TOL && (val - ub).abs() < ZERO_TOL {
-            apply_fixed_variable(j, val, prob, ws);
-            ws.removed_cols[j] = true;
-            ws.removed_rows[i] = true;
-            ws.postsolve_stack.push(QpPostsolveStep::SingletonRow {
-                row: i,
-                col: j,
-                val,
-            });
+        let work = prob.a.column(j).0.len();
+        if val < lb || val > ub || work > budget {
+            continue;
         }
+        budget -= work;
+        if !can_shift_column(prob, ws, j, val) {
+            continue;
+        }
+        apply_fixed_variable(j, val, prob, ws)?;
+        ws.removed_cols[j] = true;
+        ws.removed_rows[i] = true;
+        ws.postsolve_stack.push(QpPostsolveStep::SingletonRow {
+            row: i,
+            col: j,
+            val,
+        });
     }
     Ok(())
 }
 
-/// Step 3: singleton columns (only when Q[j,j] is empty so we don't drop a quadratic term).
-/// O(n*m) inner scan — caller must respect the deadline.
+/// Step 3 visits just the incident rows of each linear column.
 pub(super) fn step3_singleton_col(
     prob: &QpProblem,
     ws: &mut Workspace,
-    deadline: Option<std::time::Instant>,
+    control: Option<otspot_num::SolveControl<'_>>,
 ) -> Result<(), QpPresolveResult> {
     if skip_step(3) {
         return Ok(());
     }
-    let n = prob.num_vars;
-    let m = prob.num_constraints;
-    for j in 0..n {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Ok(());
+    let control = control.unwrap_or_default();
+    for j in 0..prob.num_vars {
+        if control.check().is_err() {
+            return Err(QpPresolveResult::no_reduction(prob));
         }
-        if ws.removed_cols[j] {
+        if ws.removed_cols[j] || col_has_structural_q(&prob.q, j) {
             continue;
         }
-
-        if col_has_structural_q(&prob.q, j) {
+        let (rows, values) = prob.a.column(j);
+        let Some((i, a_ij)) = singleton(
+            rows.iter()
+                .copied()
+                .zip(values.iter().copied())
+                .filter(|&(i, v)| !ws.removed_rows[i] && v != 0.),
+        ) else {
             continue;
-        }
-
-        let active_rows: Vec<(usize, f64)> = (0..m)
-            .filter_map(|i| {
-                if ws.removed_rows[i] {
-                    return None;
-                }
-                ws.row_entries[i]
-                    .iter()
-                    .find_map(|&(jj, v)| (jj == j && v != 0.0).then_some((i, v)))
-            })
-            .collect();
-
-        if active_rows.len() != 1 {
-            continue;
-        }
-        let (i, a_ij) = active_rows[0];
-        if a_ij.abs() < ZERO_TOL {
-            continue;
-        }
-
-        // Only Le rows are safe; Eq/Ge are handled by step 7 or by the solver.
+        };
         if prob.constraint_types[i] != crate::problem::ConstraintType::Le {
             continue;
         }
-
-        // Only fix when the objective and constraint relaxation pull the same way;
-        // otherwise defer to the IPM.
+        // Moving to this endpoint must relax the row and not increase the cost.
         let (lb, ub) = ws.bounds[j];
-        let val = if ws.c[j] > ZERO_TOL && a_ij > ZERO_TOL {
-            if lb == f64::NEG_INFINITY {
-                0.0
-            } else {
-                lb
-            }
-        } else if ws.c[j] < -ZERO_TOL && a_ij < -ZERO_TOL {
-            if ub == f64::INFINITY {
-                0.0
-            } else {
-                ub
-            }
-        } else if ws.c[j].abs() <= ZERO_TOL {
-            if a_ij > ZERO_TOL {
-                if lb == f64::NEG_INFINITY {
-                    0.0
-                } else {
-                    lb
-                }
-            } else if ub == f64::INFINITY {
-                0.0
-            } else {
-                ub
-            }
+        let val = if a_ij > ZERO_TOL && ws.c[j] >= 0. {
+            lb
+        } else if a_ij < -ZERO_TOL && ws.c[j] <= 0. {
+            ub
         } else {
             continue;
         };
+        if !val.is_finite() || ws.b_comp[i] != 0. || !exact_rhs_shift(ws.b[i], a_ij, val) {
+            continue;
+        }
 
-        apply_fixed_variable(j, val, prob, ws);
+        apply_fixed_variable(j, val, prob, ws)?;
         ws.removed_cols[j] = true;
         ws.postsolve_stack
             .push(QpPostsolveStep::FixedVar { idx: j, val });
@@ -251,9 +205,9 @@ pub(super) fn step4_empty(prob: &QpProblem, ws: &mut Workspace) -> Result<(), Qp
         if cj < -ZERO_TOL && !ub.is_finite() {
             return Err(QpPresolveResult::unbounded(prob));
         }
-        let val = if cj > ZERO_TOL {
+        let val = if cj > 0. {
             lb
-        } else if cj < -ZERO_TOL {
+        } else if cj < 0. {
             ub
         } else if lb.is_finite() {
             lb
@@ -263,6 +217,9 @@ pub(super) fn step4_empty(prob: &QpProblem, ws: &mut Workspace) -> Result<(), Qp
             0.0
         };
 
+        if !val.is_finite() || !(ws.obj_offset + cj * val).is_finite() {
+            continue;
+        }
         ws.obj_offset += cj * val;
         ws.removed_cols[j] = true;
         ws.postsolve_stack

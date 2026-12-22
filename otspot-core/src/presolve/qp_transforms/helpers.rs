@@ -2,13 +2,48 @@
 //! transforms that do not need the per-pass workspace (early infeasibility,
 //! block-structure detection, large-coefficient rescaling).
 
-use super::state::QpPresolveStatus;
 use super::state::Workspace;
+use super::state::{QpPresolveResult, QpPresolveStatus};
+use crate::presolve::transforms_dominance::proportional::products;
 use crate::qp::QpProblem;
 use crate::tolerances::{
     LARGE_A_COEFF_TRIGGER, Q_OFFDIAG_REL, SCALING_SIGMA_FLOOR, UNDERFLOW_GUARD, ZERO_TOL,
 };
 use otspot_num::sparse::CscMatrix;
+
+/// The second live entry already rules out a singleton.
+pub(super) fn singleton<T>(mut entries: impl Iterator<Item = T>) -> Option<T> {
+    let first = entries.next()?;
+    entries.next().is_none().then_some(first)
+}
+
+/// An equality pivot or absorbed bound must represent the original ratio.
+pub(super) fn exact_ratio(b: f64, a: f64) -> Option<f64> {
+    let x = b / a;
+    (x.is_finite() && a.abs() >= ZERO_TOL && products(x, a, b, 1.).is_eq()).then_some(x)
+}
+
+/// Check both the rounded product and the residual of the subtraction
+/// (FastTwoSum, larger magnitude first) before modifying any live row.
+pub(super) fn exact_rhs_shift(b: f64, a: f64, x: f64) -> bool {
+    let delta = -a * x;
+    let sum = b + delta;
+    if !sum.is_finite() || !products(-a, x, delta, 1.).is_eq() {
+        return false;
+    }
+    if b.abs() >= delta.abs() {
+        sum - b == delta
+    } else {
+        sum - delta == b
+    }
+}
+
+pub(super) fn can_shift_column(prob: &QpProblem, ws: &Workspace, j: usize, x: f64) -> bool {
+    let (rows, values) = prob.a.column(j);
+    rows.iter().zip(values).all(|(&i, &a)| {
+        ws.removed_rows[i] || (ws.b_comp[i] == 0. && exact_rhs_shift(ws.b[i], a, x))
+    })
+}
 
 pub(super) fn q_diagonal(q: &CscMatrix, j: usize) -> f64 {
     let start = q.col_ptr()[j];
@@ -45,7 +80,12 @@ pub(super) fn kahan_add(sum: &mut f64, comp: &mut f64, delta: f64) {
 
 /// Fix variable `j` to `val` and update `c`, `obj_offset`, `b` in place (Kahan-compensated).
 /// The caller must mark `removed_cols[j] = true` and push the postsolve step.
-pub(super) fn apply_fixed_variable(j: usize, val: f64, prob: &QpProblem, ws: &mut Workspace) {
+pub(super) fn apply_fixed_variable(
+    j: usize,
+    val: f64,
+    prob: &QpProblem,
+    ws: &mut Workspace,
+) -> Result<(), QpPresolveResult> {
     let n = prob.num_vars;
     let m = prob.num_constraints;
 
@@ -57,6 +97,10 @@ pub(super) fn apply_fixed_variable(j: usize, val: f64, prob: &QpProblem, ws: &mu
     );
     kahan_add(&mut ws.obj_offset, &mut ws.obj_offset_comp, ws.c[j] * val);
 
+    if !ws.obj_offset.is_finite() || !ws.obj_offset_comp.is_finite() {
+        return Err(QpPresolveResult::no_reduction(prob));
+    }
+
     // c[k] += Q[k,j]·val for k ≠ j (symmetric Q stored in full).
     let start = prob.q.col_ptr()[j];
     let end = prob.q.col_ptr()[j + 1];
@@ -65,6 +109,9 @@ pub(super) fn apply_fixed_variable(j: usize, val: f64, prob: &QpProblem, ws: &mu
         if k != j && k < n && !ws.removed_cols[k] {
             let delta = prob.q.values()[idx] * val;
             kahan_add(&mut ws.c[k], &mut ws.c_comp[k], delta);
+            if !ws.c[k].is_finite() || !ws.c_comp[k].is_finite() {
+                return Err(QpPresolveResult::no_reduction(prob));
+            }
         }
     }
 
@@ -80,6 +127,7 @@ pub(super) fn apply_fixed_variable(j: usize, val: f64, prob: &QpProblem, ws: &mu
             kahan_add(&mut ws.b[row], &mut ws.b_comp[row], delta);
         }
     }
+    Ok(())
 }
 
 /// Early infeasibility / unboundedness checks: inverted bounds, or a fully
