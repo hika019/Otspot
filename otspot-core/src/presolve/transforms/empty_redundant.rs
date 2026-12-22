@@ -16,8 +16,7 @@ pub(super) fn step3a_empty_row(
         if st.removed_rows[i] {
             continue;
         }
-        let active_count = st.active_row_entries(i).len();
-        if active_count == 0 {
+        if st.active_row_iter(i).next().is_none() {
             match st.constraint_types[i] {
                 ConstraintType::Eq => {
                     if st.b[i].abs() > ZERO_TOL {
@@ -55,8 +54,7 @@ pub(super) fn step3b_empty_column(
         if st.removed_cols[j] {
             continue;
         }
-        let active_count = st.active_col_entries(j).len();
-        if active_count == 0 {
+        if st.active_col_iter(j).next().is_none() {
             let (lb, ub) = st.bounds[j];
             let cj = st.c[j];
             let value = if cj > ZERO_TOL {
@@ -98,6 +96,7 @@ pub(super) fn step4_redundant_constraint(
     deadline: Option<std::time::Instant>,
 ) -> Result<(), PresolveStatus> {
     let m = st.b.len();
+    let mut active_entries = Vec::new();
     for i in 0..m {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Ok(());
@@ -105,7 +104,7 @@ pub(super) fn step4_redundant_constraint(
         if st.removed_rows[i] {
             continue;
         }
-        let active_entries = st.active_row_entries(i);
+        st.gather_row(i, &mut active_entries);
         let (row_lb, row_ub, lb_fin, ub_fin) =
             crate::presolve::activity::activity_range(&active_entries, &st.bounds, None);
 

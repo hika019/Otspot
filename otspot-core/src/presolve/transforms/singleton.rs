@@ -20,11 +20,13 @@ pub(super) fn step2_singleton_row(
         if st.removed_rows[i] {
             continue;
         }
-        let active = st.active_row_entries(i);
-        if active.len() != 1 {
-            continue;
-        }
-        let (j, a_ij) = active[0];
+        let (j, a_ij) = {
+            let mut active = st.active_row_iter(i);
+            let (Some(entry), None) = (active.next(), active.next()) else {
+                continue;
+            };
+            entry
+        };
         if a_ij.abs() < ZERO_TOL {
             continue;
         }
@@ -53,15 +55,13 @@ fn singleton_eq(
     }
     let value = value.clamp(lb, ub);
 
-    // Snapshot dual-recovery data before fix_and_remove mutates state.
+    // Snapshot dual-recovery data before substitution.
     let c_orig = st.c[j];
-    let col_orig_entries: Vec<(usize, f64)> = st.col_entries[j]
-        .iter()
-        .filter(|&&(r, v)| r != i && !st.removed_rows[r] && v != 0.0)
-        .copied()
-        .collect();
+    let col_orig_entries: Vec<(usize, f64)> =
+        st.active_col_iter(j).filter(|&(r, _)| r != i).collect();
 
-    fix_and_remove(st, i, j, value);
+    st.substitute_fixed_column(j, value, Some(i));
+    st.removed_rows[i] = true;
     st.postsolve_stack.push(PostsolveStep::SingletonRow {
         orig_row: i,
         orig_col: j,
@@ -110,11 +110,8 @@ fn singleton_ineq(
 
     // Snapshot dual-recovery data before removing the row.
     let c_orig = st.c[j];
-    let col_orig_entries: Vec<(usize, f64)> = st.col_entries[j]
-        .iter()
-        .filter(|&&(r, v)| r != i && !st.removed_rows[r] && v != 0.0)
-        .copied()
-        .collect();
+    let col_orig_entries: Vec<(usize, f64)> =
+        st.active_col_iter(j).filter(|&(r, _)| r != i).collect();
 
     st.removed_rows[i] = true;
     st.postsolve_stack
@@ -128,18 +125,4 @@ fn singleton_ineq(
             c_orig,
         });
     Ok(())
-}
-
-/// Substitute a fixed variable value into remaining rows and objective, then
-/// mark the column and row as removed.
-fn fix_and_remove(st: &mut PresolveState, row: usize, col: usize, value: f64) {
-    let col_copy = st.col_entries[col].clone();
-    for (r, val) in col_copy {
-        if !st.removed_rows[r] && r != row {
-            st.sub_rhs(r, val, value);
-        }
-    }
-    st.obj_offset += st.c[col] * value;
-    st.removed_cols[col] = true;
-    st.removed_rows[row] = true;
 }

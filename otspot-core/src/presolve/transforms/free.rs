@@ -23,12 +23,8 @@ pub(super) fn step7_free_var_substitution(
         if orig_lb != f64::NEG_INFINITY || orig_ub != f64::INFINITY {
             continue;
         }
-        let col_entries = st.active_col_entries(j);
-        if col_entries.is_empty() {
-            continue;
-        }
         let mut best: Option<(usize, f64)> = None;
-        for &(i, a_ij) in &col_entries {
+        for (i, a_ij) in st.active_col_iter(j) {
             if st.constraint_types[i] != ConstraintType::Eq {
                 continue;
             }
@@ -72,18 +68,20 @@ pub(super) fn step8_free_singleton_col(
             continue;
         }
         let (orig_lb, orig_ub) = st.orig_bounds[j];
-        let col_entries = st.active_col_entries(j);
-        if col_entries.len() != 1 {
+        if orig_lb != f64::NEG_INFINITY || orig_ub != f64::INFINITY {
             continue;
         }
-        let (i, a_ij) = col_entries[0];
+        let (i, a_ij) = {
+            let mut col = st.active_col_iter(j);
+            let (Some(entry), None) = (col.next(), col.next()) else {
+                continue;
+            };
+            entry
+        };
         if a_ij.abs() < ZERO_TOL {
             continue;
         }
         let ct = st.constraint_types[i];
-        if orig_lb != f64::NEG_INFINITY || orig_ub != f64::INFINITY {
-            continue;
-        }
         // Free-on-both-sides: Le/Ge promotion to Eq is unsafe in general, so restrict to Eq.
         if ct != ConstraintType::Eq {
             continue;

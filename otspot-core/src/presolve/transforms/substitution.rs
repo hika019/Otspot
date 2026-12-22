@@ -55,31 +55,19 @@ pub(super) fn eliminate_variable_via_eq_row(
     }
     let piv_b = st.b[piv_row];
 
-    let piv_others: Vec<(usize, f64)> = st.row_entries[piv_row]
-        .iter()
-        .filter(|&&(jj, v)| jj != j && !st.removed_cols[jj] && v != 0.0)
-        .copied()
+    let piv_others: Vec<_> = st
+        .active_row_iter(piv_row)
+        .filter(|&(col, _)| col != j)
         .collect();
-
-    let col_j_others: Vec<(usize, f64)> = st.col_entries[j]
-        .iter()
-        .filter(|&&(ii, v)| ii != piv_row && !st.removed_rows[ii] && v != 0.0)
-        .copied()
-        .collect();
-
-    // Dual-recovery snapshot taken before distribution: rows i where x_j is
-    // eliminated drop out of col_entries[j] during the loop below, but LIFO
-    // postsolve replays the snapshot in the order needed for y_piv.
-    let col_orig_entries: Vec<(usize, f64)> = col_j_others.clone();
+    let col_orig_entries = st.take_pivot_column(j, piv_row);
     let c_orig = st.c[j];
 
-    for (i, a_ij) in col_j_others {
+    for &(i, a_ij) in &col_orig_entries {
         st.sub_rhs(i, a_ij, piv_b / pivot);
         for &(k_col, a_pk) in &piv_others {
             let delta = -a_ij * a_pk / pivot;
             st.add_to_entry(i, k_col, delta);
         }
-        st.add_to_entry(i, j, -a_ij);
     }
 
     if c_orig != 0.0 {
@@ -90,13 +78,12 @@ pub(super) fn eliminate_variable_via_eq_row(
         st.c[j] = 0.0;
     }
 
-    let others_for_postsolve: Vec<(usize, f64)> = piv_others.clone();
     st.postsolve_stack.push(PostsolveStep::LinearSubstitution {
         orig_col: j,
         orig_row: Some(piv_row),
         pivot,
         rhs: piv_b,
-        others: others_for_postsolve,
+        others: piv_others,
         col_orig_entries,
         c_orig,
     });

@@ -2,7 +2,6 @@
 //! per-transform flag toggles, and the mutable working state passed across steps.
 
 use crate::problem::{ConstraintType, LpProblem};
-use crate::tolerances::DROP_TOL;
 
 /// Inverse of one presolve operation. Pushed in forward order; postsolve
 /// replays it in LIFO order.
@@ -182,25 +181,54 @@ pub(crate) struct PresolveState {
 }
 
 impl PresolveState {
+    #[cfg(test)]
     pub(crate) fn from_problem(problem: &LpProblem) -> Self {
+        Self::from_problem_controlled(problem, otspot_num::SolveControl::default())
+            .expect("unlimited control")
+    }
+
+    pub(super) fn from_problem_controlled(
+        problem: &LpProblem,
+        control: otspot_num::SolveControl<'_>,
+    ) -> Option<Self> {
         let n = problem.num_vars;
         let m = problem.num_constraints;
-
-        let mut row_entries: Vec<Vec<(usize, f64)>> = vec![vec![]; m];
-        let mut col_entries: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
+        let mut degrees = vec![0usize; m];
+        for (k, (&row, &value)) in problem
+            .a
+            .row_ind()
+            .iter()
+            .zip(problem.a.values())
+            .enumerate()
+        {
+            if k.is_multiple_of(POLL_ENTRIES) {
+                control.check().ok()?;
+            }
+            if value != 0. {
+                degrees[row] += 1;
+            }
+        }
+        let mut row_entries: Vec<_> = degrees.into_iter().map(Vec::with_capacity).collect();
+        let mut col_entries = Vec::with_capacity(n);
         for j in 0..n {
+            if j.is_multiple_of(POLL_ENTRIES) {
+                control.check().ok()?;
+            }
             let (rows, vals) = problem.a.column(j);
-            for (k, &row) in rows.iter().enumerate() {
-                let v = vals[k];
-                if v == 0.0 {
+            let mut col = Vec::with_capacity(rows.len());
+            for (k, (&row, &v)) in rows.iter().zip(vals).enumerate() {
+                if k != 0 && k.is_multiple_of(POLL_ENTRIES) {
+                    control.check().ok()?;
+                }
+                if v == 0. {
                     continue;
                 }
                 row_entries[row].push((j, v));
-                col_entries[j].push((row, v));
+                col.push((row, v));
             }
+            col_entries.push(col);
         }
-
-        PresolveState {
+        Some(Self {
             row_entries,
             col_entries,
             b: problem.b.clone(),
@@ -217,7 +245,7 @@ impl PresolveState {
             removed_rows: vec![false; m],
             postsolve_stack: Vec::new(),
             obj_offset: 0.0,
-        }
+        })
     }
 
     /// Subtract `coeff * value` from `b[row]` in double-double precision so
@@ -235,53 +263,105 @@ impl PresolveState {
         }
     }
 
-    pub(crate) fn active_row_entries(&self, i: usize) -> Vec<(usize, f64)> {
+    pub(crate) fn active_row_iter(&self, i: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
         self.row_entries[i]
             .iter()
-            .filter(|&&(j, v)| !self.removed_cols[j] && v != 0.0)
             .copied()
-            .collect()
+            .filter(move |&(j, v)| !self.removed_rows[i] && !self.removed_cols[j] && v != 0.)
     }
-
-    pub(crate) fn active_col_entries(&self, j: usize) -> Vec<(usize, f64)> {
+    pub(crate) fn active_col_iter(&self, j: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
         self.col_entries[j]
             .iter()
-            .filter(|&&(i, v)| !self.removed_rows[i] && v != 0.0)
             .copied()
-            .collect()
+            .filter(move |&(i, v)| !self.removed_rows[i] && !self.removed_cols[j] && v != 0.)
+    }
+    pub(crate) fn active_row_entries(&self, i: usize) -> Vec<(usize, f64)> {
+        self.active_row_iter(i).collect()
+    }
+    pub(crate) fn active_col_entries(&self, j: usize) -> Vec<(usize, f64)> {
+        self.active_col_iter(j).collect()
     }
 
-    /// Lookup of `A[i,j]` summed over duplicate entries (zero if absent or removed).
-    pub(crate) fn coeff(&self, i: usize, j: usize) -> f64 {
-        let mut s = 0.0;
-        for &(jj, v) in &self.row_entries[i] {
-            if jj == j && !self.removed_cols[jj] {
-                s += v;
+    pub(super) fn gather_row(&self, i: usize, scratch: &mut Vec<(usize, f64)>) {
+        scratch.clear();
+        scratch.extend(self.active_row_iter(i));
+    }
+
+    pub(super) fn substitute_fixed_column(&mut self, j: usize, value: f64, skip: Option<usize>) {
+        for k in 0..self.col_entries[j].len() {
+            let (row, coeff) = self.col_entries[j][k];
+            if !self.removed_rows[row] && Some(row) != skip {
+                self.sub_rhs(row, coeff, value);
             }
         }
-        s
+        self.obj_offset += self.c[j] * value;
+        self.removed_cols[j] = true;
     }
 
-    /// `A[i,j] += delta`, merging duplicate entries and pruning cancellations at `DROP_TOL`.
+    pub(crate) fn coeff(&self, i: usize, j: usize) -> f64 {
+        if self.removed_rows[i] || self.removed_cols[j] {
+            return 0.;
+        }
+        let (entries, key) = if self.row_entries[i].len() < self.col_entries[j].len() {
+            (&self.row_entries[i], j)
+        } else {
+            (&self.col_entries[j], i)
+        };
+        entries
+            .binary_search_by_key(&key, |e| e.0)
+            .map_or(0., |k| entries[k].1)
+    }
+
+    /// CSC input has strictly ordered rows. Keep each coordinate unique
+    /// and copy the same rounded value to both views, even for subnormals.
     pub(crate) fn add_to_entry(&mut self, i: usize, j: usize, delta: f64) {
-        if delta == 0.0 {
+        if delta == 0. {
             return;
         }
-        update_sparse_entry(&mut self.row_entries[i], j, delta);
-        update_sparse_entry(&mut self.col_entries[j], i, delta);
+        let row = &mut self.row_entries[i];
+        let col = &mut self.col_entries[j];
+        let rp = row.binary_search_by_key(&j, |e| e.0);
+        let cp = col.binary_search_by_key(&i, |e| e.0);
+        match (rp, cp) {
+            (Ok(r), Ok(c)) => {
+                debug_assert_eq!(row[r].1.to_bits(), col[c].1.to_bits());
+                let sum = row[r].1 + delta;
+                if sum == 0. {
+                    row.remove(r);
+                    col.remove(c);
+                } else {
+                    row[r].1 = sum;
+                    col[c].1 = sum;
+                }
+            }
+            (Err(r), Err(c)) => {
+                row.reserve(1);
+                col.reserve(1);
+                row.insert(r, (j, delta));
+                col.insert(c, (i, delta));
+            }
+            _ => unreachable!("presolve incidence mismatch"),
+        }
+    }
+
+    /// Detach a pivot column in one pass. Its allocation becomes the dual
+    /// recovery snapshot, without repeatedly shifting the remaining rows.
+    pub(super) fn take_pivot_column(&mut self, j: usize, pivot: usize) -> Vec<(usize, f64)> {
+        let mut col = std::mem::take(&mut self.col_entries[j]);
+        col.retain(|&(i, v)| {
+            let row = &mut self.row_entries[i];
+            let pos = row
+                .binary_search_by_key(&j, |e| e.0)
+                .expect("pivot incidence");
+            row.remove(pos);
+            !self.removed_rows[i] && i != pivot && v != 0.
+        });
+        col
     }
 }
 
-fn update_sparse_entry(entries: &mut Vec<(usize, f64)>, index: usize, delta: f64) {
-    if let Some(pos) = entries.iter().position(|&(idx, _)| idx == index) {
-        entries[pos].1 += delta;
-        if entries[pos].1.abs() <= DROP_TOL {
-            entries.remove(pos);
-        }
-    } else if delta.abs() > DROP_TOL {
-        entries.push((index, delta));
-    }
-}
+/// Check progress per page of sparse entries during workspace setup and rebuild.
+pub(super) const POLL_ENTRIES: usize = 4096 / size_of::<(usize, f64)>();
 
 // Scratch staging writes performed by the reduced-matrix rebuild so far on
 // this thread (test builds only).
@@ -391,3 +471,6 @@ mod rebuild_residency_sentinel {
         assert!(out.was_reduced);
     }
 }
+
+#[cfg(test)]
+mod workspace_tests;

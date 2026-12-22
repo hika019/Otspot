@@ -21,12 +21,14 @@ pub(super) fn step6_doubleton_equation(
         if st.constraint_types[i] != ConstraintType::Eq {
             continue;
         }
-        let active = st.active_row_entries(i);
-        if active.len() != 2 {
-            continue;
-        }
-        let (j1, a1) = active[0];
-        let (j2, a2) = active[1];
+        let ((j1, a1), (j2, a2)) = {
+            let mut active = st.active_row_iter(i);
+            let (Some(first), Some(second), None) = (active.next(), active.next(), active.next())
+            else {
+                continue;
+            };
+            (first, second)
+        };
         if a1.abs() < ZERO_TOL || a2.abs() < ZERO_TOL {
             continue;
         }

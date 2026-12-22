@@ -57,6 +57,7 @@ pub(super) fn step2b_forcing_row(
     deadline: Option<std::time::Instant>,
 ) -> Result<(), PresolveStatus> {
     let m = st.b.len();
+    let mut active = Vec::new();
     for i in 0..m {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Ok(());
@@ -64,7 +65,7 @@ pub(super) fn step2b_forcing_row(
         if st.removed_rows[i] {
             continue;
         }
-        let active = st.active_row_entries(i);
+        st.gather_row(i, &mut active);
         if active.len() < 2 {
             continue;
         }
@@ -170,21 +171,14 @@ pub(super) fn step2b_forcing_row(
             if st.removed_cols[j] {
                 continue;
             }
-            let col_copy = st.col_entries[j].clone();
-            for (row, val) in col_copy {
-                if !st.removed_rows[row] && row != i {
-                    st.sub_rhs(row, val, value);
-                }
-            }
-            st.obj_offset += st.c[j] * value;
-            st.removed_cols[j] = true;
+            st.substitute_fixed_column(j, value, Some(i));
         }
 
         st.removed_rows[i] = true;
         st.postsolve_stack.push(PostsolveStep::ForcingRow {
             orig_row: i,
             fixed_vars,
-            row_orig_entries: active,
+            row_orig_entries: std::mem::take(&mut active),
         });
     }
     Ok(())
