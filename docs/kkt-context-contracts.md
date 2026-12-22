@@ -123,9 +123,9 @@ faer の記号解析には入らなかった。AMD 順では予約ピーク 8,51
 回帰検査は [QP の値更新と再構築の比較](../otspot-core/src/qp/ipm_core/kkt.rs#L678)、
 [QP の配列再利用と残差](../otspot-core/src/qp/ipm_core/kkt.rs#L764)、
 [同じ非零数で位置が異なる QP を並行更新したときの行列積](../otspot-core/src/qp/ipm_core/kkt.rs#L882)、
-[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2230)、
-[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2276)、
-[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2341)、
+[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2383)、
+[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2429)、
+[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2494)、
 [入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L804)。
 精度切替中の停止は今後の検査対象とする。
 [#153](https://github.com/hika019/Otspot/issues/153) の置換順と演算順を保った比較と順序変更の比較を分ける。

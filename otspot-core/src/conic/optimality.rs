@@ -134,7 +134,9 @@ pub(super) fn verified(
     {
         return false;
     }
+    let mut cost_norm = 0.0_f64;
     for (j, &c) in problem.c.iter().enumerate() {
+        cost_norm = cost_norm.max(c.abs());
         let mut sum = Sum::default();
         for (matrix, dual) in [(&problem.a, y), (&problem.g, z)] {
             let (indices, values) = matrix.column(j);
@@ -151,7 +153,16 @@ pub(super) fn verified(
     sum.products(&problem.b, y);
     sum.products(&problem.h, z);
     let dual = -sum.value();
-    if !close(primal, dual, tol) {
+    // Require the gap and complementarity both in the supplied units and
+    // after normalizing a nonzero cost to unit infinity norm. Taking the
+    // smaller denominator avoids scaling tiny costs by their reciprocal.
+    let floor = if cost_norm == 0. {
+        1.
+    } else {
+        cost_norm.min(1.)
+    };
+    let scale = primal.abs().max(dual.abs()).max(floor);
+    if !primal.is_finite() || !dual.is_finite() || (primal - dual).abs() / scale > tol {
         return false;
     }
     let mut comp = Sum::default();
@@ -161,7 +172,7 @@ pub(super) fn verified(
     for (&off, &len) in blk.soc_offsets().iter().zip(&blk.soc) {
         comp.add(dot(&s[off..off + len], &z[off..off + len]).abs());
     }
-    comp.value() / primal.abs().max(dual.abs()).max(1.) <= tol
+    comp.value() / scale <= tol
 }
 
 #[cfg(test)]
@@ -191,5 +202,79 @@ mod tests {
         assert!(!check(&problem));
         problem.b[0] = 1.;
         assert!(check(&problem));
+    }
+
+    fn lower_bound(cost: f64, bound: f64) -> ConicProblem {
+        ConicProblem {
+            c: vec![cost],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::from_raw_parts(1, 1, vec![0, 1], vec![0], vec![-1.]),
+            h: vec![-bound],
+            cone: ConeSpec { l: 1, soc: vec![] },
+        }
+    }
+
+    #[test]
+    fn scaled_cost_keeps_unit_objective_gap_and_complementarity_tests() {
+        // min c*x, x >= 1. For z=c the gap in unit costs is x-1 and
+        // complementarity in unit costs is s. The primal defect is |x-1-s|.
+        let tol = 1e-6_f64;
+        for cost in [1., 0.5, 1e-20] {
+            let p = lower_bound(cost, 1.);
+            let blk = Blocks::new(&p.cone);
+            for (gap, slack, expected) in
+                [(1.5, 0.75, false), (0.75, 1.5, false), (0.75, 0.75, true)]
+            {
+                let x = 1. + gap * tol;
+                let s = slack * tol;
+                assert!((x - 1. - s).abs() < tol);
+                assert_eq!(
+                    verified(&p, &blk, &[x], &[], &[cost], &[s], tol),
+                    expected,
+                    "c={cost}, gap={gap}, slack={slack}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalizing_a_large_cost_cannot_relax_the_supplied_tolerance() {
+        // min 2*x, x >= 0. The gap and complementarity are 2*x, not x.
+        let p = lower_bound(2., 0.);
+        let blk = Blocks::new(&p.cone);
+        let accepts = |x| verified(&p, &blk, &[x], &[], &[2.], &[x], 1e-6);
+        assert!(!accepts(0.75e-6));
+        assert!(accepts(0.25e-6));
+    }
+
+    #[test]
+    fn tiny_cost_and_zero_optimum_keep_a_finite_stopping_scale() {
+        use crate::conic::{solve_socp, ConicOptions};
+        use crate::problem::SolveStatus;
+        let opts = ConicOptions {
+            tol: 1e-6,
+            ..Default::default()
+        };
+        for cost in [0., 1e-200, 1e-20, 0.5, 1.] {
+            for bound in [0., 1e-12, 1.] {
+                let res = solve_socp(&lower_bound(cost, bound), &opts);
+                assert_eq!(
+                    res.status,
+                    SolveStatus::Optimal,
+                    "c={cost}, bound={bound}, {res:?}"
+                );
+                assert!(res.x[0] >= bound - opts.tol);
+                if cost == 0. {
+                    assert_eq!(res.objective, 0.);
+                } else {
+                    // Undo the cost scale and check both certificates against min x.
+                    let dual = res.z[0] / cost;
+                    assert!((res.objective / cost - bound).abs() <= opts.tol);
+                    assert!((res.x[0] - bound * dual).abs() <= opts.tol);
+                    assert!((res.s[0] * dual).abs() <= opts.tol);
+                }
+            }
+        }
     }
 }

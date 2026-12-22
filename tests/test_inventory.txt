@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3893 testcases, 45 ignored
+# totals: 3898 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -64,6 +64,7 @@ otspot-core	conic::ipm::tests::expired_kkt_deadline_guard_restores_nested_state	
 otspot-core	conic::ipm::tests::kkt_deadline_failure_is_timeout	active
 otspot-core	conic::ipm::tests::no_cancel_still_reports_infeasible_certificate	active
 otspot-core	conic::ipm::tests::no_cancel_still_reports_unbounded_certificate	active
+otspot-core	conic::ipm::tests::rejected_corrector_retries_the_pair_before_updating	active
 otspot-core	conic::ipm::tests::shift_into_cone_is_per_block_not_global	active
 otspot-core	conic::ipm::tests::shift_into_cone_pushes_each_outside_soc_by_its_own_distance	active
 otspot-core	conic::kkt::tests::aux_behind_last_dz_enforces_precedence_and_is_stable	active
@@ -81,6 +82,7 @@ otspot-core	conic::kkt::tests::equilibrate_guards_zero_and_subnormal_diagonals	a
 otspot-core	conic::kkt::tests::equilibrated_ldl_charges_retained_factor_until_drop	active
 otspot-core	conic::kkt::tests::equilibrated_verification_refusal_preserves_memory_failure	active
 otspot-core	conic::kkt::tests::factorize_with_retry_rejects_terminal_unhealthy_factor	active
+otspot-core	conic::kkt::tests::failed_directions_exhaust_each_rung_once_and_respect_stops	active
 otspot-core	conic::kkt::tests::fill_counter_matches_naive_symbolic_elimination	active
 otspot-core	conic::kkt::tests::ldl_probes_reject_nonfinite_inputs_and_mismatched_operators	active
 otspot-core	conic::kkt::tests::mixed_soc_ldl_precisions_retain_original_operators_across_retries	active
@@ -152,6 +154,9 @@ otspot-core	conic::nonconvex::tests::warm_basis_extension_consumes_dual_advanced
 otspot-core	conic::nonconvex::tests::zero_feas_tol_budget_still_certifies_rule2_constraint_row_optimum	active
 otspot-core	conic::nonconvex::tests::zero_global_budgets_still_certify_objective_rule2_optimum	active
 otspot-core	conic::optimality::tests::cancellation_of_two_large_scales_leaves_a_unit_equality_violation	active
+otspot-core	conic::optimality::tests::normalizing_a_large_cost_cannot_relax_the_supplied_tolerance	active
+otspot-core	conic::optimality::tests::scaled_cost_keeps_unit_objective_gap_and_complementarity_tests	active
+otspot-core	conic::optimality::tests::tiny_cost_and_zero_optimum_keep_a_finite_stopping_scale	active
 otspot-core	conic::qcqp::tests::qcqp_rejects_objective_dimension_mismatch	active
 otspot-core	conic::qcqp::tests::qp_bridge_rejects_base_dimension_mismatch	active
 otspot-core	conic::qcqp::tests::qp_objective_upper_triangle_is_symmetrized_for_cholesky	active

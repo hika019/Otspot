@@ -370,79 +370,67 @@ pub(super) fn solve_in_context(
         // ---- affine direction (r_c = -lambda) ----
         let rc_aff: Vec<f64> = lambda.iter().map(|v| -v).collect();
         let probe_rhs = kkt::build_rhs(&sc, &blk, n, p, m, &rx, &ry, &rz, &rc_aff);
-        let factor = match kkt::factorize_with_retry(
+        let directions = kkt::with_factor_retry(
             &mut kkt_caches,
             &sc,
             &blk,
             &probe_rhs,
             opts.deadline,
             &kkt_cfg,
-        ) {
-            Some(f) => f,
-            None => {
-                status = kkt_error_status(kkt_caches.failure(opts.deadline), opts);
-                break;
-            }
-        };
-        let affine = kkt::solve_dir(
-            &factor,
-            &problem.g,
-            &sc,
-            &blk,
-            n,
-            p,
-            m,
-            &rx,
-            &ry,
-            &rz,
-            &rc_aff,
-            kkt_solve_deadline(opts),
-        );
-        let (_dx_a, _dy_a, dz_a, ds_a) = match affine {
-            Ok(direction) => direction,
-            Err(err) => {
-                status = kkt_error_status(err, opts);
-                break;
-            }
-        };
+            |factor| {
+                let (_dx_a, _dy_a, dz_a, ds_a) = kkt::solve_dir(
+                    &factor,
+                    &problem.g,
+                    &sc,
+                    &blk,
+                    n,
+                    p,
+                    m,
+                    &rx,
+                    &ry,
+                    &rz,
+                    &rc_aff,
+                    kkt_solve_deadline(opts),
+                )?;
+                // affine step length
+                let a_s = cone::max_step(&blk, &s, &ds_a, 1e16);
+                let a_z = cone::max_step(&blk, &z, &dz_a, 1e16);
+                let alpha_aff = a_s.min(a_z).min(1.0);
+                let mut s_aff = vec![0.0; m];
+                let mut z_aff = vec![0.0; m];
+                for i in 0..m {
+                    s_aff[i] = s[i] + alpha_aff * ds_a[i];
+                    z_aff[i] = z[i] + alpha_aff * dz_a[i];
+                }
+                let mu_aff = dot(&s_aff, &z_aff) / nu;
+                let sigma = if mu > 0.0 { (mu_aff / mu).powi(3) } else { 0.0 };
 
-        // affine step length
-        let a_s = cone::max_step(&blk, &s, &ds_a, 1e16);
-        let a_z = cone::max_step(&blk, &z, &dz_a, 1e16);
-        let alpha_aff = a_s.min(a_z).min(1.0);
-        let mut s_aff = vec![0.0; m];
-        let mut z_aff = vec![0.0; m];
-        for i in 0..m {
-            s_aff[i] = s[i] + alpha_aff * ds_a[i];
-            z_aff[i] = z[i] + alpha_aff * dz_a[i];
-        }
-        let mu_aff = dot(&s_aff, &z_aff) / nu;
-        let sigma = if mu > 0.0 { (mu_aff / mu).powi(3) } else { 0.0 };
-
-        // ---- corrector ----
-        let dsw = sc.apply_winv(&blk, &ds_a); // W^{-1} ds
-        let dzw = sc.apply_w(&blk, &dz_a); // W dz
-        let corr = cone::jprod(&blk, &dsw, &dzw);
-        let ll = cone::jprod(&blk, &lambda, &lambda);
-        let target: Vec<f64> = (0..m)
-            .map(|i| sigma * mu * e[i] - ll[i] - corr[i])
-            .collect();
-        let rc = cone::jdiv(&blk, &lambda, &target);
-        let corrector = kkt::solve_dir(
-            &factor,
-            &problem.g,
-            &sc,
-            &blk,
-            n,
-            p,
-            m,
-            &rx,
-            &ry,
-            &rz,
-            &rc,
-            kkt_solve_deadline(opts),
+                // ---- corrector ----
+                let dsw = sc.apply_winv(&blk, &ds_a); // W^{-1} ds
+                let dzw = sc.apply_w(&blk, &dz_a); // W dz
+                let corr = cone::jprod(&blk, &dsw, &dzw);
+                let ll = cone::jprod(&blk, &lambda, &lambda);
+                let target: Vec<f64> = (0..m)
+                    .map(|i| sigma * mu * e[i] - ll[i] - corr[i])
+                    .collect();
+                let rc = cone::jdiv(&blk, &lambda, &target);
+                kkt::solve_dir(
+                    &factor,
+                    &problem.g,
+                    &sc,
+                    &blk,
+                    n,
+                    p,
+                    m,
+                    &rx,
+                    &ry,
+                    &rz,
+                    &rc,
+                    kkt_solve_deadline(opts),
+                )
+            },
         );
-        let (dx, dy, dz, ds) = match corrector {
+        let (dx, dy, dz, ds) = match directions {
             Ok(direction) => direction,
             Err(err) => {
                 status = kkt_error_status(err, opts);
@@ -679,6 +667,34 @@ mod tests {
         fn drop(&mut self) {
             FORCE_STARTING_POINT_UNAVAILABLE.set(self.0);
         }
+    }
+
+    #[test]
+    fn rejected_corrector_retries_the_pair_before_updating() {
+        use otspot_num::sparse::CscMatrix;
+        // min x subject to 2^13 x >= 1. With the tiny primal pivot, the
+        // affine solve passes but cancellation spoils the corrector (#205).
+        let g = 8192.;
+        let problem = ConicProblem {
+            c: vec![1.],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::from_triplets(&[0], &[0], &[-g], 1, 1).unwrap(),
+            h: vec![-1.],
+            cone: ConeSpec { l: 1, soc: vec![] },
+        };
+        let opts = ConicOptions {
+            tol: 1e-6,
+            ..Default::default()
+        };
+        let result = solve(&problem, &opts, true);
+        assert_eq!(result.status, SolveStatus::Optimal);
+        let (x, z, s) = (result.x[0], result.z[0], result.s[0]);
+        assert!((x - 1. / g).abs() <= opts.tol);
+        assert!(s >= 0. && z >= 0.);
+        assert!((g * x - 1. - s).abs() <= opts.tol);
+        assert!((g * z - 1.).abs() <= opts.tol);
+        assert!((x - z).abs() <= opts.tol && s * z <= opts.tol);
     }
 
     #[test]
