@@ -885,8 +885,36 @@ pub(super) fn factorize_with_retry(
     deadline: Option<Instant>,
     kkt_cfg: &KktConfig,
 ) -> Option<ConicFactor> {
+    with_factor_retry(caches, sc, blk, probe_rhs, deadline, kkt_cfg, Ok).ok()
+}
+
+/// Only commit a rung after all requested RHS have passed verification.
+/// Recompute the predictor too: the corrector depends on its direction.
+pub(super) fn with_factor_retry<T>(
+    caches: &mut KktCaches,
+    sc: &Scaling,
+    blk: &Blocks,
+    probe_rhs: &[f64],
+    deadline: Option<Instant>,
+    kkt_cfg: &KktConfig,
+    mut solve: impl FnMut(ConicFactor) -> Result<T, KktError>,
+) -> Result<T, KktError> {
+    let mut accept = |caches: &KktCaches, factor| {
+        if caches.stopped(deadline) {
+            return Err(KktError::DeadlineExceeded);
+        }
+        let result = solve(factor);
+        if caches.stopped(deadline) {
+            return Err(KktError::DeadlineExceeded);
+        }
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(KktError::DidNotConverge) => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
     if caches.stopped(deadline) {
-        return None;
+        return Err(caches.failure(deadline));
     }
     let mut delta = match caches.hint {
         EscalationHint::Ladder(d) => (d / REG_GROWTH).max(REG_DELTA_INIT),
@@ -895,22 +923,27 @@ pub(super) fn factorize_with_retry(
     caches.permuted.materialize(sc, blk, delta, delta);
     caches.base.materialize(sc, blk, delta, delta);
 
-    // A trajectory pinned at the equilibration rung skips the (known-failing)
-    // ladder. On equilibration failure the hint is reset and the full ladder
-    // below still runs, so this is purely a fast path, never a narrowing.
-    if matches!(caches.hint, EscalationHint::Equilibrated) {
+    // A previously successful equilibration goes first and is tried only once.
+    let equil_first = matches!(caches.hint, EscalationHint::Equilibrated);
+    let mut refused = false;
+    if equil_first {
         if caches.stopped(deadline) {
-            return None;
+            return Err(caches.failure(deadline));
         }
-        if let Ok(f) = try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
-            return Some(f);
+        match try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
+            Ok(f) => {
+                if let Some(value) = accept(caches, f)? {
+                    return Ok(value);
+                }
+            }
+            Err(KktError::DeadlineExceeded) => return Err(KktError::DeadlineExceeded),
+            Err(err) => refused = matches!(err, KktError::WouldExceedMemory),
         }
-        caches.hint = EscalationHint::Ladder(REG_DELTA_INIT);
     }
 
     for attempt in 0..REG_RETRY_MAX {
         if caches.stopped(deadline) {
-            return None;
+            return Err(caches.failure(deadline));
         }
         if attempt > 0 {
             caches.permuted.regularize(delta, delta);
@@ -933,17 +966,19 @@ pub(super) fn factorize_with_retry(
                     caches.symbolic = f.symbolic_arc();
                 }
                 let healthy = probe(&f, unpermuted, probe_rhs, deadline);
-                if healthy && !caches.stopped(deadline) {
-                    caches.hint = EscalationHint::Ladder(delta);
-                    return Some(ConicFactor::direct(f));
+                if healthy {
+                    if let Some(value) = accept(caches, ConicFactor::direct(f))? {
+                        caches.hint = EscalationHint::Ladder(delta);
+                        return Ok(value);
+                    }
                 }
             }
-            Err(KktError::DeadlineExceeded) => return None,
+            Err(KktError::DeadlineExceeded) => return Err(KktError::DeadlineExceeded),
             Err(KktError::WouldExceedMemory) => {
                 caches
                     .memory
                     .record_stop(otspot_num::StopReason::MemoryBudgetExceeded);
-                return None;
+                return Err(caches.failure(deadline));
             }
             Err(_) => {}
         }
@@ -956,20 +991,23 @@ pub(super) fn factorize_with_retry(
 
     // Jacobi-equilibration escalation (see [`try_equilibrated`]).
     if caches.stopped(deadline) {
-        return None;
+        return Err(caches.failure(deadline));
     }
-    let mut refused = match try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
-        Ok(f) => {
-            caches.hint = EscalationHint::Equilibrated;
-            return Some(f);
+    if !equil_first {
+        match try_equilibrated(caches, probe_rhs, deadline, kkt_cfg) {
+            Ok(f) => {
+                if let Some(value) = accept(caches, f)? {
+                    caches.hint = EscalationHint::Equilibrated;
+                    return Ok(value);
+                }
+            }
+            Err(KktError::DeadlineExceeded) => return Err(KktError::DeadlineExceeded),
+            Err(err) => refused = matches!(err, KktError::WouldExceedMemory),
         }
-        Err(KktError::DeadlineExceeded) => return None,
-        Err(err) => matches!(err, KktError::WouldExceedMemory),
-    };
-    caches.hint = EscalationHint::Ladder(REG_CEILING);
+    }
     if !kkt_cfg.dd_ldl && !caches.stopped(deadline) {
-        // Equilibration restored the original regularization. Extra precision
-        // helps with cancellation, but the same pivot clamp still applies.
+        // Equilibration may have preceded the ladder. Reset the DD operator.
+        caches.base.regularize(REG_DELTA_INIT, REG_DELTA_INIT);
         let k = &caches.base.matrix;
         let cfg = KktConfig {
             dd_ldl: true,
@@ -984,7 +1022,10 @@ pub(super) fn factorize_with_retry(
             &caches.memory,
         ) {
             Ok(f) if !caches.stopped(deadline) && probe(&f, k, probe_rhs, deadline) => {
-                return Some(ConicFactor::direct(f));
+                if let Some(value) = accept(caches, ConicFactor::direct(f))? {
+                    caches.hint = EscalationHint::Ladder(REG_CEILING);
+                    return Ok(value);
+                }
             }
             Err(KktError::WouldExceedMemory) => refused = true,
             _ => {}
@@ -995,7 +1036,7 @@ pub(super) fn factorize_with_retry(
             .memory
             .record_stop(otspot_num::StopReason::MemoryBudgetExceeded);
     }
-    None
+    Err(caches.failure(deadline))
 }
 
 /// Jacobi (symmetric diagonal) equilibration escalation rung. `faer`'s LDL
@@ -1285,6 +1326,79 @@ mod tests {
             faer::Par::Seq,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn failed_directions_exhaust_each_rung_once_and_respect_stops() {
+        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
+        let mut caches = build_kkt_caches(
+            &CscMatrix::new(0, 1),
+            &CscMatrix::identity(1),
+            &blk,
+            1,
+            0,
+            None,
+        );
+        let parent = caches.memory.clone();
+        let mut attempts = Vec::new();
+        caches.hint = EscalationHint::Equilibrated;
+        let rejected = with_factor_retry(
+            &mut caches,
+            &sc,
+            &blk,
+            &[0., 1.],
+            None,
+            &KktConfig::default(),
+            |f| {
+                attempts.push((
+                    f.scale.is_some(),
+                    matches!(f.factor, KktFactor::DirectDd(_)),
+                ));
+                Err::<(), _>(KktError::DidNotConverge)
+            },
+        );
+        assert!(matches!(rejected, Err(KktError::DidNotConverge)));
+        let mut expected = vec![(true, false)];
+        expected.extend(vec![(false, false); REG_RETRY_MAX as usize]);
+        expected.push((false, true));
+        assert_eq!(attempts, expected);
+        assert_eq!(parent.memory_used_bytes(), 0);
+
+        let mut calls = 0;
+        let refused = with_factor_retry(
+            &mut caches,
+            &sc,
+            &blk,
+            &[0., 1.],
+            None,
+            &KktConfig::default(),
+            |_| {
+                calls += 1;
+                Err::<(), _>(KktError::WouldExceedMemory)
+            },
+        );
+        assert!(matches!(refused, Err(KktError::WouldExceedMemory)));
+        assert_eq!(calls, 1);
+        assert_eq!(parent.memory_used_bytes(), 0);
+
+        let mut calls = 0;
+        let stopped = with_factor_retry(
+            &mut caches,
+            &sc,
+            &blk,
+            &[0., 1.],
+            None,
+            &KktConfig::default(),
+            |_| {
+                calls += 1;
+                parent.cancel();
+                Err::<(), _>(KktError::DidNotConverge)
+            },
+        );
+        assert!(matches!(stopped, Err(KktError::DeadlineExceeded)));
+        assert_eq!(calls, 1);
+        assert_eq!(parent.memory_used_bytes(), 0);
     }
 
     #[test]
