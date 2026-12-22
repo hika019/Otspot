@@ -630,6 +630,8 @@ pub struct SolverOptions {
     /// Active worker reservation held for the lifetime of a context-projected options clone.
     #[doc(hidden)]
     pub worker_lease: Option<Arc<otspot_num::WorkerLease>>,
+    /// Shared by the workers of one search, never stored on the caller's options.
+    pub(crate) kkt_parent: Option<otspot_num::SolveContext>,
 }
 
 /// Upper bound accepted for [`SolverOptions::threads`].
@@ -720,6 +722,7 @@ impl Default for SolverOptions {
             known_optimal_obj: None,
             extra_cancel_flags: Vec::new(),
             worker_lease: None,
+            kkt_parent: None,
         }
     }
 }
@@ -928,6 +931,13 @@ impl SolverOptions {
         Ok(self)
     }
 
+    /// Call on the search-local options before cloning them for workers.
+    pub(crate) fn share_kkt_budget(&mut self) {
+        if self.kkt_parent.is_none() {
+            self.kkt_parent = Some(self.kkt_context());
+        }
+    }
+
     /// Keep the projected parent live across clones and bound each IPM attempt.
     pub(crate) fn kkt_context(&self) -> otspot_num::SolveContext {
         let budget = otspot_num::ScopeBudget {
@@ -941,14 +951,16 @@ impl SolverOptions {
             },
             ..Default::default()
         };
+        let flags = self
+            .cancel_flag
+            .iter()
+            .chain(&self.extra_cancel_flags)
+            .cloned();
+        if let Some(parent) = &self.kkt_parent {
+            return parent.child_with_cancel_flags(budget, flags);
+        }
         match &self.worker_lease {
-            Some(lease) => lease.child_context_with_cancel_flags(
-                budget,
-                self.cancel_flag
-                    .iter()
-                    .chain(&self.extra_cancel_flags)
-                    .cloned(),
-            ),
+            Some(lease) => lease.child_context_with_cancel_flags(budget, flags),
             None => otspot_num::SolveContext::root_with_cancel_flags(
                 budget,
                 Arc::new(otspot_num::SystemClock),
@@ -1056,6 +1068,7 @@ impl SolverOptions {
             return Err(StopReason::WorkerBudgetExceeded);
         }
         out.worker_lease = Some(Arc::new(ctx.try_acquire_workers(out.threads)?));
+        out.kkt_parent = None;
 
         out.max_iters = match (self.max_iters, ctx.remaining_work()) {
             (Some(a), Some(b)) => Some(a.min(b)),

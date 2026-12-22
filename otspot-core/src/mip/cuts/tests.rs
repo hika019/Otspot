@@ -2680,3 +2680,42 @@ fn cover_cuts_reject_short_lp_solution_vector() {
 fn finalize_cut_rejects_dimension_mismatch() {
     let _ = finalize_cut(vec![1.0, -1.0], 0.0, &[0.5], 1e-9);
 }
+
+#[test]
+fn worker_discards_accepted_cut_rows_before_solving_a_sibling() {
+    use crate::mip::{session::Session, Relaxation};
+    use crate::problem::node_model::NODE_COPIES;
+
+    let mut p = tree_cut_sentinel_milp();
+    let child = p.lp.bounds.clone();
+    p.lp.bounds[0].1 = 2.;
+    let worker = Session::new(&p);
+    let opts = solve_cut_lp_options(&SolverOptions::default(), None, None);
+    let mask = vec![true; child.len()];
+    NODE_COPIES.set(0);
+    let before = worker.solve(&child, &opts);
+    assert_eq!(before.status, SolveStatus::Optimal);
+    let (cut, _, _, attempted) = worker.separate_tree_cuts(
+        &child,
+        &before,
+        &mask,
+        &opts,
+        TREE_CUT_DEPTH_INTERVAL,
+        1,
+        u64::MAX,
+    );
+    assert!(attempted);
+    assert!(cut.unwrap().objective > before.objective);
+
+    let mut sibling = p.lp.clone();
+    sibling.bounds[0] = (2., 2.);
+    let fresh = crate::lp::solve_lp_with(&sibling, &opts);
+    let after = worker.solve(&sibling.bounds, &opts);
+    assert_eq!(fresh.status, SolveStatus::Optimal);
+    assert_eq!(after.status, fresh.status);
+    assert_eq!(after.solution, fresh.solution);
+    assert_eq!(after.objective, fresh.objective);
+    assert_eq!(worker.solve(&child, &opts).objective, before.objective);
+    assert_eq!(NODE_COPIES.get(), 1);
+    assert_eq!(p.lp.num_constraints, 1);
+}

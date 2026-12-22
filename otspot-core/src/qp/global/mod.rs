@@ -38,7 +38,7 @@ use bound::{
     solve_local_upper_bound,
 };
 use bound_alpha_bb::{alpha_bb_lower_bound, gershgorin_alpha};
-use bound_mccormick::mccormick_lower_bound;
+use bound_mccormick::McCormickSession;
 use branch::{select_branching_variable, split_node};
 use node::BBNode;
 use pruning::{should_prune, within_gap};
@@ -186,7 +186,8 @@ pub fn solve_qp_global_with_stats(
     // 1. root local solve (= 初期 incumbent 候補)。上界 incumbent は「feasible な
     // 点の目的値」で健全なので、非収束 status (Stalled 等) でも点そのものが
     // feasible と検証できれば採用する (status は信用しない)。
-    let root_solve = solve_local_upper_bound(problem, &root_bounds, &shared_opts, None);
+    let local = crate::problem::node_model::NodeModel::from(problem);
+    let root_solve = solve_local_upper_bound(&local, &root_bounds, &shared_opts, None);
     let root_solve = match classify_root_usability(root_solve, problem, &shared_opts) {
         Ok(usable) => usable,
         Err(fallback) => return (*fallback, stats),
@@ -204,6 +205,7 @@ pub fn solve_qp_global_with_stats(
     // use_alpha_bb=false でも判定だけは行う (status 判別は探索戦略に依存させない)。
     let q_indefinite = is_q_indefinite(problem);
 
+    let mut mc = cfg.use_mccormick.then(|| McCormickSession::new(problem));
     let (root_lb, _) = compute_node_lower_bound(
         problem,
         &root_bounds,
@@ -211,7 +213,7 @@ pub fn solve_qp_global_with_stats(
         &shared_opts,
         deadline,
         cfg.use_alpha_bb,
-        cfg.use_mccormick,
+        mc.as_mut(),
         None,
         cfg.gap_tol,
         None,
@@ -295,7 +297,7 @@ pub fn solve_qp_global_with_stats(
             &shared_opts,
             deadline,
             cfg.use_alpha_bb,
-            cfg.use_mccormick,
+            mc.as_mut(),
             Some(state.incumbent_obj),
             cfg.gap_tol,
             node.alpha_bb_warm.clone(),
@@ -312,7 +314,7 @@ pub fn solve_qp_global_with_stats(
         }
 
         let res =
-            solve_local_upper_bound(problem, &node.var_bounds, &shared_opts, node.warm.as_ref());
+            solve_local_upper_bound(&local, &node.var_bounds, &shared_opts, node.warm.as_ref());
         if !is_node_result_usable(&res, problem, user_eps) {
             if !node_discard_is_conclusive(&res.status) {
                 // 「box に解があるか不明」なだけで空の証明ではないため、node_lb を
@@ -573,7 +575,7 @@ fn compute_node_lower_bound(
     base_opts: &SolverOptions,
     deadline: Option<Instant>,
     use_alpha_bb: bool,
-    use_mccormick: bool,
+    mc: Option<&mut McCormickSession<'_>>,
     incumbent_obj: Option<f64>,
     gap_tol: f64,
     alpha_bb_warm_in: Option<QpWarmStart>,
@@ -599,8 +601,8 @@ fn compute_node_lower_bound(
             ab_warm_out = ab_warm;
         }
     }
-    if use_mccormick {
-        if let Some(mc_lb) = mccormick_lower_bound(problem, bounds, base_opts, deadline) {
+    if let Some(session) = mc {
+        if let Some(mc_lb) = session.lower_bound(bounds, base_opts, deadline) {
             if mc_lb.is_finite() {
                 lb = lb.max(mc_lb);
             }
@@ -2867,7 +2869,12 @@ mod tests {
         let mut o = SolverOptions::default();
         o.ipm.max_iter = 30;
         o.timeout_secs = Some(15.0);
-        let res = solve_local_upper_bound(&p, &p.bounds.clone(), &o, None);
+        let res = solve_local_upper_bound(
+            &crate::problem::node_model::NodeModel::from(&p),
+            &p.bounds.clone(),
+            &o,
+            None,
+        );
         assert_eq!(
             res.status,
             SolveStatus::MaxIterations,

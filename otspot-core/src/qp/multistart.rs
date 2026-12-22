@@ -248,6 +248,7 @@ pub(crate) fn solve_qp_multistart_with_hooks(
         }
     }
     shared_opts.timeout_secs = None;
+    shared_opts.share_kkt_budget();
 
     // 並列度: user 指定 threads と n_starts の min、1 未満は serial。
     let parallel = options.threads.max(1).min(config.n_starts);

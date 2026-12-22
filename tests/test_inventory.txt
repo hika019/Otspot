@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3764 testcases, 45 ignored
+# totals: 3772 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -435,6 +435,7 @@ otspot-core	mip::cuts::tests::tree_cut_warm_options_dispatches_dual_advanced_wit
 otspot-core	mip::cuts::tests::tree_cuts_off_does_not_separate	active
 otspot-core	mip::cuts::tests::tree_cuts_preserve_optimum_sweep	active
 otspot-core	mip::cuts::tests::tree_cuts_reduce_node_count_sentinel_on_dedicated_knapsack	active
+otspot-core	mip::cuts::tests::worker_discards_accepted_cut_rows_before_solving_a_sibling	active
 otspot-core	mip::effort::tests::component_comfortably_under_share_is_allowed	active
 otspot-core	mip::effort::tests::heuristic_and_strong_branch_components_at_their_share_are_blocked	active
 otspot-core	mip::effort::tests::heuristic_iter_budget_saturates_at_zero_when_over_the_floored_ceiling	active
@@ -634,6 +635,9 @@ otspot-core	mip::root_presolve::tests::subst_induced_margin_is_ulp_scale_not_mag
 otspot-core	mip::root_presolve::tests::verify_original_solution_rejects_row_violation	active
 otspot-core	mip::root_presolve::tests::wide_continuous_interval_at_large_magnitude_is_not_pinned	active
 otspot-core	mip::root_presolve::tests::wide_integer_interval_at_large_magnitude_is_not_pinned	active
+otspot-core	mip::session::tests::branch_trials_retry_and_cancellation_leave_parent_box_intact	active
+otspot-core	mip::session::tests::parallel_siblings_revisit_fixed_and_one_sided_qp_boxes_in_reverse_order	active
+otspot-core	mip::session::tests::serial_search_builds_one_private_model_across_both_children	active
 otspot-core	mip::stats::tests::merge_worker_sums_private_conflict_clause_counts	active
 otspot-core	mip::symmetry::tests::appends_lex_rows_for_orbit	active
 otspot-core	mip::symmetry::tests::detects_identical_binary_columns	active
@@ -702,6 +706,7 @@ otspot-core	mip::tests::no_integer_vars_falls_back_to_lp	active
 otspot-core	mip::tests::node_propagation_counter_increments_for_propagation_prune	active
 otspot-core	mip::tests::node_propagation_prunes_infeasible_node_before_lp	active
 otspot-core	mip::tests::optimal_result_carries_bound_gap_cert	active
+otspot-core	mip::tests::parallel_relaxations_share_one_kkt_budget_per_search	active
 otspot-core	mip::tests::poisoned_initial_incumbent_is_never_adopted	active
 otspot-core	mip::tests::presolve_infeasible_early_return_populates_root_probing_us	active
 otspot-core	mip::tests::proof_uncertain_blocks_optimal_despite_closed_gap	active
@@ -1087,6 +1092,7 @@ otspot-core	presolve::transforms_dominance::tests::noop_baseline_three_parallel_
 otspot-core	presolve::transforms_dominance::tests::parallel_row_eq_consistent_drops_one	active
 otspot-core	presolve::transforms_dominance::tests::parallel_row_eq_inconsistent_is_infeasible	active
 otspot-core	presolve::transforms_dominance::tests::parallel_row_le_keeps_tighter	active
+otspot-core	problem::node_model::tests::bound_workspace_overwrites_poison_and_discards_unwound_attempts	active
 otspot-core	problem::tests::is_valid_bound_pair_semantics	active
 otspot-core	problem::tests::lp_empty_interval_same_inf_rejected	active
 otspot-core	problem::tests::lp_finite_lb_gt_ub_accepted	active
@@ -1183,6 +1189,7 @@ otspot-core	qp::global::bound_alpha_bb::tests::relaxation_matches_original_at_co
 otspot-core	qp::global::bound_alpha_bb::tests::relaxation_underestimates_strictly_in_interior	active
 otspot-core	qp::global::bound_mccormick::tests::collect_bilinear_pairs_full_symmetric_aggregates_off_diag	active
 otspot-core	qp::global::bound_mccormick::tests::collect_bilinear_pairs_upper_only_storage	active
+otspot-core	qp::global::bound_mccormick::tests::failed_box_update_never_leaves_a_partially_refreshed_lift	active
 otspot-core	qp::global::bound_mccormick::tests::global_qp_smoking_gun_never_falsely_certifies_local_min	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_certified_dual_lb_catches_unpriced_reduced_cost_smoking_gun	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_drop_tol_box_edge_never_drops_envelope_coefficient	active
@@ -1198,6 +1205,7 @@ otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_linear_eq_cons
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_linear_ge_constraint	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_lb_with_zero_coef_box_edges	active
 otspot-core	qp::global::bound_mccormick::tests::mccormick_subnormal_underflow_square_never_overestimates	active
+otspot-core	qp::global::bound_mccormick::tests::repeated_boxes_match_fresh_lift_and_certified_corner_bounds	active
 otspot-core	qp::global::bound_mccormick::tests::subpricing_objective_boundary_and_offset_are_accounted_once	active
 otspot-core	qp::global::bound_mccormick::tests::tiny_negative_bilinear_term_is_required_for_a_valid_lower_bound	active
 otspot-core	qp::global::bound_mccormick::tests::w_interval_diag_zero_crossing	active

@@ -419,6 +419,7 @@ fn run_worker<R: Relaxation>(
     pseudocosts: &Mutex<PseudocostState>,
 ) -> (MipStats, SearchOutcome) {
     let _stop_on_exit = StopOnExit(pool);
+    let worker = super::session::Session::new(problem);
     let n_int = ctx.integer_vars.len();
     // Worker-private conflict store — a performance choice, not a soundness
     // one. A clause records the bound tightenings of a node whose *relaxation*
@@ -460,7 +461,7 @@ fn run_worker<R: Relaxation>(
         since_pc_sync = (since_pc_sync + 1) % PSEUDOCOST_SYNC_INTERVAL;
 
         let before = s.stats.nodes_processed;
-        let control = run_node(problem, node, ctx, &mut s, pool.nodes_processed());
+        let control = run_node(&worker, node, ctx, &mut s, pool.nodes_processed());
         pool.add_nodes_processed(s.stats.nodes_processed - before);
 
         if matches!(control, NodeLoop::Break) {

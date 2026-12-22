@@ -7,6 +7,7 @@
 //! branch-and-bound node solves the relaxation by swapping `bounds` — the same
 //! mechanism the spatial QP B&B already uses for box subproblems.
 
+use super::session::{Session, WorkerModel};
 use super::Relaxation;
 use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};
@@ -78,6 +79,9 @@ impl MilpProblem {
 }
 
 impl Relaxation for MilpProblem {
+    fn worker_model(&self) -> WorkerModel<'_> {
+        WorkerModel::Lp((&self.lp).into())
+    }
     fn num_vars(&self) -> usize {
         self.lp.num_vars
     }
@@ -88,9 +92,7 @@ impl Relaxation for MilpProblem {
         &self.integer_vars
     }
     fn solve(&self, bounds: &[(f64, f64)], opts: &SolverOptions) -> SolverResult {
-        let mut sub = self.lp.clone();
-        sub.bounds = bounds.to_vec();
-        crate::lp::solve_lp_with(&sub, opts)
+        Session::new(self).solve(bounds, opts)
     }
     fn skip_node_presolve(&self) -> bool {
         true
@@ -117,12 +119,7 @@ impl Relaxation for MilpProblem {
         node_index: usize,
         max_iters: u64,
     ) -> (Option<SolverResult>, u64, u64, bool) {
-        // Node LP = the original relaxation with this node's bounds. Separation
-        // is node-local: cuts are valid only in this subtree and are never reused
-        // elsewhere; see `cuts::separate_tree_cuts`.
-        let mut node_lp = self.lp.clone();
-        node_lp.bounds = bounds.to_vec();
-        super::cuts::separate_tree_cuts(&node_lp, mask, opts, res, depth, node_index, max_iters)
+        Session::new(self).separate_tree_cuts(bounds, res, mask, opts, depth, node_index, max_iters)
     }
     fn run_rins(
         &self,
@@ -271,6 +268,9 @@ impl MiqpProblem {
 }
 
 impl Relaxation for MiqpProblem {
+    fn worker_model(&self) -> WorkerModel<'_> {
+        WorkerModel::Qp((&self.qp).into())
+    }
     fn num_vars(&self) -> usize {
         self.qp.num_vars
     }
@@ -281,15 +281,7 @@ impl Relaxation for MiqpProblem {
         &self.integer_vars
     }
     fn solve(&self, bounds: &[(f64, f64)], opts: &SolverOptions) -> SolverResult {
-        // When integer branching fixes every variable to a point, the QP interior
-        // point method has no interior and fails (NumericalError). Evaluate the
-        // single candidate directly instead.
-        if let Some(r) = solve_fixed_point(&self.qp, bounds) {
-            return r;
-        }
-        let mut sub = self.qp.clone();
-        sub.bounds = bounds.to_vec();
-        crate::qp::solve_qp_with(&sub, opts)
+        Session::new(self).solve(bounds, opts)
     }
     /// Node bound propagation over the linear rows, independent of `Q` (issue 131).
     ///
@@ -338,7 +330,7 @@ fn qcqp_quad_term(qc: &crate::qp::QcqpMatrix, x: &[f64]) -> f64 {
 /// directly: check constraint feasibility (including any quadratic terms), then
 /// return its exact objective `1/2 x'Qx + c'x + offset`. Returns `None` when any
 /// variable is still free (the IPM handles those, including partially-fixed boxes).
-fn solve_fixed_point(qp: &QpProblem, bounds: &[(f64, f64)]) -> Option<SolverResult> {
+pub(super) fn solve_fixed_point(qp: &QpProblem, bounds: &[(f64, f64)]) -> Option<SolverResult> {
     // INT_ROUND_TOL: a fixed variable has width 0; this small tolerance guards float round-off.
     if !bounds.iter().all(|&(l, u)| u - l <= INT_ROUND_TOL) {
         return None;

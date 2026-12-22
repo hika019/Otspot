@@ -18,6 +18,7 @@ mod problem;
 pub(crate) mod queue;
 mod rc_fixing;
 pub(crate) mod root_presolve;
+pub(crate) mod session;
 pub(crate) mod stats;
 pub(crate) mod symmetry;
 
@@ -48,6 +49,10 @@ use queue::{NodeQueue, DIVE_FREQUENCY, DIVE_FREQUENCY_NO_INCUMBENT, MAX_DIVE_DEP
 /// QP one. Branching tightens the bounds, so the same driver works for both —
 /// only the relaxation solver differs.
 pub(crate) trait Relaxation {
+    /// The immutable model to bind to one worker. Custom relaxations solve directly.
+    fn worker_model(&self) -> session::WorkerModel<'_> {
+        session::WorkerModel::Custom
+    }
     fn num_vars(&self) -> usize;
     fn root_bounds(&self) -> &[(f64, f64)];
     fn integer_vars(&self) -> &[usize];
@@ -732,6 +737,7 @@ fn prepare_mip_search<R: Relaxation>(
     });
     let mut shared = options.clone();
     shared.deadline = deadline;
+    shared.share_kkt_budget();
     shared.timeout_secs = None;
     shared.multistart = None;
     shared.global_optimization = None;
@@ -1499,10 +1505,11 @@ fn solve_mip_core<R: Relaxation>(
         f64::NEG_INFINITY,
     ));
 
+    let worker = session::Session::new(problem);
     while let Some(node) = s.q.pop() {
         let nodes_done = s.stats.nodes_processed;
         if matches!(
-            run_node(problem, node, &ctx, &mut s, nodes_done),
+            run_node(&worker, node, &ctx, &mut s, nodes_done),
             NodeLoop::Break
         ) {
             break;
