@@ -206,6 +206,41 @@ pub(super) const ALPHA_DEADLOCK_N: usize = 20;
 pub(super) const RESIDUAL_STALL_WINDOW: usize = 50;
 pub(super) const RESIDUAL_STALL_REL_DEC: f64 = 1e-3;
 
+/// Significant records for the relative primal residual used by convergence.
+/// Only progress from an unmet target can extend the aggregate stall window.
+pub(super) struct PrimalProgress {
+    record: f64,
+    last: Option<usize>,
+}
+
+impl PrimalProgress {
+    pub(super) fn new() -> Self {
+        Self {
+            record: f64::INFINITY,
+            last: None,
+        }
+    }
+
+    pub(super) fn observe(&mut self, iter: usize, primal: f64, eps: f64) {
+        // The first strict crossing closes the window to further renewals,
+        // even if the crossing itself was smaller than the relative threshold.
+        if self.record >= eps
+            && primal.is_finite()
+            && (primal < eps || primal < self.record * (1.0 - RESIDUAL_STALL_REL_DEC))
+        {
+            if self.record.is_finite() {
+                self.last = Some(iter);
+            }
+            self.record = primal;
+        }
+    }
+
+    pub(super) fn stalled(&self, iter: usize, last_score: usize) -> bool {
+        let last = last_score.max(self.last.unwrap_or(0));
+        iter.saturating_sub(last) >= RESIDUAL_STALL_WINDOW
+    }
+}
+
 /// rank-deficient Q + c≈0 の適応 reg trigger: ||c||_inf がこの値未満なら c≈0 とみなす。
 pub(super) const ADAPTIVE_REG_C_MAX_THRESH: f64 = 1e-6;
 
@@ -286,6 +321,48 @@ mod matrix_reg_floor_tests {
                 "is_lp={is_lp}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod residual_stall_tests {
+    use super::*;
+
+    #[test]
+    fn primal_progress_defers_stall_through_the_target_crossing() {
+        let mut progress = PrimalProgress::new();
+        let eps = 1e-6;
+        // The aggregate last improved at 10. The primal residual halves at
+        // 60 and crosses the strict target at 61. Later records cannot renew it.
+        progress.observe(10, 2.0 * eps, eps);
+        progress.observe(60, eps, eps);
+        assert!(!progress.stalled(60, 10));
+        progress.observe(61, 0.5 * eps, eps);
+        progress.observe(100, 0.25 * eps, eps);
+        assert!(!progress.stalled(110, 10));
+        assert!(progress.stalled(111, 10));
+    }
+
+    #[test]
+    fn first_target_crossing_starts_the_final_window_even_for_a_tiny_drop() {
+        let mut progress = PrimalProgress::new();
+        let eps = 1e-6;
+        progress.observe(0, eps, eps);
+        progress.observe(49, 0.9995 * eps, eps);
+        progress.observe(50, 0.998 * eps, eps);
+        assert!(!progress.stalled(98, 0));
+        assert!(progress.stalled(99, 0));
+    }
+
+    #[test]
+    fn oscillation_and_noise_cannot_reset_the_primal_record() {
+        let mut progress = PrimalProgress::new();
+        for (iter, value) in [(0, 1.0), (1, 2.0), (20, 1.0), (40, 0.9995), (49, f64::NAN)] {
+            progress.observe(iter, value, 1e-6);
+        }
+        assert!(progress.stalled(50, 0));
+        assert!(!progress.stalled(50, 1));
+        assert!(progress.stalled(51, 1));
     }
 }
 

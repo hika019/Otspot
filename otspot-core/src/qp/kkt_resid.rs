@@ -14,7 +14,7 @@ use otspot_num::sparse::CscMatrix;
 
 const INVALID_BOUND_DUAL_RESIDUAL: f64 = 1.0e100;
 
-fn bound_dual_len(bounds: &[(f64, f64)]) -> usize {
+pub(super) fn bound_dual_len(bounds: &[(f64, f64)]) -> usize {
     bounds.iter().filter(|&&(lb, _)| lb.is_finite()).count()
         + bounds.iter().filter(|&&(_, ub)| ub.is_finite()).count()
 }

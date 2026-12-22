@@ -1,4 +1,9 @@
 //! solve_ipm: 単一 retry 層 + API 境界 1 箇所での status 変換 + 元空間 KKT 直接判定。
+#[cfg(test)]
+mod pipeline_tests;
+mod verification;
+
+use verification::{structural, Assessment, Recovered, Structural};
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -15,7 +20,6 @@ use crate::presolve::{
     qp_transforms::QpPresolveStatus, run_qp_presolve_phase1, run_qp_presolve_phase2,
 };
 use crate::problem::{SolveStatus, SolverResult};
-use crate::qp::certificate::prove_optimal;
 use crate::qp::diagnostics::{
     begin_attempt, finish_attempt, mark_published_attempt, record_attempt, with_solve_diag,
     AttemptKind, AttemptOutcomeBits, SolveDiagGuard,
@@ -373,12 +377,7 @@ fn run_attempt_ladder(
             record_resource_stop(outcome, rec_id, iter_used, best, best_src);
             break;
         }
-        let outcome_satisfies = outcome.satisfies_eps(user_eps);
-        // 受理 = satisfies_eps + native prove_optimal + (zero-Q 経路なら) 最終
-        // mint と同一 predicate の LP ゲート (`lp_mint_may_accept` の doc)。
-        let outcome_proven = outcome_satisfies
-            && outcome_proves_optimal(&outcome, view, user_eps)
-            && lp_mint_may_accept(lp_mint, &outcome);
+        let outcome_proven = retry_accepts(&outcome, view, user_eps, lp_mint);
         *iter_used = iter_used.saturating_add(charged_iterations(&outcome, per_attempt_cap));
 
         // `best` とは独立に、延長可能な (cap で切られた) attempt を保持する。
@@ -465,18 +464,19 @@ fn charged_iterations(outcome: &IpmOutcome, granted: usize) -> usize {
 }
 
 fn outcome_proves_optimal(outcome: &IpmOutcome, view: &ProblemView<'_>, user_eps: f64) -> bool {
-    if !outcome.satisfies_eps(user_eps) {
-        return false;
-    }
-    prove_optimal(
-        view,
-        &outcome.solution,
-        &outcome.dual_solution,
-        &outcome.bound_duals,
-        outcome.duality_gap_rel,
-        user_eps,
-    )
-    .is_ok()
+    Recovered::new(outcome, view, user_eps)
+        .is_some_and(|candidate| matches!(candidate.assess(), Assessment::Verified(_)))
+}
+
+/// The zero-Q crossover has an additional gate. It affects whether to stop
+/// retrying, independently of the native QP certificate.
+fn retry_accepts(
+    outcome: &IpmOutcome,
+    view: &ProblemView<'_>,
+    user_eps: f64,
+    lp_mint: Option<&crate::problem::LpProblem>,
+) -> bool {
+    outcome_proves_optimal(outcome, view, user_eps) && lp_mint_may_accept(lp_mint, outcome)
 }
 
 /// LP-forwarded (zero-Q) 経路の ladder 受理に追加される LP mint ゲート。
@@ -540,33 +540,12 @@ fn best_is_proven(
     user_eps: f64,
     lp_mint: Option<&crate::problem::LpProblem>,
 ) -> bool {
-    best.as_ref().is_some_and(|b| {
-        outcome_proves_optimal(b, view, user_eps) && lp_mint_may_accept(lp_mint, b)
-    })
+    best.as_ref()
+        .is_some_and(|b| retry_accepts(b, view, user_eps, lp_mint))
 }
 
 fn outcome_certificate_score(outcome: &IpmOutcome, view: &ProblemView<'_>, user_eps: f64) -> f64 {
-    if outcome.solution.is_empty() || outcome.numerical_failure {
-        return f64::INFINITY;
-    }
-    match prove_optimal(
-        view,
-        &outcome.solution,
-        &outcome.dual_solution,
-        &outcome.bound_duals,
-        outcome.duality_gap_rel,
-        user_eps,
-    ) {
-        Ok(_) => 0.0,
-        Err(not_proven) => outcome
-            .quality_score()
-            .max(not_proven.stationarity_rel.abs())
-            .max(not_proven.primal_residual_rel.abs())
-            .max(not_proven.bound_violation.abs())
-            .max(not_proven.complementarity_rel.abs())
-            .max(not_proven.duality_gap_rel.abs())
-            .max(not_proven.dual_sign_violation.abs()),
-    }
+    Recovered::new(outcome, view, user_eps).map_or(f64::INFINITY, |point| point.score())
 }
 
 /// `infeasibility_status` を「確定判定として扱うか」を返す。
@@ -575,11 +554,7 @@ fn outcome_certificate_score(outcome: &IpmOutcome, view: &ProblemView<'_>, user_
 /// (慣性修正による構造的主張であり ray/Farkas 系ではないため検証ゲートの
 /// 対象外)。未証明 (proven=false) の検出器ヒューリスティック判定は含まない。
 fn infeasibility_is_final(outcome: &IpmOutcome) -> bool {
-    match outcome.infeasibility_status {
-        Some(crate::problem::SolveStatus::NonConvex(_)) => true,
-        Some(_) => outcome.infeasibility_proven,
-        None => false,
-    }
+    structural(outcome).is_some()
 }
 
 /// 有限 (Optimal 系) outcome が現 `best` を上書きしてよいか。受理部で ray /
@@ -635,8 +610,16 @@ fn outcome_is_better_candidate(
         (false, false) => {}
     }
 
-    let candidate_score = outcome_certificate_score(candidate, view, user_eps);
-    let incumbent_score = outcome_certificate_score(incumbent, view, user_eps);
+    // An unrecoverable vector has no objective to compare, even if a
+    // diagnostic primal without a full dual also scores infinity.
+    let Some(point) = Recovered::new(candidate, view, user_eps) else {
+        return false;
+    };
+    let Some(previous) = Recovered::new(incumbent, view, user_eps) else {
+        return true;
+    };
+    let candidate_score = point.score();
+    let incumbent_score = previous.score();
     match candidate_score.total_cmp(&incumbent_score) {
         std::cmp::Ordering::Less => true,
         std::cmp::Ordering::Greater => false,
@@ -706,7 +689,9 @@ fn fallback_can_replace_unproven(
         return false;
     }
     outcome_is_better_candidate(fallback, incumbent, view, user_eps)
-        && fallback.objective.total_cmp(&incumbent.objective).is_le()
+        && (fallback.objective.total_cmp(&incumbent.objective).is_le()
+            || (incumbent.infeasibility_status.is_none()
+                && Recovered::new(incumbent, view, user_eps).is_none()))
 }
 
 /// Q が対角なら s_j=1/√Q_jj の column scaling で Q'_jj=1 に均等化し、解後 x_orig=D·x_scaled で復元。
@@ -1229,10 +1214,7 @@ fn extend_iteration_limit_attempt(
                 record_resource_stop(ext_outcome, rec_id, iter_used, best, best_src);
                 return false;
             }
-            let ext_satisfies = ext_outcome.satisfies_eps(user_eps);
-            let ext_proven = ext_satisfies
-                && outcome_proves_optimal(&ext_outcome, view, user_eps)
-                && lp_mint_may_accept(lp_mint, &ext_outcome);
+            let ext_proven = retry_accepts(&ext_outcome, view, user_eps, lp_mint);
             *iter_used = iter_used.saturating_add(charged_iterations(&ext_outcome, remaining_ext));
             let ext_is_better = match best {
                 None => true,
@@ -1310,10 +1292,7 @@ fn run_no_presolve_fallback(
             record_resource_stop(fb, rec_id, iter_used, best, best_src);
             break;
         }
-        let fb_satisfies = fb.satisfies_eps(user_eps);
-        let fb_proven = fb_satisfies
-            && outcome_proves_optimal(&fb, view, user_eps)
-            && lp_mint_may_accept(lp_mint, &fb);
+        let fb_proven = retry_accepts(&fb, view, user_eps, lp_mint);
         *iter_used = iter_used.saturating_add(charged_iterations(&fb, per_attempt_cap));
         if fb_proven && finite_mint_may_replace(best) {
             *best = Some(fb);
@@ -1364,9 +1343,6 @@ fn finalize_outcome(
 ) -> SolverResult {
     let krylov_ir_skipped = outcome.postsolve_krylov_ir_skipped;
     let timed_out = cancelled || total_deadline.is_some_and(|d| Instant::now() >= d);
-    // SolveStatus は非 Copy (NonConvex がデータを持つ) ため、後続の iterate 分岐で
-    // outcome をそのまま使う必要がある。infeasibility status は clone して扱い、
-    // outcome の部分 move を発生させない。
     if outcome.termination == IpmTermination::ResourceExhausted {
         return SolverResult {
             status: if timed_out {
@@ -1379,83 +1355,36 @@ fn finalize_outcome(
             ..Default::default()
         };
     }
-    let infeas_final = infeasibility_is_final(&outcome);
-    if let Some(infeas) = outcome.infeasibility_status.clone() {
-        // API 境界 backstop: attempt ladder のどこかで観測された cancel/deadline
-        // は、outcome にどんな Infeasible/Unbounded/NonConvex 証明が乗っていても
-        // 優先する。反復内 (`iter.rs`) の受理直前チェックは反復先頭からの窓しか
-        // 塞げないため、最終連続検出からここに到達するまでの窓は別途ここで塞ぐ
-        // 必要がある。証明を握り潰す保守的な選択で正直化する: キャンセル要求が
-        // 観測された以上、未検証になり得る Newton 方向ヒューリスティック証明より
-        // Timeout を報告する。Optimal/SuboptimalSolution/MaxIterations 等の
-        // 非 infeasibility outcome はこの判定に含めない (satisfies_eps 済みの
-        // 解は cancel 有無と無関係に品質保証されているため、下の分岐が別途扱う)。
-        if timed_out {
-            return SolverResult {
-                iterations: outcome.iterations,
-                ..SolverResult::timeout()
-            };
-        }
-        // 検証義務 (QFORPLAN@1e-8 誤判定修正): 独立 ray / Farkas 検証を通過して
-        // いない Infeasible/Unbounded は確定応答として返さない。より良い有限候補が
-        // あれば attempt 層の候補比較 (`outcome_is_better_candidate` /
-        // `fallback_can_replace_unproven`) で既に `best` へ差し替え済みなので、
-        // ここへ未証明 outcome が届いた時点で「保持すべき有限解が存在しない」こと
-        // を意味する。その場合は下の有限 iterate / 正直な status 分岐へ落ちる
-        // (solution 空 → NumericalError。品質ある iterate があれば satisfies_eps 判定で
-        // Optimal / Stalled 側へ振るわれる)。LP 側 Phase I が
-        // `farkas_infeasibility_certified` 失敗時に判定を撤回する契約との整合。
-        if infeas_final {
-            let objective = match infeas {
-                SolveStatus::Infeasible => f64::INFINITY,
-                SolveStatus::Unbounded => f64::NEG_INFINITY,
-                _ => f64::NAN,
-            };
-            // stats を Default 再構築で失うと受理部の検証記録が消える (review P2)。
-            // proven を最終 SolverResult へ引き継ぐ際も、検証を通過した証書の
-            // 種類ごとのフラグに分離して立てる (ray = Unbounded、Farkas =
-            // Infeasible)。NonConvex は ray/Farkas 系の主張ではないため
-            // どちらも立たない (infeasibility_proven の doc 参照)。
-            // `infeas` は status フィールドで move されるため先に読む。
-            let ray_certified =
-                outcome.infeasibility_proven && matches!(infeas, SolveStatus::Unbounded);
-            let farkas_certified =
-                outcome.infeasibility_proven && matches!(infeas, SolveStatus::Infeasible);
-            return SolverResult {
-                status: infeas,
-                objective,
-                iterations: outcome.iterations,
-                stats: crate::problem::SolveStats {
-                    unbounded_ray_certified: ray_certified,
-                    infeasible_farkas_certified: farkas_certified,
-                    ..Default::default()
-                },
-                // 検証済み Unbounded の ray 証書 (受理部検証 → outcome 経由、
-                // finalize での再検証は行わない — proven フラグが検証済みの主張)。
-                // 未証明・非 ray 系判定は None のまま (ペイロードは受理部のみ生成)。
-                ray_certificate: outcome.ray_certificate,
-                ..Default::default()
-            };
-        }
-    }
-
-    // numerical_failure は run_ipm の validate ガードまたは内部ソルバー失敗が
-    // 明示セットする。solution.is_empty() に依存せず直接 NumericalError へ map
-    // することで、numerical_failure=true かつ solution 非空の誤分類を防ぐ。
-    if outcome.numerical_failure {
+    if outcome.infeasibility_status.is_some() && timed_out {
         return SolverResult {
-            status: SolveStatus::NumericalError,
-            objective: f64::INFINITY,
-            solution: Vec::new(),
-            dual_solution: Vec::new(),
-            bound_duals: Vec::new(),
             iterations: outcome.iterations,
+            ..SolverResult::timeout()
+        };
+    }
+    if let Some(claim) = structural(&outcome) {
+        let (status, objective) = match claim {
+            Structural::Farkas => (SolveStatus::Infeasible, f64::INFINITY),
+            Structural::Ray => (SolveStatus::Unbounded, f64::NEG_INFINITY),
+            Structural::NonConvex(reason) => (SolveStatus::NonConvex(reason.to_owned()), f64::NAN),
+        };
+        let ray = matches!(claim, Structural::Ray);
+        let farkas = matches!(claim, Structural::Farkas);
+        return SolverResult {
+            status,
+            objective,
+            iterations: outcome.iterations,
+            stats: crate::problem::SolveStats {
+                unbounded_ray_certified: ray,
+                infeasible_farkas_certified: farkas,
+                ..Default::default()
+            },
+            ray_certificate: if ray { outcome.ray_certificate } else { None },
             ..Default::default()
         };
     }
 
-    if outcome.solution.is_empty() {
-        let status = if timed_out {
+    let Some(candidate) = Recovered::new(&outcome, view, user_eps) else {
+        let status = if timed_out && !outcome.numerical_failure {
             SolveStatus::Timeout
         } else {
             SolveStatus::NumericalError
@@ -1463,64 +1392,43 @@ fn finalize_outcome(
         return SolverResult {
             status,
             objective: f64::INFINITY,
-            solution: Vec::new(),
-            dual_solution: Vec::new(),
-            bound_duals: Vec::new(),
             iterations: outcome.iterations,
             ..Default::default()
         };
-    }
-
-    let status = if outcome.satisfies_eps(user_eps) {
-        // prove_optimal: KKT 全条件 (stationarity / primal_feas / bound_feas /
-        // complementarity / dual_sign / duality_gap) を tol=user_eps で再検証。
-        // satisfies_eps が欠く dual_sign チェックを追加し、唯一の Optimal mint 経路にする。
-        // z layout: [lb-half (z_lb≥0), ub-half (z_ub≥0)] = bound_contrib 規約に準拠。
-        let proven = prove_optimal(
-            view,
-            &outcome.solution,
-            &outcome.dual_solution,
-            &outcome.bound_duals,
-            outcome.duality_gap_rel,
-            user_eps,
-        );
-        if proven.is_ok() {
-            if outcome.is_locally_optimal {
-                SolveStatus::LocallyOptimal
-            } else {
-                SolveStatus::Optimal
-            }
-        } else {
-            // KKT または dual_sign が tol 超 → Optimal を主張しない。
-            // satisfies_eps 済みなので「検証済み解 + 証明書なし」= SuboptimalSolution。
-            SolveStatus::SuboptimalSolution
-        }
-    } else if timed_out {
-        SolveStatus::Timeout
-    } else {
-        // eps 未達の非 timeout 終端。解品質を主張する status は使わず、
-        // 内部終端条件をそのまま報告する。Converged (scaled 空間では収束したが
-        // 元空間 user_eps に届かない精度床) は前進不能の一形態として Stalled。
-        match outcome.termination {
-            IpmTermination::IterationLimit => SolveStatus::MaxIterations,
-            IpmTermination::Deadline => SolveStatus::Timeout,
-            IpmTermination::ResourceExhausted => SolveStatus::ResourceExhausted,
-            IpmTermination::Stalled | IpmTermination::Converged => SolveStatus::Stalled,
-        }
     };
-
     debug_assert_eq!(
         outcome.solution.len(),
         n_orig,
         "outcome solution dimension mismatch"
     );
+    let complete_dual = candidate.has_complete_dual();
+    let status = match candidate.assess() {
+        Assessment::Rejected if timed_out && !complete_dual => SolveStatus::Timeout,
+        Assessment::Verified(proof) => proof.status(),
+        Assessment::Rejected => SolveStatus::SuboptimalSolution,
+        Assessment::OutsideTolerance if timed_out => SolveStatus::Timeout,
+        Assessment::OutsideTolerance => match outcome.termination {
+            IpmTermination::IterationLimit => SolveStatus::MaxIterations,
+            IpmTermination::Deadline => SolveStatus::Timeout,
+            IpmTermination::ResourceExhausted => SolveStatus::ResourceExhausted,
+            IpmTermination::Stalled | IpmTermination::Converged => SolveStatus::Stalled,
+        },
+    };
 
     let result = SolverResult {
         status,
         objective: outcome.objective,
         solution: outcome.solution,
-        dual_solution: outcome.dual_solution,
-        bound_duals: outcome.bound_duals,
+        dual_solution: if complete_dual {
+            outcome.dual_solution
+        } else {
+            Vec::new()
+        },
+        bound_duals: if complete_dual {
+            outcome.bound_duals
+        } else {
+            Vec::new()
+        },
         iterations: outcome.iterations,
         timing_breakdown: outcome.timing,
         stats: crate::problem::SolveStats {

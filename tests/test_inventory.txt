@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3852 testcases, 45 ignored
+# totals: 3870 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1429,6 +1429,9 @@ otspot-core	qp::ipm_core::ippmm::state::pf_stuck_tests::pf_stuck_does_not_fire_o
 otspot-core	qp::ipm_core::ippmm::state::pf_stuck_tests::pf_stuck_does_not_fire_while_still_making_progress	active
 otspot-core	qp::ipm_core::ippmm::state::pf_stuck_tests::pf_stuck_fires_for_liswet7_observed_floor_residual	active
 otspot-core	qp::ipm_core::ippmm::state::pf_stuck_tests::pf_stuck_requires_nonzero_history	active
+otspot-core	qp::ipm_core::ippmm::state::residual_stall_tests::first_target_crossing_starts_the_final_window_even_for_a_tiny_drop	active
+otspot-core	qp::ipm_core::ippmm::state::residual_stall_tests::oscillation_and_noise_cannot_reset_the_primal_record	active
+otspot-core	qp::ipm_core::ippmm::state::residual_stall_tests::primal_progress_defers_stall_through_the_target_crossing	active
 otspot-core	qp::ipm_core::ippmm::tests::cancel_race_before_infeasible_certificate_prefers_timeout	active
 otspot-core	qp::ipm_core::ippmm::tests::no_cancel_still_reports_infeasible_via_inner_solver	active
 otspot-core	qp::ipm_core::ippmm::tests::test_box_only_nondiag_q_multi_pattern	active
@@ -1504,6 +1507,20 @@ otspot-core	qp::ipm_core::tests::test_ipm_post_verify_timeout_stays_within_budge
 otspot-core	qp::ipm_core::tests::test_ipm_ruiz_scaling_consistency	active
 otspot-core	qp::ipm_core::tests::test_ipm_timeout	active
 otspot-core	qp::ipm_core::tests::test_ipm_unconstrained	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::cached_zero_gap_cannot_prove_a_flat_quadratic	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::cancellation_discards_a_malformed_nonempty_iterate_without_claiming_failure	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::changing_a_recovered_iterate_requires_fresh_original_kkt_checks	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::failed_recovery_cannot_publish_a_reduced_vector	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::malformed_dual_layout_cannot_win_by_nan_score_or_objective	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::missing_dual_keeps_only_the_finite_primal_as_a_diagnostic	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::nonfinite_objective_cannot_reuse_clean_residuals	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::real_presolve_recovers_fixed_variable_before_publishing_qp_optimum	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::rejected_postsolve_cannot_displace_a_finite_diagnostic_candidate	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::retry_and_extension_verify_the_same_recovered_problem	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::score_alone_does_not_promote_a_timed_out_candidate	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::structural_channel_cannot_mint_an_optimal_status	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::structural_proofs_cannot_cross_verdict_or_stop_boundaries	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::unusable_primal_cannot_outbid_a_missing_dual_at_infinite_score	active
 otspot-core	qp::ipm_solver::attempt::tests::attempt_acceptance_requires_prove_optimal_dual_sign	active
 otspot-core	qp::ipm_solver::attempt::tests::attempt_acceptance_requires_prove_optimal_gap	active
 otspot-core	qp::ipm_solver::attempt::tests::attempt_loop_clears_tolerance_so_inner_eps_is_tightened	active
@@ -1602,6 +1619,7 @@ otspot-core	qp::ipm_solver::core::postsolve_dual::recovery_stall_gate_tests::nea
 otspot-core	qp::ipm_solver::core::postsolve_dual::recovery_stall_gate_tests::real_progress_is_not_stall	active
 otspot-core	qp::ipm_solver::core::postsolve_krylov_gate_tests::krylov_gate_uses_post_refine_pass_state	active
 otspot-core	qp::ipm_solver::core::recompute_objective_tests::recompute_objective_panics_on_dimension_mismatch	active
+otspot-core	qp::ipm_solver::core::structural_verification_tests::opposite_proof_bits_cannot_certify_a_structural_claim_or_forward_a_ray	active
 otspot-core	qp::ipm_solver::kkt::tests::bound_violation_nan_x_returns_infinity	active
 otspot-core	qp::ipm_solver::kkt::tests::complementarity_componentwise_rel_maps_fixed_omitted_bound_duals	active
 otspot-core	qp::ipm_solver::kkt::tests::complementarity_residual_rel_panics_on_dimension_mismatch	active
@@ -3243,7 +3261,7 @@ otspot::cert_phase1_sentinel	prove_optimal_dual_sign_isolated_stationarity_zero_
 otspot::cert_phase1_sentinel	prove_optimal_dual_sign_sentinel_active_constraint_y_negated_qadlittl	active
 otspot::cert_phase1_sentinel	prove_optimal_rejects_negated_z_ub_box_qp	active
 otspot::cert_phase1_sentinel	prove_optimal_rejects_scaled_primal_hs21	active
-otspot::clarabel_cross_check	liswet_family_honest_no_false_optimal	active
+otspot::clarabel_cross_check	liswet_family_dd_feasibility_and_certified_optimality	active
 otspot::clarabel_cross_check	test_simple_2var_qp_matches_clarabel	active
 otspot::conic_qps_integration	qps_convex_qp_via_conic_bridge_matches_native_qp	active
 otspot::conic_soc_border_sentinel	qcqp_ball_s2_b1000_solves_to_1e10	active

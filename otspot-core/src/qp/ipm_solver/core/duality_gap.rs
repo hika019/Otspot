@@ -1,5 +1,6 @@
 //! 元空間 双対ギャップ相対値計算。
 
+use super::ProblemView;
 use crate::problem::SolverResult;
 use crate::qp::problem::QpProblem;
 
@@ -11,37 +12,38 @@ use crate::qp::problem::QpProblem;
 /// 帰結として、定数が p と逆符号で |p + 定数| が |p| より小さい問題では、表示目的値
 /// (定数込み) に対する相対精度はこの gap では保証されない。
 pub(crate) fn compute_duality_gap_rel(problem: &QpProblem, result: &SolverResult) -> f64 {
-    let n = problem.num_vars;
-    if result.solution.len() != n {
+    gap_from_view(
+        &ProblemView::from_problem(problem),
+        &result.solution,
+        &result.dual_solution,
+        &result.bound_duals,
+    )
+}
+
+pub(in crate::qp::ipm_solver) fn gap_from_view(
+    problem: &ProblemView<'_>,
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+) -> f64 {
+    if x.len() != problem.bounds.len()
+        || x.len() != problem.c.len()
+        || x.len() != problem.q.nrows()
+        || x.len() != problem.a.ncols()
+        || y.len() != problem.a.nrows()
+        || y.len() != problem.b.len()
+    {
         return f64::INFINITY;
     }
-    if problem.a.nrows() > 0 && result.dual_solution.len() != problem.a.nrows() {
+    let Ok(qx) = problem.q.mat_vec_mul(x) else {
         return f64::INFINITY;
-    }
-    let x = &result.solution;
-    let qx = problem.q.mat_vec_mul(x).expect(
-        "q.ncols() == x.len() == num_vars: QpProblem::new() enforces \
-         q.ncols() == num_vars, and solution.len() == n is checked above",
-    );
-    let aty: Vec<f64> = if problem.a.nrows() > 0 && !result.dual_solution.is_empty() {
-        problem
-            .a
-            .transpose()
-            .mat_vec_mul(&result.dual_solution)
-            .expect(
-                "a.transpose().ncols() == a.nrows() == num_constraints == dual_solution.len(): \
-             QpProblem::new() enforces a.nrows() == num_constraints, and \
-             dual_solution.len() == a.nrows() is checked above",
-            )
-    } else {
-        vec![0.0_f64; n]
     };
     let xqx: f64 = qx.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
     let cx: f64 = problem.c.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
     let primal_obj = 0.5 * xqx + cx;
 
     let mut by: f64 = 0.0;
-    for (&bi, &yi) in problem.b.iter().zip(result.dual_solution.iter()) {
+    for (&bi, &yi) in problem.b.iter().zip(y.iter()) {
         by += bi * yi;
     }
 
@@ -59,7 +61,11 @@ pub(crate) fn compute_duality_gap_rel(problem: &QpProblem, result: &SolverResult
         let ub_finite = ub.is_finite();
         let is_fx = lb_finite && ub_finite && (lb - ub).abs() < crate::qp::FX_TOL;
         if is_fx {
-            let stat_no_bnd = qx[j] + problem.c[j] + aty[j];
+            // Only fixed columns need Aᵀy. Preserve row order without
+            // materializing the entire transpose at every verification.
+            let (rows, values) = problem.a.column(j);
+            let aty: f64 = rows.iter().zip(values).map(|(&i, &a)| a * y[i]).sum();
+            let stat_no_bnd = qx[j] + problem.c[j] + aty;
             bnd_term += lb * stat_no_bnd;
             if lb_finite {
                 lb_idx += 1;
@@ -69,17 +75,17 @@ pub(crate) fn compute_duality_gap_rel(problem: &QpProblem, result: &SolverResult
             }
         } else {
             if lb_finite {
-                if lb_idx >= result.bound_duals.len() {
+                if lb_idx >= z.len() {
                     return f64::INFINITY;
                 }
-                bnd_term += lb * result.bound_duals[lb_idx];
+                bnd_term += lb * z[lb_idx];
                 lb_idx += 1;
             }
             if ub_finite {
-                if ub_idx >= result.bound_duals.len() {
+                if ub_idx >= z.len() {
                     return f64::INFINITY;
                 }
-                bnd_term -= ub * result.bound_duals[ub_idx];
+                bnd_term -= ub * z[ub_idx];
                 ub_idx += 1;
             }
         }
