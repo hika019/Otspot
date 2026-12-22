@@ -7,6 +7,7 @@
 
 | 変換            | 予測 optimum            | 根拠 |
 |-----------------|------------------------|------|
+| blockperm      | 基準値と同一            | CON ブロック順を反転 |
 | perm (行・列)   | 基準値と同一            | 円錐保存置換は same-set |
 | objscale(alpha) | alpha × 基準値          | 目的関数の線形 scaler |
 | rowsscale(alpha)| 基準値と同一            | K は錐なので alpha(a·x+b) in K ⟺ a·x+b in K |
@@ -44,7 +45,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cbflib import (emit_cbf, parse_cbf_text, apply_permutation,
-                    scale_objective, scale_rows, check_cbf_structure,
+                    reverse_constraint_blocks, scale_objective, scale_rows, check_cbf_structure,
                     has_var_side_cones, CbfError)  # noqa: E402
 from conic_harness import (classify, default_binary, binary_provenance,
                            parse_runner_args, solve_one)  # noqa: E402
@@ -68,6 +69,9 @@ def build_variants(doc, base_name: str, transforms: list[str], seed: int):
             actual_seed = 9_000_000 + seed
             out.append((f"{base_name}__perm", apply_permutation(doc, seed=actual_seed),
                         {"permutation_seed": actual_seed}))
+        elif tr == "blockperm":
+            out.append((f"{base_name}__blockperm", reverse_constraint_blocks(doc),
+                        {"reverse_blocks": True}))
         elif tr in ("objscale2", "objscale0.5"):
             suffix, alpha = ("2", SCALE_UP) if tr == "objscale2" else ("05", SCALE_DOWN)
             out.append((f"{base_name}__objx{suffix}", scale_objective(doc, alpha),

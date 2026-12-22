@@ -1,0 +1,174 @@
+{
+  "started_utc": "Tue Dec 22 11:46:19 UTC 2026",
+  "inputs_sha256": "ba0bbe6e33f886e3d97a6bc06a18f3be3c9096994c9fe4f77afd80086403db2c",
+  "pinned_manifest_sha256": "f3d6feebf3002f1c142124b7bc7dbeffd4feda4231cd03a568f5bf2af5622ab2",
+  "source_harness": "e2aac98a05f50f758e9120afce363500cef2fcc5",
+  "scripts": {
+    "measure_baseline.sh": "e857d06d410512d8d78902e4be024ad53538a60ef4596cb9d3ce2d48fd5ae475",
+    "measure_solve.py": "ae76de202332f14fbfb97c9a9ceb10ef149d93ee995deaee0394e658f5705efc",
+    "measure_report.py": "812b9f3936a6048f480b049c7dbdcf49dcb5bc26599629edcd0519eecd9d786b",
+    "run_conic_sweep.py": "62edbf7ab46f6ac40befe612ddb175012086ba09362564519f4ff2c8f7a2b6ab",
+    "conic_harness.py": "b512c0a5aa5d8c6635778aa9887835c9582084e3fb1db01981e4d7a709520427",
+    "cbflib.py": "9a4e13e0a17bde5a9c7536c477a4c8b38731fec0a9b22e551ae9fb6a8765e9ac",
+    "conic_verify.py": "38b2624b59752005b584bf54b5c8b8b1cc115dddb255cf76dc78872ba4595e0c"
+  },
+  "revisions": {
+    "baseline": {
+      "commit": "0d3deac0aa5645074eb3827588486a295a2d5593",
+      "parser": {
+        "mps": "8ff1c7d189e64edc1b79b3767ea01a8c94274016a3ef2fcde28d76b479907b49",
+        "qps": "5a23b5bb2f111f434a613b222e0c730bffcb55c92735c193c40a69f8dd3edfce",
+        "cbf": "5398cf1a5042106f804519fca63aef5fd5f90fb5f42a65bf33c374d839d42736"
+      },
+      "cargo_lock": "0147cb1943a0d9390c7caf0065b60cd3e0711ae1de78a22e0afcfa4ce2a5b4f5",
+      "binary": {
+        "milp_solve": "2293c2ab51877094bfb268471faa5320bd5b3be834818014a40ec2dcbee011e3",
+        "qps_benchmark": "523cf80b4e606327aa5844919e65ea4bab2bd3992add57bab8031e12011a2742",
+        "solve_cbf": "b2bb501bce550f2fa95bdbb7f8eb989dbd7a9a6ab065e2e6dbfda4ff375d397a"
+      }
+    },
+    "current": {
+      "commit": "eedaa1f30e3c123c2fb6aeae1c166c4791411f5e",
+      "parser": {
+        "mps": "8ff1c7d189e64edc1b79b3767ea01a8c94274016a3ef2fcde28d76b479907b49",
+        "qps": "5a23b5bb2f111f434a613b222e0c730bffcb55c92735c193c40a69f8dd3edfce",
+        "cbf": "5398cf1a5042106f804519fca63aef5fd5f90fb5f42a65bf33c374d839d42736"
+      },
+      "cargo_lock": "24481263cc1034e75f2071a71d78eda6bc088db8b4f22e6350aaf0cf32a68d00",
+      "binary": {
+        "milp_solve": "9b1307c0b5af5836123cd4ab8f3f79fd9d298ed05fc5f58c1758cbe0fefd70cb",
+        "qps_benchmark": "a7289e275b94b1fd0247f470dce019cb16fe0c824674da83d522910467b3f2ca",
+        "solve_cbf": "068e585fe1220ae8635093f51b46f2195fcd3233573c8ab3989af32c64483242"
+      }
+    },
+    "tag": {
+      "commit": "897e05679908f41ea298d6e48c69d2ebeeb252ea",
+      "parser": {
+        "mps": "8ff1c7d189e64edc1b79b3767ea01a8c94274016a3ef2fcde28d76b479907b49",
+        "qps": "5a23b5bb2f111f434a613b222e0c730bffcb55c92735c193c40a69f8dd3edfce",
+        "cbf": "5398cf1a5042106f804519fca63aef5fd5f90fb5f42a65bf33c374d839d42736"
+      },
+      "cargo_lock": "ac3f553120af53ef4b7aa5892f3afdcce4e3b0ac531a0bafcd6a1399069b0cdf",
+      "binary": {
+        "milp_solve": "9ca3fde892a251b82031e19f4f09346276fd45019cba79e0132dec7ea99f21b8",
+        "qps_benchmark": "6205110249d3da7b2247362bd8820e7b592cbc5dcd1918210354c0525257143f",
+        "solve_cbf": "634a4bb28f67658269ea4f6849c54116ba53b00a00901a35aec07bf7a0116222"
+      }
+    }
+  },
+  "options": {
+    "profile": "release",
+    "features": [
+      "parallel"
+    ],
+    "jobs": 1,
+    "threads_mvp": 1,
+    "env": {
+      "RAYON_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1"
+    },
+    "eps": 1e-06,
+    "mvp_timeout_s": 1000,
+    "mvp_external_s": 1300,
+    "conic_external_s": 1000,
+    "kill_after_s": 10,
+    "memory_max_bytes": 12884901888,
+    "mvp_objective_rel": 1e-05,
+    "conic_objective_rel": 0.0001,
+    "conic_objective_abs": 1e-07,
+    "conic_certificate_eps": 1e-06,
+    "conic_oracle_timeout_s": 180,
+    "poll_interval_ms": 20
+  },
+  "environment": {
+    "os": "Ubuntu 24.04.4 LTS",
+    "kernel": "6.8.0-155-generic",
+    "arch": "x86_64",
+    "cpu": "QEMU Virtual CPU version 2.5+",
+    "cores": 8,
+    "mem_bytes": 20971225088,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "systemd": "systemd 255 (255.4-1ubuntu8.18)",
+    "python": "3.12.3",
+    "packages": {
+      "numpy": "2.4.6",
+      "scipy": "1.17.1",
+      "cvxpy": "1.9.1",
+      "clarabel": "0.11.1"
+    }
+  },
+  "generator_commit": "99c2c2274f4316505192acb83241fcbc90b07d2b",
+  "generator": {
+    "gen_measure_mvp.py": "4c14fe17cf407e4fd52f9af8b4b176a6a778c9372895a3b332a5a51a76bfdef0",
+    "gen_conic_bench.py": "b802eea794ce5d9d93926a24544f5ad94c8f6a53b0b56d576396d20a0d1bf752"
+  },
+  "exits": [
+    [
+      "baseline",
+      "mvp",
+      0
+    ],
+    [
+      "baseline",
+      "schema",
+      0
+    ],
+    [
+      "baseline",
+      "conic",
+      0
+    ],
+    [
+      "current",
+      "mvp",
+      0
+    ],
+    [
+      "current",
+      "schema",
+      0
+    ],
+    [
+      "current",
+      "conic",
+      0
+    ],
+    [
+      "tag",
+      "mvp",
+      0
+    ],
+    [
+      "tag",
+      "schema",
+      1
+    ],
+    [
+      "tag",
+      "conic",
+      0
+    ],
+    [
+      "baseline",
+      "cert",
+      1
+    ],
+    [
+      "current",
+      "cert",
+      0
+    ],
+    [
+      "baseline",
+      "holdout",
+      1
+    ],
+    [
+      "current",
+      "holdout",
+      1
+    ]
+  ]
+}

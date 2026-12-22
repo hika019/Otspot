@@ -6,9 +6,7 @@ measure_report.py 流儀の JSONL + CSV + md 表を出力する独立ランナ�
 
 流れ:
   1. gen_conic_bench.py を起動して suite (CBF + オラクル manifest) を生成
-     (--skip-generate で既存 suite の再 solve 可)。generator rc!=0 は
-     握り潰さない: manifest が要求の family/scale/seed 集合を完全カバー
-     しない限り即 exit 1 (PR#151 P2-5 — 旧 manifest 流用の green exit 禁止)
+     (--skip-generate で既存 suite の再 solve 可)。生成失敗時は古い manifest に戻らず停止する。
   2. 各問題を measure_solve.py 経由 (systemd scope + 外部 timeout) で
      solve_cbf 実行。--jobs 並列 (既定 4)、--timeout は solver 外側の
      実時間上限 → 超過は EXTERNAL_TIMEOUT として記録 (クラッシュ/OOM と区別)
@@ -20,7 +18,7 @@ measure_report.py 流儀の JSONL + CSV + md 表を出力する独立ランナ�
   SOLVER_INFEASIBLE / PARSE_ERROR / UNSUPPORTED / EXTERNAL_TIMEOUT /
   MEMCG_OOM / CRASH / KILLED_UNKNOWN / MISSING_RUN / NO_ORACLE
   (NO_ORACLE = Optimal だがオラクル値欠損で比較不能のみ。solver 失敗は
-  オラクル欠損でも上の失敗分類として exit 1 を返す。オラクル有無の開示は
+  評価不備と分離して分類し、両方あれば評価不備の exit 2 を優先。オラクル有無の開示は
   JSONL の oracle_used フィールド)
 
 Usage:
@@ -33,7 +31,10 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import csv
+import hashlib
+import itertools
 import json
+import math
 import subprocess
 import sys
 import time
@@ -43,86 +44,89 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conic_harness import (classify, default_binary, binary_provenance,
                            parse_runner_args, solve_one)  # noqa: E402
 
+from gen_conic_bench import FAMILIES, parse_positive_int_list  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
 
-def manifest_covers_request(manifest: dict, scales: set, seeds: set,
-                            fams: set) -> tuple[bool, str]:
-    """generator 失敗時に旧 manifest の続行を許すか (PR#151 P2-5)。
-
-    要求した family×scale×seed 組合せを manifest が完全カバーし、
-    failed_generation が空で、本生成器が書いた manifest のときだけ続行可。
-    綴り誤りの --families のように generator が manifest を更新せずに
-    終了したケースは要求集合と不一致になり必ず fail (旧 manifest で
-    0 問 green exit を許さない)。scale >= 10^6 は生成器の規定どおり
-    smoke 1 問のみ (同一 scale の存在のみ要求)。
-    """
-    if not str(manifest.get("generated_by", "")).startswith(
-            "scripts/gen_conic_bench.py"):
-        return False, f"generated_by={manifest.get('generated_by')!r}"
-    if manifest.get("failed_generation"):
-        return False, f"failed_generation={manifest['failed_generation']}"
-    probs = manifest.get("problems", [])
-    for sc in sorted(scales):
-        sub = [p for p in probs if p["scale"] == sc]
-        if sc >= 1_000_000:
-            if not sub:
-                return False, f"scale {sc}: manifest に 0 問"
-            continue
-        got_f = {p["family"] for p in sub}
-        got_s = {p["seed"] for p in sub}
-        if got_f != fams or got_s != seeds:
-            return False, (f"scale {sc}: manifest families={sorted(got_f)} "
-                           f"seeds={sorted(got_s)} / 要求 "
-                           f"families={sorted(fams)} seeds={sorted(seeds)}")
-    return True, ""
-
-
-def cmd_run(args: argparse.Namespace) -> int:
-    verify = getattr(args, "verify_certificate", False)
-    suite = Path(args.suite_root)
-    run_root = Path(args.run_root)
-    run_root.mkdir(parents=True, exist_ok=True)
-    scales = {int(float(s)) for s in args.scales.split(",")}
-    seeds = {int(s) for s in args.seeds.split(",")}
-    fams = {f.strip() for f in args.families.split(",")}
-    gen_rc = 0
+def prepare(args, suite, mode):
+    scales = parse_positive_int_list(args.scales, "scales")
+    seeds = parse_positive_int_list(args.seeds, "seeds")
+    fams = [f.strip() for f in args.families.split(",")]
+    if set(fams) - FAMILIES.keys() or any(len(x) != len(set(x)) for x in (scales, seeds, fams)):
+        raise ValueError("unknown family or duplicate family/scale/seed")
+    requested = set(itertools.product(fams, scales, seeds))
+    oracle_limit = getattr(args, "oracle_time_limit", 180.)
+    if not (0 < float(args.eps) < 1 and args.jobs > 0
+            and 0 < args.timeout < math.inf and 0 < oracle_limit < math.inf):
+        raise ValueError("invalid eps, jobs or time limit")
     if not args.skip_generate:
         gen = [sys.executable, str(HERE / "gen_conic_bench.py"),
                "--out", str(suite), "--scales", args.scales,
-               "--seeds", args.seeds, "--families", args.families]
-        gen_rc = subprocess.run(gen).returncode
-    mpath = suite / "manifest.json"
-    if not mpath.exists():
-        print(f"[sweep] no manifest at {mpath}", file=sys.stderr)
+               "--seeds", args.seeds, "--families", args.families,
+               "--oracle-time-limit", str(oracle_limit)]
+        if mode != "smoke":
+            gen.append("--full-grid")
+        subprocess.run(gen, check=True)
+    manifest = json.loads((suite / "manifest.json").read_text())
+    if manifest.get("failed_generation"):
+        raise ValueError(f"generation failures: {manifest['failed_generation']}")
+    cross = manifest["crosscheck"]
+    tolerances = (args.obj_tol_rel, args.obj_tol_abs, cross["tol_rel"], cross["tol_abs"])
+    if not all(0 <= x < 1 for x in tolerances):
+        raise ValueError("invalid objective tolerance")
+    tol_rel = max(args.obj_tol_rel, cross["tol_rel"])
+    tol_abs = max(args.obj_tol_abs, cross["tol_abs"])
+    if mode == "strict" and (tol_rel > 1e-4 or tol_abs > 1e-7):
+        raise ValueError("strict objective tolerances exceed generator contract")
+
+    seen, names, digests = set(), set(), set()
+    problems = []
+    for p in manifest["problems"]:
+        key = (p["family"], p["scale"], p["seed"])
+        if key not in requested:
+            continue
+        name = p["problem"]
+        path = (suite / p["file"]).resolve()
+        if (key in seen or name in names or path.parent != suite.resolve()
+                or path.name != f"{name}.cbf" or not path.is_file()):
+            raise ValueError(f"duplicate or invalid input: {key} {name}")
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if mode == "strict" and (not p.get("sha256") or sha in digests):
+            raise ValueError(f"missing or duplicate CBF digest: {name}")
+        if p.get("sha256", sha) != sha:
+            raise ValueError(f"CBF hash mismatch: {name}")
+        seen.add(key)
+        names.add(name)
+        digests.add(sha)
+        problems.append(dict(p, sha256=sha))
+    if not seen or (mode != "smoke" and requested - seen):
+        raise ValueError(f"incomplete grid: missing {sorted(requested - seen)}")
+    return problems, len(requested), tol_rel, tol_abs
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    mode = getattr(args, "mode", "smoke")
+    verify = mode == "strict" or getattr(args, "verify_certificate", False)
+    suite = Path(args.suite_root)
+    run_root = Path(args.run_root)
+    run_root.mkdir(parents=True, exist_ok=True)
+    try:
+        problems, requested, tol_rel, tol_abs = prepare(args, suite, mode)
+        if mode == "crosscheck" and not verify:
+            for p in problems:
+                out = run_root / p["problem"]
+                if any((out / f).exists() for f in ("run.env", "stdout.log")):
+                    raise ValueError(f"existing measurements in {out}, use a fresh --run-root")
+    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as exc:
+        print(f"[sweep] invalid or incomplete suite: {exc}", file=sys.stderr)
         return 2
-    manifest = json.loads(mpath.read_text())
-    if gen_rc != 0:
-        # P2-5: 生成失敗を「旧 manifest で続行」で green にしない。
-        # 続行は manifest が要求集合を完全カバーする場合のみ (不一致は即 fail)。
-        ok, why = manifest_covers_request(manifest, scales, seeds, fams)
-        if not ok:
-            print(f"[sweep] generator failed (rc={gen_rc}) and manifest "
-                  f"does not cover the request: {why}", file=sys.stderr)
-            return 1
-        print(f"[sweep] generator rc={gen_rc}; manifest fully covers the "
-              f"requested family/scale/seed set — continuing",
-              file=sys.stderr)
-    tol_rel = max(args.obj_tol_rel, manifest["crosscheck"]["tol_rel"])
-    tol_abs = max(args.obj_tol_abs, manifest["crosscheck"]["tol_abs"])
     binary = Path(args.binary) if args.binary else default_binary()
-    if not binary.exists():
+    if not binary.is_file():
         print(f"[sweep] solve_cbf binary not found: {binary}", file=sys.stderr)
         return 2
     prov = binary_provenance(binary, REPO)
-    problems = manifest["problems"]
-    problems = [p for p in problems
-                if p["scale"] in scales and p["seed"] in seeds
-                and p["family"] in fams]
-    if verify and not problems:
-        print("[sweep] no problems selected for certificate verification", file=sys.stderr)
-        return 2
     print(f"[sweep] {len(problems)} problems; binary={prov['path']} "
           f"sha256={str(prov['sha256'])[:12]}…")
     measure_solve = HERE / "measure_solve.py"
@@ -133,16 +137,30 @@ def cmd_run(args: argparse.Namespace) -> int:
                         run_root=run_root, unit_prefix="cnsweep",
                         mem_max=args.mem_max, ext_timeout=args.timeout,
                         eps=args.eps, verify_certificate=verify)
+        oracle = p.get("objective")
+        status = p.get("oracle_status")
+        if (type(oracle) not in (float, int) or not math.isfinite(oracle)
+                or (mode != "smoke" and status not in ("optimal", "analytic"))):
+            oracle = None
         rec.update({"problem": p["problem"], "family": p["family"],
-                    "scale": p["scale"], "seed": p["seed"],
+                    "scale": p["scale"], "seed": p["seed"], "sha256": p["sha256"],
                     "nnz": p["nnz"], "n_vars": p["n_vars"],
-                    "known_objective": p["objective"],
-                    # オラクル有無は分類と独立な開示フィールド (P2-2)。
-                    # 欠損時の「比較不能」は result=NO_ORACLE に載るが、
-                    # solver 失敗が NO_ORACLE に化けることはない。
-                    "oracle_used": p["objective"] is not None,
-                    "oracle_status": p["oracle_status"]})
-        cls, rel = classify(rec, p["objective"], tol_rel, tol_abs)
+                    "n_con_rows": p.get("n_con_rows"), "n_cones": p.get("n_cones"),
+                    "known_objective": oracle, "oracle_used": oracle is not None,
+                    "oracle_status": status, "oracle_solve_s": p.get("oracle_solve_s")})
+        errors = []
+        if mode != "smoke" and oracle is None:
+            errors.append(f"no reliable oracle ({status})")
+        if rec["run_class"] == "MISSING_RUN":
+            errors.append("missing measurement")
+        if verify and rec["run_class"] == "OK" and rec["solver_status"] == "Optimal":
+            cert = rec.get("certificate") or {}
+            if (type(cert.get("verified")) is not bool or cert.get("eps") != float(args.eps)
+                    or not cert.get("metrics", {}).get("solved")):
+                errors.append("unverified: " + str(cert.get("reason", "missing certificate")))
+                rec["certificate"] = dict(cert, verified=False)
+        cls, rel = classify(rec, oracle, tol_rel, tol_abs)
+        rec["evaluation_errors"] = errors
         rec["result"] = cls
         rec["obj_rel_err"] = rel
         print(f"[sweep] {p['problem']}: result={cls} "
@@ -156,13 +174,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         records = list(pool.map(run_one, problems))
     total_s = time.perf_counter() - t0
 
+    incomplete = sum(bool(r["evaluation_errors"]) for r in records)
+    failed = sum(r["result"] not in ("OK", "NO_ORACLE") for r in records)
+    exit_code = 2 if incomplete and mode != "smoke" else int(failed > 0)
     header = {
+        "requested": requested, "executed": len(records),
+        "evaluation_errors": incomplete, "exit_code": exit_code,
         "generated_by": "scripts/run_conic_sweep.py (issue 132)",
         "measure_contract": "v2 (issue 156): 終了後 sleep なし wall / メモリ指標分離 "
                             "(cgroup charge peak vs process maxrss) / 証拠階層 OOM 分類",
         "binary": prov, "binary_provenance_note":
             "sha256 は実行ファイル、repo_commit は計測時の作業ツリーの HEAD を示す。",
-        "options": {"eps": args.eps, "verify_certificate": verify,
+        "options": {"mode": mode, "eps": args.eps, "verify_certificate": verify,
                     "ext_timeout_s": args.timeout,
                     "jobs": args.jobs, "mem_max": args.mem_max,
                     "obj_tol_rel": tol_rel, "obj_tol_abs": tol_abs},
@@ -206,10 +229,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         g = grid.setdefault((r["family"], r["scale"]), {"n": 0, "ok": 0})
         g["n"] += 1
         g["ok"] += (r["result"] == "OK")
-        if r["result"] not in ("OK", "NO_ORACLE"):
-            fails.append((r["problem"], r["result"]))
+        if r["result"] != "OK":
+            reason = "; ".join(r["evaluation_errors"]) or (
+                r.get("certificate", {}).get("reason") if r["result"] == "CERTIFICATE_FAILED"
+                else r["solver_status"])
+            fails.append(f"- {r['problem']}: {r['result']} ({reason}) sha256={r['sha256']}")
     lines = [f"# conic sweep summary ({total_s:.1f}s wall, jobs={args.jobs})",
-             "", f"- 問題数: {len(records)}  binary: {prov['path']}"
+             "", f"- mode={mode} exit={exit_code} 評価不備={incomplete} 実行={len(records)}/{requested}  binary: {prov['path']}"
              f" sha256={str(prov['sha256'])[:12]}…",
              f"- 許容差: rel {tol_rel:.1e} / abs {tol_abs:.1e} (manifest 開示値と大きい側)",
              "", "| family | scale | n | OK | OK率 |", "|---|---|---|---|---|"]
@@ -218,20 +244,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         lines.append(f"| {fam} | {sc} | {g['n']} | {g['ok']} | "
                      f"{100.0 * g['ok'] / g['n']:.0f}% |")
     lines += ["", "分類内訳: " + json.dumps(by_class, ensure_ascii=False),
-              "", "FAIL/注意一覧 (OK・NO_ORACLE 以外):"]
-    lines += [f"- {p}: {c}" for p, c in fails] or ["- (なし)"]
+              "", "FAIL/注意一覧 (OK 以外):"]
+    lines += fails or ["- (なし)"]
     table = "\n".join(lines) + "\n"
     if args.table_out:
         Path(args.table_out).write_text(table)
     print(table)
     print(f"JSONL: {jsonl}\nCSV: {csv_path}")
-    # exit: OBJ_MISMATCH/クラッシュ系があれば 1 (CI ゲートに使える)。
-    hard = [c for p, c in fails]
-    return 1 if hard else 0
+    return exit_code
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("smoke", "crosscheck", "strict"), default="smoke",
+                    help="crosscheck requires a complete grid and oracle; strict also verifies KKT")
+    ap.add_argument("--oracle-time-limit", type=float, default=180.)
     ap.add_argument("--suite-root", default="data/conic_bench")
     ap.add_argument("--run-root", default="bench_results/conic_sweep_run")
     ap.add_argument("--jsonl", default="bench_results/conic_sweep.jsonl")

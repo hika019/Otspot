@@ -69,6 +69,45 @@ python3 scripts/run_conic_sweep.py --suite-root data/conic_bench_1m \
     --skip-generate --jobs 1 --timeout 600
 ```
 
+## 厳格判定と手動 stress (#180)
+
+| sweep の `--mode` | exit 0 の条件 |
+|---|---|
+| `smoke`（既定） | 選択した 1 問以上がすべて OK または NO_ORACLE。10⁶ 以上の生成は規模ごとに 1 問だけ |
+| `crosscheck` | family × scale × seed 全件で有限の参照値（optimal または analytic）と目的値が一致し、Optimal |
+| `strict` | crosscheck に加え全入力の manifest SHA-256 が実ファイルと一致し、重複なし。全証明書が元座標で合格 |
+
+`--verify-certificate` は前二者でも追加できる。strict では常に有効。
+exit 1 は求解失敗・目的値不一致・残差超過など。exit 2 は生成失敗・入力不備・0 件、
+または crosscheck / strict の評価不備（参照値欠損、未検証の Optimal、計測欠損など）。
+両方あれば 2 を優先し、各行の `result`、`solver_status` と `evaluation_errors` を併記する。
+`--skip-generate` でも指定組合せを検査する。古い SHA なし manifest は strict 用に再生成する。
+crosscheck の再実行には新しい `--run-root` を使う。
+
+```bash
+python3 scripts/test_conic_gate.py
+python3 scripts/run_conic_sweep.py --mode strict --suite-root data/stress \
+    --scales 1000,10000,100000,1000000 --seeds 1,2 --jobs 1 \
+    --eps 1e-6 --timeout 1000 --mem-max 12G --oracle-time-limit 180
+python3 scripts/run_metamorphic.py --suite-root data/stress --max-scale 10000 \
+    --transforms perm,objscale2,objscale0.5,rowsscale2,rowsscale0.5,blockperm \
+    --seeds 1,2 --jobs 1 --eps 1e-6 --timeout 1000 --mem-max 12G \
+    --oracle-time-limit 180 --verify-certificate
+```
+
+crosscheck と strict は生成器の `--full-grid` を自動指定する。上の sweep は 32 問、
+別実行の metamorphic は 16 問 × 6 変換。追加の `blockperm` は CON ブロックの
+内部順を保ってブロック順を反転し、逆変換で等式双対の順も復元する。
+#153 の `qcqp_ball_s2_b100000`（SHA-256
+`b356d2eed73d118d436f318d1cbbc26ee91586ef72ff4da514d52b5cc71bbd33`、
+過去に NumericalError）にも同じ判定を適用する。
+
+Actions の **Conic stress** を手動起動すると、4 規模を順番に各 8 問ずつ strict で実行する。
+各規模で生成・検証込み 190 分、ビルド・保存込み 240 分、各プロセスの仮想メモリ 12 GiB、
+求解のメモリ要求 12 GiB。実効上限は JSONL の `scope_applied` と `effective_limit_bytes` で確認する。
+失敗時も入力・ログ・dump・集計を生成済みの範囲で 14 日保存する。
+4 成果物と 32 行の結果が揃わなければ部分実行とする。手動実行には変換試験を含めない。
+
 ## 参照値の根拠 (CROSSCHECK)
 
 * オラクルは **書き出した CBF ファイルを再パース**したモデルに対する
@@ -116,12 +155,12 @@ python3 scripts/test_conic_dump.py target/release/examples/solve_cbf
 `_meta.options.verify_certificate` が真のとき、各行の `certificate` に
 `verified`、`reason`、`eps`、`metrics` を記録する。独立検証は連続 CBF の
 `Optimal` に限定する。欠損や非有限値、次元・status の不整合、許容差超過は
-目的値が一致しても `CERTIFICATE_FAILED`（exit 1）。外部失敗や
+目的値が一致しても `CERTIFICATE_FAILED`。外部失敗や
 `Infeasible`・`Unbounded` 等は既存分類を維持し、検証済みにはしない。
-検証に合格した場合も目的値比較を行う。参照値のない sweep の
+検証に合格した場合も目的値比較を行う。smoke で参照値のない場合の
 `NO_ORACLE` は従来どおり単独では exit 1 にしない。
 `--skip-variant-oracle` は CVXPY 再実行だけを省略する。
-検証対象が空なら exit 2。strict 判定の統合は #180 で扱う。
+検証対象が空なら exit 2。
 
 `--dump` 使用時の連続問題は CSV の目的値も binary64 に復元できる桁数で出力する。
 検証器は binary64 として読み込んだ係数とベクトルの積を共通分母 2²¹⁴⁸ の整数で累積し、
@@ -185,9 +224,7 @@ KILLED_UNKNOWN / INTERNAL_ERROR / CRASH / MISSING_RUN / NO_ORACLE`
   solver 失敗 (NON_CONVERGED / SOLVER_TIMEOUT / SOLVER_INFEASIBLE…) は
   オラクル欠損でも失敗として exit 1 に反映される (PR#151 P2-2)。オラクル
   の有無自体は JSONL の `oracle_used` フィールドで別開示する。
-* 生成失敗の伝播: generator rc!=0 のとき、manifest が要求 family/scale/seed
-  集合を完全カバーしない限り sweep は exit 1 (旧 manifest 流用の green
-  exit 禁止、PR#151 P2-5)。
+* 生成失敗時は exit 2 とし、古い manifest を使用しない。
 * 生成引数の先行検証: `--families`/`--scales`/`--seeds` は既存 suite の
   **削除・書き込みの前**に検証する (未知 family 名は候補表示付きで exit 2、
   非数・非正値も不可。不正な起動は既存 CBF・manifest を一切変更しない —
@@ -278,11 +315,9 @@ eps=1e-6、jobs=4 (1m smoke は jobs=1)、外部 timeout 300s (1m は 600s)、
 * `socp_ball` b10^3 は原点角落ち (新 seed 導出後の optimum ≈ 3.4e-10 /
   7.5e-10、円錐が仕事をしない退化例)。qcqp_ball 相当の非退化化 (負係数混在)
   の移植は次ラウンド課題。
-* holdout / 外部データ取得 (cblib 実物の保持 split) と nightly スケジュール
-  化は未実施 (issue 132 の後続ラウンド)。
+* 外部 holdout は [#178](../docs/evaluation-178/README.md) を参照。stress は手動起動。
 * MISOCP (INT + Q) は本ラウンド対象外 (`check_cbf_structure` が明示 reject)。
-* `perm` は円錐ブロック順序の並べ替えを行わない (ブロック内のみ)。ブロック
-  単位の順序置換は次ラウンドで追加可能 (Q/QR 同士の交換は同次元に限る)。
+* `perm` はブロック内のみを置換する。ブロック順の変更には `blockperm` を使う。
 * **VAR 側円錐 (VAR block の Q/QR) は変換・オラクルとも対象外 — 明示 reject
   が方針** (PR#151 N2/N3)。`apply_permutation` は ValueError で拒否する
   (円錐保存置換は CON ブロック変換のみサポート。VAR 円錐に対して kind
@@ -295,5 +330,5 @@ eps=1e-6、jobs=4 (1m smoke は jobs=1)、外部 timeout 300s (1m は 600s)、
   L+/F のみ)。import 経路 (外部 suite) の VAR 側円錐入力は metamorphic
   で TRANSFORM_REJECTED / UNVERIFIED として失敗計上・exit 反映され、
   「OK」には絶対にならない。
-* 10^6 規模は smoke 1 問のみ (通路確認)。solve 時間が预算を超過した問題は
+* PR#151 の 10^6 規模は smoke 1 問のみ (通路確認)。solve 時間が预算を超過した問題は
   EXTERNAL_TIMEOUT として記録し、規模刻みは manifest から再選択できる。
