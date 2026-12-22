@@ -1,7 +1,4 @@
-//! 外部ソルバ Clarabel との cross-check テスト。
-//!
-//! 目的: 本ソルバの solve_qp が外部 reference と一致するか確認。
-//! 一致しない問題 (LISWET9 等) は parser/transform のバグの可能性。
+//! 2変数の QP は Clarabel、LISWET は証明付き参照値と独立な double-double 計算で検査する。
 
 use otspot::io::qps::parse_qps;
 use otspot::options::SolverOptions;
@@ -49,88 +46,120 @@ fn test_simple_2var_qp_matches_clarabel() {
     assert!((our_obj - 0.25).abs() < 1e-4);
 }
 
-/// Double-double (cancellation-safe) max Ge/Le/Eq 違反。LISWET の 2 階差分行は
-/// f64 で x_i−2x_{i+1}+x_{i+2} に桁落ちするため DD で評価する。
-fn max_violation_dd(prob: &QpProblem, x: &[f64]) -> f64 {
-    use twofloat::TwoFloat;
-    let m = prob.num_constraints;
-    let mut ax = vec![TwoFloat::from(0.0); m];
-    for (col, &xc) in x.iter().enumerate().take(prob.num_vars) {
-        for k in prob.a.col_ptr()[col]..prob.a.col_ptr()[col + 1] {
-            let r = prob.a.row_ind()[k];
-            ax[r] += TwoFloat::new_mul(prob.a.values()[k], xc);
+/// LISWET9/12 は Q=I、自由変数、読込後は Ax≤0。双対目的は x に依存せず
+/// -||c+Aᵀy||²/2 (y≥0)。二階差分と大きな乗数の桁落ちを DD で避ける。
+fn check_liswet(name: &str, prob: &QpProblem, res: &otspot::problem::SolverResult, eps: f64) {
+    use twofloat::TwoFloat as D;
+    let x = &res.solution;
+    let y = &res.dual_solution;
+    let optimal = res.status == SolveStatus::Optimal;
+    assert_eq!(x.len(), prob.num_vars);
+    assert!(x.iter().all(|v| v.is_finite()));
+    assert!(prob.b.iter().all(|&b| b == 0.0));
+    assert!(prob
+        .constraint_types
+        .iter()
+        .all(|&t| t == ConstraintType::Le));
+    if optimal {
+        assert_eq!(y.len(), prob.num_constraints);
+        assert!(y.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    let mut ax = vec![D::from(0.0); prob.num_constraints];
+    let mut norm = D::from(0.0);
+    let mut linear = D::from(0.0);
+    let mut dual = D::from(0.0);
+    let mut stationarity = 0.0_f64;
+    for (j, &v) in x.iter().enumerate() {
+        assert_eq!(prob.bounds[j], (f64::NEG_INFINITY, f64::INFINITY));
+        assert_eq!(prob.q.column(j), (&[j][..], &[1.0][..]));
+        let (rows, values) = prob.a.column(j);
+        let mut aty = D::from(0.0);
+        for (&i, &a) in rows.iter().zip(values) {
+            ax[i] += D::new_mul(a, v);
+            if optimal {
+                aty += D::new_mul(a, y[i]);
+            }
+        }
+        if optimal {
+            let c = prob.c[j];
+            let z = aty + c;
+            let rel = f64::from(z + v).abs() / (1.0 + v.abs() + c.abs() + f64::from(aty).abs());
+            assert!(rel.is_finite());
+            stationarity = stationarity.max(rel);
+            norm += D::new_mul(v, v);
+            linear += D::new_mul(c, v);
+            dual -= z * z * 0.5;
         }
     }
-    let mut mv = 0.0_f64;
-    for (i, ax_i) in ax.iter().enumerate() {
-        let axi = f64::from(ax_i);
-        let v = match prob.constraint_types[i] {
-            ConstraintType::Ge => (prob.b[i] - axi).max(0.0),
-            ConstraintType::Le => (axi - prob.b[i]).max(0.0),
-            ConstraintType::Eq => (axi - prob.b[i]).abs(),
-            _ => 0.0,
-        };
-        if v > mv {
-            mv = v;
+    let mut violation = 0.0_f64;
+    let mut comp = 0.0_f64;
+    let mut primal_sq = 0.0;
+    for (i, &s) in ax.iter().enumerate() {
+        let slack = -f64::from(s);
+        assert!(slack.is_finite());
+        violation = violation.max(-slack);
+        if optimal {
+            primal_sq += (slack.min(0.0) / (1.0 + slack.abs())).powi(2);
+            let product = f64::from(s * y[i]).abs();
+            assert!(product.is_finite());
+            comp = comp.max(product);
         }
     }
-    mv
+    // 10 秒で打ち切られた途中点も従来の絶対許容幅で検査する。
+    const FEAS_TOL: f64 = 1e-5;
+    eprintln!(
+        "{name} {:?} iters={} maxviol={violation:e}",
+        res.status, res.iterations
+    );
+    assert!(violation <= FEAS_TOL);
+    if !optimal {
+        return;
+    }
+
+    let baseline = include_str!("../data/baseline_objectives/maros_meszaros.csv");
+    let row = baseline
+        .lines()
+        .find(|s| s.split(',').next() == Some(name))
+        .unwrap();
+    assert!(row.contains(",exact_enclosure_v1;proof=proofs/liswet/manifest.json;proof_sha256="));
+    let reference: f64 = row.split(',').nth(1).unwrap().parse().unwrap();
+    let p = norm * 0.5 + linear;
+    let objective = f64::from(p + prob.obj_offset);
+    let gap = f64::from(p - dual).abs() / f64::from(p).abs().max(f64::from(dual).abs()).max(1.0);
+    let primal = primal_sq.sqrt();
+    eprintln!("{name} obj={objective} reported={} ref={reference} primal={primal:e} stationarity={stationarity:e} comp={comp:e} gap={gap:e}",res.objective);
+    assert!(primal <= eps && stationarity <= eps && comp <= eps && gap <= eps);
+    for value in [objective, res.objective] {
+        assert!((value - reference).abs() <= eps * reference.abs());
+    }
 }
 
-/// LISWET9/12 honest-behavior sentinel (旧 `test_liswet9_matches_clarabel` を置換)。
-///
-/// これらは「凸数列の錐」への射影で、制約正規行列が離散 biharmonic 作用素
-/// (cond ≈ n⁴ ≈ 1e15, 最適 dual |y|∞ ≈ 1e5–1e6)。f64 内点法は誰も optimum を
-/// tight に出せない: Clarabel ですら tol=1e-12 で AlmostSolved 止まり
-/// (max constraint violation ≈ 2e-6, cf. `diag_liswet_basin.rs`)。よって
-/// **clarabel の obj は certified optimum でなく、それに pin した assert は不健全**
-/// (旧 test の「rel<1e-3 vs clarabel = solver bug」framing は誤り)。
-///
-/// 本 sentinel が固定する事実 = otspot の honest 契約:
-///   (1) 劣最適点を **false `Optimal` として返さない** (status は Suboptimal/Timeout)。
-///   (2) 返却点が **feasible** (DD max violation ≤ FEAS_TOL)。
-/// load-bearing: solver が false Optimal を返す / feasibility が桁で退化すると FAIL。
-/// (Clarabel との maxviol competitive 比較は `diag_liswet_basin.rs` の観測に残す。)
 #[test]
-fn liswet_family_honest_no_false_optimal() {
-    // 観測値: ours maxviol_dd は ~1e-7〜1.6e-6 (timeout/初期点で変動)。
-    // FEAS_TOL=1e-5 は実測 worst の ~6×、「feasible / 桁退化していない」を principled に判定。
-    const FEAS_TOL: f64 = 1e-5;
+fn liswet_family_dd_feasibility_and_certified_optimality() {
     for name in ["LISWET9", "LISWET12"] {
-        let path = std::path::PathBuf::from(format!("data/maros_meszaros/{}.QPS", name));
+        let path = std::path::PathBuf::from(format!("data/maros_meszaros/{name}.QPS"));
         assert!(
             path.exists(),
-            "{:?} not found — bench data 未配置。scripts/maros_meszaros_download.sh",
-            path
+            "{path:?} not found — scripts/maros_meszaros_download.sh"
         );
         let prob = parse_qps(&path).expect("parse");
         let mut opts = SolverOptions::default();
         opts.timeout_secs = Some(10.0);
         let res = solve_qp_with(&prob, &opts);
-
         assert!(
-            !res.solution.is_empty(),
-            "{}: 空解 (solver が解を返さない)",
-            name
-        );
-        // (1) false Optimal を返さない。f64 では tight な optimum に到達不能なので
-        //     Optimal を主張したら誤判定 (honest 契約違反)。
-        assert_ne!(
-            res.status,
-            SolveStatus::Optimal,
-            "{}: f64 で certify 不能な ill-cond QP を Optimal と誤主張 (status={:?})",
-            name,
+            matches!(
+                res.status,
+                SolveStatus::Optimal
+                    | SolveStatus::Timeout
+                    | SolveStatus::Stalled
+                    | SolveStatus::MaxIterations
+                    | SolveStatus::SuboptimalSolution
+                    | SolveStatus::FeasiblePoint
+            ),
+            "{name}: {:?}",
             res.status
         );
-        // (2) 返却点は feasible。
-        let mv = max_violation_dd(&prob, &res.solution);
-        eprintln!("{}: status={:?} maxviol_dd={:.3e}", name, res.status, mv);
-        assert!(
-            mv <= FEAS_TOL,
-            "{}: 返却点が infeasible (DD maxviol={:.3e} > {:.0e})",
-            name,
-            mv,
-            FEAS_TOL
-        );
+        check_liswet(name, &prob, &res, opts.ipm_eps());
     }
 }

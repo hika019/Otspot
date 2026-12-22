@@ -20,6 +20,7 @@ use crate::qp::problem::QpProblem;
 use crate::tolerances::any_nonfinite;
 
 pub(crate) use duality_gap::compute_duality_gap_rel;
+pub(super) use duality_gap::gap_from_view;
 use eps_tighten::tighten_ipm_eps_for_presolve_scale;
 use post_processing::{
     allow_primal_projection, cleanup_inactive_dual_complementarity, kkt_already_passes,
@@ -466,25 +467,23 @@ fn infeasibility_outcome(
     result: crate::problem::SolverResult,
     presolve_result: &QpPresolveResult,
 ) -> IpmOutcome {
-    // NonConvex 判定の抽出は `result.status` の move より前で行うこと
-    // (SolveStatus は非 Copy)。
-    let nonconvex_structural = matches!(result.status, SolveStatus::NonConvex(_));
-    // ray ペイロードは status の部分 move とは無関係に引き継ぐ (空間ゲートは
-    // ここで presolve 情報から判定する)。
-    let original_space_coords =
-        !presolve_result.was_reduced && presolve_result.ruiz_scaler.is_none();
-    let ray_certificate = if original_space_coords {
-        result.ray_certificate
-    } else {
-        None
+    let proven = match result.status {
+        SolveStatus::Unbounded => result.stats.unbounded_ray_certified,
+        SolveStatus::Infeasible => result.stats.infeasible_farkas_certified,
+        SolveStatus::NonConvex(_) => true,
+        _ => false,
     };
+    let forward_ray = matches!(result.status, SolveStatus::Unbounded)
+        && proven
+        && !presolve_result.was_reduced
+        && presolve_result.ruiz_scaler.is_none();
     let mut out = IpmOutcome::infeasibility(result.status);
-    out.iterations = result.iterations; // attempt 予算 (`iter_used`) の課金対象
+    out.iterations = result.iterations;
     out.timing = result.timing_breakdown;
-    out.infeasibility_proven = result.stats.unbounded_ray_certified
-        || result.stats.infeasible_farkas_certified
-        || nonconvex_structural;
-    out.ray_certificate = ray_certificate;
+    out.infeasibility_proven = proven;
+    if forward_ray {
+        out.ray_certificate = result.ray_certificate;
+    }
     out
 }
 
@@ -636,5 +635,59 @@ mod extended_ir_postsolve_path_tests {
             dsign <= opts.ipm_eps(),
             "postsolve must preserve dual-sign feasibility instead of trading it for stationarity, dsign={dsign:.3e}"
         );
+    }
+}
+
+#[cfg(test)]
+mod structural_verification_tests {
+    use super::*;
+    use crate::problem::{RayCertificate, SolveStats, SolverResult};
+    use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn opposite_proof_bits_cannot_certify_a_structural_claim_or_forward_a_ray() {
+        let p = QpProblem::new_all_le(
+            CscMatrix::new(1, 1),
+            vec![-1.],
+            CscMatrix::new(0, 1),
+            vec![],
+            vec![(0., f64::INFINITY)],
+        )
+        .unwrap();
+        let pre = QpPresolveResult::no_reduction(&p);
+        for status in [
+            SolveStatus::Infeasible,
+            SolveStatus::Unbounded,
+            SolveStatus::NonConvex("indefinite".into()),
+        ] {
+            for (ray, farkas) in [(false, false), (true, false), (false, true)] {
+                let input = SolverResult {
+                    status: status.clone(),
+                    stats: SolveStats {
+                        unbounded_ray_certified: ray,
+                        infeasible_farkas_certified: farkas,
+                        ..Default::default()
+                    },
+                    ray_certificate: Some(RayCertificate {
+                        direction: vec![1.],
+                        base_point: vec![0.],
+                    }),
+                    ..Default::default()
+                };
+                let out = infeasibility_outcome(input, &pre);
+                assert_eq!(
+                    out.infeasibility_proven,
+                    match status {
+                        SolveStatus::Unbounded => ray,
+                        SolveStatus::Infeasible => farkas,
+                        _ => true,
+                    }
+                );
+                assert_eq!(
+                    out.ray_certificate.is_some(),
+                    status == SolveStatus::Unbounded && ray
+                );
+            }
+        }
     }
 }

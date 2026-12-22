@@ -7,12 +7,12 @@ use super::factorize::{
 use super::init::build_initial_point;
 use super::state::{
     alpha_stall_eps_for, duality_gap, matrix_reg_floor_for_lp, pf_stuck_should_lower_reg_limit,
-    ConvergenceMeasures, PmmState, ADAPTIVE_REG_C_MAX_THRESH, ALPHA_DEADLOCK_N, ALPHA_STALL_N,
-    DELTA_INIT, DIRECTION_BLOWUP_THRESHOLD, GONDZIO_ALPHA_TRIGGER, INFEAS_DETECTOR_DISTRUST_SCORE,
-    MIN_CONSECUTIVE_INFEAS, MU_ZERO_THRESHOLD, PF_HISTORY_LEN, PMM_IMPROVE_THRESHOLD,
-    PMM_SLOW_RATE, PROX_DOMINATE_RATIO, REG_LIMIT_INIT_LP, REG_LIMIT_INIT_QP, REG_LIMIT_MIN,
-    REG_LIMIT_STEP, RESIDUAL_STALL_REL_DEC, RESIDUAL_STALL_WINDOW, RHO_INIT, SIGMA_MAX_FALLBACK,
-    STEP_REL_CAP,
+    ConvergenceMeasures, PmmState, PrimalProgress, ADAPTIVE_REG_C_MAX_THRESH, ALPHA_DEADLOCK_N,
+    ALPHA_STALL_N, DELTA_INIT, DIRECTION_BLOWUP_THRESHOLD, GONDZIO_ALPHA_TRIGGER,
+    INFEAS_DETECTOR_DISTRUST_SCORE, MIN_CONSECUTIVE_INFEAS, MU_ZERO_THRESHOLD, PF_HISTORY_LEN,
+    PMM_IMPROVE_THRESHOLD, PMM_SLOW_RATE, PROX_DOMINATE_RATIO, REG_LIMIT_INIT_LP,
+    REG_LIMIT_INIT_QP, REG_LIMIT_MIN, REG_LIMIT_STEP, RESIDUAL_STALL_REL_DEC, RHO_INIT,
+    SIGMA_MAX_FALLBACK, STEP_REL_CAP,
 };
 use crate::options::SolverOptions;
 use crate::problem::{SolveStatus, SolverResult};
@@ -259,6 +259,7 @@ fn solve_ippmm_inner_confined(
 
     let mut alpha_stall_count: usize = 0;
 
+    let mut primal_progress = PrimalProgress::new();
     let mut last_score_improvement_iter: usize = 0;
     let mut last_score_improvement_value: f64 = f64::INFINITY;
 
@@ -339,6 +340,9 @@ fn solve_ippmm_inner_confined(
             }
             m
         };
+        if nr_p.is_finite() && nr_d.is_finite() && mu.is_finite() && gap.rel.is_finite() {
+            primal_progress.observe(iter, nr_p_rel, eps);
+        }
         let nr_d_rel = {
             let mut m = 0.0_f64;
             for j in 0..n {
@@ -612,7 +616,7 @@ fn solve_ippmm_inner_confined(
 
         // alpha > 0 でも best_score が窓内で改善しない病理向け (alpha-stall と独立)。
         let residual_stall = best_score.is_finite()
-            && iter >= last_score_improvement_iter + RESIDUAL_STALL_WINDOW
+            && primal_progress.stalled(iter, last_score_improvement_iter)
             && best_score >= eps;
         if residual_stall {
             x.copy_from_slice(&best_x);
