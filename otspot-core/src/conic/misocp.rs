@@ -249,6 +249,35 @@ fn should_stop_before_unbounded_return(opts: &ConicOptions) -> bool {
     opts.stop_requested()
 }
 
+/// Insert ±1 rows directly into the original CSC. A triplet round trip
+/// would drop small, nonzero coefficients before verification.
+fn insert_rows(base: &CscMatrix, at: usize, cols: Vec<usize>, vals: Vec<f64>) -> CscMatrix {
+    let count = cols.len();
+    if count == 0 {
+        return base.clone();
+    }
+    // Each inserted row contains one nonzero, in the supplied column.
+    let border = CscMatrix::from_raw_parts(base.ncols(), count, (0..=count).collect(), cols, vals)
+        .transpose();
+    let mut ptr = Vec::with_capacity(base.ncols() + 1);
+    let mut rows = Vec::with_capacity(base.nnz() + count);
+    let mut values = Vec::with_capacity(base.nnz() + count);
+    ptr.push(0);
+    for j in 0..base.ncols() {
+        let (ri, v) = base.column(j);
+        let (extra, coeff) = border.column(j);
+        let split = ri.partition_point(|&r| r < at);
+        rows.extend_from_slice(&ri[..split]);
+        rows.extend(extra.iter().map(|r| r + at));
+        rows.extend(ri[split..].iter().map(|r| r + count));
+        values.extend_from_slice(&v[..split]);
+        values.extend_from_slice(coeff);
+        values.extend_from_slice(&v[split..]);
+        ptr.push(rows.len());
+    }
+    CscMatrix::from_raw_parts(base.nrows() + count, base.ncols(), ptr, rows, values)
+}
+
 /// Build a relaxation with per-node integer bounds `[lb_j, ub_j]`. Strict
 /// bounds are appended as orthant rows (kept contiguous before the SOC
 /// blocks); a fixed variable (`lb_j == ub_j`) becomes an equality row
@@ -268,97 +297,26 @@ fn build_relaxation(
     ub: &[f64],
     integers: &[usize],
 ) -> ConicProblem {
-    let n = base.n();
     let l = base.cone.l;
-    let m = base.m();
-
-    let mut n_free_borders = 0usize;
-    let mut n_fixed = 0usize;
-    for (k, _) in integers.iter().enumerate() {
-        if lb[k] == ub[k] {
-            n_fixed += 1;
-        } else {
-            n_free_borders += 1;
-        }
-    }
-    let new_l = l + 2 * n_free_borders;
-    let new_m = new_l + (m - l);
-
-    // G: orthant rows [0, l) keep their row index; SOC rows [l, m) shift by
-    // the number of inserted border rows; the border rows fill [l, new_l).
-    let g_nnz = base.g.nnz();
-    let mut g_ri = Vec::with_capacity(g_nnz + 2 * n_free_borders);
-    let mut g_ci = Vec::with_capacity(g_nnz + 2 * n_free_borders);
-    let mut g_vi = Vec::with_capacity(g_nnz + 2 * n_free_borders);
-    let cp = base.g.col_ptr();
-    let ri = base.g.row_ind();
-    let va = base.g.values();
-    for j in 0..n {
-        for k in cp[j]..cp[j + 1] {
-            let i = ri[k];
-            let shifted = if i < l { i } else { i + (new_l - l) };
-            g_ri.push(shifted);
-            g_ci.push(j);
-            g_vi.push(va[k]);
-        }
-    }
-    let mut h = vec![0.0; new_m];
-    h[..l].copy_from_slice(&base.h[..l]);
-    h[new_l..new_m].copy_from_slice(&base.h[l..m]);
-    let mut g_row = l;
-    for (k, &j) in integers.iter().enumerate() {
-        if lb[k] == ub[k] {
-            continue;
-        }
-        // Bound rows: x_j <= ub  and  -x_j <= -lb.
-        g_ri.push(g_row);
-        g_ci.push(j);
-        g_vi.push(1.0);
-        h[g_row] = ub[k];
-        g_row += 1;
-        g_ri.push(g_row);
-        g_ci.push(j);
-        g_vi.push(-1.0);
-        h[g_row] = -lb[k];
-        g_row += 1;
-    }
-    assert_eq!(g_row, new_l);
-    let g = CscMatrix::from_triplets(&g_ri, &g_ci, &g_vi, new_m, n).unwrap();
-
-    // A: existing equality rows keep their row index; each fixed integer
-    // appends one equality row `x_j = lb_k`.
-    let p = base.p();
-    let new_p = p + n_fixed;
-    let a_nnz = base.a.nnz();
-    let mut a_ri = Vec::with_capacity(a_nnz + n_fixed);
-    let mut a_ci = Vec::with_capacity(a_nnz + n_fixed);
-    let mut a_vi = Vec::with_capacity(a_nnz + n_fixed);
-    let acp = base.a.col_ptr();
-    let ari = base.a.row_ind();
-    let ava = base.a.values();
-    for j in 0..n {
-        for k in acp[j]..acp[j + 1] {
-            a_ri.push(ari[k]);
-            a_ci.push(j);
-            a_vi.push(ava[k]);
-        }
-    }
     let mut b = base.b.clone();
-    b.reserve(n_fixed);
-    let mut a_row = p;
+    let mut h = base.h[..l].to_vec();
+    let mut fixed = Vec::new();
+    let mut bounds = Vec::new();
     for (k, &j) in integers.iter().enumerate() {
-        if lb[k] != ub[k] {
-            continue;
+        if lb[k] == ub[k] {
+            fixed.push(j);
+            b.push(lb[k]);
+        } else {
+            bounds.extend([j, j]);
+            h.extend([ub[k], -lb[k]]);
         }
-        // Fixed by branching: x_j = lb_k as an equality row.
-        a_ri.push(a_row);
-        a_ci.push(j);
-        a_vi.push(1.0);
-        b.push(lb[k]);
-        a_row += 1;
     }
-    assert_eq!(a_row, new_p);
-    let a = CscMatrix::from_triplets(&a_ri, &a_ci, &a_vi, new_p, n).unwrap();
+    let new_l = h.len();
+    h.extend_from_slice(&base.h[l..]);
+    let ones = vec![1.; fixed.len()];
+    let signs = [1., -1.].repeat(bounds.len() / 2);
+    let a = insert_rows(&base.a, base.p(), fixed, ones);
+    let g = insert_rows(&base.g, l, bounds, signs);
 
     ConicProblem {
         c: base.c.clone(),
@@ -371,6 +329,38 @@ fn build_relaxation(
             soc: base.cone.soc.clone(),
         },
     }
+}
+
+/// Reuse the root Ruiz sweeps. A new row ±x_j has scale 1/d_j so its
+/// coefficient stays at unit magnitude in the scaled node.
+fn solve_node(
+    prob: &MisocpProblem,
+    lb: &[f64],
+    ub: &[f64],
+    root: &Equilibrator,
+    opts: &ConicOptions,
+) -> super::ConicResult {
+    let raw = build_relaxation(&prob.base, lb, ub, &prob.integers);
+    let l = prob.base.cone.l;
+    let mut eq = Equilibrator {
+        d: root.d.clone(),
+        e_a: root.e_a.clone(),
+        e_g: root.e_g[..l].to_vec(),
+        sigma_c: root.sigma_c,
+    };
+    for (k, &j) in prob.integers.iter().enumerate() {
+        let scale = root.d[j].recip();
+        if lb[k] == ub[k] {
+            eq.e_a.push(scale);
+        } else {
+            eq.e_g.extend([scale; 2]);
+        }
+    }
+    eq.e_g.extend_from_slice(&root.e_g[l..]);
+    let scaled = eq.scale_problem(&raw);
+    // Node relaxations need the plain data-driven start (no Mehrotra balancing).
+    let result = ipm::solve_in_context(&scaled, opts, false, opts.kkt_context(None), (&raw, &eq));
+    eq.unscale_result(&raw, opts.tol, result)
 }
 
 /// How a node's integer bounds relate to a verified improving ray on its
@@ -423,6 +413,57 @@ pub(super) fn classify_ray_node(lb: &[f64], ub: &[f64], int_tol: f64) -> RayVerd
         Some(k) => RayVerdict::Bisect(k),
         None => RayVerdict::Unbounded,
     }
+}
+
+/// Both children must strictly shrink the parent and retain every integer.
+/// A rounded endpoint or an unrepresentable successor cannot certify a split.
+fn split_node(
+    stack: &mut Vec<(Vec<f64>, Vec<f64>)>,
+    lb: &[f64],
+    ub: &[f64],
+    k: usize,
+    value: f64,
+) -> bool {
+    let (lo, hi) = (lb[k], ub[k]);
+    let cut = if value > lo && value < hi && value.fract() != 0. {
+        value.floor()
+    } else {
+        lo.midpoint(hi).floor()
+    };
+    let next = cut + 1.;
+    if !(lo <= cut && next <= hi && next - cut == 1.) {
+        return false;
+    }
+    let mut down = ub.to_vec();
+    down[k] = cut;
+    let mut up = lb.to_vec();
+    up[k] = next;
+    stack.push((lb.to_vec(), down));
+    stack.push((up, ub.to_vec()));
+    true
+}
+
+fn rounded_candidate(
+    prob: &MisocpProblem,
+    x: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    int_tol: f64,
+    tol: f64,
+) -> Option<(Vec<f64>, f64)> {
+    let mut rounded = x.to_vec();
+    for (k, &j) in prob.integers.iter().enumerate() {
+        let value = x[j].round();
+        if (value - x[j]).abs() > int_tol || value < lb[k] || value > ub[k] {
+            return None;
+        }
+        rounded[j] = value;
+    }
+    if !conic_feasible(&prob.base, &rounded, tol) {
+        return None;
+    }
+    let objective = super::optimality::dot(&prob.base.c, &rounded);
+    objective.is_finite().then_some((rounded, objective))
 }
 
 /// Solve a mixed-integer SOCP by branch-and-bound (depth-first, best-bound
@@ -484,19 +525,17 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
     let mut timed_out = false;
     let mut numerical_failures = 0usize;
 
-    // Equilibrate `base` once for the whole tree instead of
-    // per-node: every node shares the same column scale `d`, so a node's
-    // bound/fixing rows are built directly in scaled space (`lb/d[j]`,
-    // `ub/d[j]`) via the unmodified `build_relaxation`, and the O(sweeps *
-    // nnz) Ruiz cost is paid once, not once per (potentially thousands of)
-    // B&B nodes.
     let equil = Equilibrator::compute(&prob.base);
-    let scaled_base = equil.scale_problem(&prob.base);
 
     // Stack of (lb, ub) per integer, kept in *original* units (integrality
     // and fractional branching are properties of `x_j`, not the scaled
     // `x_j / d[j]`).
-    let mut stack: Vec<(Vec<f64>, Vec<f64>)> = vec![(prob.int_lb.clone(), prob.int_ub.clone())];
+    let lb: Vec<_> = prob.int_lb.iter().map(|v| v.ceil()).collect();
+    let ub: Vec<_> = prob.int_ub.iter().map(|v| v.floor()).collect();
+    let mut stack = Vec::new();
+    if lb.iter().zip(&ub).all(|(l, u)| l <= u) {
+        stack.push((lb, ub));
+    }
 
     while let Some((lb, ub)) = stack.pop() {
         let deadline_hit = bb.deadline.is_some_and(|d| std::time::Instant::now() >= d);
@@ -514,32 +553,8 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
             break;
         }
         nodes += 1;
-        let lb_scaled: Vec<f64> = prob
-            .integers
-            .iter()
-            .zip(&lb)
-            .map(|(&j, &v)| v / equil.d[j])
-            .collect();
-        let ub_scaled: Vec<f64> = prob
-            .integers
-            .iter()
-            .zip(&ub)
-            .map(|(&j, &v)| v / equil.d[j])
-            .collect();
-        let relax = build_relaxation(&scaled_base, &lb_scaled, &ub_scaled, &prob.integers);
-        // Internal call (bypasses `solve_socp`): no re-equilibration per
-        // node, and `y`/`z`/`s` stay in scaled space since this loop only
-        // ever reads `primal_ray`/`infeas_cert`'s *presence* (a proof of the
-        // relaxation's infeasibility/unboundedness, true regardless of the
-        // reparametrization -- feasibility is scale-invariant), never a
-        // certificate's numeric value.
-        // A branch-and-bound relaxation node is a tightly-bounded, low-degree
-        // subproblem: the Mehrotra starting-point balancing that helps the
-        // high-degree continuous root SOCP instead overshoots here and stalls
-        // the last iterations at the precision floor (see `ipm::starting_point`),
-        // so the node is solved from the plain data-driven start (`balance =
-        // false`).
-        let mut res = ipm::solve(&relax, opts, false);
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut res = solve_node(prob, &lb, &ub, &equil, opts);
         // Test-only: force this node's status (dropping certificates) to inject
         // a deterministic, non-certificate node failure (see `NODE_STATUS_PLAN`).
         #[cfg(test)]
@@ -551,10 +566,6 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
             res.infeas_cert = None;
             res.primal_ray = None;
         }
-        for (xi, &dj) in res.x.iter_mut().zip(&equil.d) {
-            *xi *= dj;
-        }
-        res.objective = prob.base.c.iter().zip(&res.x).map(|(a, b)| a * b).sum();
         match res.status {
             SolveStatus::Optimal => {}
             SolveStatus::Unbounded if res.primal_ray.is_some() => {
@@ -581,16 +592,8 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
                     }
                     RayVerdict::FixedNonInteger => continue, // proven: no integer point here
                     RayVerdict::Bisect(k) => {
-                        let mid = ((lb[k] + ub[k]) / 2.0).floor();
-                        let mut ub_d = ub.clone();
-                        ub_d[k] = mid;
-                        if lb[k] <= ub_d[k] + 1e-9 {
-                            stack.push((lb.clone(), ub_d));
-                        }
-                        let mut lb_u = lb.clone();
-                        lb_u[k] = mid + 1.0;
-                        if lb_u[k] <= ub[k] + 1e-9 {
-                            stack.push((lb_u, ub.clone()));
+                        if !split_node(&mut stack, &lb, &ub, k, lb[k].midpoint(ub[k])) {
+                            numerical_failures += 1;
                         }
                         continue;
                     }
@@ -613,63 +616,35 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
         if res.objective >= incumbent_obj - bb.gap_tol {
             continue;
         }
-        // Find most-fractional integer.
-        let mut branch: Option<(usize, f64)> = None;
-        let mut worst = bb.int_tol;
+        // Only an unfixed coordinate can make progress, even if the
+        // largest rounding error belongs to a fixed coordinate.
+        let mut branch = None;
+        let mut worst = 0.;
         for (k, &j) in prob.integers.iter().enumerate() {
             let v = res.x[j];
-            let frac = v - v.floor();
-            let dist = frac.min(1.0 - frac);
-            if dist > worst {
+            let dist = (v - v.round()).abs();
+            if lb[k] < ub[k] && (branch.is_none() || dist > worst) {
                 worst = dist;
                 branch = Some((k, v));
             }
         }
-        if branch.is_none() {
-            let mut rounded = res.x.clone();
-            for &j in &prob.integers {
-                rounded[j] = rounded[j].round();
-            }
-            if conic_feasible(&prob.base, &rounded, opts.tol) {
-                let objective = prob.base.c.iter().zip(&rounded).map(|(a, b)| a * b).sum();
+        if worst <= bb.int_tol {
+            if let Some((rounded, objective)) =
+                rounded_candidate(prob, &res.x, &lb, &ub, bb.int_tol, opts.tol)
+            {
                 if objective < incumbent_obj {
                     incumbent_obj = objective;
                     incumbent_x = rounded;
                 }
-                continue;
+                // Feasible rounding gives an incumbent but can lose more than
+                // gap_tol in objective, leaving the relaxation bound open.
+                if res.objective >= incumbent_obj - bb.gap_tol {
+                    continue;
+                }
             }
-            // The tolerance-near relaxation point is not feasible after
-            // rounding. Keep searching instead of accepting it or losing
-            // this region.
-            let (k, &j) = prob
-                .integers
-                .iter()
-                .enumerate()
-                .max_by(|(_, &a), (_, &b)| {
-                    let da = (res.x[a] - res.x[a].round()).abs();
-                    let db = (res.x[b] - res.x[b].round()).abs();
-                    da.total_cmp(&db)
-                })
-                .expect("an unrounded MISOCP candidate has an integer variable");
-            branch = Some((k, res.x[j]));
         }
-        if let Some((k, v)) = branch {
-            let fl = v.floor();
-            let ce = v.ceil();
-            // Down child: ub_k = floor(v).
-            let lb_d = lb.clone();
-            let mut ub_d = ub.clone();
-            ub_d[k] = fl;
-            if lb_d[k] <= ub_d[k] + 1e-9 {
-                stack.push((lb_d, ub_d));
-            }
-            // Up child: lb_k = ceil(v).
-            let mut lb_u = lb.clone();
-            let ub_u = ub.clone();
-            lb_u[k] = ce;
-            if lb_u[k] <= ub_u[k] + 1e-9 {
-                stack.push((lb_u, ub_u));
-            }
+        if !branch.is_some_and(|(k, v)| split_node(&mut stack, &lb, &ub, k, v)) {
+            numerical_failures += 1;
         }
     }
 
@@ -678,7 +653,7 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
 
     let proven = !timed_out && !node_limited && numerical_failures == 0;
 
-    if incumbent_x.is_empty() {
+    if !incumbent_obj.is_finite() {
         let status = if timed_out {
             SolveStatus::Timeout
         } else if node_limited {
@@ -715,33 +690,8 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
     }
 }
 
-/// Equality rows use `!(v <= tol)` so an overflow-produced NaN (`inf - inf`
-/// inside `mat_vec_mul`) fails closed instead of passing as feasible;
-/// `cone::in_cone` handles the conic rows the same way.
 fn conic_feasible(problem: &ConicProblem, x: &[f64], tol: f64) -> bool {
-    let ax = problem
-        .a
-        .mat_vec_mul(x)
-        .expect("MisocpProblem::validate checked A dimensions");
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    if ax
-        .iter()
-        .zip(&problem.b)
-        .any(|(&lhs, &rhs)| !((lhs - rhs).abs() <= tol))
-    {
-        return false;
-    }
-    let gx = problem
-        .g
-        .mat_vec_mul(x)
-        .expect("MisocpProblem::validate checked G dimensions");
-    let slack: Vec<f64> = problem
-        .h
-        .iter()
-        .zip(gx)
-        .map(|(&rhs, lhs)| rhs - lhs)
-        .collect();
-    cone::in_cone(&cone::Blocks::new(&problem.cone), &slack, tol)
+    super::optimality::primal_feasible(problem, &cone::Blocks::new(&problem.cone), x, None, tol)
 }
 
 /// Solve a mixed-integer QCQP: reformulate to a conic problem and run the
@@ -838,6 +788,145 @@ fn qcqp_true_objective(qp: &QcqpProblem, x: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_incumbent_does_not_close_an_open_relaxation_gap() {
+        // min y - 10x, y >= max(0, 11(x-1/8)). The relaxation at x=1/8
+        // rounds feasibly to x=0 (cost 0), but x=1 gives cost -3/8.
+        let problem = MisocpProblem {
+            base: ConicProblem {
+                c: vec![-10., 1.],
+                a: CscMatrix::new(0, 2),
+                b: vec![],
+                g: csc(&[vec![0., -1.], vec![11., -1.]], 2, 2),
+                h: vec![0., 11. / 8.],
+                cone: ConeSpec { l: 2, soc: vec![] },
+            },
+            integers: vec![0],
+            int_lb: vec![0.],
+            int_ub: vec![1.],
+        };
+        let bb = BbOptions {
+            int_tol: 0.2,
+            ..BbOptions::default()
+        };
+        let res = solve_misocp(&problem, &ConicOptions::default(), &bb);
+        assert_eq!(res.status, SolveStatus::Optimal, "{res:?}");
+        assert_eq!(res.nodes, 3);
+        assert_eq!(res.x[0], 1.);
+        assert!((res.objective + 3. / 8.).abs() < bb.gap_tol, "{res:?}");
+    }
+
+    #[test]
+    fn fixed_rounding_with_an_open_gap_keeps_only_an_incumbent() {
+        // min -x, x fixed at 0 and x <= 1. The regularized initial solve
+        // gives x = delta / (1 + delta + delta²) > 0, within IPM tolerance.
+        // Rounding back to zero raises the objective above the node bound.
+        let problem = MisocpProblem {
+            base: ConicProblem {
+                c: vec![-1.],
+                a: CscMatrix::new(0, 1),
+                b: vec![],
+                g: CscMatrix::identity(1),
+                h: vec![1.],
+                cone: ConeSpec { l: 1, soc: vec![] },
+            },
+            integers: vec![0],
+            int_lb: vec![0.],
+            int_ub: vec![0.],
+        };
+        let bb = BbOptions {
+            gap_tol: 0.,
+            ..BbOptions::default()
+        };
+        let res = solve_misocp(&problem, &ConicOptions::default(), &bb);
+        assert_eq!(res.status, SolveStatus::SuboptimalSolution, "{res:?}");
+        assert_eq!(res.nodes, 1);
+        assert_eq!(res.x, [0.]);
+        assert_eq!(res.objective, 0.);
+    }
+
+    #[test]
+    fn integer_rounding_cannot_cross_a_fractional_domain_endpoint() {
+        let mut problem = MisocpProblem {
+            base: ConicProblem {
+                c: vec![1.],
+                a: CscMatrix::new(0, 1),
+                b: vec![],
+                g: CscMatrix::identity(1),
+                h: vec![2.],
+                cone: ConeSpec { l: 1, soc: vec![] },
+            },
+            integers: vec![0],
+            int_lb: vec![5e-7],
+            int_ub: vec![1.],
+        };
+        let opts = ConicOptions::default();
+        let bb = BbOptions::default();
+        let res = solve_misocp(&problem, &opts, &bb);
+        assert_eq!(res.status, SolveStatus::Optimal, "{res:?}");
+        assert_eq!(res.x, [1.]);
+        problem.int_ub[0] = 1. - 5e-7;
+        let empty = solve_misocp(&problem, &opts, &bb);
+        assert_eq!(empty.status, SolveStatus::Infeasible);
+        assert!(empty.x.is_empty());
+        assert_eq!(empty.nodes, 0);
+    }
+
+    #[test]
+    fn node_split_requires_distinct_adjacent_integer_endpoints() {
+        let mut stack = Vec::new();
+        let large = 2_f64.powi(54);
+        assert!(!split_node(&mut stack, &[large], &[large + 4.], 0, large));
+        assert!(!split_node(&mut stack, &[1.], &[1.], 0, 1.));
+        assert!(stack.is_empty());
+        assert!(split_node(&mut stack, &[0.], &[1.], 0, 0.));
+        assert_eq!(stack, [(vec![0.], vec![0.]), (vec![1.], vec![1.])]);
+    }
+
+    #[test]
+    fn rounded_candidate_uses_the_same_relative_soc_check_as_the_ipm() {
+        let base = ConicProblem {
+            c: vec![0.],
+            a: CscMatrix::new(0, 1),
+            b: vec![],
+            g: CscMatrix::new(2, 1),
+            h: vec![1e6, 1e6 + 0.5],
+            cone: ConeSpec { l: 0, soc: vec![2] },
+        };
+        assert!(conic_feasible(&base, &[0.], 1e-6));
+        assert!(!conic_feasible(&base, &[0.], 1e-7));
+    }
+
+    #[test]
+    fn node_rows_preserve_tiny_coefficients_across_fixed_and_bound_insertions() {
+        let tiny = f64::EPSILON;
+        let base = ConicProblem {
+            c: vec![0.; 2],
+            a: CscMatrix::from_raw_parts(1, 2, vec![0, 1, 1], vec![0], vec![tiny]),
+            b: vec![3.],
+            g: CscMatrix::from_raw_parts(3, 2, vec![0, 2, 3], vec![0, 2, 1], vec![tiny, -tiny, 1.]),
+            h: vec![4., 5., 6.],
+            cone: ConeSpec { l: 1, soc: vec![2] },
+        };
+        // Fix x1 = 2 and insert -1 <= x0 <= 4 between the orthant and SOC.
+        let node = build_relaxation(&base, &[2., -1.], &[2., 4.], &[1, 0]);
+        assert_eq!(node.b, [3., 2.]);
+        assert_eq!(node.a.to_dense_rows(), [vec![tiny, 0.], vec![0., 1.]]);
+        assert_eq!(node.h, [4., 4., 1., 5., 6.]);
+        assert_eq!(node.cone.l, 3);
+        assert_eq!(node.cone.soc, [2]);
+        assert_eq!(
+            node.g.to_dense_rows(),
+            [
+                vec![tiny, 0.],
+                vec![1., 0.],
+                vec![-1., 0.],
+                vec![0., 1.],
+                vec![-tiny, 0.]
+            ]
+        );
+    }
 
     /// 等式行の `A·x` が overflow (`1e308·2 + (-1e308)·2 = inf + -inf = NaN`)
     /// した点を「実行可能」と誤認する欠陥を検証。

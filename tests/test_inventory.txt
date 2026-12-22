@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3843 testcases, 45 ignored
+# totals: 3852 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -90,7 +90,13 @@ otspot-core	conic::kkt::tests::race_abandons_the_dominated_count_early	active
 otspot-core	conic::misocp::tests::build_relaxation_matches_dense_reference	active
 otspot-core	conic::misocp::tests::classify_ray_node_cases	active
 otspot-core	conic::misocp::tests::conic_feasible_rejects_nan_equality_activity	active
+otspot-core	conic::misocp::tests::fixed_rounding_with_an_open_gap_keeps_only_an_incumbent	active
+otspot-core	conic::misocp::tests::integer_rounding_cannot_cross_a_fractional_domain_endpoint	active
+otspot-core	conic::misocp::tests::node_rows_preserve_tiny_coefficients_across_fixed_and_bound_insertions	active
+otspot-core	conic::misocp::tests::node_split_requires_distinct_adjacent_integer_endpoints	active
 otspot-core	conic::misocp::tests::qcqp_true_objective_panics_on_dimension_mismatch	active
+otspot-core	conic::misocp::tests::rounded_candidate_uses_the_same_relative_soc_check_as_the_ipm	active
+otspot-core	conic::misocp::tests::rounded_incumbent_does_not_close_an_open_relaxation_gap	active
 otspot-core	conic::nonconvex::tests::accept_honors_caller_tolerance_after_rounding_not_a_fixed_floor	active
 otspot-core	conic::nonconvex::tests::bounded_set_with_unbounded_relaxation_is_not_false_unbounded	active
 otspot-core	conic::nonconvex::tests::box_only_seed_validation_matches_full_seed	active
@@ -144,6 +150,7 @@ otspot-core	conic::nonconvex::tests::verified_ray_with_seed_returns_unbounded	ac
 otspot-core	conic::nonconvex::tests::warm_basis_extension_consumes_dual_advanced_resolves	active
 otspot-core	conic::nonconvex::tests::zero_feas_tol_budget_still_certifies_rule2_constraint_row_optimum	active
 otspot-core	conic::nonconvex::tests::zero_global_budgets_still_certify_objective_rule2_optimum	active
+otspot-core	conic::optimality::tests::cancellation_of_two_large_scales_leaves_a_unit_equality_violation	active
 otspot-core	conic::qcqp::tests::qcqp_rejects_objective_dimension_mismatch	active
 otspot-core	conic::qcqp::tests::qp_bridge_rejects_base_dimension_mismatch	active
 otspot-core	conic::qcqp::tests::qp_objective_upper_triangle_is_symmetrized_for_cholesky	active
@@ -245,6 +252,8 @@ otspot-core	conic::tests::nt_scaling_near_boundary_dot_is_compensated	active
 otspot-core	conic::tests::nt_scaling_soc_matches_independent_dense_oracle	active
 otspot-core	conic::tests::nt_scaling_soc_w_is_self_adjoint	active
 otspot-core	conic::tests::nt_scaling_soc_w_squared_matches_quadratic_representation	active
+otspot-core	conic::tests::original_gap::qcqp_ball_original_gap_and_complementarity	active
+otspot-core	conic::tests::original_gap::socp_portfolio_original_gap_and_complementarity	active
 otspot-core	conic::tests::qcqp_box_diag_n32_stays_optimal	active
 otspot-core	conic::tests::qcqp_bridge_huge_diag_smoke	active
 otspot-core	conic::tests::qcqp_bridge_kkt_gram_is_fully_dense	active

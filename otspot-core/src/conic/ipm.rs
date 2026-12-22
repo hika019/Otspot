@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use super::cone::{self, Blocks};
-use super::kkt;
+use super::{equil::Equilibrator, kkt, optimality};
 use super::{ConicOptions, ConicProblem, ConicResult};
 use crate::problem::SolveStatus;
 use otspot_num::linalg::kkt_solver::{KktConfig, KktError};
@@ -169,8 +169,16 @@ fn balance_start(e: &[f64], s: &mut [f64], z: &mut [f64]) {
 /// certificate would be accepted, `Timeout` wins over the certificate --
 /// discarding an already-verified proof is the conservative choice once the
 /// caller's stop request has been observed.
+#[cfg(test)]
 pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) -> ConicResult {
-    solve_in_context(problem, opts, balance, opts.kkt_context(None))
+    let eq = Equilibrator::identity(problem.n(), problem.p(), problem.m());
+    solve_in_context(
+        problem,
+        opts,
+        balance,
+        opts.kkt_context(None),
+        (problem, &eq),
+    )
 }
 
 pub(super) fn solve_in_context(
@@ -178,6 +186,7 @@ pub(super) fn solve_in_context(
     opts: &ConicOptions,
     balance: bool,
     memory: otspot_num::SolveContext,
+    (raw, eq): (&ConicProblem, &Equilibrator),
 ) -> ConicResult {
     if let Err(e) = problem.validate() {
         return failed(problem, SolveStatus::NotSupported(e));
@@ -231,8 +240,6 @@ pub(super) fn solve_in_context(
     }
     for it in 0..opts.max_iter {
         let stop_hit = kkt_caches.stopped(opts.deadline);
-        // Test-only: force this iteration's deadline check regardless of the
-        // real deadline/cancel flag (see `FORCE_TIMEOUT_AFTER_ITER`).
         #[cfg(test)]
         let stop_hit =
             stop_hit || FORCE_TIMEOUT_AFTER_ITER.with(|c| c.get().is_some_and(|n| it >= n));
@@ -257,26 +264,27 @@ pub(super) fn solve_in_context(
         let by = dot(bvec, &y);
         let hz = dot(hvec, &z);
 
-        // Primal feasibility spans both the equality residual (`ry = Ax - b`)
-        // and the conic residual (`rz = Gx + s - h`, `s in K`). The conic term
-        // is load-bearing for soundness: with `ds` recovered from scaled
-        // complementarity (see `kkt::solve_dir`) `s` no longer tracks `h - Gx`
-        // implicitly, so an infeasible point can reach small gap/dres while
-        // `rz` stays `O(1)` -- omitting `rz` here would report such a point as
-        // Optimal (false optimal on an infeasible relaxation, breaking B&B
-        // pruning; cf. `socp_degenerate_fixed_var_infeasible_gets_certificate`).
+        // Recovered ds need not enforce Gx + s = h, so both ry and rz matter.
+        // Scaled norm convergence only nominates a candidate for verification.
         let pres = (norm2(&ry) / nb).max(norm2(&rz) / nh);
         let dres = norm2(&rx) / nc;
         let gap = sz / (1.0 + cx.abs());
         last = (pres, dres, gap);
 
         if pres < opts.tol && dres < opts.tol && gap < opts.tol {
-            status = if kkt_caches.stopped(opts.deadline) {
-                SolveStatus::Timeout
-            } else {
-                SolveStatus::Optimal
+            let verified = {
+                let (mut x, mut y, mut z, mut s) = (x.clone(), y.clone(), z.clone(), s.clone());
+                eq.unscale_point(&mut x, &mut y, &mut z, &mut s);
+                optimality::verified(raw, &blk, &x, &y, &z, &s, opts.tol)
             };
-            break;
+            if kkt_caches.stopped(opts.deadline) {
+                status = SolveStatus::Timeout;
+                break;
+            }
+            if verified {
+                status = SolveStatus::Optimal;
+                break;
+            }
         }
         // Certificate-based early termination, checked every iteration
         // (degenerate relaxations — e.g. B&B children with a branched-fixed
