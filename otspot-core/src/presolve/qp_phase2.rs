@@ -83,21 +83,23 @@ fn equality_constraint_qr(p: &QpProblem, removed: &mut [bool], opts: &SolverOpti
 
 #[cfg(test)]
 fn constraint_precond(a: &mut CscMatrix, b: &mut [f64]) -> Vec<f64> {
-    precondition_rows(a, b, false, || Some(())).unwrap()
+    precondition_rows(a, b, || Some(())).unwrap()
 }
 
-fn safe_scale(value: f64, scale: f64, require_exact: bool) -> bool {
-    use dyadic::Dyadic;
-    if scale == 1. {
+// The maximum magnitude is a nonzero reference on every scaled row.
+// The effective ratio need not equal the rounded reciprocal (e.g. 1/1000).
+fn proportional_scale(value: f64, pivot: f64, scale: f64) -> bool {
+    use super::transforms_dominance::proportional::products;
+    if scale == 1. || value == 0. {
         return true;
     }
-    let product = value * scale;
-    if !product.is_finite() || (value != 0. && product == 0.) {
-        return false;
-    }
-    !require_exact
-        || Dyadic::from_finite(value).mul(Dyadic::from_finite(scale))
-            == Some(Dyadic::from_finite(product))
+    let scaled = value * scale;
+    let reference = pivot * scale;
+    scaled.is_finite()
+        && scaled != 0.
+        && reference.is_finite()
+        && reference > 0.
+        && products(scaled, pivot, value, reference).is_eq()
 }
 
 /// Normalise constraint rows by `σ_i = max|A[i,*]|⁻¹` (capped at `SCALING_SIGMA_FLOOR`).
@@ -105,7 +107,6 @@ fn safe_scale(value: f64, scale: f64, require_exact: bool) -> bool {
 fn precondition_rows(
     a: &mut CscMatrix,
     b: &mut [f64],
-    require_exact: bool,
     mut tick: impl FnMut() -> Option<()>,
 ) -> Option<Vec<f64>> {
     let m = a.nrows();
@@ -143,17 +144,16 @@ fn precondition_rows(
         return Some(sigmas);
     }
 
-    // Never lose a nonzero to scaling. With deletions, any rounding
-    // could also invalidate the rank proof. Reject the entire row scale.
+    // Validate the entire augmented row before writing any scaled values.
     for (&v, &row) in a.values().iter().zip(a.row_ind()) {
         tick()?;
-        if !safe_scale(v, sigmas[row], require_exact) {
+        if !proportional_scale(v, row_max[row], sigmas[row]) {
             sigmas[row] = 1.;
         }
     }
-    for (scale, &rhs) in sigmas.iter_mut().zip(b.iter()) {
+    for ((scale, &pivot), &rhs) in sigmas.iter_mut().zip(&row_max).zip(b.iter()) {
         tick()?;
-        if !safe_scale(rhs, *scale, require_exact) {
+        if !proportional_scale(rhs, pivot, *scale) {
             *scale = 1.;
         }
     }
@@ -263,9 +263,7 @@ fn phase2(phase1_result: QpPresolveResult, opts: &SolverOptions) -> QpPresolveRe
     let mut a_precond = a_new;
     let mut b_precond = b_new;
     let sigmas = match cancellable(opts, || {
-        precondition_rows(&mut a_precond, &mut b_precond, any_removed, || {
-            budget.tick()
-        })
+        precondition_rows(&mut a_precond, &mut b_precond, || budget.tick())
     })
     .flatten()
     {
@@ -434,8 +432,8 @@ pub(super) fn can_retain(p: &QpProblem) -> bool {
     bytes <= budget::BYTE_LIMIT
 }
 
-/// Both proofs use the same budget. Each proof uses only retained pivots,
-/// so keeping any extra rows cannot invalidate the common deletions.
+/// The scaled proof must certify the entire raw removal set. Intersecting
+/// masks could remove just one half when the pairing changed.
 fn reduce_common(
     result: &QpPresolveResult,
     removed: &mut [bool],
@@ -452,10 +450,16 @@ fn reduce_common(
             ..(&result.reduced).into()
         };
         // Scaling alone cannot prove an original contradiction.
-        let consistent = rank::reduce(input, &mut scaled, budget)?;
-        for (drop, proven) in removed.iter_mut().zip(scaled) {
+        let mut certified = rank::reduce(input, &mut scaled, budget)?;
+        for (&drop, proven) in removed.iter().zip(scaled) {
             budget.tick()?;
-            *drop &= consistent && proven;
+            if drop && !proven {
+                certified = false;
+                break;
+            }
+        }
+        if !certified {
+            removed.fill(false);
         }
     }
     Some(true)

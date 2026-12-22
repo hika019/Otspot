@@ -485,3 +485,70 @@ fn scaled_rows_without_rank_deletions_keep_nonzero_rhs_and_coefficients() {
     assert_eq!(after.reduced.b, p.b);
     assert!(after.postsolve_stack.steps.is_empty());
 }
+
+#[test]
+fn no_deletion_preconditioner_preserves_distinct_equations() {
+    // Multiplication by 0.1 collapses the two y coefficients. Subtracting
+    // the original equalities forces y=0, so (-0.300...,1) must fail.
+    let near = 3f64.next_up();
+    assert_eq!(3. * 0.1, near * 0.1);
+    let p = problem(
+        2,
+        &[
+            (&[(0, 10.), (1, 3.)], 0., 1.),
+            (&[(0, 10.), (1, near)], 0., 1.),
+        ],
+    );
+    let after = run_qp_presolve_phase2(
+        QpPresolveResult::no_reduction(&p),
+        &SolverOptions::default(),
+    );
+    assert_eq!(after.row_map, [Some(0), Some(1), Some(2), Some(3)]);
+    let lhs = after.reduced.a.mat_vec_mul(&[-3. * 0.1, 1.]).unwrap();
+    assert!(lhs.iter().any(|&v| v > 0.));
+}
+
+#[test]
+fn no_deletion_preconditioner_verifies_rhs_ratio() {
+    // The same coefficient ratio check must include the RHS. The point
+    // x=0.1*3 exceeds the exact bound 3/10.
+    let p = problem(1, &[(&[(0, 10.)], 3., 1.)]);
+    let after = run_qp_presolve_phase2(
+        QpPresolveResult::no_reduction(&p),
+        &SolverOptions::default(),
+    );
+    let lhs = after.reduced.a.mat_vec_mul(&[0.1 * 3.]).unwrap();
+    assert!(lhs[0] > after.reduced.b[0]);
+}
+
+#[test]
+fn changed_opposite_partner_cannot_delete_half_a_pair() {
+    use otspot_num::linalg::ruiz::RuizScaler;
+    // Raw pairs: (0,1),(2,3). Scaling only row 3 perturbs its ratio
+    // and changes the second pair to (2,4). Neither half can be committed.
+    let raw = QpProblem::new_all_le(
+        CscMatrix::new(1, 1),
+        vec![0.],
+        CscMatrix::from_raw_parts(
+            5,
+            1,
+            vec![0, 5],
+            vec![0, 1, 2, 3, 4],
+            vec![3., -3., 3., -3., -3.],
+        ),
+        vec![1., -1., 1., -1., -1.],
+        vec![(f64::NEG_INFINITY, f64::INFINITY)],
+    )
+    .unwrap();
+    let mut scaled = raw.clone();
+    scaled.a.values_mut()[3] *= 0.1;
+    scaled.b[3] *= 0.1;
+    let mut scaler = RuizScaler::new(1, 5);
+    scaler.e[3] = 0.1;
+    let mut first = QpPresolveResult::no_reduction(&scaled);
+    first.ruiz_scaler = Some(scaler);
+    first.rank_source = Some((raw.a, raw.b));
+    let after = run_qp_presolve_phase2(first, &SolverOptions::default());
+    assert_eq!(after.row_map, (0..5).map(Some).collect::<Vec<_>>());
+    assert!(!after.was_reduced);
+}

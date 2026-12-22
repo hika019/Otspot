@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3825 testcases, 45 ignored
+# totals: 3828 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -857,11 +857,14 @@ otspot-core	presolve::postsolve::recover_removed_row_dual_tests::run_postsolve_r
 otspot-core	presolve::qp_phase2::qr_stop_sentinels::tests::qr_per_item_stop_checks_bound_the_pre_elimination_leak	active
 otspot-core	presolve::qp_phase2::rank_tests::binary_products_do_not_round_or_overflow	active
 otspot-core	presolve::qp_phase2::rank_tests::cancellation_after_a_verified_dependency_discards_entire_reduction	active
+otspot-core	presolve::qp_phase2::rank_tests::changed_opposite_partner_cannot_delete_half_a_pair	active
 otspot-core	presolve::qp_phase2::rank_tests::exact_rhs_gap_even_below_old_tolerance_is_a_contradiction	active
 otspot-core	presolve::qp_phase2::rank_tests::exhausted_limits_discard_verified_prefix	active
 otspot-core	presolve::qp_phase2::rank_tests::narrow_band_does_not_imply_an_equality	active
 otspot-core	presolve::qp_phase2::rank_tests::near_dependency_does_not_relax_the_feasible_set	active
 otspot-core	presolve::qp_phase2::rank_tests::near_dependency_with_distinct_rhs_is_feasible	active
+otspot-core	presolve::qp_phase2::rank_tests::no_deletion_preconditioner_preserves_distinct_equations	active
+otspot-core	presolve::qp_phase2::rank_tests::no_deletion_preconditioner_verifies_rhs_ratio	active
 otspot-core	presolve::qp_phase2::rank_tests::non_unit_opposites_and_rational_dependency	active
 otspot-core	presolve::qp_phase2::rank_tests::nonzero_tiny_pivot_is_independent_on_free_variables	active
 otspot-core	presolve::qp_phase2::rank_tests::phase_one_rebuild_keeps_tiny_quadratic_terms	active
