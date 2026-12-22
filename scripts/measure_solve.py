@@ -35,13 +35,10 @@ v1 (issue 121 MVP) からの契約変更 — 性能・メモリ評価の基準�
    (deadline 到達) だけが証拠なら EXTERNAL_TIMEOUT_KILL。両方成立 (真の
    区別不能) や証拠不足は KILLED_UNKNOWN に留め、断定しない。
 
-run.env の完了状態は memory.peak / memory.events (oom / oom_kill / max
-の 3 カウンタ) を実行中サンプリングと終了直後の有限リトライから得る
-(--collect は単位消滅と同時に cgroup を除去するため最終読取は通常失敗
-する。実測: reap 後 50 回のリトライで一度も読めず。よってリトライは求解
-時間 (solver wall) ではなく収集オーバーヘッドに計上する — v1 の
-10×10ms sleep は収集利得ゼロ・時間汚染 ≥100ms のみ。それが本改修の
-動実測)。
+scope 消滅後も実行専用の親 slice を保持し、階層集計された memory.events と
+memory.peak および子と同じ制限を設定した memory.max を終了後に回収する。
+子 scope の実行中サンプリングは継続し、slice 作成失敗時は子の計器のみを使う。
+slice の起動・停止時間は HARNESS_TOTAL_MS のみに含む。
 
 終了分類 (run_class。外部失敗を CRASH に潰さない。SIGKILL は
 (1) oom_kill カウンタ実測 → MEMCG_OOM、(2) 終了後の最終観測で oom_kill=0
@@ -75,6 +72,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 CGROOT_TMPL = ("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
@@ -139,6 +137,33 @@ def parse_timeout_duration_s(raw: str | float | int) -> float:
 # 残す (読めれば CGROUP_PEAK_STATUS=final の exact 値が得られる)。
 CGROUP_FINAL_RETRIES = 3
 CGROUP_FINAL_RETRY_SLEEP_S = 0.01
+
+
+def _hierarchical_events() -> bool:
+    """memory_localevents では子の OOM が親の memory.events に反映されない。"""
+    try:
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            mount, _, fs = line.partition(" - ")
+            if mount.split()[4] == "/sys/fs/cgroup" and fs.startswith("cgroup2 "):
+                return "memory_localevents" not in fs.split()[2].split(",")
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def _start_slice(name: str, limit: int) -> bool:
+    """子 scope と同じ制限の親を実行ごとに新規作成する。既存単位は再利用しない。"""
+    try:
+        subprocess.run([
+            "busctl", "--user", "call", "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit", "ssa(sv)a(sa(sv))", name, "fail", "2",
+            "MemoryMax", "t", str(limit), "MemorySwapMax", "t", "0", "0",
+        ], stdout=subprocess.DEVNULL, check=True)
+        return True
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"measure_solve.py: cannot start {name}: {exc}", file=sys.stderr)
+        return False
 
 
 def read_cgroup_peak(cgroot: Path) -> int | None:
@@ -294,8 +319,7 @@ def classify_exit(*, exit_code: int, oom_kill: int | None,
     events_final_observed は memory.events を「終了後」にも読めたか
     (cgroup が reap 後も生存していたか)。counter は cgroup 寿命で単調なので、
     終了後読取の oom_kill=0 はこの実行の memcg kill を確定的に否定できる。
-    実測では --collect により終了後読取は成功したことが無い (issue 156) ため
-    通常は False で、その場合は実行中サンプリング値だけが材料になる。
+    親 slice からの確認には階層カウンタが有効なマウントのみを用いる。
 
     証拠の階層 (断定は実測証拠があるときだけ — issue 156 受入基準):
       MEMCG_OOM           oom_kill カウンタ ≥1 の実測 (scope は新規作成で
@@ -433,7 +457,7 @@ def _sample_cgroup_once(cgroot: Path, st: dict, ev: dict[str, int] | None) -> No
 
 def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
                     out_fd: int, err_fd: int, poll_ms: int, report_w: int,
-                    class_ctx: dict) -> None:
+                    class_ctx: dict, slice_root: Path | None) -> None:
     """fork された測量子プロセス本体: spawn→reap を計り報告を pipe に書く。
 
     rusage 意味論 (本実測で確定した Linux の事実を契約化する):
@@ -480,7 +504,12 @@ def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
     # 読める (逆も) ため、全計器が揃うかリトライ回数を使い切るまで続ける。
     peak_final = limit_final = None
     events_final: dict[str, int] | None = None
-    for _ in range(CGROUP_FINAL_RETRIES):
+    if slice_root is not None:
+        peak_final = read_cgroup_peak(slice_root)
+        limit_final = read_memory_max(slice_root)
+        if _hierarchical_events():
+            events_final = read_events(slice_root)
+    for _ in range(CGROUP_FINAL_RETRIES if scope_applied else 0):
         if peak_final is None:
             peak_final = read_cgroup_peak(cgroot)
         if events_final is None:
@@ -488,7 +517,7 @@ def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
         if limit_final is None:
             limit_final = read_memory_max(cgroot)
         if (peak_final is not None and events_final is not None
-                and limit_final is not None):
+                and (limit_final is not None or st["limit_seen"])):
             break
         time.sleep(CGROUP_FINAL_RETRY_SLEEP_S)
 
@@ -526,7 +555,7 @@ def _measure_worker(full_cmd: list[str], cgroot: Path, scope_applied: bool,
         oom_kill=st["oomkill"] if st["events_seen"] else None,
         oom_attempts=st["oom"] if st["events_seen"] else None,
         limit_events=st["maxevt"] if st["events_seen"] else None,
-        events_final_observed=events_final is not None,
+        events_final_observed=events_final is not None and "oom_kill" in events_final,
         scope_applied=scope_applied,
         effective_limit=st["limit"] if st["limit_seen"] else None,
         proximity_bytes=proximity,
@@ -670,46 +699,67 @@ def main() -> int:
 
     report_r, report_w = os.pipe()
     t_coordinator = time.perf_counter()
-    pid = os.fork()
-    if pid == 0:
-        # 測量子プロセス。この fork 時点以降、coordinator の一切
-        # (probe・seam 子を含む RUSAGE_CHILDREN) は計測に入らない。
-        os.close(report_r)
-        try:
-            _measure_worker(full, cgroot, scope_applied,
-                            stdout_f.fileno(), stderr_f.fileno(),
-                            poll_ms, report_w, class_ctx)
-        except BaseException as exc:  # noqa: BLE001 - 子クラッシュは開示して散る
+    slice_root = None
+    previous_term = None
+    try:
+        if scope_applied and not args._cgroot:
+            name = f"app-otspot{uuid.uuid4().hex}.slice"
+            if _start_slice(name, iec_bytes(args.mem_max)):
+                slice_root = cgroot.parent / name
+                cgroot = slice_root / cgroot.name
+                full.insert(1, f"--slice={name}")
+
+        pid = os.fork()
+        if pid == 0:
+            # 測量子プロセス。この fork 時点以降、coordinator の一切
+            # (probe・seam 子を含む RUSAGE_CHILDREN) は計測に入らない。
+            os.close(report_r)
             try:
-                os.write(report_w, json.dumps(
-                    {"RUNNER_CHILD_ERROR": repr(exc)}).encode())
+                _measure_worker(full, cgroot, scope_applied,
+                                stdout_f.fileno(), stderr_f.fileno(),
+                                poll_ms, report_w, class_ctx, slice_root)
+            except BaseException as exc:  # noqa: BLE001 - 子クラッシュは開示して散る
+                try:
+                    os.write(report_w, json.dumps(
+                        {"RUNNER_CHILD_ERROR": repr(exc)}).encode())
+                except OSError:
+                    pass
+            os.close(report_w)
+            os._exit(0)
+
+        os.close(report_w)
+        try:
+            # 親だけが TERM を割り込みとして扱い、専用 slice を確実に停止する。
+            if slice_root is not None:
+                previous_term = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            chunks = []
+            while True:
+                b = os.read(report_r, 65536)
+                if not b:
+                    break
+                chunks.append(b)
+            os.waitpid(pid, 0)
+        except BaseException:
+            # 割り込み等で測量子との接続が切れた: 子を殺して開示退出。
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
             except OSError:
                 pass
-        os.close(report_w)
-        os._exit(0)
-
-    os.close(report_w)
-    try:
-        chunks = []
-        while True:
-            b = os.read(report_r, 65536)
-            if not b:
-                break
-            chunks.append(b)
-        wstatus = os.waitpid(pid, 0)[1]
-    except BaseException:
-        # 割り込み等で測量子との接続が切れた: 子を殺して開示退出。
-        # (scope 内の systemd-run は孤児化しうる — v1 と同じ既知限界。)
-        try:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        except OSError:
-            pass
-        stdout_f.close()
-        stderr_f.close()
+            stdout_f.close()
+            stderr_f.close()
+            os.close(report_r)
+            return _coordinator_failure(run_dir, cmd, "runner interrupted")
         os.close(report_r)
-        return _coordinator_failure(run_dir, cmd, "runner interrupted")
-    os.close(report_r)
+    finally:
+        if slice_root is not None:
+            try:
+                subprocess.run(["systemctl", "--user", "stop", slice_root.name], check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"measure_solve.py: cannot stop {slice_root.name}: {exc}", file=sys.stderr)
+            finally:
+                if previous_term is not None:
+                    signal.signal(signal.SIGTERM, previous_term)
     harness_total_ms = int(round((time.perf_counter() - t_coordinator) * 1000))
     stdout_f.close()
     stderr_f.close()
