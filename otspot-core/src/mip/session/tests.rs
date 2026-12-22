@@ -157,3 +157,182 @@ fn parallel_siblings_revisit_fixed_and_one_sided_qp_boxes_in_reverse_order() {
     });
     assert_eq!(p.qp.bounds, [FREE_UPPER; 2]);
 }
+
+fn integer_valley() -> MiqpProblem {
+    let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[2., 2.], 2, 2).unwrap();
+    let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1., 1.], 1, 2).unwrap();
+    let qp = QpProblem::new(
+        q,
+        vec![0., 0.],
+        a,
+        vec![3.],
+        vec![(0., 5.); 2],
+        vec![ConstraintType::Ge],
+    )
+    .unwrap();
+    MiqpProblem::new(qp, vec![0]).unwrap()
+}
+
+#[test]
+fn one_qp_stack_per_integer_search() {
+    use crate::qp::{diagnostics::last_qp_solve_diagnostics, SOLVER_SPAWNS};
+    let p = integer_valley();
+    SOLVER_SPAWNS.set(0);
+    let (r, stats) =
+        crate::mip::solve_miqp_with_stats(&p, &SolverOptions::default(), &MipConfig::default());
+    assert_eq!(r.status, SolveStatus::Optimal);
+    assert!((r.objective - 5.).abs() < 1e-4);
+    assert!(stats.nodes_processed >= 3);
+    assert!(last_qp_solve_diagnostics().is_some());
+    assert_eq!(SOLVER_SPAWNS.get(), 1);
+}
+
+#[test]
+fn miqp_spawn_refusal_does_not_process_a_node_or_publish_a_bound() {
+    use crate::qp::{diagnostics::last_qp_solve_diagnostics, SOLVER_SPAWN_FAIL};
+    let p = integer_valley();
+    let opts = SolverOptions::default();
+    assert_eq!(
+        crate::qp::solve_qp_with(&p.qp, &opts).status,
+        SolveStatus::Optimal
+    );
+    assert!(last_qp_solve_diagnostics().is_some());
+    SOLVER_SPAWN_FAIL.set(true);
+    let (r, stats) = crate::mip::solve_miqp_with_stats(&p, &opts, &MipConfig::default());
+    SOLVER_SPAWN_FAIL.set(false);
+    assert_eq!(r.status, SolveStatus::ResourceExhausted);
+    assert!(r.solution.is_empty() && !r.objective.is_finite() && r.bound_gap_cert.is_none());
+    assert!(last_qp_solve_diagnostics().is_none());
+    assert_eq!(stats.nodes_processed, 0);
+}
+
+#[test]
+fn qp_stack_survives_failed_and_cancelled_trials_and_clears_last_diagnostics() {
+    use crate::qp::{
+        diagnostics::last_qp_solve_diagnostics, SearchStack, SOLVER_SPAWNS, SOLVER_SPAWN_FAIL,
+    };
+    let p = integer_valley();
+    let opts = SolverOptions::default();
+    let invalid = SolverOptions {
+        threads: 0,
+        ..opts.clone()
+    };
+    let stopped = SolverOptions {
+        cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+        ..opts.clone()
+    };
+    let boxes = [DOWN, [(0., 0.), FREE_UPPER], UP, [(0., 5.); 2], DOWN];
+    let fresh = |bounds: &Bounds, options: &SolverOptions| {
+        let mut qp = p.qp.clone();
+        qp.bounds = bounds.to_vec();
+        crate::qp::solve_qp_with(&qp, options)
+    };
+    let reference = boxes.map(|bounds| fresh(&bounds, &opts));
+    assert!(last_qp_solve_diagnostics().is_some());
+    assert_eq!(fresh(&UP, &invalid).status, SolveStatus::NumericalError);
+    assert!(last_qp_solve_diagnostics().is_none());
+    let cancelled = fresh(&UP, &stopped);
+    assert_eq!(cancelled.status, SolveStatus::Timeout);
+    SearchStack::run(
+        |stack| {
+            SOLVER_SPAWN_FAIL.set(true);
+            let session = Session::on_stack(&p, stack);
+            assert_eq!(session.solve(&DOWN, &opts).status, SolveStatus::Optimal);
+            assert!(last_qp_solve_diagnostics().is_some());
+            assert_eq!(
+                session.solve(&DOWN, &invalid).status,
+                SolveStatus::NumericalError
+            );
+            assert!(last_qp_solve_diagnostics().is_none());
+            assert_eq!(session.solve(&UP, &opts).status, SolveStatus::Optimal);
+            assert!(last_qp_solve_diagnostics().is_some());
+            assert_eq!(session.solve(&UP, &stopped).status, cancelled.status);
+            for (bounds, r) in boxes.iter().zip(&reference) {
+                let actual = session.solve(bounds, &opts);
+                assert_eq!(actual.status, SolveStatus::Optimal);
+                assert_eq!(
+                    (&actual.status, actual.objective, &actual.solution),
+                    (&r.status, r.objective, &r.solution)
+                );
+            }
+            assert!(last_qp_solve_diagnostics().is_some());
+            assert_eq!(
+                session.solve(&[(2., 1.), FREE_UPPER], &opts).status,
+                SolveStatus::Infeasible
+            );
+            assert!(last_qp_solve_diagnostics().is_none());
+            assert_eq!(SOLVER_SPAWNS.get(), 0);
+        },
+        |_| panic!("failed to start MIQP stack"),
+    );
+    assert!(last_qp_solve_diagnostics().is_none());
+}
+
+#[test]
+fn nested_qp_and_parallel_searches_use_independent_stacks() {
+    use crate::qp::{SearchStack, SOLVER_SPAWNS};
+    let p = integer_valley();
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (bounds, x) in [(DOWN, 1.), (UP, 2.)] {
+            let (p, gate) = (&p, &gate);
+            scope.spawn(move || {
+                gate.wait();
+                SearchStack::run(
+                    |stack| {
+                        let opts = SolverOptions::default();
+                        let session = Session::on_stack(p, stack);
+                        let first = session.solve(&bounds, &opts);
+                        assert_eq!(first.status, SolveStatus::Optimal);
+                        assert!((first.solution[0] - x).abs() < 1e-4);
+                        let root = session.solve(p.root_bounds(), &opts);
+                        assert_eq!(root.status, SolveStatus::Optimal);
+                        let mut stats = MipStats::default();
+                        let scores = measure_strong_branch_scores(
+                            &session,
+                            p.root_bounds(),
+                            &root.solution,
+                            root.objective,
+                            &[0],
+                            &[(0, 0)].into(),
+                            &opts,
+                            None,
+                            &mut PseudocostState::new(1),
+                            &mut stats,
+                        );
+                        assert_eq!(stats.strong_branch_lp_solves, 2);
+                        assert!((scores[&0] - 0.5).abs() < 1e-4);
+                        assert_eq!(SOLVER_SPAWNS.get(), 0);
+                        let inner = crate::mip::solve_miqp(p, &opts, &MipConfig::default());
+                        assert_eq!(inner.status, SolveStatus::Optimal);
+                        assert!((inner.objective - 5.).abs() < 1e-4);
+                        assert_eq!(SOLVER_SPAWNS.get(), 1);
+                        assert_eq!(session.solve(&bounds, &opts).solution, first.solution);
+                    },
+                    |_| panic!("failed to start MIQP stack"),
+                )
+            });
+        }
+    });
+}
+
+#[test]
+fn cancelled_and_fixed_roots_need_no_stack() {
+    use crate::qp::{SOLVER_SPAWNS, SOLVER_SPAWN_FAIL};
+    let mut p = integer_valley();
+    SOLVER_SPAWNS.set(0);
+    SOLVER_SPAWN_FAIL.set(true);
+    let cfg = MipConfig::default();
+    let opts = SolverOptions {
+        cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+        ..SolverOptions::default()
+    };
+    let stopped = crate::mip::solve_miqp(&p, &opts, &cfg);
+    p.qp.bounds = vec![(1., 1.), (2., 2.)];
+    let fixed = crate::mip::solve_miqp(&p, &SolverOptions::default(), &cfg);
+    SOLVER_SPAWN_FAIL.set(false);
+    assert_eq!(stopped.status, SolveStatus::Timeout);
+    assert_eq!(fixed.status, SolveStatus::Optimal);
+    assert_eq!(fixed.objective, 5.);
+    assert_eq!(SOLVER_SPAWNS.get(), 0);
+}

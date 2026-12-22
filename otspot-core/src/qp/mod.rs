@@ -127,11 +127,12 @@ pub const SOLVE_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static SOLVER_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`solve_qp_with`] の solver thread spawn に対する test 専用障害注入。
     /// `true` の間、spawn は OS に拒否されたものとして扱う (本番コードには
     /// コストを与えない)。`thread_local` は並列テストが互いの状態を壊さない
     /// ため (`mip::parallel::SPAWN_FAIL_AFTER` と同一の動機)。
-    static SOLVER_SPAWN_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SOLVER_SPAWN_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// QP をカスタム設定で解く (8 MB scoped thread で stack overflow を防ぐ)。
@@ -146,14 +147,59 @@ thread_local! {
 /// solver thread (`RLIMIT_NPROC`, pid cgroup cap, stack memory shortfall) — a
 /// resource shortfall, not a numerical breakdown.
 pub fn solve_qp_with(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
+    if let Some(result) = check_entry(problem, options) {
+        return result;
+    }
+    run_on_stack(
+        SOLVE_STACK_SIZE,
+        || dispatch_solve_qp(problem, options),
+        |failure| failure,
+    )
+}
+
+fn check_entry(problem: &QpProblem, options: &SolverOptions) -> Option<SolverResult> {
+    // A rejected or non-IPM call must not expose a previous node's diagnostics.
+    diagnostics::publish_last_qp_solve_diagnostics(None);
     if options.validate().is_err() {
-        return SolverResult::numerical_error();
+        return Some(SolverResult::numerical_error());
     }
-    if let Some(cfg) = options.multistart.as_ref() {
-        if cfg.n_starts >= 2 {
-            return multistart::solve_qp_multistart(problem, options, cfg);
+    if let Some(cfg) = options.multistart.as_ref().filter(|cfg| cfg.n_starts >= 2) {
+        return Some(multistart::solve_qp_multistart(problem, options, cfg));
+    }
+    None
+}
+
+/// A borrowed capability for one search thread. It cannot be sent to a sibling.
+pub(crate) struct SearchStack(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl SearchStack {
+    pub(crate) fn run<T: Send>(
+        search: impl FnOnce(&Self) -> T + Send,
+        failed: impl FnOnce(SolverResult) -> T,
+    ) -> T {
+        // Reserve a separate stack budget for B&B frames above the QP call.
+        run_on_stack(
+            2 * SOLVE_STACK_SIZE,
+            || search(&Self(std::marker::PhantomData)),
+            failed,
+        )
+    }
+
+    pub(crate) fn solve(&self, problem: &QpProblem, options: &SolverOptions) -> SolverResult {
+        if let Some(result) = check_entry(problem, options) {
+            return result;
         }
+        dispatch_solve_qp(problem, options)
     }
+}
+
+fn run_on_stack<T: Send>(
+    stack_size: usize,
+    solve: impl FnOnce() -> T + Send,
+    failed: impl FnOnce(SolverResult) -> T,
+) -> T {
+    #[cfg(test)]
+    SOLVER_SPAWNS.set(SOLVER_SPAWNS.get() + 1);
     #[cfg(test)]
     let inject_spawn_failure = SOLVER_SPAWN_FAIL.with(|f| f.get());
     #[cfg(not(test))]
@@ -166,32 +212,22 @@ pub fn solve_qp_with(problem: &QpProblem, options: &SolverOptions) -> SolverResu
             ))
         } else {
             std::thread::Builder::new()
-                .stack_size(SOLVE_STACK_SIZE)
-                .spawn_scoped(s, || {
-                    let r = dispatch_solve_qp(problem, options);
-                    // 診断スナップショットは solve 完了スレッド (この scoped thread) の
-                    // TLS に載る。スレッド消滅前に caller 側へ引き継ぐ。
-                    (r, diagnostics::last_qp_solve_diagnostics())
-                })
+                .stack_size(stack_size)
+                .spawn_scoped(s, || (solve(), diagnostics::last_qp_solve_diagnostics()))
         };
         match spawned {
             Ok(handle) => {
-                // worker 内 panic は solve 本体の invariant 違反なので propagate の
-                // ままにする (OS 資源不足との区別は `mip::parallel` の確立前例と同様)。
                 let (result, diag) = handle.join().expect("QP solver thread panicked");
                 diagnostics::publish_last_qp_solve_diagnostics(diag);
                 result
             }
             Err(_) => {
-                // 生成失敗したので solve は一度も走っていない。LAST を「直に見た
-                // solve の診断」とする契約 (diagnostics.rs) に従い None を publish
-                // し、前 solve の診断の誤帰属を防ぐ。
                 diagnostics::publish_last_qp_solve_diagnostics(None);
-                SolverResult {
+                failed(SolverResult {
                     status: crate::problem::SolveStatus::ResourceExhausted,
                     objective: f64::INFINITY,
                     ..SolverResult::default()
-                }
+                })
             }
         }
     })

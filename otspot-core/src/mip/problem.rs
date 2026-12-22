@@ -325,6 +325,10 @@ fn qcqp_quad_term(qc: &crate::qp::QcqpMatrix, x: &[f64]) -> f64 {
         .sum::<f64>()
 }
 
+pub(super) fn fixed_box(bounds: &[(f64, f64)]) -> bool {
+    bounds.iter().all(|&(l, u)| u - l <= INT_ROUND_TOL)
+}
+
 /// Solve the relaxation when **every** variable is fixed to a point (zero-width
 /// box). The QP IPM cannot (no interior), so evaluate the single candidate `x`
 /// directly: check constraint feasibility (including any quadratic terms), then
@@ -332,7 +336,7 @@ fn qcqp_quad_term(qc: &crate::qp::QcqpMatrix, x: &[f64]) -> f64 {
 /// variable is still free (the IPM handles those, including partially-fixed boxes).
 pub(super) fn solve_fixed_point(qp: &QpProblem, bounds: &[(f64, f64)]) -> Option<SolverResult> {
     // INT_ROUND_TOL: a fixed variable has width 0; this small tolerance guards float round-off.
-    if !bounds.iter().all(|&(l, u)| u - l <= INT_ROUND_TOL) {
+    if !fixed_box(bounds) {
         return None;
     }
     // Empty box (lower meaningfully above upper) → infeasible subproblem.

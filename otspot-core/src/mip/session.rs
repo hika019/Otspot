@@ -2,7 +2,10 @@
 //! A session borrows exactly one immutable model. Solvers see a shared
 //! reference only and rebuild derived coordinates and factors on each call.
 
-use super::{ConstraintType, CscMatrix, MipConfig, Relaxation, SolverOptions, SolverResult};
+use super::{
+    ConstraintType, CscMatrix, MipConfig, MipStats, MiqpProblem, Relaxation, SolverOptions,
+    SolverResult,
+};
 use crate::problem::node_model::NodeModel;
 use crate::{problem::LpProblem, qp::QpProblem};
 use std::time::Instant;
@@ -16,17 +19,49 @@ pub(crate) enum WorkerModel<'a> {
 }
 
 pub(crate) struct Session<'a, R> {
-    source: &'a R,
+    pub(super) source: &'a R,
+    stack: Option<&'a crate::qp::SearchStack>,
     model: WorkerModel<'a>,
 }
 
 impl<'a, R: Relaxation> Session<'a, R> {
+    pub(super) fn on_stack(source: &'a R, stack: &'a crate::qp::SearchStack) -> Self {
+        Self {
+            stack: Some(stack),
+            ..Self::new(source)
+        }
+    }
+
     pub(crate) fn new(source: &'a R) -> Self {
         Self {
             source,
+            stack: None,
             model: source.worker_model(),
         }
     }
+}
+
+pub(super) fn solve_miqp_tree(
+    problem: &MiqpProblem,
+    options: &SolverOptions,
+    cfg: &MipConfig,
+    mask: Vec<bool>,
+) -> (SolverResult, MipStats) {
+    use super::{prepare_search_inputs, run_search, stop_reason};
+
+    let inputs = match prepare_search_inputs(problem, options) {
+        Ok(inputs) => inputs,
+        Err(early_return) => return *early_return,
+    };
+    let (shared, _, _, root, _, stats) = &inputs;
+    if stop_reason(shared, cfg, 0, 0).is_some() || super::problem::fixed_box(root) {
+        return run_search(Session::new(problem), inputs, cfg, mask, None);
+    }
+    let stats = *stats;
+    crate::qp::SearchStack::run(
+        |stack| run_search(Session::on_stack(problem, stack), inputs, cfg, mask, None),
+        |failure| (failure, stats),
+    )
 }
 
 impl<R: Relaxation> Relaxation for Session<'_, R> {
@@ -37,7 +72,10 @@ impl<R: Relaxation> Relaxation for Session<'_, R> {
                 if let Some(result) = super::problem::solve_fixed_point(qp.root(), bounds) {
                     return result;
                 }
-                qp.with_bounds(bounds, |m| crate::qp::solve_qp_with(m, opts))
+                qp.with_bounds(bounds, |m| match self.stack {
+                    Some(stack) => stack.solve(m, opts),
+                    None => crate::qp::solve_qp_with(m, opts),
+                })
             }
             WorkerModel::Custom => self.source.solve(bounds, opts),
         }

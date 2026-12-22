@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3877 testcases, 45 ignored
+# totals: 3882 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -654,7 +654,12 @@ otspot-core	mip::root_presolve::tests::verify_original_solution_rejects_row_viol
 otspot-core	mip::root_presolve::tests::wide_continuous_interval_at_large_magnitude_is_not_pinned	active
 otspot-core	mip::root_presolve::tests::wide_integer_interval_at_large_magnitude_is_not_pinned	active
 otspot-core	mip::session::tests::branch_trials_retry_and_cancellation_leave_parent_box_intact	active
+otspot-core	mip::session::tests::cancelled_and_fixed_roots_need_no_stack	active
+otspot-core	mip::session::tests::miqp_spawn_refusal_does_not_process_a_node_or_publish_a_bound	active
+otspot-core	mip::session::tests::nested_qp_and_parallel_searches_use_independent_stacks	active
+otspot-core	mip::session::tests::one_qp_stack_per_integer_search	active
 otspot-core	mip::session::tests::parallel_siblings_revisit_fixed_and_one_sided_qp_boxes_in_reverse_order	active
+otspot-core	mip::session::tests::qp_stack_survives_failed_and_cancelled_trials_and_clears_last_diagnostics	active
 otspot-core	mip::session::tests::serial_search_builds_one_private_model_across_both_children	active
 otspot-core	mip::stats::tests::merge_worker_sums_private_conflict_clause_counts	active
 otspot-core	mip::symmetry::tests::appends_lex_rows_for_orbit	active
