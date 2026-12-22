@@ -1421,7 +1421,7 @@ pub(crate) fn separate_tree_cuts(
     let base_obj = node_res.objective;
     // Fresh per-node pool: cuts are valid only in this subtree (see soundness note).
     let mut pool = CutPool::new();
-    let mut committed = node_lp.clone();
+    let mut committed = std::borrow::Cow::Borrowed(node_lp);
     let mut accepted: Option<SolverResult> = None;
     let mut prev_obj = base_obj;
     let mut iters_spent: u64 = 0;
@@ -1578,7 +1578,7 @@ pub(crate) fn separate_tree_cuts(
         let Some(check_ws) = check.warm_start_basis.clone() else {
             break;
         };
-        committed = candidate;
+        committed = std::borrow::Cow::Owned(candidate);
         basis = Some(check_ws.basis);
         let obj = check.objective;
         accepted = Some(check);

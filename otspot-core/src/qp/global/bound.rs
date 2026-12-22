@@ -746,13 +746,11 @@ fn warm_is_safe_for_box(warm: &QpWarmStart, bounds: &[(f64, f64)]) -> bool {
 /// warm.x が新 box 境界に張り付くケースでは warm を **捨てて cold** で起動
 /// (= concave-symmetric saddle に再固着するのを避ける、Phase 3 退化対応)。
 pub(crate) fn solve_local_upper_bound(
-    problem: &QpProblem,
+    model: &crate::problem::node_model::NodeModel<'_, QpProblem>,
     node_bounds: &[(f64, f64)],
     base_opts: &SolverOptions,
     parent_warm: Option<&QpWarmStart>,
 ) -> SolverResult {
-    let mut sub = problem.clone();
-    sub.bounds = node_bounds.to_vec();
     let mut opts = base_opts.clone();
     opts.warm_start_qp = parent_warm.and_then(|w| {
         if warm_is_safe_for_box(w, node_bounds) {
@@ -763,7 +761,7 @@ pub(crate) fn solve_local_upper_bound(
     });
     opts.multistart = None;
     opts.global_optimization = None;
-    crate::qp::solve_qp_with(&sub, &opts)
+    model.with_bounds(node_bounds, |sub| crate::qp::solve_qp_with(sub, &opts))
 }
 
 /// box bounds が全変数で有限かつ `l ≤ u` か。

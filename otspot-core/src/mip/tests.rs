@@ -6126,3 +6126,78 @@ fn miqp_kkt_refusal_stops_at_root() {
         assert_eq!(result.objective, f64::INFINITY);
     }
 }
+
+#[test]
+fn parallel_relaxations_share_one_kkt_budget_per_search() {
+    use otspot_num::linalg::kkt_solver::{
+        factorize_kkt_with_cached_perm_par_with_context, KktConfig, KktError,
+    };
+    use otspot_num::{ScopeBudget, SolveContext};
+    let qp = qp_problem(
+        &[2., 2.],
+        vec![0.; 2],
+        &[0, 0],
+        &[0, 1],
+        &[1., 1.],
+        1,
+        vec![3.],
+        vec![ConstraintType::Ge],
+        vec![(0., 5.); 2],
+    );
+    let problem = miqp(qp, vec![0]);
+    let k = CscMatrix::from_triplets(&[0, 0, 1], &[0, 1, 1], &[2., 1., -1.], 2, 2).unwrap();
+    let parent = SolveContext::root(ScopeBudget::new().with_worker_limit(2));
+    for mib in [64, 256, 1024] {
+        let limit = mib << 20;
+        let mut options = opts()
+            .with_threads(2)
+            .unwrap()
+            .with_context(&parent)
+            .unwrap();
+        options.ipm.kkt_memory_budget_bytes = Some(limit);
+        let start = || {
+            super::prepare_mip_search(&problem, &options)
+                .ok()
+                .unwrap()
+                .0
+        };
+        let search = start();
+        let worker = search.clone();
+        let left = search.kkt_context();
+        let right = worker.kkt_context();
+        let independent = start().kkt_context();
+        let factor = |ctx: &SolveContext| {
+            factorize_kkt_with_cached_perm_par_with_context(
+                &k,
+                &[0, 1],
+                None,
+                &KktConfig::default(),
+                faer::Par::Seq,
+                ctx,
+            )
+        };
+        // Hold a real factor and simulate the remaining busy storage without allocating GiBs.
+        let first = factor(&left).unwrap();
+        let busy = left
+            .try_reserve_memory(left.remaining_memory_bytes().unwrap())
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(matches!(factor(&right), Err(KktError::WouldExceedMemory)));
+                assert_eq!(right.memory_used_bytes(), 0);
+                assert_eq!(right.stop_reason(), None);
+                assert_eq!(independent.remaining_memory_bytes(), Some(limit));
+                assert!(factor(&independent).is_ok());
+            });
+        });
+        assert_eq!(parent.memory_used_bytes(), limit);
+        drop(busy);
+        let second = factor(&right).unwrap();
+        let mut x = [0.; 2];
+        second.solve(&[4., -1.], &mut x).unwrap();
+        assert!((x[0] - 1.).abs() < 1e-12 && (x[1] - 2.).abs() < 1e-12);
+        drop((first, second));
+        assert_eq!(parent.memory_used_bytes(), 0);
+    }
+    assert_eq!(parent.active_workers(), 0);
+}
