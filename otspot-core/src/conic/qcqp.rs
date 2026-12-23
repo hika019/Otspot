@@ -531,7 +531,7 @@ pub fn solve_qcqp_with_context(
     opts: &ConicOptions,
     parent: &otspot_num::SolveContext,
 ) -> QcqpResult {
-    let (opts, control) = match opts.admit(parent) {
+    let control = match opts.admit(parent) {
         Ok(admitted) => admitted,
         Err(status) => {
             return stopped_qcqp_result(
@@ -547,7 +547,7 @@ pub fn solve_qcqp_with_context(
         Ok(v) => v,
         Err(e) => return stopped_qcqp_result(qp.n, SolveStatus::NotSupported(e)),
     };
-    let res: ConicResult = super::solve_socp_in_context(&conic, &opts, control.kkt_context());
+    let res: ConicResult = super::solve_socp_in_context(&conic, opts, control.kkt_context());
     project_result(res, qp.n, convexity_unproven, |x| qcqp_objective(qp, x))
 }
 
@@ -1130,9 +1130,7 @@ pub fn solve_qp_problem_as_qcqp_with_context(
     parent: &otspot_num::SolveContext,
 ) -> QcqpResult {
     match opts.admit(parent) {
-        Ok((opts, control)) => {
-            solve_qp_problem_as_qcqp_in_context(src, &opts, control.kkt_context())
-        }
+        Ok(control) => solve_qp_problem_as_qcqp_in_context(src, opts, control.kkt_context()),
         Err(status) => stopped_qcqp_result(
             src.num_vars,
             src.validate()

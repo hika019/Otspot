@@ -15,10 +15,10 @@ pub(crate) fn refine_dual_lsq(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) {
     use twofloat::TwoFloat;
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return;
     }
     let Some(y_new) = compute_lsq_dual_y(problem, result, opts) else {
@@ -111,10 +111,10 @@ pub(crate) fn refine_dual_lsq_irls(
     eliminated_cols: &[bool],
     eps_target: f64,
     max_iters: usize,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) {
     use twofloat::TwoFloat;
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return;
     }
     let n = problem.num_vars;
@@ -202,7 +202,7 @@ pub(crate) fn refine_dual_lsq_irls(
     for irls_iter in 0..max_iters {
         // 診断: IRLS 外周反復 1 回 (count 側。時間との混在なし)。
         crate::qp::diagnostics::record_postsolve_iteration(|c| &mut c.postsolve_lsq_iterations);
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
 
@@ -329,7 +329,7 @@ mod tests {
                 bound_duals: vec![],
                 ..SolverResult::default()
             };
-            refine_dual_lsq(&problem, &mut result, &[], None);
+            refine_dual_lsq(&problem, &mut result, &[], &crate::qp::test_options());
             for (i, &expected) in case.expected_y.iter().enumerate() {
                 assert!(
                     (result.dual_solution[i] - expected).abs() < 1e-9,
@@ -365,8 +365,18 @@ mod tests {
         };
         let mut result_no_mask = result_with_mask.clone();
 
-        refine_dual_lsq(&problem, &mut result_with_mask, &[false, false], None);
-        refine_dual_lsq(&problem, &mut result_no_mask, &[], None);
+        refine_dual_lsq(
+            &problem,
+            &mut result_with_mask,
+            &[false, false],
+            &crate::qp::test_options(),
+        );
+        refine_dual_lsq(
+            &problem,
+            &mut result_no_mask,
+            &[],
+            &crate::qp::test_options(),
+        );
 
         assert!(
             (result_with_mask.dual_solution[0] - (-3.0)).abs() < 1e-6,
@@ -399,7 +409,12 @@ mod tests {
             ..SolverResult::default()
         };
         // eliminated=true で col 0 を residual 評価から除外 → 旧 A-only 同等。
-        refine_dual_lsq(&problem, &mut result, &[true, false], None);
+        refine_dual_lsq(
+            &problem,
+            &mut result,
+            &[true, false],
+            &crate::qp::test_options(),
+        );
         // col 0 skip により y_new=0 が strict 改善と判定され採用される。
         assert!(
             result.dual_solution[0].abs() < 1e-6,
@@ -426,7 +441,7 @@ mod tests {
             bound_duals: vec![],
             ..SolverResult::default()
         };
-        refine_dual_lsq(&problem, &mut result, &[], None);
+        refine_dual_lsq(&problem, &mut result, &[], &crate::qp::test_options());
         assert!(
             (result.dual_solution[0] - optimal_y).abs() < 1e-12,
             "expected y={} preserved, got {}",

@@ -331,43 +331,6 @@ impl ConicOptions {
                 .cloned(),
         )
     }
-
-    /// Project a [`otspot_num::SolveContext`] onto a cloned [`ConicOptions`]
-    /// without ever widening or resetting parent budgets (issue 125).
-    /// Use [`solve_socp_with_context`] for live work, worker and KKT memory accounting.
-    pub fn with_context(&self, ctx: &otspot_num::SolveContext) -> Self {
-        let mut out = self.clone();
-
-        out.deadline = match (self.deadline, ctx.system_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-
-        if let Some(rem) = ctx.remaining_work() {
-            let rem_usize = usize::try_from(rem).unwrap_or(usize::MAX);
-            out.max_iter = self.max_iter.min(rem_usize);
-        }
-
-        if out.cancel_flag.is_none() {
-            out.cancel_flag = Some(ctx.local_cancel_flag());
-        }
-        for flag in ctx.all_cancel_flags() {
-            let dup_primary = out
-                .cancel_flag
-                .as_ref()
-                .is_some_and(|f| std::sync::Arc::ptr_eq(f, &flag));
-            let dup_extra = out
-                .extra_cancel_flags
-                .iter()
-                .any(|f| std::sync::Arc::ptr_eq(f, &flag));
-            if !dup_primary && !dup_extra {
-                out.extra_cancel_flags.push(flag);
-            }
-        }
-
-        out
-    }
 }
 
 /// Solve a second-order cone program in standard form.
@@ -400,12 +363,12 @@ impl ConicOptions {
 
     // Acquire one worker for the whole call. Nested LP and IPM solves
     // borrow that lease and charge the same live parent.
-    fn admit(
+    pub(crate) fn admit(
         &self,
         parent: &otspot_num::SolveContext,
-    ) -> Result<(Self, crate::SolverOptions), SolveStatus> {
+    ) -> Result<crate::SolverOptions, SolveStatus> {
         self.validate().map_err(SolveStatus::NotSupported)?;
-        let control = crate::SolverOptions {
+        crate::SolverOptions {
             threads: 1,
             deadline: self.deadline,
             cancel_flag: self.cancel_flag.clone(),
@@ -413,8 +376,7 @@ impl ConicOptions {
             ..Default::default()
         }
         .with_context(parent)
-        .map_err(SolveStatus::from_stop_reason)?;
-        Ok((self.with_context(parent), control))
+        .map_err(SolveStatus::from_stop_reason)
     }
 }
 
@@ -426,7 +388,7 @@ pub fn solve_socp_with_context(
     parent: &otspot_num::SolveContext,
 ) -> ConicResult {
     match opts.admit(parent) {
-        Ok((opts, control)) => solve_socp_in_context(problem, &opts, control.kkt_context()),
+        Ok(control) => solve_socp_in_context(problem, opts, control.kkt_context()),
         Err(status) => invalid_result(
             problem,
             problem
@@ -686,90 +648,87 @@ mod context_bridge_tests {
     }
 
     #[test]
-    fn conic_options_context_bridge_narrows_deadline_work_and_cancel() {
+    fn admitted_socp_observes_work_taken_by_a_sibling() {
         let clock = Arc::new(MockClock::new());
-        let flag = Arc::new(AtomicBool::new(false));
         let root = SolveContext::root_with_clock(
             ScopeBudget::new()
                 .with_timeout(Duration::from_secs(15))
                 .with_work_limit(50),
             clock.clone(),
-            Some(flag.clone()),
+            None,
         );
-        let root_dl = root.deadline().unwrap();
-        assert_eq!(root.charge_work(20), Ok(20));
-
-        // ConicOptions with later deadline and larger max_iter must be strictly clamped.
-        let conic_opts = ConicOptions {
+        let opts = ConicOptions {
             max_iter: 500,
-            deadline: Some(root_dl + Duration::from_secs(60)),
+            deadline: Some(root.deadline().unwrap() + Duration::from_secs(60)),
             ..Default::default()
         };
-        let child = conic_opts.child_context(&root);
-        assert_eq!(child.deadline(), Some(root_dl));
+        root.charge_work(20).unwrap();
+        let child = opts.child_context(&root);
+        assert_eq!(child.deadline(), root.deadline());
         assert_eq!(child.work_limit(), Some(30));
-
-        let projected = conic_opts.with_context(&child);
-        assert_eq!(projected.deadline, Some(root_dl));
-        assert_eq!(projected.max_iter, 30);
-        assert!(!projected.stop_requested());
-
-        // External cancel propagates to projected ConicOptions.
-        flag.store(true, Ordering::Release);
-        assert_eq!(child.check(), Err(StopReason::Cancelled));
-        assert!(projected.stop_requested());
-
-        // Local child cancel (both pre- and post-projection) sets stop_requested on projected ConicOptions.
-        let clean = SolveContext::root(ScopeBudget::new().with_work_limit(10));
-        let sub = clean.child(ScopeBudget::new());
-        let proj_local = ConicOptions::default().with_context(&sub);
-        assert!(!proj_local.stop_requested());
-        sub.cancel();
-        assert!(proj_local.stop_requested());
-        assert_eq!(clean.check(), Ok(()));
-
-        // Late-fired options cancel_flag propagates into child_context, and distinct
-        // options/context external flags remain independently live after with_context.
-        let ctx_ext = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let opt_ext = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let root_live = SolveContext::root_with_cancel(ScopeBudget::new(), Some(ctx_ext.clone()));
-        let opts_live = ConicOptions {
-            cancel_flag: Some(opt_ext.clone()),
-            ..Default::default()
-        };
-        let child_live = opts_live.child_context(&root_live);
-        let proj_live = opts_live.with_context(&root_live);
-        assert!(!child_live.is_cancelled());
-        assert!(!proj_live.stop_requested());
-        opt_ext.store(true, Ordering::Release);
-        assert!(child_live.is_cancelled());
-        assert!(proj_live.stop_requested());
+        let control = opts.admit(&child).unwrap();
+        let scope = control.kkt_context();
+        root.charge_work(29).unwrap();
+        let result = solve_socp_in_context(&min_x_at_least_one(), &opts, scope);
+        assert_eq!(result.status, SolveStatus::MaxIterations);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(root.work_used(), 50);
+        assert_eq!(child.work_used(), 1);
+        assert_eq!(root.memory_used_bytes(), 0);
+        clock.advance(Duration::from_secs(16));
+        assert_eq!(control.stop_status(), Some(SolveStatus::Timeout));
     }
 
     #[test]
-    fn projected_flags_survive_root_and_child_roundtrips() {
-        use otspot_num::{ScopeBudget, SolveContext, StopReason};
-        for trigger in 0..3 {
+    fn parent_child_and_local_flags_stop_admitted_socp() {
+        for trigger in 0..4 {
             let flags = [(); 3].map(|_| Arc::new(AtomicBool::new(false)));
-            let source = SolveContext::root_with_cancel(ScopeBudget::new(), Some(flags[1].clone()));
+            let root = SolveContext::root_with_cancel(ScopeBudget::new(), Some(flags[0].clone()));
+            let child = root.child(ScopeBudget::new());
             let opts = ConicOptions {
-                cancel_flag: Some(flags[0].clone()),
+                cancel_flag: Some(flags[1].clone()),
                 extra_cancel_flags: vec![flags[2].clone()],
                 ..Default::default()
+            };
+            let control = opts.admit(&child).unwrap();
+            let memory = control.kkt_context();
+            assert_eq!(memory.check(), Ok(()));
+            if trigger == 3 {
+                child.cancel()
+            } else {
+                flags[trigger].store(true, Ordering::Release)
             }
-            .with_context(&source);
-            let root = opts.to_solve_context();
-            let parent = SolveContext::root(ScopeBudget::new());
-            let child = opts.child_context(&parent);
-            let grandchild = child.child(ScopeBudget::new());
-            assert_eq!(root.check(), Ok(()));
-            assert_eq!(grandchild.check(), Ok(()));
-            flags[trigger].store(true, std::sync::atomic::Ordering::Release);
-            for ctx in [&root, &child, &grandchild] {
-                assert_eq!(ctx.check(), Err(StopReason::Cancelled));
+            assert_eq!(memory.check(), Err(StopReason::Cancelled));
+            assert_eq!(control.stop_status(), Some(SolveStatus::Timeout));
+            let result = solve_socp_in_context(&min_x_at_least_one(), &opts, memory);
+            assert_eq!(result.status, SolveStatus::Timeout);
+            assert_eq!(result.iterations, 0);
+            assert_eq!(root.memory_peak_bytes(), 0);
+            if trigger != 0 {
+                assert_eq!(root.check(), Ok(()));
             }
-            assert_eq!(parent.check(), Ok(()));
         }
+    }
+
+    #[test]
+    fn live_socp_context_counts_unlimited_and_final_iteration() {
+        let opts = ConicOptions::default();
+        let problem = min_x_at_least_one();
+        let open = opts.search_context();
+        let result = solve_socp_with_context(&problem, &opts, &open);
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.objective - 1.).abs() <= opts.tol * 2.);
+        assert!(result.iterations > 0);
+        assert_eq!(open.work_used(), result.iterations as u64);
+        let exact =
+            SolveContext::root(ScopeBudget::new().with_work_limit(result.iterations as u64));
+        let last = solve_socp_with_context(&problem, &opts, &exact);
+        assert_eq!(last.status, SolveStatus::Optimal);
+        assert!((last.objective - 1.).abs() <= opts.tol * 2.);
+        assert_eq!(exact.remaining_work(), Some(0));
+        let retry = solve_socp_with_context(&problem, &opts, &exact);
+        assert_eq!(retry.status, SolveStatus::MaxIterations);
+        assert_eq!(retry.iterations, 0);
     }
 
     #[test]

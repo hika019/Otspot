@@ -463,6 +463,7 @@ pub(super) fn build_kkt_caches_in_context(
     memory: otspot_num::SolveContext,
 ) -> KktCaches {
     let base = build_skeleton(a, g, blk, n, p);
+    let deadline = deadline.into_iter().chain(memory.system_deadline()).min();
     let ordering = choose_ordering(&base, blk, deadline);
     caches_from_ordering_in_context(base, ordering, memory)
 }
@@ -852,10 +853,7 @@ fn aux_behind_last_dz(base: &KktSkeleton, blk: &Blocks, perm: &[usize]) -> Vec<u
 
 impl KktCaches {
     pub(super) fn start_iteration(&self) -> Result<(), otspot_num::StopReason> {
-        if self.memory.work_limit().is_some() {
-            self.memory.charge_work(1)?;
-        }
-        Ok(())
+        self.memory.charge_work(1).map(|_| ())
     }
 
     pub(super) fn exhausted(&self) -> bool {

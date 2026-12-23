@@ -137,11 +137,11 @@ pub(crate) fn refine_kkt_extended_precision(
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
     target_pf: f64,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> usize {
     use crate::problem::ConstraintType;
 
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return 0;
     }
 
@@ -210,7 +210,7 @@ pub(crate) fn refine_kkt_extended_precision(
         let mut cur_k = k_mat; // clone だと K (nnzQ+2nnzA+n+m, 24 B/nnz) が IR 中二重常駐
         let mut retries = 0usize;
         loop {
-            if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+            if opts.external_stop_requested() {
                 return 0;
             }
             match crate::qp::postsolve::factor_kkt(&cur_k, opts) {
@@ -331,7 +331,7 @@ pub(crate) fn refine_kkt_extended_precision(
     let mut accepted = 0usize;
 
     for _iter in 0..MAX_EXTENDED_ITERS {
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
 
@@ -375,7 +375,7 @@ pub(crate) fn refine_kkt_extended_precision(
         // Solve K * [dx; dy] = -[r_d; r_p] in f64.
         let mut sol = vec![0.0_f64; n + m];
         if factor
-            .solve_with_deadline(&rhs, &mut sol, opts.and_then(|o| o.deadline))
+            .solve_with_deadline(&rhs, &mut sol, opts.deadline)
             .is_err()
         {
             break;
@@ -565,7 +565,13 @@ mod tests {
             "fixture: initial KKT residual must be large, got {kkt_before:.3e}"
         );
 
-        let steps = refine_kkt_extended_precision(&problem, &mut result, &[], 1e-6, None);
+        let steps = refine_kkt_extended_precision(
+            &problem,
+            &mut result,
+            &[],
+            1e-6,
+            &crate::qp::test_options(),
+        );
 
         let kkt_after = crate::qp::ipm_solver::kkt::kkt_residual_rel(
             &view,
@@ -628,7 +634,13 @@ mod tests {
             &result.bound_duals,
         );
 
-        let _steps = refine_kkt_extended_precision(&problem, &mut result, &[], 1e-6, None);
+        let _steps = refine_kkt_extended_precision(
+            &problem,
+            &mut result,
+            &[],
+            1e-6,
+            &crate::qp::test_options(),
+        );
 
         let kkt_after = crate::qp::ipm_solver::kkt::kkt_residual_rel(
             &view,
@@ -673,7 +685,13 @@ mod tests {
             "fixture must need refinement, got worst={worst_before:.3e}"
         );
 
-        let steps = refine_kkt_extended_precision(&problem, &mut result, &[], 1e-6, None);
+        let steps = refine_kkt_extended_precision(
+            &problem,
+            &mut result,
+            &[],
+            1e-6,
+            &crate::qp::test_options(),
+        );
 
         let comp_after = complementarity(&problem, &result);
         let worst_after = optimality_worst_residual(&problem, &result, &[]);
@@ -774,7 +792,13 @@ mod tests {
             "fixture must need stationarity refinement, got worst={worst_before:.3e}"
         );
 
-        let steps = refine_kkt_extended_precision(&problem, &mut result, &[], 1e-6, None);
+        let steps = refine_kkt_extended_precision(
+            &problem,
+            &mut result,
+            &[],
+            1e-6,
+            &crate::qp::test_options(),
+        );
 
         let comp_after = complementarity(&problem, &result);
         let comp_component_after = componentwise_complementarity(&problem, &result);
@@ -839,7 +863,13 @@ mod tests {
             "fixture must need stationarity refinement, got worst={worst_before:.3e}"
         );
 
-        let steps = refine_kkt_extended_precision(&problem, &mut result, &[], 1e-6, None);
+        let steps = refine_kkt_extended_precision(
+            &problem,
+            &mut result,
+            &[],
+            1e-6,
+            &crate::qp::test_options(),
+        );
 
         let sign_after = kkt_resid::dual_sign_violation(
             &problem.constraint_types,

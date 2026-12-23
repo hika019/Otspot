@@ -28,9 +28,9 @@ pub(crate) fn refine_dual_worst_active_block(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) {
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return;
     }
     let n = problem.num_vars;
@@ -151,7 +151,7 @@ pub(crate) fn refine_dual_worst_active_block(
             row_col_ptr[j + 1] = row_ind.len();
         }
         let row_csc = CscMatrix::from_raw_parts(rlen, rlen, row_col_ptr, row_ind, row_values);
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             return;
         }
         crate::qp::postsolve::lsq_factor(row_csc, opts)
@@ -209,7 +209,7 @@ pub(crate) fn refine_dual_worst_active_block(
     if !worst_active_dense_dim_allowed(ulen) {
         return;
     }
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return;
     }
     let mut gram = vec![0.0_f64; ulen * ulen];
@@ -276,7 +276,7 @@ pub(crate) fn refine_dual_worst_active_block(
         col_ptr[j + 1] = row_ind.len();
     }
     let gram_csc = CscMatrix::from_raw_parts(ulen, ulen, col_ptr, row_ind, values);
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return;
     }
     let Some(mut factor) = crate::qp::postsolve::lsq_factor(gram_csc, opts) else {
@@ -310,7 +310,7 @@ pub(crate) fn refine_dual_worst_active_block(
     let mut best_kkt = pre;
     let mut step = 1.0_f64;
     while step > 0.0 {
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             return;
         }
         let mut tmp = result.clone();

@@ -237,7 +237,7 @@ pub(crate) fn phase2_primal_bounded(
                 &mut rc,
                 n_total,
                 state.price_start,
-                options.deadline,
+                options,
                 |j, rc_j| {
                     let score = if at_upper[j] { rc_j } else { -rc_j };
                     (score > PIVOT_TOL).then_some(score)
@@ -636,7 +636,7 @@ pub(super) fn primal_simplex_aug(
                 &mut rc,
                 n_struct,
                 state.price_start,
-                options.deadline,
+                options,
                 |j, rc_j| {
                     let violation = if at_upper[j] { rc_j } else { -rc_j };
                     if violation <= PIVOT_TOL {

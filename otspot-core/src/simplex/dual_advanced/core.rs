@@ -20,7 +20,6 @@ use super::ratio_test::{bland_ratio_test, HarrisRatioTest, RatioTestStrategy};
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
 use crate::tolerances::PIVOT_TOL;
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use std::collections::HashSet;
 // Cancellation checked via SolverOptions::cancel_requested.
@@ -50,7 +49,7 @@ fn deadline_before_eta(options: &SolverOptions) -> bool {
     if FORCE_DEADLINE_BEFORE_ETA.get() {
         return true;
     }
-    deadline_reached(options.deadline)
+    options.external_stop_requested()
 }
 
 fn update_eta(
@@ -252,16 +251,16 @@ fn compute_reduced_costs_timed(
     n_price: usize,
     m: usize,
     basis: &[usize],
-    deadline: Option<std::time::Instant>,
+    options: &SolverOptions,
 ) -> Option<Vec<f64>> {
-    if deadline_reached(deadline) {
+    if options.external_stop_requested() {
         return None;
     }
     let y = compute_dual_vars(c, basis_mgr, basis, m);
     let mut reduced_costs = vec![0.0f64; n_price];
     let mut j = 0;
     while j < n_price {
-        if deadline_reached(deadline) {
+        if options.external_stop_requested() {
             return None;
         }
         #[cfg(test)]
@@ -342,7 +341,7 @@ pub(crate) fn dual_simplex_core_advanced(
         n_price,
         m,
         basis,
-        options.deadline,
+        options,
     ) {
         Some(rc) => rc,
         None => {
@@ -471,7 +470,7 @@ pub(crate) fn dual_simplex_core_advanced(
 
         // 3d: PRICE: trow[j] = ρ^T a_j（非基底列のみ）
         for j in 0..n_price {
-            if deadline_reached(options.deadline) {
+            if options.external_stop_requested() {
                 let obj: f64 = basic_obj(c, basis, x_b);
                 return SimplexOutcome::Timeout(obj);
             }
@@ -605,7 +604,7 @@ pub(crate) fn dual_simplex_core_advanced(
                         n_price,
                         m,
                         basis,
-                        options.deadline,
+                        options,
                     ) {
                         Some(rc) => rc,
                         None => {
@@ -661,7 +660,7 @@ pub(crate) fn dual_simplex_core_advanced(
                 n_price,
                 m,
                 basis,
-                options.deadline,
+                options,
             ) {
                 Some(rc) => rc,
                 None => {
@@ -800,7 +799,7 @@ pub(crate) fn dual_simplex_core_advanced(
                 n_price,
                 m,
                 basis,
-                options.deadline,
+                options,
             ) {
                 Some(rc) => rc,
                 None => {
@@ -1024,6 +1023,15 @@ mod tests {
         assert!(super::ETA_UPDATE_DISABLE.get());
         drop(outer);
         assert!(!super::ETA_UPDATE_DISABLE.get());
+    }
+
+    #[test]
+    fn parent_cancellation_stops_before_eta_without_a_deadline() {
+        let root = otspot_num::SolveContext::root(Default::default());
+        let options = crate::SolverOptions::default().with_context(&root).unwrap();
+        assert!(!super::deadline_before_eta(&options));
+        root.cancel();
+        assert!(super::deadline_before_eta(&options));
     }
 
     #[test]
@@ -1566,7 +1574,10 @@ mod tests {
             n_synthetic,
             m,
             &basis,
-            deadline_far,
+            &SolverOptions {
+                deadline: deadline_far,
+                ..Default::default()
+            },
         );
         assert!(
             rc_opt.is_some(),

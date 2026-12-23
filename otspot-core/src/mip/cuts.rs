@@ -19,7 +19,6 @@ use crate::options::{
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};
 use crate::simplex::{build_standard_form, StandardForm};
 use crate::tolerances::{feas_rel_tol, ZERO_TOL};
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
 
 use super::cut_pool::{Cut, CutPool};
@@ -236,9 +235,14 @@ pub(crate) fn add_root_cuts(
         now + d.saturating_duration_since(now).mul_f64(CUT_TIME_FRACTION)
     });
 
+    let stop_cuts = || {
+        options.external_stop_requested()
+            || cut_deadline.is_some_and(|end| std::time::Instant::now() >= end)
+    };
+
     // GMI / MIR tableau-based rounds.
     for round_idx in 0..max_rounds {
-        if deadline_reached(cut_deadline) {
+        if stop_cuts() {
             break;
         }
         let res = solve_cut_lp(&committed, options, cut_deadline, None);
@@ -285,7 +289,7 @@ pub(crate) fn add_root_cuts(
     }
 
     // Structural cut phase: cover, clique, implied-bound.
-    if total_cuts < max_total_cuts && !deadline_reached(cut_deadline) {
+    if total_cuts < max_total_cuts && !stop_cuts() {
         let res = solve_cut_lp(&committed, options, cut_deadline, None);
         if res.status == SolveStatus::Optimal {
             let budget = max_total_cuts.saturating_sub(total_cuts);

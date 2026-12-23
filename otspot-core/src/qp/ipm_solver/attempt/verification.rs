@@ -196,7 +196,7 @@ pub(super) fn verify_unscaled(
     if let Err(failure) = &proof {
         if failure.stationarity_rel > eps && !options.external_stop_requested() {
             let saved = result.dual_solution.clone();
-            crate::qp::refine_dual_lsq(problem, &mut result, eliminated_cols, Some(options));
+            crate::qp::refine_dual_lsq(problem, &mut result, eliminated_cols, options);
             if result.dual_solution != saved {
                 proof = check(&result);
                 if proof.is_err() {

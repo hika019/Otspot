@@ -497,15 +497,20 @@ fn solve_relax_lp(
     parent: Option<(&crate::problem::LpProblem, &crate::options::WarmStartBasis)>,
     lift_res_tol: f64,
 ) -> RelaxSolve {
-    solve_relax_lp_in_context(prob, opts, parent, lift_res_tol, None)
+    let source = crate::SolverOptions {
+        deadline: opts.deadline,
+        cancel_flag: opts.cancel_flag.clone(),
+        extra_cancel_flags: opts.extra_cancel_flags.clone(),
+        ..Default::default()
+    };
+    solve_relax_lp_in_context(prob, parent, lift_res_tol, &source)
 }
 
 fn solve_relax_lp_in_context(
     prob: &ConicProblem,
-    opts: &ConicOptions,
     parent: Option<(&crate::problem::LpProblem, &crate::options::WarmStartBasis)>,
     lift_res_tol: f64,
-    source: Option<&crate::SolverOptions>,
+    source: &crate::SolverOptions,
 ) -> RelaxSolve {
     let n = prob.n();
     let peq = prob.p();
@@ -573,12 +578,11 @@ fn solve_relax_lp_in_context(
         // cold. With presolve off each solve exposes its native standard-form
         // basis and `extend_warm_for_appended_cuts` can chain it.
         let mut lp_opts = crate::options::SolverOptions {
-            deadline: opts.deadline,
-            worker_lease: source.and_then(|o| o.worker_lease.clone()),
-            solve_context: source.and_then(|o| o.solve_context.clone()),
-            max_iters: source.and_then(|o| o.max_iters),
-            cancel_flag: opts.cancel_flag.clone(),
-            extra_cancel_flags: opts.extra_cancel_flags.clone(),
+            deadline: source.deadline,
+            worker_lease: source.worker_lease.clone(),
+            solve_context: source.solve_context.clone(),
+            cancel_flag: source.cancel_flag.clone(),
+            extra_cancel_flags: source.extra_cancel_flags.clone(),
             presolve: false,
             // Cut rows carry lift coefficient -1, so simplex's primal
             // tolerance floors the lift gap the OA budget arms can resolve
@@ -883,9 +887,8 @@ fn oa_refine_node(
     lb: &[f64],
     ub: &[f64],
     g: &GlobalOptions,
-    opts: &ConicOptions,
     oa_pool: &mut Vec<(usize, f64)>,
-    source: Option<&crate::SolverOptions>,
+    source: &crate::SolverOptions,
 ) -> Result<RelaxResult, ()> {
     let mut rounds = 0usize;
     // Parent (LP, basis) for the OA re-solve warm start: the tangent
@@ -895,7 +898,7 @@ fn oa_refine_node(
     // numerical failure) — that round just stays cold as before.
     let mut prev: Option<(crate::problem::LpProblem, crate::options::WarmStartBasis)> = None;
     loop {
-        if let Some(status) = source.and_then(crate::SolverOptions::stop_status) {
+        if let Some(status) = source.stop_status() {
             return Ok(RelaxResult {
                 status,
                 objective: f64::INFINITY,
@@ -921,7 +924,7 @@ fn oa_refine_node(
         let lift_res_tol = oa_lift_res_tol(static_, row_budget, obj_budget);
         let relax = build_relax_with_cuts(static_, lb, ub, oa_pool);
         let parent = prev.as_ref().map(|(lp, ws)| (lp, ws));
-        let solved = solve_relax_lp_in_context(&relax, opts, parent, lift_res_tol, source);
+        let solved = solve_relax_lp_in_context(&relax, parent, lift_res_tol, source);
         if oa_retry_cut(
             static_,
             &solved.result,
@@ -2119,7 +2122,7 @@ fn global_with_parent(
     parent: &otspot_num::SolveContext,
 ) -> GlobalResult {
     match opts.admit(parent) {
-        Ok((opts, control)) => global_core_in_context(qp, integers, &opts, g, seed, Ok(&control)),
+        Ok(control) => global_core_in_context(qp, integers, opts, g, seed, Ok(&control)),
         Err(status) => global_core_in_context(qp, integers, opts, g, seed, Err(status)),
     }
 }
@@ -2200,7 +2203,7 @@ fn global_core_in_context(
             break;
         }
         nodes += 1;
-        let res = match oa_refine_node(&static_, &lb, &ub, g, opts, &mut oa_pool, Some(source)) {
+        let res = match oa_refine_node(&static_, &lb, &ub, g, &mut oa_pool, source) {
             Ok(result) => result,
             Err(()) => {
                 return GlobalResult {

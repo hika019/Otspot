@@ -11,7 +11,6 @@ use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
     factorize_kkt_with_cached_perm_par_with_context, KktConfig, KktError,
 };
-use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
 
 pub(super) struct InitialPoint {
@@ -30,7 +29,6 @@ pub(super) fn build_initial_point(
     is_eq_ext: &[bool],
     m_orig: usize,
     m_ext: usize,
-    timeout_ctx: &TimeoutCtx,
     par: Par,
 ) -> Result<InitialPoint, KktError> {
     let n = problem.num_vars;
@@ -96,18 +94,7 @@ pub(super) fn build_initial_point(
 
     if warm_mu.is_none() {
         mehrotra_cold_init(
-            problem,
-            a_ext,
-            b_ext,
-            is_eq_ext,
-            m_ext,
-            &ax0,
-            timeout_ctx,
-            par,
-            options,
-            &mut x,
-            &mut s,
-            &mut y,
+            problem, a_ext, b_ext, is_eq_ext, m_ext, &ax0, par, options, &mut x, &mut s, &mut y,
         )?;
     }
 
@@ -119,7 +106,6 @@ fn cold_projection(
     x: &mut [f64],
     a_ext: &CscMatrix,
     r_p: &[f64],
-    timeout_ctx: &TimeoutCtx,
     par: Par,
     options: &SolverOptions,
     memory: &otspot_num::SolveContext,
@@ -137,12 +123,12 @@ fn cold_projection(
         k_init.nrows(),
         k_init.col_ptr(),
         k_init.row_ind(),
-        timeout_ctx.deadline,
+        options.deadline,
     );
     let fac_init = factorize_kkt_with_cached_perm_par_with_context(
         &k_init,
         &perm_init,
-        timeout_ctx.deadline,
+        options.deadline,
         &kkt_cfg,
         par,
         memory,
@@ -150,7 +136,7 @@ fn cold_projection(
     let mut rhs_init = vec![0.0_f64; n + m_ext];
     rhs_init[n..].copy_from_slice(r_p);
     let mut sol_init = vec![0.0_f64; n + m_ext];
-    fac_init.solve_with_deadline(&rhs_init, &mut sol_init, timeout_ctx.deadline)?;
+    fac_init.solve_with_deadline(&rhs_init, &mut sol_init, options.deadline)?;
     let dx_inf = sol_init[..n].iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
     if dx_inf.is_finite() && dx_inf < 1e15 {
         for j in 0..n {
@@ -185,7 +171,6 @@ fn mehrotra_cold_init(
     is_eq_ext: &[bool],
     m_ext: usize,
     ax0: &[f64],
-    timeout_ctx: &TimeoutCtx,
     par: Par,
     options: &SolverOptions,
     x: &mut [f64],
@@ -202,12 +187,11 @@ fn mehrotra_cold_init(
     let r_p_inf = r_p.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
     if r_p_inf > 1e-6 {
         let memory = options.kkt_context();
-        if timeout_ctx.should_stop() || memory.check_cancel_and_deadline().is_err() {
+        if options.external_stop_requested() || memory.check_cancel_and_deadline().is_err() {
             return Err(KktError::DeadlineExceeded);
         }
-        let projection =
-            cold_projection(problem, x, a_ext, &r_p, timeout_ctx, par, options, &memory);
-        if timeout_ctx.should_stop() || memory.check_cancel_and_deadline().is_err() {
+        let projection = cold_projection(problem, x, a_ext, &r_p, par, options, &memory);
+        if options.external_stop_requested() || memory.check_cancel_and_deadline().is_err() {
             return Err(KktError::DeadlineExceeded);
         }
         match projection {

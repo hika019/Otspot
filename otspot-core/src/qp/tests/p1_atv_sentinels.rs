@@ -45,7 +45,7 @@ fn p1_postsolve_refine_constructs_zero_transposes() {
     reset_transpose_constructions();
     refine_dual_projected_gradient(&problem, &mut result, &[], None, 1);
     assert_eq!(transpose_constructions(), 0, "PG must stay transpose-free");
-    refine_dual_worst_active_block(&problem, &mut result, &[], None);
+    refine_dual_worst_active_block(&problem, &mut result, &[], &crate::qp::test_options());
     assert_eq!(
         transpose_constructions(),
         0,

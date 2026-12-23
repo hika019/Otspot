@@ -2382,7 +2382,10 @@ fn rc_window_deadline_checks_are_chunked_not_per_column() {
         &mut rc_out,
         n_synthetic,
         0,
-        deadline_far,
+        &SolverOptions {
+            deadline: deadline_far,
+            ..Default::default()
+        },
         |_j, _rc| Option::<f64>::None,
     );
     assert!(
@@ -2826,4 +2829,39 @@ fn bounded_warm_start_with_at_upper_falls_back_safely_on_bound_tightening() {
     assert!((cold_res.objective - (-8.5)).abs() < 1e-9);
     assert!((warm_res.objective - cold_res.objective).abs() < 1e-9);
     assert!(max_orig_constraint_violation_157(&child_lp, &warm_res.solution) <= 1e-8);
+}
+
+#[test]
+fn verify_pass_can_complete_on_the_last_shared_unit() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let fx = fixture_one_row_two_boxed();
+    let bsf = build_bounded_standard_form(&fx.problem);
+    let parent = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+    let opts = SolverOptions::default().with_context(&parent).unwrap();
+    for first in [true, false] {
+        let (outcome, state) =
+            solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+        if first {
+            assert!(matches!(outcome, BoundedOutcome::Optimal));
+        } else {
+            assert!(matches!(outcome, BoundedOutcome::Timeout(_)));
+        }
+        assert_eq!(state.iterations, usize::from(first));
+        assert_eq!(parent.work_used(), 1);
+    }
+}
+
+#[test]
+fn verify_pass_obeys_a_tighter_node_cap_before_minting() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let fx = fixture_one_row_two_boxed();
+    let bsf = build_bounded_standard_form(&fx.problem);
+    let parent = SolveContext::root(ScopeBudget::new().with_work_limit(2));
+    let mut opts = SolverOptions::default().with_context(&parent).unwrap();
+    opts.max_iters = Some(1);
+    let (outcome, state) =
+        solve_bounded_dual(&bsf, &bsf.a, &bsf.b, &bsf.c, &opts, &bsf.upper_bounds);
+    assert!(matches!(outcome, BoundedOutcome::Timeout(_)));
+    assert_eq!(state.iterations, 1);
+    assert_eq!(parent.remaining_work(), Some(1));
 }

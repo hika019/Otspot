@@ -127,7 +127,7 @@ pub(super) fn refine_post_processing(
     if allow_primal {
         let pre_x = final_sol.solution.clone();
         let pre_pres = primal_residual_rel(&view, &final_sol.solution);
-        crate::qp::refine_primal_lsq(orig_problem, final_sol, Some(opts));
+        crate::qp::refine_primal_lsq(orig_problem, final_sol, opts);
         let post_pres = primal_residual_rel(&view, &final_sol.solution);
         if post_pres > pre_pres {
             final_sol.solution = pre_x;
@@ -155,7 +155,7 @@ pub(super) fn refine_post_processing(
 
         let pre_dual_step = final_sol.clone();
         let t = diag.tic();
-        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, Some(opts));
+        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, opts);
         diag.acc("refit.dual_lsq", t);
         let t = diag.tic();
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
@@ -171,12 +171,7 @@ pub(super) fn refine_post_processing(
         );
         diag.acc("refit.proj_grad", t);
         let t = diag.tic();
-        crate::qp::refine_dual_worst_active_block(
-            orig_problem,
-            final_sol,
-            eliminated_cols,
-            Some(opts),
-        );
+        crate::qp::refine_dual_worst_active_block(orig_problem, final_sol, eliminated_cols, opts);
         diag.acc("refit.worst_active", t);
         let post_kkt = kkt_residual_rel(
             &view,
@@ -241,7 +236,7 @@ pub(super) fn refine_post_processing(
             eliminated_cols,
             user_eps,
             IRLS_INNER_MAX_ITERS,
-            Some(opts),
+            opts,
         );
         diag.acc("irls.dual_lsq_irls", t);
         let t = diag.tic();
@@ -254,12 +249,7 @@ pub(super) fn refine_post_processing(
             opts.deadline,
             opts.effective_threads(),
         );
-        crate::qp::refine_dual_worst_active_block(
-            orig_problem,
-            final_sol,
-            eliminated_cols,
-            Some(opts),
-        );
+        crate::qp::refine_dual_worst_active_block(orig_problem, final_sol, eliminated_cols, opts);
         diag.acc("irls.proj+worst", t);
         let post_kkt_irls = kkt_residual_rel(
             &view,
@@ -440,7 +430,7 @@ pub(super) fn refine_krylov_and_projection(
         eliminated_cols,
         KRYLOV_MAX_ITERS,
         target_pf,
-        Some(opts),
+        opts,
         opts.effective_threads(),
     );
     crate::qp::diagnostics::with_ippmm_sink(|s| {
@@ -465,7 +455,7 @@ pub(super) fn refine_krylov_and_projection(
                 final_sol,
                 eliminated_cols,
                 target_pf,
-                Some(opts),
+                opts,
             );
         }
     }
@@ -487,7 +477,7 @@ pub(super) fn refine_krylov_and_projection(
     );
     if pres_post_ir > user_eps && kkt_post_ir <= user_eps {
         let pre_sol2 = final_sol.clone();
-        crate::qp::refine_primal_lsq(orig_problem, final_sol, Some(opts));
+        crate::qp::refine_primal_lsq(orig_problem, final_sol, opts);
         let post_pres2 = primal_residual_rel(&view, &final_sol.solution);
         if post_pres2 < pres_post_ir {
             crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, user_eps);
@@ -1134,7 +1124,7 @@ mod stall_gate_tests {
             "fixture must start with a real dual residual"
         );
 
-        let kkt_after = refine_post_processing(&prob, &mut sol, &[], &opts, false);
+        let kkt_after = refine_post_processing(&prob, &mut sol, &[], &opts.for_solve(), false);
 
         assert!(
             kkt_after <= opts.ipm.eps,

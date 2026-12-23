@@ -29,7 +29,6 @@ use super::extract::bounded_obj;
 use super::{BoundedDualState, BoundedOutcome};
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
 
 use super::super::super::dual_common::basic_obj;
@@ -80,7 +79,19 @@ pub(crate) fn iterate(
         }
     };
 
-    if crate::simplex::standard_form::reserve_iteration(options, &mut state.iterations).is_err() {
+    // A stricter local cap counts this terminal check itself. A projected
+    // shared limit includes verification in the reserved unit. Compare the
+    // fixed limits, independent of how much siblings have spent since.
+    let verification_cap = options.max_iters.filter(|&limit| {
+        options
+            .solve_context
+            .as_ref()
+            .and_then(|ctx| ctx.work_limit())
+            .is_none_or(|shared| limit < shared)
+    });
+    if crate::simplex::standard_form::reserve_iteration(options, &mut state.iterations).is_err()
+        || verification_cap.is_some_and(|limit| state.iterations as u64 >= limit)
+    {
         let obj = timeout_objective(c, &state, ubs);
         return (BoundedOutcome::Timeout(obj), state);
     }
@@ -125,7 +136,7 @@ thread_local! {
     /// LU refactorizations actually executed inside the terminal reverify mint
     /// (issue 140: zero exactly when the mint reused the fresh factorization).
     static REVERIFY_REFACTORS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `deadline_reached` calls inside the ub-violation row scan.
+    /// Stop checks inside the ub-violation row scan.
     static UBSCAN_DEADLINE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -196,7 +207,7 @@ fn scan_ub_violations(
     let mut ubscan_checks: u64 = 0;
     for i in 0..m {
         ubscan_checks += 1;
-        if deadline_reached(options.deadline) {
+        if options.external_stop_requested() {
             return Err(timeout_objective(c, state, ubs));
         }
         let xi = state.x_b[i];

@@ -8,9 +8,9 @@ use crate::tolerances::any_nonfinite;
 pub(crate) fn refine_primal_lsq(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) {
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return;
     }
     let n = problem.num_vars;
@@ -91,7 +91,7 @@ pub(crate) fn refine_primal_lsq(
     const IR_PROGRESS_EPS: f64 = 1e-18;
     let mut prev_r_inf = f64::INFINITY;
     loop {
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
         let mut atl_dd: Vec<TwoFloat> = vec![zero_dd; n];

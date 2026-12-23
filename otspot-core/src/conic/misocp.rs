@@ -526,7 +526,8 @@ fn admit_search(
         .map_err(|e| empty_search(SolveStatus::NotSupported(e)))?;
     let mut search = opts.clone();
     search.deadline = opts.deadline.into_iter().chain(bb.deadline).min();
-    search.admit(parent).map_err(empty_search)
+    let control = search.admit(parent).map_err(empty_search)?;
+    Ok((search, control))
 }
 
 fn solve_misocp_admitted(

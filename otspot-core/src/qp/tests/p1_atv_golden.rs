@@ -217,7 +217,7 @@ fn p1_guarded_pg_then_worst_active_bitwise_golden() {
     );
     assert_eq!(result.dual_solution, start_dual);
 
-    refine_dual_worst_active_block(&problem, &mut result, &[], None);
+    refine_dual_worst_active_block(&problem, &mut result, &[], &crate::qp::test_options());
     assert_bits(
         &result.dual_solution,
         &[

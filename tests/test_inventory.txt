@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3957 testcases, 45 ignored
+# totals: 3964 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -45,11 +45,12 @@ otspot-core	basis::tests::test_lu_basis_ftran_btran	active
 otspot-core	basis::tests::test_lu_basis_refactor_after_50_etas_returns_ok	active
 otspot-core	basis::tests::test_lu_basis_refactor_returns_ok	active
 otspot-core	basis::tests::test_lu_basis_update	active
+otspot-core	conic::context_bridge_tests::admitted_socp_observes_work_taken_by_a_sibling	active
 otspot-core	conic::context_bridge_tests::conic_exhausted_kkt_budget_is_not_numerical_failure	active
-otspot-core	conic::context_bridge_tests::conic_options_context_bridge_narrows_deadline_work_and_cancel	active
 otspot-core	conic::context_bridge_tests::context_deadline_during_ldl_reservation_returns_timeout	active
+otspot-core	conic::context_bridge_tests::live_socp_context_counts_unlimited_and_final_iteration	active
+otspot-core	conic::context_bridge_tests::parent_child_and_local_flags_stop_admitted_socp	active
 otspot-core	conic::context_bridge_tests::post_ipm_cancel_keeps_committed_socp_optimum	active
-otspot-core	conic::context_bridge_tests::projected_flags_survive_root_and_child_roundtrips	active
 otspot-core	conic::context_bridge_tests::projected_socp_siblings_share_iteration_budget	active
 otspot-core	conic::context_bridge_tests::projected_socp_zero_work_skips_ldl_reservation	active
 otspot-core	conic::context_bridge_tests::socp_context_charges_and_releases_parent_ldl_memory	active
@@ -845,6 +846,7 @@ otspot-core	options::entry_tests::plain_miqp_checks_work_before_root_reduction	a
 otspot-core	options::entry_tests::plain_qp_checks_work_before_spawning	active
 otspot-core	options::entry_tests::plain_qp_specialized_entries_check_the_same_budget	active
 otspot-core	options::entry_tests::projected_children_keep_one_reservation_and_shorten_local_deadlines	active
+otspot-core	options::entry_tests::unlimited_parent_records_work_from_separate_qp_calls	active
 otspot-core	options::entry_tests::unrepresentable_timeout_cannot_remove_a_local_deadline	active
 otspot-core	options::tests::default_mip_max_nodes_is_ten_million	active
 otspot-core	options::tests::dual_pricing_default_is_steepest_edge	active
@@ -852,11 +854,11 @@ otspot-core	options::tests::ipm_defaults_to_standard_ldl_and_implicit_memory_lim
 otspot-core	options::tests::kkt_parent_clock_does_not_expire_a_live_system_deadline	active
 otspot-core	options::tests::projected_flags_survive_root_and_child_roundtrips	active
 otspot-core	options::tests::projected_kkt_context_polls_local_flags_and_parent_clock	active
+otspot-core	options::tests::projected_kkt_observes_live_external_cancel	active
 otspot-core	options::tests::projection_keeps_smaller_ipm_iteration_cap	active
 otspot-core	options::tests::projection_preserves_stricter_limits_and_live_cancellation	active
 otspot-core	options::tests::projection_reports_unavailable_workers_and_stops_without_leaking_slots	active
 otspot-core	options::tests::shifted_clock_budget_preserves_local_and_parent_limits	active
-otspot-core	options::tests::successful_projection_propagates_to_legacy_checks_and_timeout_ctx	active
 otspot-core	options::tests::test_ipm_builder_with_eps	active
 otspot-core	options::tests::test_ipm_builder_with_max_correctors	active
 otspot-core	options::tests::test_ipm_effective_max_l_nnz_default_and_override	active
@@ -1459,6 +1461,7 @@ otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::sch
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::schur_retry_cannot_pair_inverse_with_augmented_fallback	active
 otspot-core	qp::ipm_core::ippmm::factorize::r1_materialize_accounting_tests::schur_selection_distinguishes_exhausted_ldl_budget_and_cancellation	active
 otspot-core	qp::ipm_core::ippmm::init::tests::cold_projection_budget_keeps_schur_reachable_for_tall_qp	active
+otspot-core	qp::ipm_core::ippmm::iter::commit_tests::certificate_commit_observes_parent_clock_expiry	active
 otspot-core	qp::ipm_core::ippmm::iter::gate_ordering_tests::accepted_ray_dir_only_carries_verified_unbounded_direction	active
 otspot-core	qp::ipm_core::ippmm::iter::gate_ordering_tests::final_structural_check_accepts_ray_guards_cheap_cases	active
 otspot-core	qp::ipm_core::ippmm::iter::gate_ordering_tests::finalize_requires_feasible_base_to_publish_certified_ray	active
@@ -2086,7 +2089,9 @@ otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_
 otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_picks_large_pivot_at_upper_bound	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::select_leaving_bounded_picks_large_pivot_under_degeneracy	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::ub_violation_returns_specialised_outcome	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::verify_pass_can_complete_on_the_last_shared_unit	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::verify_pass_honours_max_iters_cap	active
+otspot-core	simplex::dual_advanced::bounded_core::tests::verify_pass_obeys_a_tighter_node_cap_before_minting	active
 otspot-core	simplex::dual_advanced::core::tests::b4_perturb_x_false_does_not_modify_xb	active
 otspot-core	simplex::dual_advanced::core::tests::basis_cycle_detector_flags_repeated_basis_and_clear_resets	active
 otspot-core	simplex::dual_advanced::core::tests::basis_cycle_detector_hash_key_matches_reference_impl	active
@@ -2098,6 +2103,7 @@ otspot-core	simplex::dual_advanced::core::tests::dual_simplex_core_advanced_reje
 otspot-core	simplex::dual_advanced::core::tests::eta_reject_guard_restores_nested_state	active
 otspot-core	simplex::dual_advanced::core::tests::internal_eta_error_fails_fast_through_production_handler	active
 otspot-core	simplex::dual_advanced::core::tests::n_enter_excludes_high_index_columns_from_entering	active
+otspot-core	simplex::dual_advanced::core::tests::parent_cancellation_stops_before_eta_without_a_deadline	active
 otspot-core	simplex::dual_advanced::core::tests::recompute_gamma_after_refactor_not_called	active
 otspot-core	simplex::dual_advanced::core::tests::rejected_eta_leaves_advanced_dual_state_atomic	active
 otspot-core	simplex::dual_advanced::core::tests::warm_start_infeasible_basis_returns_unbounded_not_cycle	active
@@ -2279,6 +2285,7 @@ otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::no_eligib
 otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::phase1_artificial_outside_tie_band_is_noop	active
 otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::phase1_prefers_artificial_within_tie_band	active
 otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::picks_largest_pivot_within_window	active
+otspot-core	simplex::standard_form::local_iteration_reservation_never_bills_a_refused_pivot	active
 otspot-core	simplex::tests::b2_obj_progress_reset_fires_on_improving_objective	active
 otspot-core	simplex::tests::batch_pivot_out_cleans_uncommitted_matched_rows_sequentially	active
 otspot-core	simplex::tests::batch_pivot_out_falls_back_to_sequential_for_ill_conditioned_basis	active
