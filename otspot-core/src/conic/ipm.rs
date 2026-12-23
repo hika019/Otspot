@@ -176,7 +176,7 @@ pub(super) fn solve(problem: &ConicProblem, opts: &ConicOptions, balance: bool) 
         problem,
         opts,
         balance,
-        opts.kkt_context(None),
+        opts.search_context(),
         (problem, &eq),
     )
 }

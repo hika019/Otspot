@@ -72,9 +72,7 @@ pub(super) fn two_phase_dual_simplex_scaled(
             let mut basis = warm.basis.clone();
 
             // Singular basis falls through to cold start.
-            if let Ok(mut basis_mgr) =
-                LuBasis::new_timed(a, &basis, options.max_etas, options.deadline)
-            {
+            if let Ok(mut basis_mgr) = LuBasis::new_with_options(a, &basis, options) {
                 // x_B = B^{-1} b_new
                 let mut x_b_sv = SparseVec::from_dense(b);
                 basis_mgr.ftran(&mut x_b_sv);
@@ -254,7 +252,7 @@ pub(super) fn dual_simplex_core(
 ) -> SimplexOutcome {
     let max_iter = usize::MAX; // timeout is the real guard
 
-    let mut basis_mgr = match LuBasis::new_timed(a, basis, options.max_etas, options.deadline) {
+    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::SingularBasis { .. }) => {
             return SimplexOutcome::SingularBasis;
@@ -399,6 +397,9 @@ pub(super) fn dual_simplex_core(
                     ETA_REJECT_ATOMIC_COUNT.set(ETA_REJECT_ATOMIC_COUNT.get().saturating_add(1));
                 }
                 return SimplexOutcome::SingularBasis;
+            }
+            Err(otspot_num::SolverError::DeadlineExceeded) => {
+                return SimplexOutcome::Timeout(basic_obj(c, basis, x_b))
             }
             Err(err) => panic!("internal dual-simplex eta invariant violated: {err}"),
         }

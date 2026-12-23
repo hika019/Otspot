@@ -61,9 +61,7 @@ pub(super) fn try_bounded(
     // are present, so they fall through to cold start automatically.
     if let Some(warm) = &options.warm_start {
         if warm.basis.len() == bsf.m && warm.basis.iter().all(|&idx| idx < bsf.n_total) {
-            if let Ok(mut basis_mgr) =
-                LuBasis::new_timed(&a, &warm.basis, options.max_etas, options.deadline)
-            {
+            if let Ok(mut basis_mgr) = LuBasis::new_with_options(&a, &warm.basis, options) {
                 let mut x_b_sv = SparseVec::from_dense(&b);
                 basis_mgr.ftran(&mut x_b_sv);
                 let x_b = x_b_sv.to_dense();
@@ -308,7 +306,7 @@ pub(super) fn try_bounded_phase1_eq(
             .zip(bsf.needs_artificial.iter())
             .any(|(post, orig)| post != orig);
         let x_b = if needs_ftran {
-            match LuBasis::new_timed(&a_aug, &basis, options.max_etas, options.deadline) {
+            match LuBasis::new_with_options(&a_aug, &basis, options) {
                 Ok(mut bm) => {
                     let mut sv = SparseVec::from_dense(&b);
                     bm.ftran(&mut sv);

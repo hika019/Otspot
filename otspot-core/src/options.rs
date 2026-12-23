@@ -728,34 +728,6 @@ impl Default for SolverOptions {
 }
 
 impl SolverOptions {
-    /// Materialize `timeout_secs` into an absolute `deadline` (clearing
-    /// `timeout_secs`), returning `None` when nothing needs converting.
-    ///
-    /// Entry wrappers that stamp `stats.deadline_triggered` must do this
-    /// BEFORE solving and evaluate [`Self::external_stop_requested`] on the
-    /// materialized options: the raw caller options may carry only
-    /// `timeout_secs` (deadline = None), for which the clock check is blind
-    /// even though the inner layers time out against the derived deadline
-    /// (timeout_secs=0.0 must report deadline_triggered=true).
-    pub(crate) fn materialize_deadline(&self) -> Option<SolverOptions> {
-        if self.deadline.is_none() {
-            if let Some(secs) = self.timeout_secs {
-                // Invalid values (negative / non-finite) are left for
-                // `validate()` downstream; converting them here would panic in
-                // Duration::from_secs_f64 before validation can reject them.
-                if !secs.is_finite() || secs < 0.0 {
-                    return None;
-                }
-                let mut o = self.clone();
-                o.deadline =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
-                o.timeout_secs = None;
-                return Some(o);
-            }
-        }
-        None
-    }
-
     /// Whether the caller-visible stop condition is external: the wall-clock
     /// deadline expired or the cancel flag fired. Distinguishes an honest
     /// `Timeout` from an internal stop (`Stalled`/`MaxIterations`).
@@ -769,6 +741,12 @@ impl SolverOptions {
     }
 
     pub(crate) fn projected_stop_requested(&self) -> bool {
+        if let Some(ctx) = &self.solve_context {
+            return matches!(
+                ctx.check_cancel_and_deadline(),
+                Err(otspot_num::StopReason::Cancelled | otspot_num::StopReason::DeadlineExceeded)
+            );
+        }
         self.worker_lease
             .as_ref()
             .is_some_and(|lease| lease.external_stop_requested())
@@ -931,6 +909,57 @@ impl SolverOptions {
         Ok(self)
     }
 
+    fn relative_timeout(&self) -> Option<std::time::Duration> {
+        let secs = self.timeout_secs.filter(|s| s.is_finite() && *s >= 0.)?;
+        // An unrepresentable deadline must not turn into an unlimited solve.
+        Some(
+            std::time::Duration::try_from_secs_f64(secs)
+                .ok()
+                .filter(|&d| Instant::now().checked_add(d).is_some())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn local_deadline(&self) -> Option<Instant> {
+        let Some(duration) = self.relative_timeout() else {
+            return self.deadline;
+        };
+        let now = Instant::now();
+        let deadline = now.checked_add(duration).unwrap_or(now);
+        Some(self.deadline.map_or(deadline, |d| d.min(deadline)))
+    }
+
+    /// Public entries create one scope. Child solves borrow the projection
+    /// and its worker reservation, even when the pool is fully occupied.
+    pub(crate) fn for_solve(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        let mut options = Cow::Borrowed(self);
+        if self
+            .timeout_secs
+            .is_some_and(|secs| secs.is_finite() && secs >= 0.)
+        {
+            options.to_mut().deadline = self.local_deadline();
+            options.to_mut().timeout_secs = None;
+        }
+        if self.threads != self.effective_threads() {
+            options.to_mut().threads = self.effective_threads();
+        }
+        if self.solve_context.is_none() {
+            let out = options.to_mut();
+            let ctx = if out.worker_lease.is_some() {
+                out.kkt_context()
+            } else {
+                let ctx = out.to_solve_context();
+                // The root owns the full pool. A pre-existing stop leaves no
+                // worker to lease; keep the route's original stop reporting.
+                out.worker_lease = ctx.try_acquire_workers(out.threads).ok().map(Arc::new);
+                ctx
+            };
+            out.solve_context = Some(ctx);
+        }
+        options
+    }
+
     pub(crate) fn effective_threads(&self) -> usize {
         self.worker_lease
             .as_ref()
@@ -950,7 +979,9 @@ impl SolverOptions {
     }
 
     pub(crate) fn remaining_work(&self) -> Option<u64> {
-        self.solve_context.as_ref()?.remaining_work()
+        let parent = self.solve_context.as_ref()?;
+        parent.work_limit()?;
+        parent.remaining_work()
     }
 
     /// A projected iteration is spent once, including across retries and siblings.
@@ -1006,10 +1037,8 @@ impl SolverOptions {
     /// deadline/timeout, worker (`threads`), and work (`max_iters`) caps.
     pub fn to_scope_budget(&self) -> otspot_num::ScopeBudget {
         let mut budget = otspot_num::ScopeBudget::new().with_worker_limit(self.threads.max(1));
-        if let Some(secs) = self.timeout_secs {
-            if secs.is_finite() && secs >= 0.0 {
-                budget = budget.with_timeout(std::time::Duration::from_secs_f64(secs));
-            }
+        if let Some(timeout) = self.relative_timeout() {
+            budget = budget.with_timeout(timeout);
         }
         if let Some(deadline) = self.deadline {
             budget = budget.with_deadline(deadline);
@@ -1073,15 +1102,7 @@ impl SolverOptions {
         ctx.check()?;
         let mut out = self.clone();
 
-        let self_timeout_dl = self
-            .timeout_secs
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(|s| Instant::now() + std::time::Duration::from_secs_f64(s));
-        let self_dl = match (self.deadline, self_timeout_dl) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let self_dl = self.local_deadline();
         let effective_dl = match (ctx.system_deadline(), self_dl) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -1931,3 +1952,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod entry_tests;

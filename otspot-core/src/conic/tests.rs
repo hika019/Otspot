@@ -6740,3 +6740,108 @@ fn fraction_to_boundary_update_keeps_cone_interior() {
 }
 
 mod original_gap;
+
+#[test]
+fn misocp_resource_failure_keeps_incumbent_without_proof() {
+    let result = with_node_plan(
+        vec![None, None, Some(SolveStatus::ResourceExhausted)],
+        || {
+            solve_misocp(
+                &half_int_lp(),
+                &ConicOptions::default(),
+                &BbOptions::default(),
+            )
+        },
+    );
+    assert_eq!(result.status, SolveStatus::ResourceExhausted);
+    assert_eq!(result.x, vec![1.]);
+    assert_eq!(result.objective, 1.);
+}
+
+#[test]
+fn mixed_integer_search_shares_the_parent_across_relaxations() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let opts = ConicOptions::default();
+    let parent = SolveContext::root(ScopeBudget::new().with_worker_limit(1).with_work_limit(1));
+    let run = || solve_misocp_with_context(&half_int_lp(), &opts, &BbOptions::default(), &parent);
+    let stopped = run();
+    assert_eq!(stopped.status, SolveStatus::MaxIterations);
+    assert_eq!(stopped.nodes, 1);
+    assert_eq!(parent.work_used(), 1);
+    assert_eq!(parent.active_workers(), 0);
+    assert!(parent.memory_peak_bytes() > 0);
+    assert_eq!(parent.memory_used_bytes(), 0);
+    assert_eq!(run().nodes, 0);
+
+    let search = opts.search_context();
+    assert_eq!(search.remaining_work(), None);
+    let solved = solve_misocp_with_context(&half_int_lp(), &opts, &BbOptions::default(), &search);
+    assert_eq!(solved.status, SolveStatus::Optimal);
+    assert_eq!(solved.x, vec![1.0]);
+    assert_eq!(solved.nodes, 3);
+    assert!(search.work_used() >= solved.nodes as u64);
+    assert!(search.memory_peak_bytes() > 0);
+    assert_eq!(search.memory_used_bytes(), 0);
+}
+
+#[test]
+fn qcqp_and_miqcp_share_one_worker_and_refuse_zero_memory() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let opts = ConicOptions::default();
+    let (qp, expected) = box_diag_qcqp(2);
+    let parent = SolveContext::root(ScopeBudget::new().with_worker_limit(1));
+    let held = parent.try_acquire_workers(1).unwrap();
+    let run = || solve_qcqp_with_context(&qp, &opts, &parent);
+    assert_eq!(run().status, SolveStatus::ResourceExhausted);
+    drop(held);
+    let result = run();
+    assert_eq!(result.status, SolveStatus::Optimal);
+    assert!((result.objective - expected).abs() < opts.tol * (1. + expected.abs()));
+    assert_eq!(parent.active_workers(), 0);
+    let small = parent.child(ScopeBudget::new().with_memory_limit_bytes(0));
+    let denied = solve_miqcp_with_context(
+        &qp,
+        &[0],
+        &[0.],
+        &[10.],
+        &opts,
+        &BbOptions::default(),
+        &small,
+    );
+    assert_eq!(denied.status, SolveStatus::ResourceExhausted);
+    assert_eq!(denied.nodes, 1);
+    assert_eq!(small.memory_used_bytes(), 0);
+    assert_eq!(parent.active_workers(), 0);
+}
+
+#[test]
+fn invalid_conic_inputs_precede_cancelled_search() {
+    let opts = ConicOptions::default();
+    let parent = opts.search_context();
+    parent.cancel();
+    let bb = BbOptions::default();
+    let mut mixed = half_int_lp();
+    mixed.int_lb.clear();
+    assert!(matches!(
+        solve_misocp_with_context(&mixed, &opts, &bb, &parent).status,
+        SolveStatus::NotSupported(_)
+    ));
+    mixed.base.c.clear();
+    assert!(matches!(
+        solve_socp_with_context(&mixed.base, &opts, &parent).status,
+        SolveStatus::NotSupported(_)
+    ));
+    let (mut qp, _) = box_diag_qcqp(1);
+    assert!(matches!(
+        solve_miqcp_with_context(&qp, &[1], &[0.], &[1.], &opts, &bb, &parent).status,
+        SolveStatus::NotSupported(_)
+    ));
+    qp.q0.clear();
+    assert!(matches!(
+        solve_qcqp_with_context(&qp, &opts, &parent).status,
+        SolveStatus::NotSupported(_)
+    ));
+    assert_eq!(parent.memory_peak_bytes(), 0);
+}
+
+mod shared;

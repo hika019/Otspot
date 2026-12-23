@@ -29,6 +29,8 @@ pub(crate) const IPM_EPS_NOISE_FLOOR: f64 = 100.0 * f64::EPSILON;
 
 /// Ruiz scaling 付き IP-PMM。
 pub fn solve_qp_ippmm(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
     if let Some(stop) = super::projected_stop(options) {
         return stop;
     }

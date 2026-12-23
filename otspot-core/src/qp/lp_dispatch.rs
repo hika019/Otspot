@@ -49,22 +49,12 @@ fn timeout_result_lp_dispatch(options: &SolverOptions) -> SolverResult {
 }
 
 pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
-    let opts_with_deadline;
-    let options: &SolverOptions = if options.deadline.is_none() {
-        if let Some(secs) = options.timeout_secs {
-            opts_with_deadline = {
-                let mut o = options.clone();
-                o.deadline = Some(Instant::now() + std::time::Duration::from_secs_f64(secs));
-                o.timeout_secs = None;
-                o
-            };
-            &opts_with_deadline
-        } else {
-            options
-        }
-    } else {
-        options
-    };
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
+    if let Some(mut stop) = super::projected_stop(options) {
+        stop.stats.route = SolveRoute::LpForwardedFromQp;
+        return stop;
+    }
 
     let lp = match LpProblem::new_general(
         problem.c.clone(),
@@ -235,7 +225,7 @@ fn solve_reduced_lp_from_qp(
     };
     if (raw.status == SolveStatus::NumericalError
         || (raw.status == SolveStatus::SuboptimalSolution && raw.solution.is_empty()))
-        && options.deadline.is_none_or(|d| Instant::now() < d)
+        && options.stop_status().is_none()
     {
         let mut fallback_opts = options.clone();
         fallback_opts.presolve = false;
@@ -325,7 +315,7 @@ fn solve_reduced_lp_from_qp(
             ..raw_timing
         });
         if postsolved_lp_needs_direct_retry(&lifted, original_lp, options)
-            && options.deadline.is_none_or(|d| Instant::now() < d)
+            && options.stop_status().is_none()
         {
             let keep_lifted = lifted.clone();
             let mut fallback_opts = options.clone();
@@ -379,7 +369,7 @@ fn solve_lp_backend_no_presolve_with_gate(
                     | SolveStatus::Stalled
                     | SolveStatus::MaxIterations
             )
-            || options.deadline.is_some_and(|d| Instant::now() >= d)
+            || options.stop_status().is_some()
             || matches!(ipm.status, SolveStatus::Infeasible | SolveStatus::Unbounded)
         {
             ipm

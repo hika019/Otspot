@@ -32,38 +32,46 @@ impl MisocpProblem {
     /// invalid-input `NotSupported`.
     pub fn validate(&self) -> Result<(), String> {
         self.base.validate()?;
-        if self.int_lb.len() != self.integers.len() {
-            return Err(format!(
-                "int_lb length {} != integers length {}",
-                self.int_lb.len(),
-                self.integers.len()
-            ));
-        }
-        if self.int_ub.len() != self.integers.len() {
-            return Err(format!(
-                "int_ub length {} != integers length {}",
-                self.int_ub.len(),
-                self.integers.len()
-            ));
-        }
-        let n = self.base.n();
-        for (k, &j) in self.integers.iter().enumerate() {
-            if j >= n {
-                return Err(format!("integers[{k}] = {j} out of range (n = {n})"));
-            }
-        }
-        for (k, &v) in self.int_lb.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(format!("int_lb[{k}] is not finite: {v}"));
-            }
-        }
-        for (k, &v) in self.int_ub.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(format!("int_ub[{k}] is not finite: {v}"));
-            }
-        }
-        Ok(())
+        validate_integer_data(self.base.n(), &self.integers, &self.int_lb, &self.int_ub)
     }
+}
+
+fn validate_integer_data(
+    n: usize,
+    integers: &[usize],
+    int_lb: &[f64],
+    int_ub: &[f64],
+) -> Result<(), String> {
+    if int_lb.len() != integers.len() {
+        return Err(format!(
+            "int_lb length {} != integers length {}",
+            int_lb.len(),
+            integers.len()
+        ));
+    }
+    if int_ub.len() != integers.len() {
+        return Err(format!(
+            "int_ub length {} != integers length {}",
+            int_ub.len(),
+            integers.len()
+        ));
+    }
+    for (k, &j) in integers.iter().enumerate() {
+        if j >= n {
+            return Err(format!("integers[{k}] = {j} out of range (n = {n})"));
+        }
+    }
+    for (k, &v) in int_lb.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("int_lb[{k}] is not finite: {v}"));
+        }
+    }
+    for (k, &v) in int_ub.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("int_ub[{k}] is not finite: {v}"));
+        }
+    }
+    Ok(())
 }
 
 /// Result of a mixed-integer conic solve.
@@ -93,11 +101,8 @@ pub struct BbOptions {
     pub max_nodes: usize,
     /// Optimality gap tolerance for pruning.
     pub gap_tol: f64,
-    /// Wall-clock deadline for the branch-and-bound loop, checked once per
-    /// node before the relaxation is solved. `None` disables the check
-    /// (bounded only by `max_nodes`). Independent of [`ConicOptions::deadline`],
-    /// which bounds each node's own interior-point iterations; callers should
-    /// normally set both to the same instant.
+    /// Applies throughout the search, including within node relaxations.
+    /// The earlier of this and [`ConicOptions::deadline`] wins.
     pub deadline: Option<std::time::Instant>,
 }
 
@@ -145,9 +150,7 @@ thread_local! {
     /// pattern). `Some(n)` deterministically forces the deadline branch to
     /// fire once `nodes >= n`, regardless of `BbOptions::deadline` or
     /// wall-clock jitter; `None` (the default) leaves the real deadline check
-    /// as the sole trigger. B&B is single-threaded and depends only on
-    /// `prob`/`opts` (not on `bb.deadline`, which the node relaxations never
-    /// see), so two runs with identical `prob`/`opts` visit the exact same
+    /// as the sole trigger. With no real deadline, two runs visit the same
     /// node sequence -- this lets a test reproduce "deadline hit mid-search,
     /// incumbent kept" deterministically instead of racing a wall clock
     /// against CPU/OS jitter (see `misocp_mid_search_deadline_keeps_incumbent`).
@@ -339,6 +342,7 @@ fn solve_node(
     ub: &[f64],
     root: &Equilibrator,
     opts: &ConicOptions,
+    memory: otspot_num::SolveContext,
 ) -> super::ConicResult {
     let raw = build_relaxation(&prob.base, lb, ub, &prob.integers);
     let l = prob.base.cone.l;
@@ -359,7 +363,7 @@ fn solve_node(
     eq.e_g.extend_from_slice(&root.e_g[l..]);
     let scaled = eq.scale_problem(&raw);
     // Node relaxations need the plain data-driven start (no Mehrotra balancing).
-    let result = ipm::solve_in_context(&scaled, opts, false, opts.kkt_context(None), (&raw, &eq));
+    let result = ipm::solve_in_context(&scaled, opts, false, memory, (&raw, &eq));
     eq.unscale_result(&raw, opts.tol, result)
 }
 
@@ -475,48 +479,64 @@ fn rounded_candidate(
 /// ([`solve_miqcp`] and the Model layer refuse a clamped result before building
 /// the `MisocpProblem`); a future direct caller must perform the same check.
 ///
-/// Node outcomes are classified, not collapsed into one "prune" bucket:
-/// `Infeasible` prunes only with a Farkas certificate (`infeas_cert`);
-/// `Unbounded` with a verified improving ray (`primal_ray`) propagates only
-/// once every integer variable is already fixed *to an integer value* in this
-/// node (otherwise the ray says nothing about integer-feasibility and the
-/// node is bisected further instead; a fixing at a non-integer value — only
-/// reachable from a caller-supplied root `int_lb`/`int_ub`, since branching
-/// itself always fixes at integers — has no integer point at all and prunes
-/// as infeasible); anything else (`NumericalError`, an unproven
-/// `Infeasible`/`Unbounded`, `MaxIterations`, `NotSupported`) is a
-/// **numerical failure**, pruned but counted so an empty search never
-/// proves false infeasibility. `Timeout` on a node stops the whole search.
-///
-/// Final status without an incumbent: `Timeout` > `MaxIterations` >
-/// `NumericalError` > `Infeasible`. With an incumbent: `Timeout` > `Optimal`
-/// (full exhaustion, no numerical failures) > `SuboptimalSolution`; both
-/// `Infeasible` and `Optimal` defer to `Timeout` under an observed external
-/// stop since both rest on the same `proven` signal.
+/// Infeasibility requires a Farkas certificate or an empty integer domain.
+/// A verified improving ray proves unboundedness only after all integer
+/// variables are fixed at integer values. Otherwise the search branches.
+/// Unresolved nodes prevent an optimality or infeasibility claim.
+/// A budget stop retains the verified integer incumbent when available.
 pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -> MisocpResult {
-    if let Err(e) = prob
-        .validate()
-        .and_then(|()| opts.validate())
-        .and_then(|()| bb.validate())
-    {
-        return MisocpResult {
-            status: SolveStatus::NotSupported(e),
-            objective: f64::NAN,
-            x: vec![],
-            nodes: 0,
-        };
+    solve_misocp_with_context(prob, opts, bb, &opts.search_context())
+}
+
+/// Share the parent's limits across all relaxations.
+pub fn solve_misocp_with_context(
+    prob: &MisocpProblem,
+    opts: &ConicOptions,
+    bb: &BbOptions,
+    parent: &otspot_num::SolveContext,
+) -> MisocpResult {
+    match admit_search(prob.validate(), opts, bb, parent) {
+        Ok((opts, control)) => solve_misocp_admitted(prob, &opts, bb, &control),
+        Err(result) => result,
     }
-    if opts.stop_requested()
-        || bb
-            .deadline
-            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-    {
-        return MisocpResult {
-            status: SolveStatus::Timeout,
-            objective: f64::INFINITY,
-            x: vec![],
-            nodes: 0,
-        };
+}
+
+fn empty_search(status: SolveStatus) -> MisocpResult {
+    let objective = if matches!(status, SolveStatus::NotSupported(_)) {
+        f64::NAN
+    } else {
+        f64::INFINITY
+    };
+    MisocpResult {
+        status,
+        objective,
+        x: vec![],
+        nodes: 0,
+    }
+}
+
+fn admit_search(
+    valid: Result<(), String>,
+    opts: &ConicOptions,
+    bb: &BbOptions,
+    parent: &otspot_num::SolveContext,
+) -> Result<(ConicOptions, crate::SolverOptions), MisocpResult> {
+    valid
+        .and_then(|()| bb.validate())
+        .map_err(|e| empty_search(SolveStatus::NotSupported(e)))?;
+    let mut search = opts.clone();
+    search.deadline = opts.deadline.into_iter().chain(bb.deadline).min();
+    search.admit(parent).map_err(empty_search)
+}
+
+fn solve_misocp_admitted(
+    prob: &MisocpProblem,
+    opts: &ConicOptions,
+    bb: &BbOptions,
+    control: &crate::SolverOptions,
+) -> MisocpResult {
+    if let Some(status) = control.stop_status() {
+        return empty_search(status);
     }
     let mut incumbent_obj = f64::INFINITY;
     let mut incumbent_x: Vec<f64> = Vec::new();
@@ -538,7 +558,7 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
     }
 
     while let Some((lb, ub)) = stack.pop() {
-        let deadline_hit = bb.deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        let deadline_hit = control.external_stop_requested();
         // Test-only: force the same branch deterministically at a chosen
         // node count instead of a wall-clock instant (see `DEADLINE_AFTER_NODE`).
         #[cfg(test)]
@@ -548,13 +568,16 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
             timed_out = true;
             break;
         }
-        if nodes >= bb.max_nodes {
+        if nodes >= bb.max_nodes || control.remaining_work() == Some(0) {
             node_limited = true;
             break;
         }
         nodes += 1;
+        let node = control
+            .kkt_context()
+            .child(otspot_num::ScopeBudget::new().with_work_limit(opts.max_iter as u64));
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut res = solve_node(prob, &lb, &ub, &equil, opts);
+        let mut res = solve_node(prob, &lb, &ub, &equil, opts, node);
         // Test-only: force this node's status (dropping certificates) to inject
         // a deterministic, non-certificate node failure (see `NODE_STATUS_PLAN`).
         #[cfg(test)]
@@ -567,6 +590,22 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
             res.primal_ray = None;
         }
         match res.status {
+            SolveStatus::ResourceExhausted => {
+                return MisocpResult {
+                    status: if control.external_stop_requested() {
+                        SolveStatus::Timeout
+                    } else {
+                        SolveStatus::ResourceExhausted
+                    },
+                    objective: incumbent_obj,
+                    x: incumbent_x,
+                    nodes,
+                }
+            }
+            SolveStatus::MaxIterations if control.remaining_work() == Some(0) => {
+                node_limited = true;
+                break;
+            }
             SolveStatus::Optimal => {}
             SolveStatus::Unbounded if res.primal_ray.is_some() => {
                 // A verified ray certifies the *relaxation* unbounded, not the
@@ -579,7 +618,9 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
                         // 証明受理直前の stop check: 関数 doc の contract 参照
                         // (この分岐は直接 return するため通常の node-top
                         // チェックの機会がない, )。
-                        if should_stop_before_unbounded_return(opts) {
+                        if should_stop_before_unbounded_return(opts)
+                            || control.external_stop_requested()
+                        {
                             timed_out = true;
                             break;
                         }
@@ -660,7 +701,7 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
             SolveStatus::MaxIterations
         } else if numerical_failures > 0 {
             SolveStatus::NumericalError
-        } else if opts.stop_requested() {
+        } else if control.external_stop_requested() {
             // 証明受理直前の stop check: 関数 doc の contract 参照。
             SolveStatus::Timeout
         } else {
@@ -677,7 +718,7 @@ pub fn solve_misocp(prob: &MisocpProblem, opts: &ConicOptions, bb: &BbOptions) -
     MisocpResult {
         // `proven` shares the same stop-check backstop as the no-incumbent
         // `Infeasible` branch above (contract: 関数 doc 参照, P2-A).
-        status: if timed_out || (proven && opts.stop_requested()) {
+        status: if timed_out || (proven && control.external_stop_requested()) {
             SolveStatus::Timeout
         } else if proven {
             SolveStatus::Optimal
@@ -705,16 +746,28 @@ pub fn solve_miqcp(
     opts: &ConicOptions,
     bb: &BbOptions,
 ) -> MisocpResult {
+    solve_miqcp_with_context(qp, integers, lb, ub, opts, bb, &opts.search_context())
+}
+
+/// Convert the QCQP and solve under one shared search budget.
+pub fn solve_miqcp_with_context(
+    qp: &QcqpProblem,
+    integers: &[usize],
+    lb: &[f64],
+    ub: &[f64],
+    opts: &ConicOptions,
+    bb: &BbOptions,
+    parent: &otspot_num::SolveContext,
+) -> MisocpResult {
+    let valid =
+        super::qcqp::validate_dims(qp).and_then(|()| validate_integer_data(qp.n, integers, lb, ub));
+    let (opts, control) = match admit_search(valid, opts, bb, parent) {
+        Ok(admitted) => admitted,
+        Err(result) => return result,
+    };
     let (base, _nvar, convexity_unproven) = match to_conic(qp) {
         Ok(v) => v,
-        Err(e) => {
-            return MisocpResult {
-                status: SolveStatus::NotSupported(e),
-                objective: f64::NAN,
-                x: vec![],
-                nodes: 0,
-            }
-        }
+        Err(e) => return empty_search(SolveStatus::NotSupported(e)),
     };
     // Branch-and-bound soundness requires every node's conic relaxation to be
     // a *valid* relaxation of the QCQP: bounds and pruning all rest on it. When
@@ -738,13 +791,16 @@ pub fn solve_miqcp(
             nodes: 0,
         };
     }
+    if let Err(e) = base.validate() {
+        return empty_search(SolveStatus::NotSupported(e));
+    }
     let mp = MisocpProblem {
         base,
         integers: integers.to_vec(),
         int_lb: lb.to_vec(),
         int_ub: ub.to_vec(),
     };
-    let mut res = solve_misocp(&mp, opts, bb);
+    let mut res = solve_misocp_admitted(&mp, &opts, bb, &control);
     // Truncate epigraph variable if present.
     if res.x.len() > qp.n {
         res.x.truncate(qp.n);

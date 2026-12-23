@@ -1,30 +1,36 @@
-//! 基底行列の定期的な再因子分解サポート
-//!
-//! eta ファイルが蓄積して数値精度が低下した際に、
-//! 基底行列を最初から LU 分解し直す機能を提供する。
+//! Refactor under the current LP budget. A rejected trial keeps the old basis live.
 
 use super::lu::LuFactorization;
 use otspot_num::sparse::CscMatrix;
-use otspot_num::SolverError;
+use otspot_num::{MemoryLease, ScopeBudget, SolveContext, SolverError, StopReason};
 use std::time::Instant;
 
-/// deadline 付き基底行列再因子分解
-///
-/// # timeout audit fix
-/// Simplex 反復中の LU 再因子分解 (refactor_if_needed) は O(m²〜m³) になりうる。
-/// deadline を factorize_timed に渡すことで大規模問題でのハングを防止する。
-///
-/// # 引数
-/// - `a`: 全制約行列（CSC 形式）
-/// - `basis`: 現在の基底変数インデックス列
-/// - `deadline`: 打ち切り時刻。None は無制限
-///
-/// # エラー
-/// LU 分解が失敗（特異）または deadline 超過した場合は `Err` を返す
-pub(crate) fn refactor_timed(
+pub(super) fn refactor_timed(
     a: &CscMatrix,
     basis: &[usize],
     deadline: Option<Instant>,
-) -> Result<LuFactorization, SolverError> {
-    LuFactorization::factorize_timed(a, basis, deadline)
+    parent: &SolveContext,
+    flags: &[std::sync::Arc<std::sync::atomic::AtomicBool>],
+) -> Result<(LuFactorization, MemoryLease), SolverError> {
+    let ctx = parent.child_from_system_budget(
+        ScopeBudget {
+            deadline,
+            ..Default::default()
+        },
+        flags.iter().cloned(),
+    );
+    let stopped = || {
+        deadline.is_some_and(|d| Instant::now() >= d) || ctx.check_cancel_and_deadline().is_err()
+    };
+    if stopped() {
+        return Err(SolverError::DeadlineExceeded);
+    }
+    let result = LuFactorization::build(a, basis, &ctx, &stopped);
+    if result.is_err() && ctx.stop_reason() == Some(StopReason::MemoryBudgetExceeded) {
+        parent.record_stop(StopReason::MemoryBudgetExceeded);
+    }
+    if stopped() {
+        return Err(SolverError::DeadlineExceeded);
+    }
+    result
 }

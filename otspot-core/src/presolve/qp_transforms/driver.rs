@@ -67,7 +67,12 @@ pub fn run_qp_presolve_phase1(prob: &QpProblem, opts: &SolverOptions) -> QpPreso
         };
     }
 
-    let mut ws = Workspace::from_problem(prob);
+    let Some(_workspace) = super::super::workspace::Layout::Quadratic.reserve(opts, &prob.a) else {
+        return QpPresolveResult::no_reduction(prob);
+    };
+    let Some(mut ws) = Workspace::from_problem_controlled(prob, opts) else {
+        return QpPresolveResult::no_reduction(prob);
+    };
     let deadline = opts.deadline;
 
     let max_iter_pass = opts.presolve_max_pass;

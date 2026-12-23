@@ -5,7 +5,7 @@
 //! Falls back to direct LDL+IR only when CG returns NaN/Inf.
 //! Unconverged best-effort solutions are refined downstream by `refine_dual_lsq`.
 
-use crate::qp::aat::{build_aat_upper_csc, AAT_REG_FACTOR};
+use crate::qp::aat::{factor_aat, AAT_REG_FACTOR};
 use crate::qp::kkt_resid;
 use crate::qp::problem::QpProblem;
 use crate::qp::FX_TOL;
@@ -166,12 +166,12 @@ fn solve_aat_cg_until(
         }
         if rdr_new <= CG_TOL_SQ * r0_sq {
             converged = true;
-            best_y = y.clone();
+            best_y.clone_from(&y);
             break;
         }
         if rdr_new < best_rdr {
             best_rdr = rdr_new;
-            best_y = y.clone();
+            best_y.clone_from(&y);
         }
         let beta = rdr_new / rdr;
         for i in 0..m_sub {
@@ -207,11 +207,13 @@ fn solve_aat_direct_ir(
     if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return None;
     }
-    let aat = build_aat_upper_csc(a_sub, n, m_sub)?;
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
-        return None;
-    }
-    let mut factor = crate::qp::postsolve::lsq_factor(aat, opts)?;
+    let (_, _, scope) = crate::qp::postsolve::factor_settings(opts);
+    // Aᵀy and residual, RHS accumulator and four m-vectors for the correction.
+    let bytes = n
+        .checked_mul(size_of::<[TwoFloat; 2]>())?
+        .checked_add(m_sub.checked_mul(size_of::<TwoFloat>() + size_of::<[f64; 4]>())?)?;
+    let _scratch = scope.try_reserve_memory(bytes).ok()?;
+    let mut factor = factor_aat(a_sub, None, opts)?;
 
     let build_rhs = |v_dd: &[TwoFloat]| -> Vec<f64> {
         let mut acc: Vec<TwoFloat> = vec![zero; m_sub];
@@ -299,13 +301,66 @@ fn solve_aat(
     opts: Option<&crate::SolverOptions>,
 ) -> Option<Vec<f64>> {
     // CG — upper limit = m_sub (Krylov theory: converges in ≤ dim, exact arithmetic).
+    // RHS in double-double, plus r, row_sq, y, p, best_y, Ap and the n-vector tmp.
+    let scratch = m_sub
+        .checked_mul(size_of::<twofloat::TwoFloat>() + size_of::<[f64; 6]>())?
+        .checked_add(n.checked_mul(size_of::<f64>())?)?;
+    let (_, _, ctx) = crate::qp::postsolve::factor_settings(opts);
+    let lease = ctx.try_reserve_memory(scratch).ok()?;
     let (y_cg, _converged) = solve_aat_cg_until(a_sub, n, m_sub, target_dd, || {
         opts.is_some_and(crate::SolverOptions::external_stop_requested)
     });
     if y_cg.is_some() {
         return y_cg;
     }
+    drop(lease);
     solve_aat_direct_ir(a_sub, n, m_sub, target_dd, opts)
+}
+
+fn free_matrix(
+    a: &CscMatrix,
+    free_row_local: &[usize],
+    m_free: usize,
+    workspace: &mut otspot_num::MemoryLease,
+) -> Option<CscMatrix> {
+    let n = a.ncols();
+    let m = a.nrows();
+    let entries = a
+        .row_ind()
+        .iter()
+        .filter(|&&i| free_row_local[i] != usize::MAX)
+        .count();
+    let sparse = entries
+        .checked_mul(size_of::<(usize, f64)>())?
+        .checked_add(n.checked_add(1)?.checked_mul(size_of::<usize>())?)?;
+    workspace
+        .try_grow(
+            sparse
+                .checked_add(n.checked_mul(size_of::<twofloat::TwoFloat>())?)?
+                .checked_add(m.checked_mul(size_of::<f64>())?)?,
+        )
+        .ok()?;
+    let mut a_free_col_ptr = vec![0usize; n + 1];
+    let mut a_free_row_ind: Vec<usize> = Vec::with_capacity(entries);
+    let mut a_free_values: Vec<f64> = Vec::with_capacity(entries);
+    for col in 0..n {
+        for k in a.col_ptr()[col]..a.col_ptr()[col + 1] {
+            let orig_row = a.row_ind()[k];
+            let local_row = free_row_local[orig_row];
+            if local_row != usize::MAX {
+                a_free_row_ind.push(local_row);
+                a_free_values.push(a.values()[k]);
+            }
+        }
+        a_free_col_ptr[col + 1] = a_free_row_ind.len();
+    }
+    Some(CscMatrix::from_raw_parts(
+        m_free,
+        n,
+        a_free_col_ptr,
+        a_free_row_ind,
+        a_free_values,
+    ))
 }
 
 pub(crate) fn compute_lsq_dual_y(
@@ -319,12 +374,15 @@ pub(crate) fn compute_lsq_dual_y(
     if m == 0 || result.solution.len() != n {
         return None;
     }
-    // 規模ガードは固定 size proxy で行わない: 主経路は matrix-free CG (solve_aat_cg、
-    // AAT 非構築で OOM 無縁)、CG 失敗時のみ direct LDL fallback が build_aat の
-    // memory_budget と factorize_budget の L_nnz 予算で skip 判定する。
     if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return None;
     }
+    let (_, _, scope) = crate::qp::postsolve::factor_settings(opts);
+    // Qx, bound contribution, target, projection intervals, fixed y and Ax.
+    let base = n
+        .checked_mul(size_of::<[TwoFloat; 2]>() + size_of::<f64>())?
+        .checked_add(m.checked_mul(size_of::<[f64; 3]>() + size_of::<Option<f64>>())?)?;
+    let mut workspace = scope.try_reserve_memory(base).ok()?;
     let x = &result.solution;
 
     let zero_dd = TwoFloat::from(0.0);
@@ -444,6 +502,9 @@ pub(crate) fn compute_lsq_dual_y(
         return solve_aat(&problem.a, n, m, &target_dd, opts);
     }
 
+    workspace
+        .try_grow(m.checked_mul(size_of::<[usize; 2]>())?)
+        .ok()?;
     let mut free_row_local = vec![usize::MAX; m];
     let mut free_rows: Vec<usize> = Vec::with_capacity(m - n_fixed);
     for (i, fy) in fixed_y.iter().enumerate() {
@@ -457,23 +518,7 @@ pub(crate) fn compute_lsq_dual_y(
         return Some(collect_fixed_duals(fixed_y));
     }
 
-    let mut a_free_col_ptr = vec![0usize; n + 1];
-    let mut a_free_row_ind: Vec<usize> = Vec::new();
-    let mut a_free_values: Vec<f64> = Vec::new();
-    for col in 0..n {
-        for k in problem.a.col_ptr()[col]..problem.a.col_ptr()[col + 1] {
-            let orig_row = problem.a.row_ind()[k];
-            let local_row = free_row_local[orig_row];
-            if local_row != usize::MAX {
-                a_free_row_ind.push(local_row);
-                a_free_values.push(problem.a.values()[k]);
-            }
-        }
-        a_free_col_ptr[col + 1] = a_free_row_ind.len();
-    }
-    let a_free =
-        CscMatrix::from_raw_parts(m_free, n, a_free_col_ptr, a_free_row_ind, a_free_values);
-
+    let a_free = free_matrix(&problem.a, &free_row_local, m_free, &mut workspace)?;
     let mut target_adj_dd = target_dd.clone();
     for col in 0..n {
         for k in problem.a.col_ptr()[col]..problem.a.col_ptr()[col + 1] {
@@ -491,6 +536,10 @@ pub(crate) fn compute_lsq_dual_y(
         None => return solve_aat(&problem.a, n, m, &target_dd, opts),
     };
 
+    // The CG scratch has been released, but y_free lives alongside y_full.
+    workspace
+        .try_grow(m_free.checked_mul(size_of::<f64>())?)
+        .ok()?;
     let mut y_full = vec![0.0_f64; m];
     for (local_idx, &orig_row) in free_rows.iter().enumerate() {
         y_full[orig_row] = y_free[local_idx];
@@ -727,5 +776,26 @@ mod comp_slackness_tests {
             y_dl.iter().all(|v| v.abs() < 1e-12),
             "past-deadline CG must abort before any update (y≈0): y={y_dl:?}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_cg_scratch_refusal_does_not_poison_the_parent() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let a = CscMatrix::identity(1);
+    let target = [twofloat::TwoFloat::from(2.)];
+    for bytes in [0, 1024] {
+        let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(bytes));
+        let opts = crate::SolverOptions::default().with_context(&ctx).unwrap();
+        let y = solve_aat(&a, 1, 1, &target, Some(&opts));
+        if bytes == 0 {
+            assert!(y.is_none());
+        } else {
+            assert!((y.unwrap()[0] - 2.).abs() < 1e-9);
+            assert!(ctx.memory_peak_bytes() > 0);
+        }
+        assert!(ctx.check().is_ok());
+        assert_eq!(ctx.memory_used_bytes(), 0);
     }
 }

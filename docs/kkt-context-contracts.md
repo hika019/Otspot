@@ -6,7 +6,7 @@
 
 **判定**　[PR #183](https://github.com/hika019/Otspot/pull/183) の
 [階層的な予約と停止順位](../otspot-num/src/context.rs) を採用する。
-[LU の予約](../otspot-core/src/basis/lu.rs#L75) は先例になる。
+[LU の予約](../otspot-core/src/basis/lu.rs#L71) は先例になる。
 [LDL の既定値](../otspot-num/src/linalg/kkt_solver.rs) は因子ごとに L の 1 要素を 16 B として
 4 GiB 分を制限する。事前置換済みの数値 LDL には下記の共有予算も適用する。
 
@@ -35,24 +35,28 @@ ResourceExhausted で返せる情報は次のとおり。資源不足だけで O
 
 | 停止時に確認できたもの | 返却規則 |
 |---|---|
-| 検証済み候補なし | [QP](../otspot-core/src/qp/mod.rs#L242) と [MIP](../otspot-core/src/mip/parallel.rs#L365) の起動失敗に合わせて解を空、目的を +∞ とする。 |
+| 検証済み候補なし | [QP](../otspot-core/src/qp/mod.rs#L249) と [MIP](../otspot-core/src/mip/parallel.rs#L365) の起動失敗に合わせて解を空、目的を +∞ とする。 |
 | 元問題で可行性と目的を検証した候補あり | 停止状態を維持し、解と再計算した目的値を組で返せる。未検証の試行点では置き換えない。 |
 | 双対・下界・証明書あり | 元問題で独立に検証済みで対象範囲が有効なものだけ保持する。分枝中の全体下界には未処理ノードも含める。有効な上下界がそろわなければ gap は未確定とする。 |
 
-回帰検査は [予約失敗の巻き戻し](../otspot-num/src/context.rs#L1288)、
-[競合時の順位](../otspot-num/src/context.rs#L1395) と
-[LU の中断・解放](../otspot-core/src/basis/lu.rs#L875)。記号解析中の中断とメモリ上限は #116 の残課題とする。
+回帰検査は [予約失敗の巻き戻し](../otspot-num/src/context.rs#L1319)、
+[競合時の順位](../otspot-num/src/context.rs#L1426) と
+[LU の中断・解放](../otspot-core/src/basis/lu.rs#L745)。LU の記号解析は前後で停止を確認し、数値分解は列ごとに確認する。
 
 ### #125 の共有範囲
 
-`SolverOptions::with_context` で取得した実行枠と反復予算は、設定を複製しても共有する。
-単体法と IP-PMM は各反復、空でない無制約 QP の直接求解は 1 回を 1 単位とする。
-LP 分割、QP 再試行・多点開始、QCQP の緩和、MILP・MIQP の子問題も同じ残量を使う。
-SOCP は `solve_socp_with_context` で実行枠を 1 つ確保し、各反復を親に計上する。
-`ConicOptions::with_context` 単独では残量の取得後に親へ消費を通知できない。
+通常の求解入口は `SolverOptions::for_solve` または `ConicOptions::admit` で実行予算を用意する。
+Model の変換、LP 分割、QP 再試行・多点開始、整数探索の緩和は親の期限・取消・残量を引き継ぐ。
+複数の求解で親を共有するには `SolverOptions::with_context` または円錐系の `solve_*_with_context` を使う。
+`ConicOptions::with_context` 単独では親の残量を設定に写すだけで、消費を親へ通知しない。
 
-補正用 LDL の数値因子と求解用作業領域は同じメモリ予算を使う。
-CSC 組み立て、記号解析、CG の配列はこの予約に含まれない。補正内部の反復、前処理の変換、探索ノードは別の単位で扱う。
+単体法と IP-PMM、SOCP は各反復、空でない無制約 QP の直接求解は 1 回を 1 単位とする。
+補正内部の反復、前処理の変換、探索ノードの上限は別に扱う。
+[11 経路の回帰検査](../otspot-core/src/conic/tests/shared.rs) で予算切れと取消の優先順位を確認する。
+
+メモリ予約は LU の CSC・記号解析用作業領域・因子・基底更新、前処理の作業配列、
+QP 補正の AAT 組立・LDL 数値因子・CG 作業配列を含む。LU の fill は上界、AAT のマップは推定値で計上する。
+入力モデルの複製や LDL の記号解析内部など対象外の割当があり、RSS 全体の上限は保証しない。
 
 ### #116 の LDL 求解
 

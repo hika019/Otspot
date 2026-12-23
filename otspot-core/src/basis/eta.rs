@@ -81,35 +81,23 @@ pub(crate) fn add_eta_sparse(
 ) -> EtaMatrix {
     debug_assert!(pivot_element.is_finite() && pivot_element != 0.0);
     let inv_pivot = 1.0 / pivot_element;
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
-
-    // The leaving_row entry: 1/pivot
-    if inv_pivot.abs() > ZERO_TOL {
-        indices.push(leaving_row);
-        values.push(inv_pivot);
-    }
-
-    // Other non-zero entries: -pivot_col[i] / pivot_element
-    for (k, &idx) in pivot_col.indices().iter().enumerate() {
-        if idx == leaving_row {
-            continue;
-        }
-        let val = -pivot_col.values()[k] / pivot_element;
+    let mut indices = Vec::with_capacity(pivot_col.indices().len());
+    let mut values = Vec::with_capacity(pivot_col.indices().len());
+    for (&idx, &value) in pivot_col.indices().iter().zip(pivot_col.values()) {
+        let val = if idx == leaving_row {
+            inv_pivot
+        } else {
+            -value / pivot_element
+        };
         if val.abs() > ZERO_TOL {
             indices.push(idx);
             values.push(val);
         }
     }
-
-    // Sort by index for consistency
-    let mut pairs: Vec<(usize, f64)> = indices.into_iter().zip(values).collect();
-    pairs.sort_by_key(|&(idx, _)| idx);
-
     EtaMatrix {
         leaving_row,
-        indices: pairs.iter().map(|&(idx, _)| idx).collect(),
-        values: pairs.iter().map(|&(_, val)| val).collect(),
+        indices,
+        values,
     }
 }
 

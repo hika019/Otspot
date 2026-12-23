@@ -261,7 +261,14 @@ pub(crate) fn add_root_cuts(
         } else {
             CutKind::Mir
         };
-        let cuts = generate_round(&committed, &integer_mask, &res.solution, &ws.basis, kind);
+        let cuts = generate_in_context(
+            &committed,
+            &integer_mask,
+            &res.solution,
+            &ws.basis,
+            kind,
+            &cut_options(options, cut_deadline, None),
+        );
         if cuts.is_empty() {
             break;
         }
@@ -563,6 +570,7 @@ fn tree_cut_resolve(
     cold
 }
 
+#[cfg(test)]
 fn generate_round(
     lp: &LpProblem,
     integer_mask: &[bool],
@@ -570,6 +578,27 @@ fn generate_round(
     basis: &[usize],
     kind: CutKind,
 ) -> Vec<CutRow> {
+    generate_in_context(
+        lp,
+        integer_mask,
+        x_star,
+        basis,
+        kind,
+        &SolverOptions::default(),
+    )
+}
+
+fn generate_in_context(
+    lp: &LpProblem,
+    integer_mask: &[bool],
+    x_star: &[f64],
+    basis: &[usize],
+    kind: CutKind,
+    options: &SolverOptions,
+) -> Vec<CutRow> {
+    if options.stop_status().is_some() {
+        return Vec::new();
+    }
     assert_eq!(
         x_star.len(),
         lp.num_vars,
@@ -614,7 +643,20 @@ fn generate_round(
         in_basis[j] = true;
     }
 
-    let Ok(mut lu) = LuBasis::new_timed(&sf.a, basis, 0, None) else {
+    let mut scoped = cut_options(options, options.deadline, None);
+    if let Some(parent) = &options.solve_context {
+        scoped.solve_context = Some(
+            parent.child_with_cancel_flags(
+                Default::default(),
+                options
+                    .cancel_flag
+                    .iter()
+                    .chain(&options.extra_cancel_flags)
+                    .cloned(),
+            ),
+        );
+    }
+    let Ok(mut lu) = LuBasis::new_with_options(&sf.a, basis, &scoped) else {
         return Vec::new();
     };
     let mut beta = sf.b.clone();
@@ -641,6 +683,9 @@ fn generate_round(
 
     let mut cuts = Vec::new();
     for (i, _) in sources {
+        if options.external_stop_requested() {
+            break;
+        }
         if let Some(cut) = build_cut(
             &sf,
             &mut lu,
@@ -1503,7 +1548,14 @@ pub(crate) fn separate_tree_cuts(
         } else {
             CutKind::Mir
         };
-        let cuts = generate_round(&committed, integer_mask, &x_star, &round_basis, kind);
+        let cuts = generate_in_context(
+            &committed,
+            integer_mask,
+            &x_star,
+            &round_basis,
+            kind,
+            options,
+        );
         // Charged unconditionally, before checking `cuts.is_empty()` below:
         // `generate_round` always builds `committed`'s standard form first,
         // even on a round that ends up finding nothing worth cutting.

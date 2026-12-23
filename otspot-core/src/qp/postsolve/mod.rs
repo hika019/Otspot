@@ -16,7 +16,7 @@ use otspot_num::linalg::kkt_solver::{
 use otspot_num::linalg::ldl::ScopedLdl;
 use otspot_num::sparse::CscMatrix;
 
-fn factor_settings(
+pub(super) fn factor_settings(
     opts: Option<&crate::SolverOptions>,
 ) -> (usize, Option<std::time::Instant>, otspot_num::SolveContext) {
     let default;

@@ -137,21 +137,44 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    #[cfg(test)]
     pub(super) fn from_problem(prob: &QpProblem) -> Self {
+        Self::from_problem_controlled(prob, &crate::SolverOptions::default()).unwrap()
+    }
+
+    pub(super) fn from_problem_controlled(
+        prob: &QpProblem,
+        opts: &crate::SolverOptions,
+    ) -> Option<Self> {
+        /// Check for cancellation at least once per page of adjacency data.
+        const POLL: usize = 4096 / size_of::<(usize, f64)>();
         let n = prob.num_vars;
         let m = prob.num_constraints;
 
-        let mut row_entries: Vec<Vec<(usize, f64)>> = vec![vec![]; m];
+        let mut counts = vec![0usize; m];
+        for (idx, &row) in prob.a.row_ind().iter().enumerate() {
+            if idx.is_multiple_of(POLL) && opts.external_stop_requested() {
+                return None;
+            }
+            counts[row] += 1;
+        }
+        let mut row_entries: Vec<_> = counts.into_iter().map(Vec::with_capacity).collect();
         for j in 0..n {
+            if j.is_multiple_of(POLL) && opts.external_stop_requested() {
+                return None;
+            }
             let start = prob.a.col_ptr()[j];
             let end = prob.a.col_ptr()[j + 1];
             for idx in start..end {
+                if idx.is_multiple_of(POLL) && opts.external_stop_requested() {
+                    return None;
+                }
                 let row = prob.a.row_ind()[idx];
                 row_entries[row].push((j, prob.a.values()[idx]));
             }
         }
 
-        Self {
+        Some(Self {
             c: prob.c.clone(),
             b: prob.b.clone(),
             c_comp: vec![0.0; n],
@@ -164,6 +187,6 @@ impl Workspace {
             obj_offset_comp: 0.0,
             postsolve_stack: QpPostsolveStack::new(),
             row_entries,
-        }
+        })
     }
 }

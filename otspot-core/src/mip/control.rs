@@ -4,19 +4,7 @@ use super::{
     flush_loop_other, no_solution_result, MipConfig, MipNode, MipStats, SearchCtx, SearchState,
     SolveStatus, SolverOptions, SolverResult,
 };
-use std::time::{Duration, Instant};
-
-pub(super) fn search_options(options: &SolverOptions) -> SolverOptions {
-    let mut out = options.clone();
-    out.threads = options.effective_threads();
-    out.deadline = options.deadline.or_else(|| {
-        options
-            .timeout_secs
-            .map(|s| Instant::now() + Duration::from_secs_f64(s))
-    });
-    out.timeout_secs = None;
-    out
-}
+use std::time::Instant;
 
 pub(super) fn limit(options: &SolverOptions, local: Option<u64>) -> Option<u64> {
     [options.max_iters, options.remaining_work(), local]

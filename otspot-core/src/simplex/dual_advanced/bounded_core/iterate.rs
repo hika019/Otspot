@@ -62,24 +62,23 @@ pub(crate) fn iterate(
     debug_assert_eq!(state.at_upper.len(), bsf.n_total);
     debug_assert_eq!(state.is_basic.len(), bsf.n_total);
 
-    let mut basis_mgr =
-        match LuBasis::new_timed(a, &state.basis, options.max_etas, options.deadline) {
-            Ok(bm) => bm,
-            Err(otspot_num::SolverError::SingularBasis { .. }) => {
-                return (BoundedOutcome::SingularBasis, state);
-            }
-            Err(_) => {
-                let obj = bounded_obj(
-                    c,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs,
-                );
-                return (BoundedOutcome::Timeout(obj), state);
-            }
-        };
+    let mut basis_mgr = match LuBasis::new_with_options(a, &state.basis, options) {
+        Ok(bm) => bm,
+        Err(otspot_num::SolverError::SingularBasis { .. }) => {
+            return (BoundedOutcome::SingularBasis, state);
+        }
+        Err(_) => {
+            let obj = bounded_obj(
+                c,
+                &state.basis,
+                &state.x_b,
+                &state.at_upper,
+                &state.is_basic,
+                ubs,
+            );
+            return (BoundedOutcome::Timeout(obj), state);
+        }
+    };
 
     if crate::simplex::standard_form::reserve_iteration(options, &mut state.iterations).is_err() {
         let obj = timeout_objective(c, &state, ubs);

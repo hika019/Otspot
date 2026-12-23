@@ -895,6 +895,15 @@ fn oa_refine_node(
     // numerical failure) — that round just stays cold as before.
     let mut prev: Option<(crate::problem::LpProblem, crate::options::WarmStartBasis)> = None;
     loop {
+        if let Some(status) = source.and_then(crate::SolverOptions::stop_status) {
+            return Ok(RelaxResult {
+                status,
+                objective: f64::INFINITY,
+                x: vec![],
+                ray: None,
+                warm: None,
+            });
+        }
         // Exit tightness must dominate the acceptance margin `accept`
         // re-checks at `g.feas_tol`: tangency slacks `t_k` below the
         // graphs `x_k^2` let the recovered point violate an original
@@ -1563,6 +1572,17 @@ pub fn solve_global_qcqp(
     global_core(qp, &[], opts, g, seed)
 }
 
+/// Run the spatial search and all LP re-solves under a parent budget.
+pub fn solve_global_qcqp_with_context(
+    qp: &NonconvexQcqp,
+    opts: &ConicOptions,
+    g: &GlobalOptions,
+    seed: Option<&GlobalSeed>,
+    parent: &otspot_num::SolveContext,
+) -> GlobalResult {
+    global_with_parent(qp, &[], opts, g, seed, parent)
+}
+
 #[cfg(test)]
 pub(crate) fn solve_global_compact_qcqp(
     qp: &GlobalProblem<CompactRow>,
@@ -1580,7 +1600,7 @@ pub(crate) fn solve_projected_compact_qcqp(
     seed: Option<&GlobalSeed>,
     source: &crate::SolverOptions,
 ) -> GlobalResult {
-    global_core_in_context(qp, &[], opts, g, seed, Some(source))
+    global_core_in_context(qp, &[], opts, g, seed, Ok(source))
 }
 
 /// Globally optimise a nonconvex mixed-integer QCQP. `integers` lists variable
@@ -1601,6 +1621,18 @@ pub fn solve_global_miqcp(
     seed: Option<&GlobalSeed>,
 ) -> GlobalResult {
     global_core(qp, integers, opts, g, seed)
+}
+
+/// Run the spatial search and all LP re-solves under a parent budget.
+pub fn solve_global_miqcp_with_context(
+    qp: &NonconvexQcqp,
+    integers: &[usize],
+    opts: &ConicOptions,
+    g: &GlobalOptions,
+    seed: Option<&GlobalSeed>,
+    parent: &otspot_num::SolveContext,
+) -> GlobalResult {
+    global_with_parent(qp, integers, opts, g, seed, parent)
 }
 
 fn frac_dist(v: f64) -> f64 {
@@ -2075,7 +2107,21 @@ fn global_core(
     g: &GlobalOptions,
     seed: Option<&GlobalSeed>,
 ) -> GlobalResult {
-    global_core_in_context(qp, integers, opts, g, seed, None)
+    global_with_parent(qp, integers, opts, g, seed, &opts.search_context())
+}
+
+fn global_with_parent(
+    qp: &GlobalProblem<impl QuadRow>,
+    integers: &[usize],
+    opts: &ConicOptions,
+    g: &GlobalOptions,
+    seed: Option<&GlobalSeed>,
+    parent: &otspot_num::SolveContext,
+) -> GlobalResult {
+    match opts.admit(parent) {
+        Ok((opts, control)) => global_core_in_context(qp, integers, &opts, g, seed, Ok(&control)),
+        Err(status) => global_core_in_context(qp, integers, opts, g, seed, Err(status)),
+    }
 }
 
 fn global_core_in_context(
@@ -2084,7 +2130,7 @@ fn global_core_in_context(
     opts: &ConicOptions,
     g: &GlobalOptions,
     seed: Option<&GlobalSeed>,
-    source: Option<&crate::SolverOptions>,
+    admission: Result<&crate::SolverOptions, SolveStatus>,
 ) -> GlobalResult {
     if let Err(e) = qp
         .validate_rows()
@@ -2100,70 +2146,61 @@ fn global_core_in_context(
             gap: f64::INFINITY,
         };
     }
-    let stopped = || {
-        opts.stop_requested() || source.is_some_and(crate::SolverOptions::external_stop_requested)
-    };
-    let static_ = build_static(qp);
-    let mut incumbent = f64::INFINITY;
-    let mut inc_x: Vec<f64> = Vec::new();
-    // Root box: the seed's derived box when present (plan §4.2 line 136
-    // keeps derived bounds out of `qp.lb`/`qp.ub`), else the problem box.
-    let mut root_box = (qp.lb.clone(), qp.ub.clone());
-    if let Some(s) = seed {
-        match apply_root_seed(qp, integers, g, s) {
+    let SeedRoot {
+        mut incumbent,
+        mut inc_x,
+        root_box,
+    } = match seed {
+        Some(s) => match apply_root_seed(qp, integers, g, s) {
             Err(rejected) => return rejected,
-            Ok(root) => {
-                incumbent = root.incumbent;
-                inc_x = root.inc_x;
-                root_box = root.root_box;
+            Ok(root) => root,
+        },
+        None => SeedRoot {
+            incumbent: f64::INFINITY,
+            inc_x: vec![],
+            root_box: (qp.lb.clone(), qp.ub.clone()),
+        },
+    };
+    let source = match admission {
+        Ok(source) => source,
+        Err(status) => {
+            return GlobalResult {
+                status,
+                objective: incumbent,
+                x: inc_x,
+                nodes: 0,
+                gap: f64::INFINITY,
             }
         }
-    }
+    };
+    let static_ = build_static(qp);
     if let Some(res) = required_free_rejection(&static_, &root_box) {
         return res;
     }
+    let stopped = || opts.stop_requested() || source.external_stop_requested();
     let mut nodes = 0usize;
     let mut limited = false;
     let mut timed_out = false;
     let mut numerical_failures = 0usize;
-    // Proven global lower bound: min over resolved terminal regions of their
-    // relaxation bounds (`+inf` = every region proven empty so far). Regions
-    // left unresolved (break, failed relaxation) contribute their inherited
-    // parent bound instead. Stack entries carry that inherited bound
-    // (`-inf` at the root).
+    // Unresolved regions contribute the inherited bound (-inf at the root).
     let mut lower_bound = f64::INFINITY;
-
     let mut stack = vec![(root_box.0, root_box.1, f64::NEG_INFINITY)];
-    // Global OA tangent pool (`(pair_index, center)`): tangents of rule-2
-    // diagonals `w_ii >= 2c*x_i - c^2`. Global validity: each row is valid
-    // for the whole graph `w_ii = x_i^2`, hence every node box -- see
-    // `oa_add_cut` (plan §3.2 line 96: cut + re-solve, never branch on the
-    // diagonal slack).
+    // Rule-2 tangents are valid globally and may be reused in sibling boxes.
     let mut oa_pool: Vec<(usize, f64)> = Vec::new();
 
     while let Some((lb, ub, inherited)) = stack.pop() {
-        // `stop_requested` covers both the wall-clock deadline and the
-        // shared cancel flag (`ConicOptions::cancel_flag`); a deadline-only
-        // check here left a cancel fired mid-search unhonored until the
-        // search happened to exhaust itself or hit `max_nodes` (PR #25
-        // review INLINE-D) -- the pre-launch guard in `qcqp_route.rs` only
-        // covers a flag already set before this loop starts, not one set
-        // while it runs.
         if stopped() {
             timed_out = true;
             lower_bound = lower_bound.min(inherited);
             break;
         }
-        if nodes >= g.max_nodes || source.is_some_and(|o| o.remaining_work() == Some(0)) {
+        if nodes >= g.max_nodes || source.remaining_work() == Some(0) {
             limited = true;
             lower_bound = lower_bound.min(inherited);
             break;
         }
         nodes += 1;
-        // Solve the node, retrying with OA tangents while they still change
-        // the pool (plan §3.2 lines 96/100, integrated per the G2b-D6
-        // milestone note): see `oa_refine_node`.
-        let res = match oa_refine_node(&static_, &lb, &ub, g, opts, &mut oa_pool, source) {
+        let res = match oa_refine_node(&static_, &lb, &ub, g, opts, &mut oa_pool, Some(source)) {
             Ok(result) => result,
             Err(()) => {
                 return GlobalResult {
@@ -2180,9 +2217,23 @@ fn global_core_in_context(
                 }
             }
         };
+        if stopped() {
+            timed_out = true;
+            lower_bound = lower_bound.min(inherited);
+            break;
+        }
         match res.status {
+            SolveStatus::ResourceExhausted => {
+                return GlobalResult {
+                    status: res.status,
+                    objective: incumbent,
+                    x: inc_x,
+                    nodes,
+                    gap: f64::INFINITY,
+                }
+            }
             SolveStatus::MaxIterations | SolveStatus::SuboptimalSolution | SolveStatus::Stalled
-                if source.is_some_and(|o| o.remaining_work() == Some(0)) =>
+                if source.remaining_work() == Some(0) =>
             {
                 limited = true;
                 lower_bound = lower_bound.min(inherited);
@@ -2243,12 +2294,7 @@ fn global_core_in_context(
     test_maybe_cancel_before_final_classification(opts);
 
     if inc_x.is_empty() {
-        // No incumbent: `Infeasible` is a certificate, so it requires a fully
-        // exhausted search in which every region was proven empty. A
-        // timed-out / node-limited search proved nothing; neither did one
-        // with failed relaxations or with uncertified terminal regions
-        // (finite `lower_bound` = some region had a valid relaxation but no
-        // feasible point was recovered from it).
+        // Infeasibility requires exhaustive certified pruning and no open bounds.
         let status = if timed_out {
             SolveStatus::Timeout
         } else if limited {
@@ -4345,6 +4391,61 @@ mod tests {
         assert_eq!(row(r0 + 1, 0), 7.0);
         assert_eq!(row(r0 + 1, 1), -1.0);
         assert_eq!(cut.h[r0 + 1], 12.25);
+    }
+
+    #[test]
+    fn invalid_spatial_inputs_precede_cancelled_search() {
+        let qp = hyperbola();
+        let opts = ConicOptions::default();
+        let parent = opts.search_context();
+        parent.cancel();
+        let result = solve_global_miqcp_with_context(
+            &qp,
+            &[qp.n],
+            &opts,
+            &GlobalOptions::default(),
+            None,
+            &parent,
+        );
+        assert!(matches!(result.status, SolveStatus::NotSupported(_)));
+        assert_eq!(result.nodes, 0);
+    }
+
+    #[test]
+    fn spatial_relaxation_spends_parent_work_once() {
+        use otspot_num::{ScopeBudget, SolveContext};
+        let parent = SolveContext::root(ScopeBudget::new().with_worker_limit(1).with_work_limit(1));
+        let qp = hyperbola();
+        let opts = ConicOptions::default();
+        let g = GlobalOptions::default();
+        let stopped = solve_global_qcqp_with_context(&qp, &opts, &g, None, &parent);
+        assert_eq!(stopped.status, SolveStatus::MaxIterations);
+        assert_eq!(stopped.nodes, 1);
+        assert_eq!(parent.work_used(), 1);
+        assert_eq!(parent.active_workers(), 0);
+        let refused = solve_global_miqcp_with_context(&qp, &[0], &opts, &g, None, &parent);
+        assert_eq!(refused.status, SolveStatus::MaxIterations);
+        assert_eq!(refused.nodes, 0);
+        parent.cancel();
+        assert_eq!(
+            solve_global_qcqp_with_context(&qp, &opts, &g, None, &parent).status,
+            SolveStatus::Timeout
+        );
+    }
+
+    #[test]
+    fn spatial_resource_failure_is_not_numerical() {
+        let result = with_relax_plan(vec![Some(SolveStatus::ResourceExhausted)], || {
+            solve_global_qcqp(
+                &hyperbola(),
+                &ConicOptions::default(),
+                &GlobalOptions::default(),
+                None,
+            )
+        });
+        assert_eq!(result.status, SolveStatus::ResourceExhausted);
+        assert!(result.x.is_empty());
+        assert_eq!(result.gap, f64::INFINITY);
     }
 
     /// Sentinel. A failed root relaxation (no certificate) leaves the whole

@@ -9,6 +9,7 @@ use crate::options::{MultiStartConfig, QpWarmStart, SolverOptions, StartStrategy
 use crate::problem::{SolveStatus, SolverResult};
 use crate::qp::problem::QpProblem;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -236,21 +237,13 @@ pub(crate) fn solve_qp_multistart_with_hooks(
     config: &MultiStartConfig,
     hooks: Option<&MultiStartHooks>,
 ) -> SolverResult {
-    if let Some(stop) = super::projected_stop(options) {
-        return stop;
+    let mut shared_opts = options.for_solve().into_owned();
+    if let Some(status) = shared_opts.stop_status() {
+        return super::stopped_result(status);
     }
     if config.n_starts <= 1 {
-        return solve_one(problem, options, None);
+        return solve_one(problem, &shared_opts, None);
     }
-
-    // 全 start で共有する deadline を固定。
-    let mut shared_opts = options.clone();
-    if shared_opts.deadline.is_none() {
-        if let Some(secs) = shared_opts.timeout_secs {
-            shared_opts.deadline = Some(Instant::now() + Duration::from_secs_f64(secs));
-        }
-    }
-    shared_opts.timeout_secs = None;
     shared_opts.share_kkt_budget();
 
     // 並列度: user 指定 threads と n_starts の min、1 未満は serial。
@@ -272,16 +265,16 @@ pub(crate) fn solve_qp_multistart_with_hooks(
     // worker 入口で deadline 短絡: rayon は queued task を mid-flight cancel できないため
     // 並列 path では worker 内で確認、超過済なら solve せず Timeout stub を返す。
     let shortcut_enabled = hooks.is_none_or(|h| !h.disable_deadline_shortcut);
-    let worker = |warm: Option<QpWarmStart>| -> SolverResult {
-        if let Some(stop) = super::projected_stop(&shared_opts) {
-            return stop;
+    let shortcut = || {
+        if shortcut_enabled || shared_opts.remaining_work() == Some(0) {
+            super::projected_stop(&shared_opts)
+        } else {
+            None
         }
-        if shortcut_enabled && shared_opts.deadline.is_some_and(|d| Instant::now() >= d) {
-            return SolverResult {
-                status: SolveStatus::Timeout,
-                objective: f64::INFINITY,
-                ..SolverResult::default()
-            };
+    };
+    let worker = |warm: Option<QpWarmStart>| -> SolverResult {
+        if let Some(stop) = shortcut() {
+            return stop;
         }
         if let Some(h) = hooks {
             (h.on_solve_enter)();
@@ -298,11 +291,7 @@ pub(crate) fn solve_qp_multistart_with_hooks(
     let results: Vec<SolverResult> = if parallel <= 1 {
         warms
             .into_iter()
-            .take_while(|_| {
-                super::projected_stop(&shared_opts).is_none()
-                    && (!shortcut_enabled
-                        || shared_opts.deadline.is_none_or(|d| Instant::now() < d))
-            })
+            .take_while(|_| shortcut().is_none())
             .map(worker)
             .collect()
     } else {
@@ -473,6 +462,37 @@ mod tests {
         };
         let r = pick_better(opt.clone(), sub);
         assert_eq!(r.status, SolveStatus::Optimal);
+    }
+
+    #[test]
+    fn cancelled_plain_multistart_never_launches_workers() {
+        let problem = QpProblem::new_all_le(
+            CscMatrix::identity(1),
+            vec![-1.],
+            CscMatrix::new(0, 1),
+            vec![],
+            vec![(0., 1.)],
+        )
+        .unwrap();
+        let opts = SolverOptions {
+            threads: 2,
+            cancel_flag: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            ..Default::default()
+        };
+        let hooks = MultiStartHooks {
+            on_solve_enter: Arc::new(|| panic!("worker ran after cancellation")),
+            on_solve_exit: Arc::new(|| {}),
+            disable_deadline_shortcut: false,
+            thread_pool_factory: Some(Box::new(|_| panic!("pool created after cancellation"))),
+        };
+        let cfg = MultiStartConfig {
+            n_starts: 2,
+            ..Default::default()
+        };
+        let r = solve_qp_multistart_with_hooks(&problem, &opts, &cfg, Some(&hooks));
+        assert_eq!(r.status, SolveStatus::Timeout);
+        assert!(r.stats.deadline_triggered);
+        assert!(r.solution.is_empty());
     }
 
     #[test]

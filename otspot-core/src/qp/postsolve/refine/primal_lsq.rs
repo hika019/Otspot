@@ -1,7 +1,7 @@
 //! borderline pf を violating 制約方向に最小ノルム射影で押し込む。
 //! (A·A^T) λ = v_active を LDL + DD-IR で解き δ = A^T λ、pf 改善時のみ採用。
 
-use crate::qp::aat::build_aat_upper_csc;
+use crate::qp::aat::factor_aat;
 use crate::qp::problem::QpProblem;
 use crate::tolerances::any_nonfinite;
 
@@ -77,11 +77,7 @@ pub(crate) fn refine_primal_lsq(
     }
 
     // (A A^T) λ = target を LDL + DD-IR (cond(AAT)≈1e13 の暴走を抑制)。
-    let aat = match build_aat_upper_csc(&problem.a, n, m) {
-        Some(mat) => mat,
-        None => return,
-    };
-    let Some(mut factor) = crate::qp::postsolve::lsq_factor(aat, opts) else {
+    let Some(mut factor) = factor_aat(&problem.a, None, opts) else {
         return;
     };
     let mut lambda = vec![0.0_f64; m];

@@ -702,6 +702,8 @@ pub fn solve_ipm(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     if options.validate().is_err() {
         return SolverResult::numerical_error();
     }
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
     if let Some(stop) = crate::qp::projected_stop(options) {
         return stop;
     }
@@ -715,9 +717,6 @@ pub fn solve_ipm(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     // original problem after unscale.
     if let Some((scaled_problem, col_scales)) = try_q_diagonal_scaling(problem) {
         let scaled_options = scale_warm_start_for_q_diag(options, &col_scales);
-        let scaled_options = scaled_options
-            .materialize_deadline()
-            .unwrap_or(scaled_options);
         let (mut result, eliminated_cols) =
             solve_ipm_with_runner(&scaled_problem, &scaled_options, run_ipm_with_user_eps);
         unscale_q_diagonal(&mut result, &col_scales, problem);
@@ -932,17 +931,8 @@ fn solve_ipm_with_runner(
     options: &SolverOptions,
     runner: IpmRunner,
 ) -> (SolverResult, Vec<bool>) {
-    let start_time = Instant::now();
-    let mut opts = options.clone();
+    let mut opts = options.for_solve().into_owned();
     let n_orig = problem.num_vars;
-
-    // 巨大 QP の presolve 内 hot loop でも deadline を見られるよう先に固定。
-    if opts.deadline.is_none() {
-        if let Some(secs) = opts.timeout_secs {
-            opts.deadline = Some(start_time + std::time::Duration::from_secs_f64(secs));
-            opts.timeout_secs = None;
-        }
-    }
     let total_deadline = opts.deadline;
     let user_eps = opts.ipm_eps();
     // The requested accuracy is captured in `user_eps`; from here on `opts` is

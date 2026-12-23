@@ -23,13 +23,9 @@ pub(crate) fn probe_schur_decision(
 ) -> bool {
     use crate::qp::ipm_core::kkt::build_extended_constraints;
     use otspot_num::linalg::parallelism::with_solver_pool;
-    use otspot_num::linalg::timeout::TimeoutCtx;
-    let timeout_ctx = TimeoutCtx::new(
-        options.deadline,
-        options.timeout_secs,
-        options.cancel_flag.clone(),
-    )
-    .with_extra_cancel_flags(options.extra_cancel_flags.clone());
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
+    let timeout_ctx = options.timeout_ctx();
     let (a_ext, _, m_ext, _, _, _) = build_extended_constraints(problem);
     // Same confinement as `solve_ippmm_inner`: this probe factorizes the KKT
     // system too, so it must respect the same thread budget. The `par` comes

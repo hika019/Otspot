@@ -90,16 +90,8 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
     // non-Optimal bail fires (80bau3b PASS→stall, pilot PASS→stall).
     #[cfg(test)]
     CAPTURE_EFFECTIVE_SIMPLEX_TOLS.with(|c| c.set(Some((options.primal_tol, options.dual_tol))));
-    // timeout_secs → deadline (mirrors qp_solve_impl).
-    let mut opts_with_deadline;
-    let options = if let (Some(secs), true) = (options.timeout_secs, options.deadline.is_none()) {
-        opts_with_deadline = options.clone();
-        opts_with_deadline.deadline =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
-        &opts_with_deadline
-    } else {
-        options
-    };
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
 
     let prof_t0 = std::time::Instant::now();
     // Presolve elapsed time when presolve ran but did not reduce the problem.

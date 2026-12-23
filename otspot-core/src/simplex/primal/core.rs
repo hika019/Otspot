@@ -169,7 +169,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
     cleanup_target_df: Option<f64>,
 ) -> SimplexOutcome {
     let max_iter = usize::MAX; // timeout is the real guard
-    let mut basis_mgr = match LuBasis::new_timed(a, basis, options.max_etas, options.deadline) {
+    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::SingularBasis { .. }) => {
             return SimplexOutcome::SingularBasis;
@@ -331,12 +331,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 cleanup_iters_since_progress = cleanup_iters_since_progress.saturating_add(1);
                 if cleanup_iters_since_progress >= cleanup_stall_trigger {
                     if cleanup_trace_detail {
-                        let fresh_df = match LuBasis::new_timed(
-                            a,
-                            basis,
-                            options.max_etas,
-                            options.deadline,
-                        ) {
+                        let fresh_df = match LuBasis::new_with_options(a, basis, options) {
                             Ok(mut fresh_mgr) => {
                                 let mut y_fresh = vec![0.0f64; m];
                                 let mut rc_fresh = vec![0.0f64; n_price];
@@ -614,6 +609,9 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                 Err(otspot_num::SolverError::SingularBasis { .. }) => {
                     return SimplexOutcome::SingularBasis;
                 }
+                Err(otspot_num::SolverError::DeadlineExceeded) => {
+                    return SimplexOutcome::Timeout(basic_obj(c, basis, x_b))
+                }
                 Err(err) => panic!("internal primal-simplex eta invariant violated: {err}"),
             }
         }
@@ -796,7 +794,7 @@ fn revert_to_snapshot(
     basis_mgr: &mut LuBasis,
     options: &SolverOptions,
 ) -> Result<(), otspot_num::SolverError> {
-    let mut mgr = LuBasis::new_timed(a, basis_snapshot, options.max_etas, options.deadline)?;
+    let mut mgr = LuBasis::new_with_options(a, basis_snapshot, options)?;
     // Recompute x_B; carrying eta drift could leave a slack negative.
     let mut x_new = b_rhs.to_vec();
     mgr.ftran_dense(&mut x_new);

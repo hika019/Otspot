@@ -2,10 +2,16 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3926 testcases, 45 ignored
+# totals: 3957 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
+otspot-core	basis::context_tests::connected_banded_lu_fits_a_linear_budget_and_rejects_one_byte_short	active
+otspot-core	basis::context_tests::eta_reservation_is_atomic_and_released_on_refactor	active
+otspot-core	basis::context_tests::live_local_cancellation_reaches_a_projected_refactor	active
+otspot-core	basis::context_tests::simplex_lu_cancellation_reaches_existing_basis	active
+otspot-core	basis::context_tests::simplex_lu_does_not_run_without_a_memory_reservation	active
+otspot-core	basis::context_tests::simplex_lu_retains_storage_and_rolls_back_a_refused_refactor	active
 otspot-core	basis::eta::tests::test_eta_btran	active
 otspot-core	basis::eta::tests::test_eta_multiple_updates	active
 otspot-core	basis::eta::tests::test_eta_needs_refactor	active
@@ -121,6 +127,7 @@ otspot-core	conic::nonconvex::tests::free_off_diagonal_pair_emits_no_envelope	ac
 otspot-core	conic::nonconvex::tests::global_miqcp_nan_int_tol_is_rejected_not_silently_broken	active
 otspot-core	conic::nonconvex::tests::incumbent_with_failed_node_is_not_optimal	active
 otspot-core	conic::nonconvex::tests::integer_branch_child_keeps_one_sided_box_side	active
+otspot-core	conic::nonconvex::tests::invalid_spatial_inputs_precede_cancelled_search	active
 otspot-core	conic::nonconvex::tests::leaf_accept_no_longer_loosens_feas_tol_by_100x	active
 otspot-core	conic::nonconvex::tests::mccormick_w_box_bounds_diagonal_square_below	active
 otspot-core	conic::nonconvex::tests::mismatched_dims_returns_not_supported_not_a_panic	active
@@ -148,6 +155,8 @@ otspot-core	conic::nonconvex::tests::scaled_quad_row_keeps_oa_tangents_until_row
 otspot-core	conic::nonconvex::tests::seed_integer_must_survive_round_then_recheck_before_install	active
 otspot-core	conic::nonconvex::tests::seed_integral_within_int_tol_is_accepted_at_original_point_f	active
 otspot-core	conic::nonconvex::tests::sparse_relax_matches_dense_per_side_box_oracle	active
+otspot-core	conic::nonconvex::tests::spatial_relaxation_spends_parent_work_once	active
+otspot-core	conic::nonconvex::tests::spatial_resource_failure_is_not_numerical	active
 otspot-core	conic::nonconvex::tests::unbounded_without_base_point_is_reasoned_not_supported	active
 otspot-core	conic::nonconvex::tests::validate_accepts_psd_rows_over_free_variables	active
 otspot-core	conic::nonconvex::tests::validate_keeps_shape_and_nan_checks_allows_free_bounds	active
@@ -214,6 +223,7 @@ otspot-core	conic::tests::fixed_variable_bound_bridges_to_equality_row	active
 otspot-core	conic::tests::fraction_to_boundary_update_keeps_cone_interior	active
 otspot-core	conic::tests::infeasible_certificate_is_farkas	active
 otspot-core	conic::tests::infeasible_lp_detected	active
+otspot-core	conic::tests::invalid_conic_inputs_precede_cancelled_search	active
 otspot-core	conic::tests::jdet_compensated_matches_exact_integer_oracle_in_ulp_band	active
 otspot-core	conic::tests::jdet_propagates_non_finite_inputs	active
 otspot-core	conic::tests::jdiv_extreme_scale_blocks_are_scale_safe	active
@@ -241,9 +251,11 @@ otspot-core	conic::tests::misocp_node_limit_without_incumbent_is_max_iterations	
 otspot-core	conic::tests::misocp_preset_cancel_returns_before_first_node	active
 otspot-core	conic::tests::misocp_problem_validate_rejects_int_bound_length_mismatch	active
 otspot-core	conic::tests::misocp_problem_validate_rejects_out_of_range_integer_index	active
+otspot-core	conic::tests::misocp_resource_failure_keeps_incumbent_without_proof	active
 otspot-core	conic::tests::misocp_rounds_and_rechecks_integer_incumbent	active
 otspot-core	conic::tests::misocp_unbounded_relaxation_before_integer_fixing_does_not_certify_unbounded	active
 otspot-core	conic::tests::misocp_unresolved_nodes_do_not_prove_infeasibility	active
+otspot-core	conic::tests::mixed_integer_search_shares_the_parent_across_relaxations	active
 otspot-core	conic::tests::nonconvex_bilinear_box_global_min	active
 otspot-core	conic::tests::nonconvex_concave_max_box	active
 otspot-core	conic::tests::nonconvex_constraint_hyperbola	active
@@ -263,6 +275,7 @@ otspot-core	conic::tests::nt_scaling_soc_w_is_self_adjoint	active
 otspot-core	conic::tests::nt_scaling_soc_w_squared_matches_quadratic_representation	active
 otspot-core	conic::tests::original_gap::qcqp_ball_original_gap_and_complementarity	active
 otspot-core	conic::tests::original_gap::socp_portfolio_original_gap_and_complementarity	active
+otspot-core	conic::tests::qcqp_and_miqcp_share_one_worker_and_refuse_zero_memory	active
 otspot-core	conic::tests::qcqp_box_diag_n32_stays_optimal	active
 otspot-core	conic::tests::qcqp_bridge_huge_diag_smoke	active
 otspot-core	conic::tests::qcqp_bridge_kkt_gram_is_fully_dense	active
@@ -288,6 +301,8 @@ otspot-core	conic::tests::qp_problem_to_conic_rejects_short_quadratic_constraint
 otspot-core	conic::tests::qp_problem_to_conic_sign_flips_convex_quadratic_ge_row	active
 otspot-core	conic::tests::qp_problem_to_conic_still_rejects_indefinite_quadratic_ge_row	active
 otspot-core	conic::tests::rank_deficient_quad_constraint_keeps_unbounded_direction	active
+otspot-core	conic::tests::shared::all_routes_observe_a_sibling_spending_the_last_unit_then_cancellation	active
+otspot-core	conic::tests::shared::lu_refusal_is_reported_consistently_by_direct_and_forwarded_lp	active
 otspot-core	conic::tests::soc_border_expansion_matches_dense_w2	active
 otspot-core	conic::tests::socp_degenerate_fixed_var_infeasible_gets_certificate	active
 otspot-core	conic::tests::socp_extreme_scale_never_falsely_conclusive	active
@@ -824,6 +839,13 @@ otspot-core	mip::tests_parallel::parallel_search_returns_the_hand_computed_solut
 otspot-core	mip::tests_parallel::parallel_search_stays_within_the_thread_budget	active
 otspot-core	mip::tests_parallel::threads_eq_1_runs_everything_on_the_calling_thread	active
 otspot-core	mip::tests_parallel::worker_statistics_reduce_to_one_coherent_search	active
+otspot-core	options::entry_tests::plain_lp_skips_closed_form_after_work_exhaustion	active
+otspot-core	options::entry_tests::plain_milp_checks_work_before_root_reduction	active
+otspot-core	options::entry_tests::plain_miqp_checks_work_before_root_reduction	active
+otspot-core	options::entry_tests::plain_qp_checks_work_before_spawning	active
+otspot-core	options::entry_tests::plain_qp_specialized_entries_check_the_same_budget	active
+otspot-core	options::entry_tests::projected_children_keep_one_reservation_and_shorten_local_deadlines	active
+otspot-core	options::entry_tests::unrepresentable_timeout_cannot_remove_a_local_deadline	active
 otspot-core	options::tests::default_mip_max_nodes_is_ten_million	active
 otspot-core	options::tests::dual_pricing_default_is_steepest_edge	active
 otspot-core	options::tests::ipm_defaults_to_standard_ldl_and_implicit_memory_limit	active
@@ -912,6 +934,7 @@ otspot-core	presolve::qp_phase2::rank_tests::nonzero_tiny_pivot_is_independent_o
 otspot-core	presolve::qp_phase2::rank_tests::phase_one_rebuild_keeps_tiny_quadratic_terms	active
 otspot-core	presolve::qp_phase2::rank_tests::phase_one_rebuild_preserves_the_only_independent_coefficient	active
 otspot-core	presolve::qp_phase2::rank_tests::public_phase_one_edits_invalidate_the_unscaled_witness	active
+otspot-core	presolve::qp_phase2::rank_tests::rank_proof_honors_parent_memory_before_removing_rows	active
 otspot-core	presolve::qp_phase2::rank_tests::rounded_scaling_does_not_manufacture_a_dependency	active
 otspot-core	presolve::qp_phase2::rank_tests::ruiz_recovery_certifies_original_stationarity	active
 otspot-core	presolve::qp_phase2::rank_tests::scaled_collision_keeps_the_only_remaining_independent_pair	active
@@ -1034,6 +1057,7 @@ otspot-core	presolve::qp_transforms::tests_per_step::step9_postsolve_stack_pushe
 otspot-core	presolve::scaling::tests::legacy_ge_chain_materializes_exactly_one_equilibration	active
 otspot-core	presolve::scaling::tests::test_ruiz_scale_identity	active
 otspot-core	presolve::scaling::tests::test_ruiz_scale_unbalanced	active
+otspot-core	presolve::scope_tests::shared_presolve_workspace_releases_parent_reservations	active
 otspot-core	presolve::transforms::driver::failure_tests::invalid_rebuild_rolls_back_instead_of_substituting_zero_matrix	active
 otspot-core	presolve::transforms::driver::failure_tests::invalid_reduced_model_rolls_back_without_leaking_postsolve_state	active
 otspot-core	presolve::transforms::driver::per_step_control_tests::cancel_signal_stops_pass_before_all_steps_run_via_run_step	active
@@ -1638,6 +1662,7 @@ otspot-core	qp::ipm_solver::core::duality_gap::tests::duality_gap_rejects_short_
 otspot-core	qp::ipm_solver::core::duality_gap::tests::duality_gap_rel_is_invariant_to_objective_constant	active
 otspot-core	qp::ipm_solver::core::eps_tighten::eps_tighten_tests::custom_tolerance_does_not_bypass_attempt_tighten	active
 otspot-core	qp::ipm_solver::core::eps_tighten::eps_tighten_tests::no_custom_tolerance_unchanged	active
+otspot-core	qp::ipm_solver::core::extended_ir_postsolve_path_tests::cancel_after_worker_admission_returns_no_synthetic_primal	active
 otspot-core	qp::ipm_solver::core::extended_ir_postsolve_path_tests::extended_ir_postsolve_path_does_not_hide_wrong_sign_dual_from_prove_optimal	active
 otspot-core	qp::ipm_solver::core::post_processing::gate_predicate_tests::already_passes_false_for_degenerate_inputs	active
 otspot-core	qp::ipm_solver::core::post_processing::gate_predicate_tests::already_passes_false_when_comp_fails	active
@@ -1737,6 +1762,7 @@ otspot-core	qp::lp_dispatch::tests::qp_zero_path_presolve_reduces_before_ipm_dis
 otspot-core	qp::lp_dispatch::tests::reduced_timeout_preserves_iteration_count_in_qp_path	active
 otspot-core	qp::lp_dispatch::tests::test_qp_simplex_dispatch_timeout_includes_obj_offset	active
 otspot-core	qp::lp_dispatch::tests::verified_farkas_rejects_feasible_large_magnitude_end_to_end	active
+otspot-core	qp::multistart::tests::cancelled_plain_multistart_never_launches_workers	active
 otspot-core	qp::multistart::tests::deadline_shortcut_inactive_when_deadline_not_passed	active
 otspot-core	qp::multistart::tests::deadline_shortcut_skips_post_deadline_workers	active
 otspot-core	qp::multistart::tests::invalid_options_rejected_at_multistart_entry	active
@@ -1771,6 +1797,7 @@ otspot-core	qp::postsolve::postprocess::compute_lsq::comp_slackness_tests::lsq_g
 otspot-core	qp::postsolve::postprocess::compute_lsq::comp_slackness_tests::lsq_le_loose_row_clamped_to_zero	active
 otspot-core	qp::postsolve::postprocess::compute_lsq::comp_slackness_tests::lsq_mixed_loose_rows_all_clamped_to_zero	active
 otspot-core	qp::postsolve::postprocess::compute_lsq::comp_slackness_tests::lsq_runs_on_large_sparse_above_old_size_gate	active
+otspot-core	qp::postsolve::postprocess::compute_lsq::shared_cg_scratch_refusal_does_not_poison_the_parent	active
 otspot-core	qp::postsolve::postprocess::dual_ir::tests::dense_cluster_cap_rejects_nonlocal_dual_ir_blocks	active
 otspot-core	qp::postsolve::refine::kkt_iterative::extended::tests::extended_ir_does_not_worsen_exact_optimal	active
 otspot-core	qp::postsolve::refine::kkt_iterative::extended::tests::extended_ir_reduces_residual_on_ill_conditioned_qp	active
@@ -2239,6 +2266,7 @@ otspot-core	simplex::primal::cycle_perturbation_tests::cycle_perturbation_thresh
 otspot-core	simplex::primal::cycle_perturbation_tests::selective_charnes_perturb_spares_large_values	active
 otspot-core	simplex::primal::cycle_perturbation_tests::selective_perturbation_degenerate_lp_converges	active
 otspot-core	simplex::primal::eta_atomicity_tests::rejected_eta_leaves_standard_primal_state_unchanged	active
+otspot-core	simplex::primal::eta_atomicity_tests::stop_between_pricing_and_eta_preserves_incumbent	active
 otspot-core	simplex::primal::farkas_gate_tests::empty_cert_with_expired_deadline_yields_timeout	active
 otspot-core	simplex::primal::farkas_gate_tests::empty_cert_without_deadline_yields_max_iterations	active
 otspot-core	simplex::primal::farkas_gate_tests::extract_farkas_certificate_strategy1_honors_cancel_flag_before_accepting	active
@@ -2927,6 +2955,7 @@ otspot-model	model::conic_bridge_sparse_builder_tests::bounds_to_rows_matches_ha
 otspot-model	model::conic_bridge_sparse_builder_tests::csc_triplets_matches_hand_built_entries	active
 otspot-model	model::conic_bridge_sparse_builder_tests::split_linear_rows_matches_hand_computed_sign_flip_and_bucketing	active
 otspot-model	model::conic_bridge_sparse_builder_tests::vstack_csc_matches_hand_computed_stack	active
+otspot-model	model::conic_dsl_tests::conic_unrepresentable_timeout_is_not_an_unlimited_solve	active
 otspot-model	model::conic_dsl_tests::fixed_var_qcqp_bridges_to_equality_row_not_infeasible_ineq_pair	active
 otspot-model	model::conic_dsl_tests::miqcp_disk_constraint_routes_to_conic_branch_and_bound	active
 otspot-model	model::conic_dsl_tests::miqcp_zero_timeout_returns_timeout_error	active
@@ -3093,9 +3122,11 @@ otspot-num	context::tests::child_deadline_never_exceeds_parent_with_mock_clock	a
 otspot-num	context::tests::concurrent_memory_and_worker_leases_never_overshoot_or_leak	active
 otspot-num	context::tests::cooperative_cancellation_propagates_downward_only	active
 otspot-num	context::tests::external_cancel_flag_propagates_to_entire_tree	active
+otspot-num	context::tests::growing_lease_rolls_back_without_losing_existing_capacity	active
 otspot-num	context::tests::memory_lease_hierarchy_strict_narrowing_and_rollback	active
 otspot-num	context::tests::projected_control_polls_each_live_cancel_source	active
 otspot-num	context::tests::stop_reason_priority_under_multi_resource_contention	active
+otspot-num	context::tests::unrepresentable_duration_expires_both_root_and_child	active
 otspot-num	context::tests::work_budget_hierarchy_no_reset_and_rollback	active
 otspot-num	context::tests::worker_lease_hierarchy_and_spawn_failure_rollback	active
 otspot-num	linalg::amd::tests::test_amd_empty	active

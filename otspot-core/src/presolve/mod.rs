@@ -15,6 +15,8 @@ pub use scaling::{LpEquilibration, LpScalingResult};
 
 pub use transforms::{run_presolve, run_presolve_with_flags, PresolveFlags, PresolveStatus};
 
+mod workspace;
+
 impl otspot_num::kkt::Cancellation for crate::options::SolverOptions {
     fn is_cancelled(&self) -> bool {
         self.cancel_requested() || self.projected_stop_requested()
@@ -26,6 +28,9 @@ pub(crate) fn run_presolve_for_options(
     options: &crate::options::SolverOptions,
     flags: PresolveFlags,
 ) -> Result<transforms::PresolveResult, PresolveStatus> {
+    let Some(_workspace) = workspace::Layout::Linear.reserve(options, &problem.a) else {
+        return Ok(transforms::PresolveResult::no_reduction(problem));
+    };
     transforms::run_presolve_controlled(
         problem,
         otspot_num::SolveControl {
@@ -36,3 +41,6 @@ pub(crate) fn run_presolve_for_options(
         flags,
     )
 }
+
+#[cfg(test)]
+mod scope_tests;

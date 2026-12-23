@@ -316,12 +316,9 @@ pub(crate) fn dual_simplex_core_advanced(
     iter_count_out: &mut usize,
 ) -> SimplexOutcome {
     debug_assert!(n_enter <= n_price);
-    // Step 1: LuBasis初期化
-    let mut basis_mgr = match LuBasis::new_timed(a, basis, options.max_etas, options.deadline) {
+    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
         Ok(bm) => bm,
-        Err(otspot_num::SolverError::SingularBasis { .. }) => {
-            return SimplexOutcome::SingularBasis;
-        }
+        Err(otspot_num::SolverError::SingularBasis { .. }) => return SimplexOutcome::SingularBasis,
         Err(_) => {
             let obj: f64 = basic_obj(c, basis, x_b);
             return SimplexOutcome::Timeout(obj);
@@ -734,6 +731,9 @@ pub(crate) fn dual_simplex_core_advanced(
                     ETA_REJECT_ATOMIC_COUNT.set(ETA_REJECT_ATOMIC_COUNT.get().saturating_add(1));
                 }
                 return SimplexOutcome::SingularBasis;
+            }
+            Err(otspot_num::SolverError::DeadlineExceeded) => {
+                return SimplexOutcome::Timeout(basic_obj(c, basis, x_b))
             }
             Err(err) => panic!("internal advanced-dual eta invariant violated: {err}"),
         }

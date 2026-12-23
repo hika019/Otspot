@@ -483,7 +483,7 @@ pub(crate) fn solve_unconstrained(problem: &QpProblem, opts: &SolverOptions) -> 
     let n = problem.num_vars;
 
     if opts.external_stop_requested() {
-        return timeout_result(n);
+        return SolverResult::timeout();
     }
 
     if n == 0 {
@@ -546,7 +546,7 @@ pub(crate) fn solve_unconstrained(problem: &QpProblem, opts: &SolverOptions) -> 
             let rhs: Vec<f64> = problem.c.iter().map(|&ci| -ci).collect();
             let mut x = vec![0.0f64; n];
             if fac.solve(&rhs, &mut x).is_err() {
-                return timeout_result(n);
+                return SolverResult::timeout();
             }
 
             let mut qx = vec![0.0f64; n];
@@ -573,20 +573,13 @@ pub(crate) fn solve_unconstrained(problem: &QpProblem, opts: &SolverOptions) -> 
                 ..Default::default()
             }
         }
-        Err(ldl::LdlError::DeadlineExceeded) => timeout_result(n),
+        Err(ldl::LdlError::DeadlineExceeded) => SolverResult::timeout(),
         Ok(None) | Err(ldl::LdlError::WouldExceedBudget { .. }) => SolverResult {
             status: SolveStatus::ResourceExhausted,
             objective: f64::INFINITY,
             ..Default::default()
         },
         Err(_) => numerical_error_result(n),
-    }
-}
-
-pub(crate) fn timeout_result(n: usize) -> SolverResult {
-    SolverResult {
-        solution: vec![0.0; n],
-        ..SolverResult::timeout()
     }
 }
 
