@@ -248,6 +248,10 @@ pub(super) fn solve_in_context(
             iterations = it;
             break;
         }
+        if let Err(reason) = kkt_caches.start_iteration() {
+            status = SolveStatus::from_stop_reason(reason);
+            break;
+        }
         iterations = it + 1;
         // residuals
         let aty = kkt::spmtv(&problem.a, &y);

@@ -281,7 +281,7 @@ pub(super) fn dual_simplex_core(
         n_price,
         m,
         basis,
-        options.threads,
+        options.effective_threads(),
     );
 
     let mut leaving_strategy = MostInfeasibleLeaving;
@@ -291,14 +291,10 @@ pub(super) fn dual_simplex_core(
     let mut trace = IterTrace::new("dual-legacy");
 
     for _iter in 0..max_iter {
-        *iter_count_out = iter_count_out.saturating_add(1);
-        let timed_out = options
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d);
-        let cancelled = options.cancel_requested();
-        if timed_out || cancelled {
-            let obj: f64 = basic_obj(c, basis, x_b);
-            return SimplexOutcome::Timeout(obj);
+        if let Err(stop) = super::standard_form::begin_iteration(options, iter_count_out, || {
+            basic_obj(c, basis, x_b)
+        }) {
+            return stop;
         }
 
         if let Some(t) = trace.as_mut() {
@@ -375,7 +371,7 @@ pub(super) fn dual_simplex_core(
                 n_price,
                 m,
                 basis,
-                options.threads,
+                options.effective_threads(),
             );
             continue;
         }
@@ -454,7 +450,7 @@ pub(super) fn dual_simplex_core(
                 n_price,
                 m,
                 basis,
-                options.threads,
+                options.effective_threads(),
             );
         }
     }

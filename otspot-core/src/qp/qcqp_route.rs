@@ -45,13 +45,15 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
         return qcqp_result_to_solver_result(convex, problem.obj_offset);
     }
 
-    // The McCormick spatial B&B (`nonconvex::global_core`) only checks
-    // `ConicOptions::deadline`, not the cancel flag, so a flag fired here
-    // (already set, or set during the convex-bridge attempt above) must stop
-    // the route before launching that fallback rather than being silently
-    // ignored by it.
-    if options.external_stop_requested() {
-        return qcqp_stop_result(SolveRoute::ConicQcqpNonconvex);
+    if let Some(status) = options.stop_status() {
+        let mut result = SolverResult {
+            status,
+            objective: f64::INFINITY,
+            ..Default::default()
+        };
+        result.stats.route = SolveRoute::ConicQcqpNonconvex;
+        result.stats.deadline_triggered = result.status == SolveStatus::Timeout;
+        return result;
     }
 
     let g_opts = global_options(options);
@@ -80,7 +82,8 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
             };
         }
     };
-    let global = conic::solve_global_compact_qcqp(&nc_qp, &c_opts, &g_opts, seed.as_ref());
+    let global =
+        conic::solve_projected_compact_qcqp(&nc_qp, &c_opts, &g_opts, seed.as_ref(), options);
     global_result_to_solver_result(global, problem.obj_offset)
 }
 
@@ -138,16 +141,6 @@ fn conic_options(options: &SolverOptions, deadline: Option<Instant>) -> ConicOpt
         extra_cancel_flags: options.extra_cancel_flags.clone(),
         ..default
     }
-}
-
-/// Timeout result for a QCQP solve stopped by an already-fired external stop
-/// condition (deadline expired / cancel flag set), before or between the
-/// convex-bridge and McCormick-fallback phases had a chance to run.
-fn qcqp_stop_result(route: SolveRoute) -> SolverResult {
-    let mut result = SolverResult::timeout();
-    result.stats.route = route;
-    result.stats.deadline_triggered = true;
-    result
 }
 
 fn global_options(options: &SolverOptions) -> GlobalOptions {

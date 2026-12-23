@@ -27,13 +27,13 @@ pub(crate) fn refine_kkt_iterative(
     eliminated_cols: &[bool],
     max_iters: usize,
     target_pf: f64,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
     threads: usize,
 ) -> usize {
     use crate::problem::ConstraintType;
     use crate::qp::ipm_solver::kkt::kkt_residual_rel;
 
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return 0;
     }
 
@@ -76,13 +76,13 @@ pub(crate) fn refine_kkt_iterative(
     let mut best_result = result.clone();
     for _outer in 0..max_iters.max(1) {
         let mut outer_made_progress = false;
-        let n_dual = try_dual_only_ir(problem, result, eliminated_cols, target_pf, deadline);
+        let n_dual = try_dual_only_ir(problem, result, eliminated_cols, target_pf, opts);
         if n_dual > 0 {
             n_dual_total += n_dual;
             outer_made_progress = true;
             // side-effect refit only; KKT score is reused in the else branch via pre/post diff.
             let _: f64 =
-                run_dual_recovery_postprocess(problem, &view, result, deadline, target_pf, threads);
+                run_dual_recovery_postprocess(problem, &view, result, opts, target_pf, threads);
         } else {
             let pre_cleanup_kkt = kkt_residual_rel(
                 &view,
@@ -91,7 +91,7 @@ pub(crate) fn refine_kkt_iterative(
                 &result.bound_duals,
             );
             let post_cleanup_kkt =
-                run_dual_recovery_postprocess(problem, &view, result, deadline, target_pf, threads);
+                run_dual_recovery_postprocess(problem, &view, result, opts, target_pf, threads);
             if post_cleanup_kkt
                 + dual_recovery_progress_tol(pre_cleanup_kkt, post_cleanup_kkt, target_pf)
                 < pre_cleanup_kkt
@@ -120,13 +120,13 @@ pub(crate) fn refine_kkt_iterative(
             break;
         }
         prev_kkt = cur_kkt;
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
     }
     if n_dual_total > 0 {
         *result = best_result;
-        if best_kkt < target_pf || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if best_kkt < target_pf || opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             return n_dual_total;
         }
     }
@@ -189,20 +189,16 @@ pub(crate) fn refine_kkt_iterative(
         let mut current_delta_p = DELTA_P_DEFAULT;
         let mut current_delta_d = DELTA_D_DEFAULT;
         let mut current_k = k_mat.clone();
-        let mut result_factor: Option<otspot_num::linalg::ldl::LdlFactorizationAmd> = None;
         let mut retry_count = 0usize;
         loop {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                break;
+            if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+                return 0;
             }
-            match otspot_num::linalg::ldl::factorize_quasidefinite_with_amd(&current_k, deadline) {
-                Ok(f) => {
-                    result_factor = Some(f);
-                    break;
-                }
-                Err(_) => {
+            match crate::qp::postsolve::factor_kkt(&current_k, opts) {
+                Ok(f) => break f,
+                Err(otspot_num::linalg::kkt_solver::KktError::SingularOrIndefinite) => {
                     if retry_count >= FACTOR_RETRY_MAX {
-                        break;
+                        return 0;
                     }
                     retry_count += 1;
                     current_delta_p *= FACTOR_RETRY_GROWTH;
@@ -246,11 +242,8 @@ pub(crate) fn refine_kkt_iterative(
                         }
                     }
                 }
+                Err(_) => return 0,
             }
-        }
-        match result_factor {
-            Some(f) => f,
-            None => return 0,
         }
     };
 
@@ -387,7 +380,7 @@ pub(crate) fn refine_kkt_iterative(
     let df_limit = (pre_df_rel * RESID_TOLERANCE_FACTOR).max(resid_floor);
 
     for _iter in 0..max_iters {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
         let (r_d, r_p, pf_cur, df_cur) =
@@ -405,7 +398,12 @@ pub(crate) fn refine_kkt_iterative(
         }
 
         let mut sol = vec![0.0_f64; n + m];
-        factor.solve(&rhs, &mut sol);
+        if factor
+            .solve_with_deadline(&rhs, &mut sol, opts.and_then(|o| o.deadline))
+            .is_err()
+        {
+            break;
+        }
         if any_nonfinite(&sol) {
             break;
         }

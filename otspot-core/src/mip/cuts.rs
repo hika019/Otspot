@@ -349,23 +349,33 @@ fn solve_validate(
     deadline: Option<std::time::Instant>,
     max_iters: Option<u64>,
 ) -> crate::problem::SolverResult {
-    let opts = SolverOptions {
+    super::control::solve_lp(lp, &cut_options(options, deadline, max_iters))
+}
+
+/// All cut LPs retain the projected lease and the live search budget.
+fn cut_options(
+    options: &SolverOptions,
+    deadline: Option<std::time::Instant>,
+    max_iters: Option<u64>,
+) -> SolverOptions {
+    SolverOptions {
         presolve: false,
         recover_warm_start_basis: false,
         warm_start: None,
         warm_start_lp: None,
-        deadline,
+        deadline: deadline.into_iter().chain(options.deadline).min(),
         timeout_secs: None,
-        max_iters,
+        max_iters: super::control::limit(options, max_iters),
+        worker_lease: options.worker_lease.clone(),
+        solve_context: options.solve_context.clone(),
         primal_tol: options.primal_tol,
         dual_tol: options.dual_tol,
-        threads: options.threads,
+        threads: options.effective_threads(),
         tolerance: options.tolerance,
         cancel_flag: options.cancel_flag.clone(),
         extra_cancel_flags: options.extra_cancel_flags.clone(),
         ..SolverOptions::default()
-    };
-    crate::lp::solve_lp_with(lp, &opts)
+    }
 }
 
 /// Builds the [`SolverOptions`] for [`solve_cut_lp`]. Split out (mirroring
@@ -383,17 +393,7 @@ fn solve_cut_lp_options(
         simplex_method: SimplexMethod::Primal,
         recover_warm_start_basis: true,
         warm_start: None,
-        warm_start_lp: None,
-        deadline,
-        timeout_secs: None,
-        max_iters,
-        primal_tol: options.primal_tol,
-        dual_tol: options.dual_tol,
-        threads: options.threads,
-        tolerance: options.tolerance,
-        cancel_flag: options.cancel_flag.clone(),
-        extra_cancel_flags: options.extra_cancel_flags.clone(),
-        ..SolverOptions::default()
+        ..cut_options(options, deadline, max_iters)
     }
 }
 
@@ -406,7 +406,7 @@ fn solve_cut_lp(
     max_iters: Option<u64>,
 ) -> crate::problem::SolverResult {
     let opts = solve_cut_lp_options(options, deadline, max_iters);
-    crate::lp::solve_lp_with(lp, &opts)
+    super::control::solve_lp(lp, &opts)
 }
 
 /// Builds the [`SolverOptions`] for [`solve_tree_cut_warm`]: `DualAdvanced`
@@ -443,17 +443,7 @@ fn tree_cut_warm_options(
             basis: warm_basis,
             x_b: Vec::new(),
         }),
-        warm_start_lp: None,
-        deadline,
-        timeout_secs: None,
-        max_iters,
-        primal_tol: options.primal_tol,
-        dual_tol: options.dual_tol,
-        threads: options.threads,
-        tolerance: options.tolerance,
-        cancel_flag: options.cancel_flag.clone(),
-        extra_cancel_flags: options.extra_cancel_flags.clone(),
-        ..SolverOptions::default()
+        ..cut_options(options, deadline, max_iters)
     }
 }
 
@@ -478,7 +468,7 @@ fn solve_tree_cut_warm(
     warm_basis: Vec<usize>,
 ) -> crate::problem::SolverResult {
     let opts = tree_cut_warm_options(options, deadline, max_iters, warm_basis);
-    crate::lp::solve_lp_with(lp, &opts)
+    super::control::solve_lp(lp, &opts)
 }
 
 /// Extends a `prev_basis` (valid for the LP `candidate` had *before* this
@@ -567,7 +557,8 @@ fn tree_cut_resolve(
     if shape_ok {
         return res;
     }
-    let mut cold = solve_cut_lp(lp, options, deadline, max_iters);
+    let remaining = max_iters.map(|cap| cap.saturating_sub(res.iterations as u64));
+    let mut cold = solve_cut_lp(lp, options, deadline, remaining);
     cold.iterations = cold.iterations.saturating_add(res.iterations);
     cold
 }

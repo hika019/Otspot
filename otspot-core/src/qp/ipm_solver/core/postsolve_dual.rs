@@ -52,15 +52,12 @@ pub(super) fn refine_postsolve_dual_lsq(
     );
     let mut best_sol = final_sol.clone();
     loop {
-        if opts
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if opts.external_stop_requested() {
             *final_sol = best_sol;
             return;
         }
         crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
-        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, opts.deadline);
+        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, Some(opts));
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
         crate::qp::project_duals_from_singleton_columns(orig_problem, final_sol);
         crate::qp::refine_dual_projected_gradient(
@@ -68,13 +65,13 @@ pub(super) fn refine_postsolve_dual_lsq(
             final_sol,
             eliminated_cols,
             opts.deadline,
-            opts.threads,
+            opts.effective_threads(),
         );
         crate::qp::refine_dual_worst_active_block(
             orig_problem,
             final_sol,
             eliminated_cols,
-            opts.deadline,
+            Some(opts),
         );
         crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
         let cur = kkt_residual_rel(
@@ -123,10 +120,7 @@ pub(super) fn refine_postsolve_recovery(
     );
     let mut best_sol = final_sol.clone();
     loop {
-        if opts
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if opts.external_stop_requested() {
             *final_sol = best_sol;
             return;
         }
@@ -157,13 +151,13 @@ pub(super) fn refine_postsolve_recovery(
             final_sol,
             eliminated_cols,
             opts.deadline,
-            opts.threads,
+            opts.effective_threads(),
         );
         crate::qp::refine_dual_worst_active_block(
             orig_problem,
             final_sol,
             eliminated_cols,
-            opts.deadline,
+            Some(opts),
         );
         crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
         let cur_kkt = kkt_residual_rel(

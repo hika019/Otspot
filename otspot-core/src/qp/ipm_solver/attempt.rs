@@ -342,14 +342,14 @@ fn run_attempt_ladder(
                 break;
             }
         }
-        if *iter_used >= user_max_iter {
+        let remaining = remaining_attempt_work(opts, user_max_iter.saturating_sub(*iter_used));
+        if remaining == 0 {
             break;
         }
         // この lane は決定的 stall 済み: 残り attempt を飛ばす (反対 lane は継続)。
         if lane_dead[usize::from(use_ruiz)] {
             continue;
         }
-        let remaining = user_max_iter.saturating_sub(*iter_used);
         let per_attempt_cap = MAX_ITER_PER_ATTEMPT.min(remaining);
         opts.deadline = total_deadline;
         opts.timeout_secs = None;
@@ -702,6 +702,9 @@ pub fn solve_ipm(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     if options.validate().is_err() {
         return SolverResult::numerical_error();
     }
+    if let Some(stop) = crate::qp::projected_stop(options) {
+        return stop;
+    }
     // 診断: solve_ipm 全体 (q-diag scaling・runner・unscale・外側 guard 含む) を
     // RAII ガードで計時する。drop が全 early return 経路を覆うため、診断は
     // いつの return でも取りこぼれない (plan §3.1/§3.2)。
@@ -712,10 +715,17 @@ pub fn solve_ipm(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     // original problem after unscale.
     if let Some((scaled_problem, col_scales)) = try_q_diagonal_scaling(problem) {
         let scaled_options = scale_warm_start_for_q_diag(options, &col_scales);
+        let scaled_options = scaled_options
+            .materialize_deadline()
+            .unwrap_or(scaled_options);
         let (mut result, eliminated_cols) =
             solve_ipm_with_runner(&scaled_problem, &scaled_options, run_ipm_with_user_eps);
         unscale_q_diagonal(&mut result, &col_scales, problem);
-        return guard_qp_optimal(result, problem, &eliminated_cols);
+        let t_final = Instant::now();
+        let result =
+            verification::verify_unscaled(result, problem, &eliminated_cols, &scaled_options);
+        with_solve_diag(|d| d.final_verification_us += t_final.elapsed().as_micros() as u64);
+        return result;
     }
     let (result, eliminated_cols) = solve_ipm_with_runner(problem, options, run_ipm_with_user_eps);
     guard_qp_optimal(result, problem, &eliminated_cols)
@@ -840,8 +850,13 @@ fn try_q_diagonal_scaling(problem: &QpProblem) -> Option<(QpProblem, Vec<f64>)> 
         .bounds
         .iter()
         .enumerate()
-        .map(|(j, &(lb, ub))| (lb / col_scales[j], ub / col_scales[j]))
-        .collect();
+        .map(|(j, &(lb, ub))| {
+            let (lo, hi) = (lb / col_scales[j], ub / col_scales[j]);
+            // Losing a finite bound also removes its dual slot at recovery.
+            (lo.is_finite() == lb.is_finite() && hi.is_finite() == ub.is_finite())
+                .then_some((lo, hi))
+        })
+        .collect::<Option<_>>()?;
 
     // QpProblem を作る (b は不変、constraint_types も不変)。
     // obj_offset は scaling 不変なため orig から引き継ぐ。
@@ -973,6 +988,9 @@ fn solve_ipm_with_runner(
         .map(|c| c.is_none())
         .collect();
 
+    if let Some(stop) = crate::qp::projected_stop(&opts) {
+        return (stop, eliminated_cols);
+    }
     if presolve_result.presolve_status == QpPresolveStatus::Infeasible {
         return (SolverResult::infeasible(), eliminated_cols);
     }
@@ -992,14 +1010,7 @@ fn solve_ipm_with_runner(
 
     if total_deadline.is_some_and(|d| Instant::now() >= d) {
         let t_final = Instant::now();
-        let r = finalize_outcome(
-            IpmOutcome::empty(),
-            user_eps,
-            n_orig,
-            total_deadline,
-            false,
-            &view,
-        );
+        let r = SolverResult::timeout();
         with_solve_diag(|d| d.final_verification_us += t_final.elapsed().as_micros() as u64);
         return (r, eliminated_cols);
     }
@@ -1116,8 +1127,9 @@ fn solve_ipm_with_runner(
         }
     }
 
-    let cancelled = options.cancel_requested();
+    let cancelled = options.cancel_requested() || options.projected_stop_requested();
     let mut r = finalize_outcome(outcome, user_eps, n_orig, total_deadline, cancelled, &view);
+    apply_projected_stop(&mut r, options);
     with_solve_diag(|d| d.final_verification_us += t_final.elapsed().as_micros() as u64);
     // R3: QP 経路で未設定だった presolve/solve と受理 outcome 基準だった postsolve
     // fields を、診断スナップショットの全 attempt 集計で填充する。
@@ -1160,6 +1172,32 @@ fn fill_public_timing_fields(r: &mut crate::problem::SolverResult) {
     tb.postsolve_krylov_ir_us = postsolve.krylov_ir_us;
 }
 
+/// Keep verified outcomes and resource failures. An earlier unverified
+/// candidate may still carry the termination reason of a different attempt.
+fn apply_projected_stop(r: &mut SolverResult, options: &SolverOptions) {
+    if matches!(
+        r.status,
+        SolveStatus::NumericalError
+            | SolveStatus::Stalled
+            | SolveStatus::MaxIterations
+            | SolveStatus::SuboptimalSolution
+    ) {
+        if let Some(stop) = crate::qp::projected_stop(options) {
+            r.status = stop.status;
+            r.stats.deadline_triggered = stop.stats.deadline_triggered;
+        }
+    }
+}
+
+fn remaining_attempt_work(opts: &SolverOptions, local: usize) -> usize {
+    if opts.external_stop_requested() {
+        return 0;
+    }
+    opts.remaining_work().map_or(local, |n| {
+        local.min(usize::try_from(n).unwrap_or(usize::MAX))
+    })
+}
+
 /// `solve_ipm_with_runner` の attempt ループを抜けた時点で best が未証明かつ
 /// cap 打ち切り (IterationLimit。genuine な stall / 収束 / deadline ではない)
 /// の attempt があれば、その (use_ruiz, tighten) のまま残り予算全部を使って
@@ -1188,7 +1226,7 @@ fn extend_iteration_limit_attempt(
 ) -> bool {
     let mut best_ok = false;
     if let (Some((ext_use_ruiz, ext_tighten)), Some(d)) = (ext_config, total_deadline) {
-        let remaining_ext = user_max_iter.saturating_sub(*iter_used);
+        let remaining_ext = remaining_attempt_work(opts, user_max_iter.saturating_sub(*iter_used));
         if Instant::now() < d && remaining_ext > 0 {
             opts.deadline = total_deadline;
             opts.timeout_secs = None;
@@ -1262,10 +1300,10 @@ fn run_no_presolve_fallback(
         if total_deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        if *iter_used >= user_max_iter {
+        let remaining = remaining_attempt_work(opts, user_max_iter.saturating_sub(*iter_used));
+        if remaining == 0 {
             break;
         }
-        let remaining = user_max_iter.saturating_sub(*iter_used);
         let per_attempt_cap = MAX_ITER_PER_ATTEMPT.min(remaining);
         opts.deadline = total_deadline;
         opts.timeout_secs = None;
@@ -2262,6 +2300,41 @@ mod tests {
         options.ipm.eps = 1e-6;
         options.ipm.max_iter = MAX_ITER_PER_ATTEMPT * 4;
         (prob, options)
+    }
+
+    #[test]
+    fn projected_qp_retry_checks_live_work_before_next_attempt() {
+        let (problem, opts) = unproven_gate_problem_and_opts();
+        let root =
+            otspot_num::SolveContext::root(otspot_num::ScopeBudget::new().with_work_limit(20));
+        let opts = opts.with_context(&root).unwrap();
+        LANE_LOCAL_CALLS.with(|c| c.borrow_mut().clear());
+        let (result, _) = solve_ipm_with_runner(&problem, &opts, |p, pre, opts, eps| {
+            // A sibling consumes the last 13 units in addition to this attempt's 7.
+            opts.kkt_context().charge_work(20).unwrap();
+            recording_stall_runner(p, pre, opts, eps)
+        });
+        assert_eq!(result.status, SolveStatus::MaxIterations);
+        assert_eq!(root.work_used(), 20);
+        assert_eq!(LANE_LOCAL_CALLS.with(|c| c.borrow().len()), 1);
+    }
+
+    #[test]
+    fn projected_qp_stops_before_dispatch_after_sibling_exhausts_budget() {
+        let (problem, opts) = unproven_gate_problem_and_opts();
+        let root =
+            otspot_num::SolveContext::root(otspot_num::ScopeBudget::new().with_work_limit(1));
+        let opts = opts.with_context(&root).unwrap();
+        root.charge_work(1).unwrap();
+        let before = crate::qp::SOLVER_SPAWNS.get();
+        let exhausted = crate::qp::solve_qp_with(&problem, &opts);
+        assert_eq!(exhausted.status, SolveStatus::MaxIterations);
+        assert!(exhausted.solution.is_empty());
+        assert_eq!(exhausted.objective, f64::INFINITY);
+        root.cancel();
+        let cancelled = crate::qp::solve_qp_with(&problem, &opts);
+        assert_eq!(cancelled.status, SolveStatus::Timeout);
+        assert_eq!(crate::qp::SOLVER_SPAWNS.get(), before);
     }
 
     /// 検証義務 sentinel: 未証明 (proven=false) の infeasibility 判定だけで全 attempt

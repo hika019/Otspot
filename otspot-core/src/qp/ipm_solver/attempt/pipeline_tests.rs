@@ -367,3 +367,102 @@ fn unusable_primal_cannot_outbid_a_missing_dual_at_infinite_score() {
         assert!(compare(&missing_dual, &unrecovered, &v, 1e-6));
     }
 }
+
+// Eliminate w=1-s*x. The objective becomes (s*x)^2+v*x-1/2.
+// Its minimum is -1/2-v²/(4s²) at x=-v/(2s²), w=1+v/(2s)>0.
+#[test]
+fn q_diagonal_optimal_requires_original_stationarity() {
+    for presolve in [true, false] {
+        for power in (10..=45).step_by(5) {
+            for v in [0., 1., -1., 1e-4] {
+                check_original_stationarity(presolve, 2f64.powi(power), v);
+            }
+        }
+    }
+}
+
+fn check_original_stationarity(presolve: bool, s: f64, v: f64) {
+    let mut options = SolverOptions {
+        presolve,
+        ..SolverOptions::default()
+    };
+    let eps = 1e-6;
+    options.ipm.eps = eps;
+    let problem = QpProblem::new(
+        CscMatrix::from_triplets(&[0, 1], &[0, 1], &[s * s, 1.], 2, 2).unwrap(),
+        vec![v, -1.],
+        CscMatrix::from_triplets(&[0, 0], &[0, 1], &[s, 1.], 1, 2).unwrap(),
+        vec![1.],
+        vec![(f64::NEG_INFINITY, f64::INFINITY), (0., f64::INFINITY)],
+        vec![crate::problem::ConstraintType::Eq],
+    )
+    .unwrap();
+    let result = crate::qp::solve_qp_with(&problem, &options);
+    assert_eq!(result.status, SolveStatus::Optimal, "{presolve}, {s}, {v}");
+    let x = result.solution[0];
+    let w = result.solution[1];
+    let y = result.dual_solution[0];
+    let z = result.bound_duals[0];
+    let half_quad = ((s * x).powi(2) + w * w) / 2.;
+    let primal = half_quad + v * x - w;
+    assert!((s * x + w - 1.).abs() <= eps && w >= 0.);
+    assert!(z >= -eps && (w * z).abs() <= eps);
+    assert!((primal - result.objective).abs() <= eps);
+    assert!((primal + 0.5 + v * v / (4. * s * s)).abs() <= eps);
+    assert!((primal + half_quad + y).abs() <= eps);
+    assert!((w - 1. + y - z).abs() <= eps);
+    let original =
+        (s * s * x + v + s * y).abs() / (1. + (s * s * x).abs() + v.abs() + (s * y).abs());
+    assert!(
+        original <= eps,
+        "{presolve}, s={s}, v={v}, original={original:e}"
+    );
+}
+
+#[test]
+fn failed_unscaled_dual_repair_keeps_the_candidate_without_proof() {
+    let problem = QpProblem::new(
+        CscMatrix::identity(1),
+        vec![-2.],
+        CscMatrix::identity(1),
+        vec![2.],
+        vec![(f64::NEG_INFINITY, f64::INFINITY)],
+        vec![crate::problem::ConstraintType::Eq],
+    )
+    .unwrap();
+    // With x=2+1e-4, y=-1e-4 fixes stationarity but cannot restore x=2.
+    let mut options = SolverOptions::default();
+    options.ipm.eps = 1e-6;
+    for status in [
+        SolveStatus::Optimal,
+        SolveStatus::LocallyOptimal,
+        SolveStatus::SuboptimalSolution,
+    ] {
+        let candidate = SolverResult {
+            status,
+            solution: vec![2.0001],
+            dual_solution: vec![0.],
+            objective: -2. + 5e-9,
+            ..Default::default()
+        };
+        let result = verification::verify_unscaled(candidate, &problem, &[], &options);
+        assert_eq!(result.status, SolveStatus::Stalled);
+        assert_eq!(result.solution, vec![2.0001]);
+        assert_eq!(result.dual_solution, vec![0.]);
+        assert_eq!(result.objective, -2. + 5e-9);
+    }
+}
+
+#[test]
+fn q_diagonal_scaling_preserves_finite_bound_dual_slots() {
+    let problem = QpProblem::new_all_le(
+        CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1048576., 1.], 2, 2).unwrap(),
+        vec![0., 0.],
+        CscMatrix::new(0, 2),
+        vec![],
+        vec![(0., f64::MAX), (0., 1.)],
+    )
+    .unwrap();
+    // The scaled upper bound MAX * 1024 cannot be represented as a finite f64.
+    assert!(try_q_diagonal_scaling(&problem).is_none());
+}

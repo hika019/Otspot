@@ -5,6 +5,8 @@
 //! Banded/sparse matrices (LISWET etc.) → simplicial; dense fill (AUG2D etc.) → supernodal.
 
 mod fill;
+mod scoped;
+pub use scoped::ScopedLdl;
 mod solve;
 
 use crate::linalg::amd::{amd_with_deadline, permute_sym_upper};

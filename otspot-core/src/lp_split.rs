@@ -87,6 +87,13 @@ pub(crate) fn solve_with_split(
     }
     let materialized = options.materialize_deadline();
     let options = materialized.as_ref().unwrap_or(options);
+    if let Some(status) = options.projected_stop_status() {
+        return SolverResult {
+            status,
+            objective: f64::INFINITY,
+            ..Default::default()
+        };
+    }
     let Some(components) = split_plan(problem, options, honor_user_no_presolve) else {
         return crate::simplex::solve_with(problem, options);
     };
@@ -102,13 +109,9 @@ pub(crate) fn solve_with_split(
     let k = subs.len();
     let mut results: Vec<SolverResult> = Vec::with_capacity(k);
     for sub in &subs {
-        // 残時間ゼロなら以降の副 solve は開始しない (実クロック比較のみで mint)。
-        // 未完成成分があるまま Optimal を主張してはいけないため、ここで
-        // 集まった結果を join せず Timeout を返す。
-        if options.external_stop_requested() {
-            let mut r = no_claim_result(SolveStatus::Timeout, f64::INFINITY, k, &results);
-            // mint した Timeout は deadline 起因そのもの (results が空でも flag は真)。
-            r.stats.deadline_triggered = true;
+        if let Some(status) = options.stop_status() {
+            let mut r = no_claim_result(status, f64::INFINITY, k, &results);
+            r.stats.deadline_triggered = r.status == SolveStatus::Timeout;
             return r;
         }
         let result = match sub {
@@ -160,9 +163,9 @@ pub(crate) fn solve_as_lp_via_split(
     let k = subs.len();
     let mut results: Vec<SolverResult> = Vec::with_capacity(k);
     for sub in &subs {
-        if options.external_stop_requested() {
-            let mut r = no_claim_result(SolveStatus::Timeout, f64::INFINITY, k, &results);
-            r.stats.deadline_triggered = true;
+        if let Some(status) = options.stop_status() {
+            let mut r = no_claim_result(status, f64::INFINITY, k, &results);
+            r.stats.deadline_triggered = r.status == SolveStatus::Timeout;
             return Some(r);
         }
         let result = match sub {

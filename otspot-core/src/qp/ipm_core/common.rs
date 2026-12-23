@@ -3,8 +3,8 @@
 use super::kkt::{norm_inf, spmv};
 use crate::problem::{SolveStatus, SolverResult};
 use crate::qp::problem::QpProblem;
+use crate::SolverOptions;
 use otspot_num::linalg::ldl;
-use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
 
 /// 検出器・証明検査が使う componentwise 後方誤差境界の基準係数。
@@ -479,10 +479,10 @@ pub(crate) fn fraction_to_boundary_masked(
 
 /// 制約なし QP: Qx = -c（PD でなければ δ_p I で正則化）。
 #[allow(clippy::needless_range_loop)]
-pub(crate) fn solve_unconstrained(problem: &QpProblem, timeout_ctx: &TimeoutCtx) -> SolverResult {
+pub(crate) fn solve_unconstrained(problem: &QpProblem, opts: &SolverOptions) -> SolverResult {
     let n = problem.num_vars;
 
-    if timeout_ctx.should_stop() {
+    if opts.external_stop_requested() {
         return timeout_result(n);
     }
 
@@ -498,6 +498,13 @@ pub(crate) fn solve_unconstrained(problem: &QpProblem, timeout_ctx: &TimeoutCtx)
         };
     }
 
+    if let Err(status) = opts.charge_iteration() {
+        return SolverResult {
+            status,
+            objective: f64::INFINITY,
+            ..Default::default()
+        };
+    }
     let delta_p = 1e-7;
     let mut triplet_rows: Vec<usize> = Vec::new();
     let mut triplet_cols: Vec<usize> = Vec::new();
@@ -529,11 +536,18 @@ pub(crate) fn solve_unconstrained(problem: &QpProblem, timeout_ctx: &TimeoutCtx)
     let q_reg =
         CscMatrix::from_triplets(&triplet_rows, &triplet_cols, &triplet_vals, n, n).unwrap();
 
-    match ldl::factorize(&q_reg) {
-        Ok(fac) => {
+    match ldl::ScopedLdl::factorize(
+        &q_reg,
+        opts.ipm.effective_max_l_nnz(),
+        opts.deadline,
+        &opts.kkt_context(),
+    ) {
+        Ok(Some(mut fac)) => {
             let rhs: Vec<f64> = problem.c.iter().map(|&ci| -ci).collect();
             let mut x = vec![0.0f64; n];
-            fac.solve(&rhs, &mut x);
+            if fac.solve(&rhs, &mut x).is_err() {
+                return timeout_result(n);
+            }
 
             let mut qx = vec![0.0f64; n];
             spmv(&problem.q, &x, &mut qx);
@@ -559,6 +573,12 @@ pub(crate) fn solve_unconstrained(problem: &QpProblem, timeout_ctx: &TimeoutCtx)
                 ..Default::default()
             }
         }
+        Err(ldl::LdlError::DeadlineExceeded) => timeout_result(n),
+        Ok(None) | Err(ldl::LdlError::WouldExceedBudget { .. }) => SolverResult {
+            status: SolveStatus::ResourceExhausted,
+            objective: f64::INFINITY,
+            ..Default::default()
+        },
         Err(_) => numerical_error_result(n),
     }
 }
@@ -587,6 +607,43 @@ mod tests {
     use super::*;
     use crate::qp::ipm_core::kkt::build_extended_constraints;
     use crate::qp::problem::QpProblem;
+
+    #[test]
+    fn projected_qp_unconstrained_reserves_factor_and_charges_once() {
+        let problem = QpProblem::new_all_le(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![-2.],
+            CscMatrix::new(0, 1),
+            vec![],
+            vec![(f64::NEG_INFINITY, f64::INFINITY)],
+        )
+        .unwrap();
+        for limit in [0, 1 << 20] {
+            let root = otspot_num::SolveContext::root(
+                otspot_num::ScopeBudget::new()
+                    .with_work_limit(1)
+                    .with_memory_limit_bytes(limit),
+            );
+            let opts = crate::SolverOptions {
+                presolve: false,
+                ..Default::default()
+            }
+            .with_context(&root)
+            .unwrap();
+            let result = crate::qp::solve_qp_with(&problem, &opts);
+            if limit == 0 {
+                assert_eq!(result.status, SolveStatus::ResourceExhausted);
+                assert!(result.solution.is_empty());
+            } else {
+                assert_eq!(result.status, SolveStatus::Optimal);
+                assert!((result.solution[0] - 1.).abs() <= opts.ipm_eps());
+                assert!((result.objective + 1.).abs() <= opts.ipm_eps());
+                assert!(root.memory_peak_bytes() >= size_of::<f64>());
+            }
+            assert_eq!(root.work_used(), 1);
+            assert_eq!(root.memory_used_bytes(), 0);
+        }
+    }
 
     fn lp_like(problem: &QpProblem) -> (CscMatrix, Vec<f64>, Vec<bool>, DetectionScales) {
         let (a_ext, b_ext, _m_ext, _m_orig, _n_lb, is_eq_ext) = build_extended_constraints(problem);

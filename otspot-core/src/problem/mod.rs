@@ -235,7 +235,6 @@ impl SolveStatus {
     /// - `MemoryBudgetExceeded` / `WorkerBudgetExceeded` -> [`SolveStatus::ResourceExhausted`]
     /// - `WorkBudgetExceeded` -> [`SolveStatus::MaxIterations`]
     /// - `NumericalError` -> [`SolveStatus::NumericalError`]
-    #[cfg(test)]
     pub(crate) fn from_stop_reason(reason: otspot_num::StopReason) -> Self {
         match reason {
             otspot_num::StopReason::Cancelled | otspot_num::StopReason::DeadlineExceeded => {

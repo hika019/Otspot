@@ -15,13 +15,13 @@ pub(crate) fn refine_dual_lsq(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) {
     use twofloat::TwoFloat;
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return;
     }
-    let Some(y_new) = compute_lsq_dual_y(problem, result, deadline) else {
+    let Some(y_new) = compute_lsq_dual_y(problem, result, opts) else {
         return;
     };
     let n = problem.num_vars;
@@ -111,10 +111,10 @@ pub(crate) fn refine_dual_lsq_irls(
     eliminated_cols: &[bool],
     eps_target: f64,
     max_iters: usize,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) {
     use twofloat::TwoFloat;
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return;
     }
     let n = problem.num_vars;
@@ -202,7 +202,7 @@ pub(crate) fn refine_dual_lsq_irls(
     for irls_iter in 0..max_iters {
         // 診断: IRLS 外周反復 1 回 (count 側。時間との混在なし)。
         crate::qp::diagnostics::record_postsolve_iteration(|c| &mut c.postsolve_lsq_iterations);
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
 
@@ -232,12 +232,8 @@ pub(crate) fn refine_dual_lsq_irls(
             Some(mat) => mat,
             None => break,
         };
-        let factor = match otspot_num::linalg::ldl::factorize_budget_owned(
-            aat_w,
-            otspot_num::linalg::kkt_solver::max_l_nnz_from_budget(),
-        ) {
-            Ok(f) => f,
-            Err(_) => break,
+        let Some(mut factor) = crate::qp::postsolve::lsq_factor(aat_w, opts) else {
+            break;
         };
 
         let mut rhs_dd: Vec<TwoFloat> = vec![zero_dd; m];
@@ -251,7 +247,9 @@ pub(crate) fn refine_dual_lsq_irls(
         let rhs: Vec<f64> = rhs_dd.iter().map(|&v| f64::from(v)).collect();
 
         let mut y_new = vec![0.0_f64; m];
-        factor.solve(&rhs, &mut y_new);
+        if factor.solve(&rhs, &mut y_new).is_err() {
+            break;
+        }
         if any_nonfinite(&y_new) {
             break;
         }

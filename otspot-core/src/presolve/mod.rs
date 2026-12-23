@@ -17,7 +17,7 @@ pub use transforms::{run_presolve, run_presolve_with_flags, PresolveFlags, Preso
 
 impl otspot_num::kkt::Cancellation for crate::options::SolverOptions {
     fn is_cancelled(&self) -> bool {
-        self.cancel_requested()
+        self.cancel_requested() || self.projected_stop_requested()
     }
 }
 

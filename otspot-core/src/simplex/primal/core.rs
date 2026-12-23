@@ -243,26 +243,12 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
     let mut trace = IterTrace::new("primal-revised");
 
     for _iter in 0..max_iter {
-        *iter_count_out = iter_count_out.saturating_add(1);
-        let timed_out = options
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d);
-        let cancelled = options.cancel_requested();
-        if timed_out || cancelled {
-            let obj: f64 = basic_obj(c, basis, x_b);
-            return SimplexOutcome::Timeout(obj);
-        }
-        // P2-4: same per-solve iteration cap as `dual_advanced` (see
-        // `SolverOptions::max_iters`'s doc) — additive to, and independent
-        // of, the Phase I cycling bail / cleanup stall bail above: those
-        // gate on their own dedicated no-progress counters, this gates only
-        // on the raw iteration count, whichever fires first wins.
-        if options
-            .max_iters
-            .is_some_and(|limit| *iter_count_out as u64 >= limit)
+        if let Err(stop) =
+            super::super::standard_form::begin_iteration(options, iter_count_out, || {
+                basic_obj(c, basis, x_b)
+            })
         {
-            let obj: f64 = basic_obj(c, basis, x_b);
-            return SimplexOutcome::Stalled(obj);
+            return stop;
         }
 
         if let Some(t) = trace.as_mut() {
@@ -281,7 +267,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             basis,
             &mut y_dense,
             &mut rc_vec,
-            options.threads,
+            options.effective_threads(),
         );
         if enable_cleanup_stall_bail {
             let current_df = reduced_cost_dual_infeasibility(&rc_vec, &is_basic, n_price);
@@ -363,7 +349,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                                     basis,
                                     &mut y_fresh,
                                     &mut rc_fresh,
-                                    options.threads,
+                                    options.effective_threads(),
                                 );
                                 reduced_cost_dual_infeasibility(&rc_fresh, &is_basic, n_price)
                             }

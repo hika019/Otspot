@@ -12,6 +12,7 @@ use crate::problem::LpProblem;
 use crate::tolerances::ZERO_TOL;
 use otspot_num::sparse::CscMatrix;
 use otspot_num::{run_fixpoint, PipelineStop, SolveControl};
+#[cfg(test)]
 use std::time::Instant;
 
 /// Maximum number of bound-propagation rounds in the iterative tightening loop.
@@ -120,7 +121,7 @@ pub(crate) fn test_past_deadline() -> std::time::Instant {
     std::time::Instant::now()
 }
 
-/// Summary returned by [`tighten_bounds_with_probing`].
+/// Summary returned by [`probe_with_control`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct PresolveSummary {
@@ -574,31 +575,17 @@ fn tighten_inner(
 /// Root-level (single inner fixpoint) bound tightening on shared row lists,
 /// used by MIQP presolve and the MILP unit tests.
 ///
-/// Returns `None` on infeasibility, tightened bounds otherwise. Runs with a
-/// default [`SolveControl`]: the root stages deliberately never poll the
-/// shared stop (see the preset-cancel gate in `solve_milp_with_stats`'s
-/// body), so an interruption cannot arise here.
 pub(crate) fn tighten_bounds_linear(
     rows: &LinearRows,
     b: &[f64],
     constraint_types: &[ConstraintType],
     bounds: &[(f64, f64)],
     integer_mask: &[bool],
-) -> Option<Vec<(f64, f64)>> {
-    match tighten_inner(
-        rows,
-        b,
-        constraint_types,
-        bounds,
-        integer_mask,
-        SolveControl::default(),
-    ) {
-        InnerTighten::Converged(b) | InnerTighten::Exhausted(b) => Some(b),
-        InnerTighten::Aborted(NodePropStop::Infeasible) => None,
-        InnerTighten::Aborted(NodePropStop::Interrupted) => unreachable!(
-            "a default SolveControl carries neither deadline nor cancel; \
-             no fixpoint or row-level check can observe a stop"
-        ),
+    control: SolveControl<'_>,
+) -> Result<Vec<(f64, f64)>, NodePropStop> {
+    match tighten_inner(rows, b, constraint_types, bounds, integer_mask, control) {
+        InnerTighten::Converged(b) | InnerTighten::Exhausted(b) => Ok(b),
+        InnerTighten::Aborted(reason) => Err(reason),
     }
 }
 
@@ -1064,7 +1051,15 @@ pub(crate) fn tighten_bounds_at_node_diff(
 #[cfg(test)]
 fn tighten_integer_bounds(lp: &LpProblem, integer_mask: &[bool]) -> Option<Vec<(f64, f64)>> {
     let rows = LinearRows::build(lp.num_vars, &lp.a, lp.b.len());
-    tighten_bounds_linear(&rows, &lp.b, &lp.constraint_types, &lp.bounds, integer_mask)
+    tighten_bounds_linear(
+        &rows,
+        &lp.b,
+        &lp.constraint_types,
+        &lp.bounds,
+        integer_mask,
+        SolveControl::default(),
+    )
+    .ok()
 }
 
 /// Indices of binary variables (integer, lb=0, ub=1) among `integer_vars`.
@@ -1097,10 +1092,14 @@ fn probing_pass(
     bounds: &mut [(f64, f64)],
     integer_mask: &[bool],
     candidates: &[usize],
+    control: SolveControl<'_>,
 ) -> Option<Vec<usize>> {
     let mut changed = Vec::new();
 
     for &j in candidates {
+        if control.check().is_err() {
+            break;
+        }
         let (orig_lb, orig_ub) = bounds[j];
         if (orig_ub - orig_lb).abs() < ZERO_TOL {
             continue; // already fixed
@@ -1167,6 +1166,28 @@ fn probing_pass(
     Some(changed)
 }
 
+#[cfg(test)]
+pub fn tighten_bounds_with_probing(
+    a: &CscMatrix,
+    b: &[f64],
+    constraint_types: &[ConstraintType],
+    bounds: &mut [(f64, f64)],
+    integer_vars: &[usize],
+    deadline: Option<Instant>,
+) -> Option<PresolveSummary> {
+    probe_with_control(
+        a,
+        b,
+        constraint_types,
+        bounds,
+        integer_vars,
+        SolveControl {
+            deadline,
+            cancel: None,
+        },
+    )
+}
+
 /// Tighten bounds via iterative propagation and probing of binary variables.
 ///
 /// 1. Multi-pass propagation to convergence.
@@ -1177,13 +1198,13 @@ fn probing_pass(
 ///
 /// Returns `None` on infeasibility; otherwise writes the tightened bounds into
 /// `bounds` and returns a [`PresolveSummary`].
-pub fn tighten_bounds_with_probing(
+pub(super) fn probe_with_control(
     a: &CscMatrix,
     b: &[f64],
     constraint_types: &[ConstraintType],
     bounds: &mut [(f64, f64)],
     integer_vars: &[usize],
-    deadline: Option<Instant>,
+    control: SolveControl<'_>,
 ) -> Option<PresolveSummary> {
     let n = bounds.len();
     let m = b.len();
@@ -1198,10 +1219,6 @@ pub fn tighten_bounds_with_probing(
 
     let mut summary = PresolveSummary::default();
     let mut bounds_vec = bounds.to_vec();
-    let control = SolveControl {
-        deadline,
-        cancel: None,
-    };
 
     // Initial propagation to convergence (only count rounds that tightened something).
     let stop = run_fixpoint(MAX_PRESOLVE_ROUNDS, control, |_| {
@@ -1233,6 +1250,7 @@ pub fn tighten_bounds_with_probing(
             &mut bounds_vec,
             &integer_mask,
             &candidates,
+            control,
         )
         .ok_or(())?;
         summary.tightened_by_probing += changed.len();

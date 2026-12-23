@@ -29,7 +29,7 @@ pub(crate) fn try_dual_only_ir(
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
     target_pf: f64,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) -> usize {
     use crate::qp::kkt_resid::bound_contrib;
     use twofloat::TwoFloat;
@@ -95,7 +95,7 @@ pub(crate) fn try_dual_only_ir(
         return 0;
     }
 
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return 0;
     }
 
@@ -195,7 +195,7 @@ pub(crate) fn try_dual_only_ir(
     const DUAL_IR_ACCEPT_REL_TOL: f64 = 1e-12;
     const DUAL_IR_MIN_PROGRESS_RATIO: f64 = 1e-4;
     loop {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
         let mut provisional_residual = vec![0.0_f64; problem.num_vars];
@@ -273,16 +273,14 @@ pub(crate) fn try_dual_only_ir(
             col_ptr[j + 1] = row_ind.len();
         }
         let gram_csc = CscMatrix::from_raw_parts(ulen, ulen, col_ptr, row_ind, values);
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
-        let factor = match otspot_num::linalg::ldl::factorize(&gram_csc) {
-            Ok(f) => f,
-            Err(_) => break,
+        let Some(mut factor) = crate::qp::postsolve::lsq_factor(gram_csc, opts) else {
+            break;
         };
         let mut delta = vec![0.0_f64; ulen];
-        factor.solve(&rhs, &mut delta);
-        if any_nonfinite(&delta) {
+        if factor.solve(&rhs, &mut delta).is_err() || any_nonfinite(&delta) {
             break;
         }
         let mut dy_dd = vec![TwoFloat::from(0.0); m];

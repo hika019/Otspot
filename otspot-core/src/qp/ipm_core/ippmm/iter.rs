@@ -99,7 +99,7 @@ pub(crate) fn solve_ippmm_inner(
     options: &SolverOptions,
     eps_orig: f64,
 ) -> SolverResult {
-    let (result, worker_sink) = with_solver_pool(options.threads, |par| {
+    let (result, worker_sink) = with_solver_pool(options.effective_threads(), |par| {
         crate::qp::diagnostics::run_diagnostics_collected(|| {
             solve_ippmm_inner_confined(problem, options, eps_orig, par)
         })
@@ -139,13 +139,13 @@ fn solve_ippmm_inner_confined(
             .iter()
             .all(|&(lb, ub)| lb.is_infinite() && ub.is_infinite())
     {
-        return solve_unconstrained(problem, &timeout_ctx);
+        return solve_unconstrained(problem, options);
     }
 
     let (a_ext, b_ext, m_ext, m_orig, _n_lb, is_eq_ext) = build_extended_constraints(problem);
 
     if m_ext == 0 {
-        return solve_unconstrained(problem, &timeout_ctx);
+        return solve_unconstrained(problem, options);
     }
 
     let scales = crate::qp::ipm_core::common::DetectionScales::compute(problem, &a_ext, &b_ext);
@@ -274,6 +274,10 @@ fn solve_ippmm_inner_confined(
             break;
         }
 
+        if let Err(reason) = options.charge_iteration() {
+            status = Some(reason);
+            break;
+        }
         spmv(&a_ext, &x, &mut ax);
         spmtv(&a_ext, &y, &mut aty);
         spmv(&problem.q, &x, &mut qx);

@@ -490,11 +490,22 @@ const RELAX_LP_TOL_FLOOR: f64 = crate::tolerances::ZERO_TOL;
 /// both to `Vec<Vec<f64>>` first -- `prob` is the per-node relaxation, so a
 /// dense pass here repeated the same `O(n * m)` blowup `build_relax` is
 /// fixed to avoid.
+#[cfg(test)]
 fn solve_relax_lp(
     prob: &ConicProblem,
     opts: &ConicOptions,
     parent: Option<(&crate::problem::LpProblem, &crate::options::WarmStartBasis)>,
     lift_res_tol: f64,
+) -> RelaxSolve {
+    solve_relax_lp_in_context(prob, opts, parent, lift_res_tol, None)
+}
+
+fn solve_relax_lp_in_context(
+    prob: &ConicProblem,
+    opts: &ConicOptions,
+    parent: Option<(&crate::problem::LpProblem, &crate::options::WarmStartBasis)>,
+    lift_res_tol: f64,
+    source: Option<&crate::SolverOptions>,
 ) -> RelaxSolve {
     let n = prob.n();
     let peq = prob.p();
@@ -563,6 +574,9 @@ fn solve_relax_lp(
         // basis and `extend_warm_for_appended_cuts` can chain it.
         let mut lp_opts = crate::options::SolverOptions {
             deadline: opts.deadline,
+            worker_lease: source.and_then(|o| o.worker_lease.clone()),
+            solve_context: source.and_then(|o| o.solve_context.clone()),
+            max_iters: source.and_then(|o| o.max_iters),
             cancel_flag: opts.cancel_flag.clone(),
             extra_cancel_flags: opts.extra_cancel_flags.clone(),
             presolve: false,
@@ -604,10 +618,15 @@ fn solve_relax_lp(
             SolveStatus::MaxIterations,
             SolveStatus::Infeasible,
         ];
-        if !lp_opts.presolve && PRESOLVE_ESCALATION.contains(&r.status) {
-            lp_opts.presolve = true;
-            lp_opts.warm_start = None;
-            r = crate::lp::solve_lp_with(&lp, &lp_opts);
+        if PRESOLVE_ESCALATION.contains(&r.status) {
+            // An unconfirmed infeasibility cannot prune the node.
+            if let Some(status) = lp_opts.stop_status() {
+                r.status = status;
+            } else {
+                lp_opts.presolve = true;
+                lp_opts.warm_start = None;
+                r = crate::lp::solve_lp_with(&lp, &lp_opts);
+            }
         }
         r
     };
@@ -866,6 +885,7 @@ fn oa_refine_node(
     g: &GlobalOptions,
     opts: &ConicOptions,
     oa_pool: &mut Vec<(usize, f64)>,
+    source: Option<&crate::SolverOptions>,
 ) -> Result<RelaxResult, ()> {
     let mut rounds = 0usize;
     // Parent (LP, basis) for the OA re-solve warm start: the tangent
@@ -892,7 +912,7 @@ fn oa_refine_node(
         let lift_res_tol = oa_lift_res_tol(static_, row_budget, obj_budget);
         let relax = build_relax_with_cuts(static_, lb, ub, oa_pool);
         let parent = prev.as_ref().map(|(lp, ws)| (lp, ws));
-        let solved = solve_relax_lp(&relax, opts, parent, lift_res_tol);
+        let solved = solve_relax_lp_in_context(&relax, opts, parent, lift_res_tol, source);
         if oa_retry_cut(
             static_,
             &solved.result,
@@ -1543,6 +1563,7 @@ pub fn solve_global_qcqp(
     global_core(qp, &[], opts, g, seed)
 }
 
+#[cfg(test)]
 pub(crate) fn solve_global_compact_qcqp(
     qp: &GlobalProblem<CompactRow>,
     opts: &ConicOptions,
@@ -1550,6 +1571,16 @@ pub(crate) fn solve_global_compact_qcqp(
     seed: Option<&GlobalSeed>,
 ) -> GlobalResult {
     global_core(qp, &[], opts, g, seed)
+}
+
+pub(crate) fn solve_projected_compact_qcqp(
+    qp: &GlobalProblem<CompactRow>,
+    opts: &ConicOptions,
+    g: &GlobalOptions,
+    seed: Option<&GlobalSeed>,
+    source: &crate::SolverOptions,
+) -> GlobalResult {
+    global_core_in_context(qp, &[], opts, g, seed, Some(source))
 }
 
 /// Globally optimise a nonconvex mixed-integer QCQP. `integers` lists variable
@@ -2044,6 +2075,17 @@ fn global_core(
     g: &GlobalOptions,
     seed: Option<&GlobalSeed>,
 ) -> GlobalResult {
+    global_core_in_context(qp, integers, opts, g, seed, None)
+}
+
+fn global_core_in_context(
+    qp: &GlobalProblem<impl QuadRow>,
+    integers: &[usize],
+    opts: &ConicOptions,
+    g: &GlobalOptions,
+    seed: Option<&GlobalSeed>,
+    source: Option<&crate::SolverOptions>,
+) -> GlobalResult {
     if let Err(e) = qp
         .validate_rows()
         .and_then(|()| opts.validate())
@@ -2058,6 +2100,9 @@ fn global_core(
             gap: f64::INFINITY,
         };
     }
+    let stopped = || {
+        opts.stop_requested() || source.is_some_and(crate::SolverOptions::external_stop_requested)
+    };
     let static_ = build_static(qp);
     let mut incumbent = f64::INFINITY;
     let mut inc_x: Vec<f64> = Vec::new();
@@ -2104,12 +2149,12 @@ fn global_core(
         // review INLINE-D) -- the pre-launch guard in `qcqp_route.rs` only
         // covers a flag already set before this loop starts, not one set
         // while it runs.
-        if opts.stop_requested() {
+        if stopped() {
             timed_out = true;
             lower_bound = lower_bound.min(inherited);
             break;
         }
-        if nodes >= g.max_nodes {
+        if nodes >= g.max_nodes || source.is_some_and(|o| o.remaining_work() == Some(0)) {
             limited = true;
             lower_bound = lower_bound.min(inherited);
             break;
@@ -2118,7 +2163,7 @@ fn global_core(
         // Solve the node, retrying with OA tangents while they still change
         // the pool (plan §3.2 lines 96/100, integrated per the G2b-D6
         // milestone note): see `oa_refine_node`.
-        let res = match oa_refine_node(&static_, &lb, &ub, g, opts, &mut oa_pool) {
+        let res = match oa_refine_node(&static_, &lb, &ub, g, opts, &mut oa_pool, source) {
             Ok(result) => result,
             Err(()) => {
                 return GlobalResult {
@@ -2136,6 +2181,13 @@ fn global_core(
             }
         };
         match res.status {
+            SolveStatus::MaxIterations | SolveStatus::SuboptimalSolution | SolveStatus::Stalled
+                if source.is_some_and(|o| o.remaining_work() == Some(0)) =>
+            {
+                limited = true;
+                lower_bound = lower_bound.min(inherited);
+                break;
+            }
             SolveStatus::Optimal => {}
             // Empty relaxation => the region holds no feasible point: a
             // certified fathom (no bound contribution; the region's "bound"
@@ -2146,58 +2198,11 @@ fn global_core(
                 lower_bound = lower_bound.min(inherited);
                 break;
             }
-            // Plan §3.2 lines 98-111 (decision D6): an unbounded relaxation
-            // cannot be fixed by branching (the recession direction lives on
-            // free variables and survives into every child), so branch-free
-            // disposition only: consume the simplex-verified ray against the
-            // ORIGINAL problem data, and require a base point `x̃` that the
-            // original `feasible()` contract accepts -- the relaxation
-            // solution's x-projection is a McCormick point, not a substitute
-            // (plan line 110). Verified + base present => genuinely
-            // Unbounded (return, objective -inf); anything else =>
-            // NotSupported with the reason. Never `numerical_failures`: an
-            // unbounded LP proved something ("the relaxation is
-            // unbounded"), it is not a numerical artefact.
+            // Unboundedness requires a verified recession ray and an original feasible point.
             SolveStatus::Unbounded => {
-                let verdict = match (&res.ray, inc_x.is_empty()) {
-                    (None, _) => Err("relaxation LP reported Unbounded without a verified ray \
-                         certificate (unproven/presolve-reduced verdict): cannot \
-                         certify original-problem unboundedness"
-                        .to_string()),
-                    (Some(_), true) => Err("relaxation unbounded with a verified ray, but no \
-                         original-problem feasible base point x̃ is at hand (the \
-                         relaxation solution's x-projection is a McCormick point, \
-                         plan §3.2 line 110): unboundedness stays unproven"
-                        .to_string()),
-                    (Some(ray), false) => {
-                        verify_recession_unboundedness(qp, integers, &static_, ray)
-                    }
-                };
-                return match verdict {
-                    Ok(()) => GlobalResult {
-                        status: SolveStatus::Unbounded,
-                        objective: f64::NEG_INFINITY,
-                        x: inc_x,
-                        nodes,
-                        gap: f64::INFINITY,
-                    },
-                    Err(reason) => GlobalResult {
-                        status: SolveStatus::NotSupported(reason),
-                        objective: incumbent,
-                        x: inc_x,
-                        nodes,
-                        gap: f64::INFINITY,
-                    },
-                };
+                return unbounded_result(qp, integers, &static_, res.ray, incumbent, inc_x, nodes);
             }
-            // NumericalError, MaxIterations, SuboptimalSolution, …: nothing
-            // was proven about the region. Prune it — there is no trustworthy
-            // point to branch on — but record the failure so the search never
-            // claims a certificate, and keep the region's inherited bound in
-            // the global bound. (`Unbounded` is handled by its own arm above
-            // since G2b: with free variables the lifted polytope is no longer
-            // a bounded box, so unboundedness is a real verdict to consume,
-            // not a numerical artefact to count.)
+            // Preserve the inherited bound and withhold certification on failure.
             _ => {
                 numerical_failures += 1;
                 lower_bound = lower_bound.min(inherited);
@@ -2224,116 +2229,7 @@ fn global_core(
             g.feas_tol,
         );
 
-        // (1) integer branching first: pick the most fractional integer var.
-        let mut int_branch = None;
-        let mut worst_if = g.int_tol;
-        for &k in integers {
-            let d = frac_dist(x[k]);
-            if d > worst_if {
-                worst_if = d;
-                int_branch = Some(k);
-            }
-        }
-        if let Some(k) = int_branch {
-            let fl = x[k].floor();
-            let ce = x[k].ceil();
-            // Children cover every integer point of the region, so the
-            // region's bound lives on in their inherited bounds; a skipped
-            // side holds no integer point (certified empty).
-            // down: ub_k = floor
-            if fl >= lb[k] - 1e-9 {
-                let lb_d = lb.clone();
-                let mut ub_d = ub.clone();
-                ub_d[k] = fl;
-                stack.push((lb_d, ub_d, lower));
-            }
-            // up: lb_k = ceil
-            if ce <= ub[k] + 1e-9 {
-                let mut lb_u = lb.clone();
-                let ub_u = ub.clone();
-                lb_u[k] = ce;
-                stack.push((lb_u, ub_u, lower));
-            }
-            continue;
-        }
-
-        // (2) Spatial branching on the worst McCormick term gap.
-        //
-        // Candidates are exactly `static_.mc_pairs` (decision D4): pairs with
-        // emitted interval + 4-facet envelopes. Rule-2 diagonals are excluded
-        // -- their `w_ii` sits at the under-estimator by design (tangent +
-        // OA cuts), so `|w_ii − x_i²|` would branch forever, and on a free
-        // `x_i` the fallback split `0.5·(lb+ub)` is `∓inf` and re-pushes the
-        // identical box (plan §0.1 line 16). Every `mc_pair` endpoint is in
-        // `R` or D1-exempt with finite raw bounds, and rule-2-vetoed
-        // diagonals are in `R`: all candidates live in finite boxes, the
-        // load-bearing property pinned by the sentinel test.
-        // Decision D5 (recorded): no `w_ii := x_i²` projection on the leaf
-        // gap or incumbent test -- `feasible`/`objective` read `x` only, so
-        // a projection would have no consumer (rule-2 pairs leave the gap
-        // via D4 anyway).
-        let mut worst_gap = 0.0;
-        let mut branch_var = None;
-        for &pi in &static_.mc_pairs {
-            let &(i, j) = &static_.pairs[pi];
-            let wv = res.x[qp.n + pi];
-            let gap = (wv - x[i] * x[j]).abs();
-            if gap > worst_gap {
-                worst_gap = gap;
-                branch_var = Some(if (ub[i] - lb[i]) >= (ub[j] - lb[j]) {
-                    i
-                } else {
-                    j
-                });
-            }
-        }
-
-        if worst_gap <= g.bilinear_tol {
-            // Leaf: the relaxation is tight, so `lower` is (numerically) the
-            // region's true minimum and stands as its terminal bound. Uses
-            // the caller's own `feas_tol`, unchanged -- same as the per-node
-            // `accept` above; an unexplained `* 100.0` here previously let a
-            // leaf point violating a constraint by up to 100x the requested
-            // tolerance be reported as feasible (PR #25 review INLINE-Q).
-            accept(
-                qp,
-                integers,
-                g.int_tol,
-                &x,
-                &mut incumbent,
-                &mut inc_x,
-                g.feas_tol,
-            );
-            lower_bound = lower_bound.min(lower);
-            continue;
-        }
-
-        let mut pushed = false;
-        if let Some(k) = branch_var {
-            let mid = x[k].clamp(lb[k], ub[k]);
-            let split = if (mid - lb[k]).abs() < 1e-9 || (ub[k] - mid).abs() < 1e-9 {
-                0.5 * (lb[k] + ub[k])
-            } else {
-                mid
-            };
-            let lb1 = lb.clone();
-            let mut ub1 = ub.clone();
-            ub1[k] = split;
-            let mut lb2 = lb.clone();
-            let ub2 = ub.clone();
-            lb2[k] = split;
-            if ub1[k] - lb1[k] > 1e-9 {
-                stack.push((lb1, ub1, lower));
-                pushed = true;
-            }
-            if ub2[k] - lb2[k] > 1e-9 {
-                stack.push((lb2, ub2, lower));
-                pushed = true;
-            }
-        }
-        if !pushed {
-            // Box too thin to split further: terminal with the (possibly
-            // loose) relaxation bound.
+        if !branch_node(&static_, integers, g, (lb, ub, lower), &res.x, &mut stack) {
             lower_bound = lower_bound.min(lower);
         }
     }
@@ -2359,7 +2255,7 @@ fn global_core(
             SolveStatus::MaxIterations
         } else if numerical_failures > 0 || lower_bound < f64::INFINITY {
             SolveStatus::NumericalError
-        } else if opts.stop_requested() {
+        } else if stopped() {
             // 証明受理直前の stop check: 関数 doc の contract 参照
             SolveStatus::Timeout
         } else {
@@ -2385,7 +2281,7 @@ fn global_core(
         // no-incumbent node-limited case above. `certified` shares the same
         // stop-check backstop as the no-incumbent `Infeasible` branch above
         // (contract: 関数 doc 参照, P2-A).
-        status: if timed_out || (certified && opts.stop_requested()) {
+        status: if timed_out || (certified && stopped()) {
             SolveStatus::Timeout
         } else if certified {
             SolveStatus::Optimal
@@ -2397,6 +2293,150 @@ fn global_core(
         nodes,
         gap,
     }
+}
+
+fn unbounded_result(
+    qp: &GlobalProblem<impl QuadRow>,
+    integers: &[usize],
+    static_: &StaticRelax,
+    ray: Option<crate::problem::RayCertificate>,
+    incumbent: f64,
+    inc_x: Vec<f64>,
+    nodes: usize,
+) -> GlobalResult {
+    let verdict = match (&ray, inc_x.is_empty()) {
+        (None, _) => Err("relaxation LP reported Unbounded without a verified ray \
+                         certificate (unproven/presolve-reduced verdict): cannot \
+                         certify original-problem unboundedness"
+            .to_string()),
+        (Some(_), true) => Err("relaxation unbounded with a verified ray, but no \
+                         original-problem feasible base point x̃ is at hand (the \
+                         relaxation solution's x-projection is a McCormick point, \
+                         plan §3.2 line 110): unboundedness stays unproven"
+            .to_string()),
+        (Some(ray), false) => verify_recession_unboundedness(qp, integers, static_, ray),
+    };
+    match verdict {
+        Ok(()) => GlobalResult {
+            status: SolveStatus::Unbounded,
+            objective: f64::NEG_INFINITY,
+            x: inc_x,
+            nodes,
+            gap: f64::INFINITY,
+        },
+        Err(reason) => GlobalResult {
+            status: SolveStatus::NotSupported(reason),
+            objective: incumbent,
+            x: inc_x,
+            nodes,
+            gap: f64::INFINITY,
+        },
+    }
+}
+
+type SearchBox = (Vec<f64>, Vec<f64>, f64);
+
+fn branch_node(
+    static_: &StaticRelax,
+    integers: &[usize],
+    g: &GlobalOptions,
+    (lb, ub, lower): SearchBox,
+    relaxed: &[f64],
+    stack: &mut Vec<SearchBox>,
+) -> bool {
+    let x = &relaxed[..lb.len()];
+    // (1) integer branching first: pick the most fractional integer var.
+    let mut int_branch = None;
+    let mut worst_if = g.int_tol;
+    for &k in integers {
+        let d = frac_dist(x[k]);
+        if d > worst_if {
+            worst_if = d;
+            int_branch = Some(k);
+        }
+    }
+    if let Some(k) = int_branch {
+        let fl = x[k].floor();
+        let ce = x[k].ceil();
+        // Children cover every integer point of the region, so the
+        // region's bound lives on in their inherited bounds; a skipped
+        // side holds no integer point (certified empty).
+        // down: ub_k = floor
+        if fl >= lb[k] - 1e-9 {
+            let lb_d = lb.clone();
+            let mut ub_d = ub.clone();
+            ub_d[k] = fl;
+            stack.push((lb_d, ub_d, lower));
+        }
+        // up: lb_k = ceil
+        if ce <= ub[k] + 1e-9 {
+            let mut lb_u = lb.clone();
+            let ub_u = ub.clone();
+            lb_u[k] = ce;
+            stack.push((lb_u, ub_u, lower));
+        }
+        return true;
+    }
+
+    // (2) Spatial branching on the worst McCormick term gap.
+    //
+    // Candidates are exactly `static_.mc_pairs` (decision D4): pairs with
+    // emitted interval + 4-facet envelopes. Rule-2 diagonals are excluded
+    // -- their `w_ii` sits at the under-estimator by design (tangent +
+    // OA cuts), so `|w_ii − x_i²|` would branch forever, and on a free
+    // `x_i` the fallback split `0.5·(lb+ub)` is `∓inf` and re-pushes the
+    // identical box (plan §0.1 line 16). Every `mc_pair` endpoint is in
+    // `R` or D1-exempt with finite raw bounds, and rule-2-vetoed
+    // diagonals are in `R`: all candidates live in finite boxes, the
+    // load-bearing property pinned by the sentinel test.
+    // Decision D5 (recorded): no `w_ii := x_i²` projection on the leaf
+    // gap or incumbent test -- `feasible`/`objective` read `x` only, so
+    // a projection would have no consumer (rule-2 pairs leave the gap
+    // via D4 anyway).
+    let mut worst_gap = 0.0;
+    let mut branch_var = None;
+    for &pi in &static_.mc_pairs {
+        let &(i, j) = &static_.pairs[pi];
+        let wv = relaxed[x.len() + pi];
+        let gap = (wv - x[i] * x[j]).abs();
+        if gap > worst_gap {
+            worst_gap = gap;
+            branch_var = Some(if (ub[i] - lb[i]) >= (ub[j] - lb[j]) {
+                i
+            } else {
+                j
+            });
+        }
+    }
+
+    if worst_gap <= g.bilinear_tol {
+        return false;
+    }
+
+    let mut pushed = false;
+    if let Some(k) = branch_var {
+        let mid = x[k].clamp(lb[k], ub[k]);
+        let split = if (mid - lb[k]).abs() < 1e-9 || (ub[k] - mid).abs() < 1e-9 {
+            0.5 * (lb[k] + ub[k])
+        } else {
+            mid
+        };
+        let lb1 = lb.clone();
+        let mut ub1 = ub.clone();
+        ub1[k] = split;
+        let mut lb2 = lb.clone();
+        let ub2 = ub.clone();
+        lb2[k] = split;
+        if ub1[k] - lb1[k] > 1e-9 {
+            stack.push((lb1, ub1, lower));
+            pushed = true;
+        }
+        if ub2[k] - lb2[k] > 1e-9 {
+            stack.push((lb2, ub2, lower));
+            pushed = true;
+        }
+    }
+    pushed
 }
 
 #[cfg(test)]
@@ -4484,7 +4524,7 @@ mod tests {
     /// 返す fixture) で、最終分類直前に cancel が観測されれば incumbent が
     /// 真に最適であっても Timeout を優先すること。
     ///
-    /// Sentinel: `global_core` の `certified && opts.stop_requested()` 分岐を
+    /// Sentinel: `global_core` の `certified && stopped()` 分岐を
     /// revert すると `Optimal` が返り FAIL する。
     #[test]
     fn cancel_race_before_final_optimal_classification_prefers_timeout() {

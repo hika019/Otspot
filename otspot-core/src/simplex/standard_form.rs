@@ -100,6 +100,44 @@ pub(crate) enum SimplexOutcome {
     SingularBasis,
 }
 
+/// A shared work charge reserves the last unit for its caller. The legacy
+/// local cap counts the terminal check itself as an iteration.
+pub(super) fn reserve_iteration(
+    options: &crate::options::SolverOptions,
+    iterations: &mut usize,
+) -> Result<(), SolveStatus> {
+    if options.external_stop_requested() {
+        return Err(SolveStatus::Timeout);
+    }
+    let capped = |done: usize| options.max_iters.is_some_and(|limit| done as u64 >= limit);
+    let shared = options
+        .solve_context
+        .as_ref()
+        .is_some_and(|ctx| ctx.work_limit().is_some());
+    if shared {
+        if capped(*iterations) {
+            return Err(SolveStatus::MaxIterations);
+        }
+        options.charge_iteration()?;
+    }
+    *iterations = iterations.saturating_add(1);
+    if !shared && capped(*iterations) {
+        return Err(SolveStatus::MaxIterations);
+    }
+    Ok(())
+}
+
+pub(super) fn begin_iteration(
+    options: &crate::options::SolverOptions,
+    iterations: &mut usize,
+    objective: impl FnOnce() -> f64,
+) -> Result<(), SimplexOutcome> {
+    reserve_iteration(options, iterations).map_err(|status| match status {
+        SolveStatus::Timeout => SimplexOutcome::Timeout(objective()),
+        _ => SimplexOutcome::Stalled(objective()),
+    })
+}
+
 /// User-facing status for a [`SimplexOutcome::Stalled`] bail: an incumbent
 /// solution is an unproven answer (`SuboptimalSolution`); without one the only
 /// honest claim is that iteration progress was exhausted (`MaxIterations`).

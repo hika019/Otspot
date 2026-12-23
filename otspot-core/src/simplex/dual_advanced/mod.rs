@@ -471,7 +471,7 @@ pub(crate) fn solve_dual_advanced(
                         sf.n_total,
                         m,
                         options.dual_tol,
-                        options.threads,
+                        options.effective_threads(),
                     ) {
                         // dual infeasible under new c → cold start
                         bump_legacy_warm_start_dual_infeasible_fallback();

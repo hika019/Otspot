@@ -35,7 +35,7 @@ pub(crate) fn probe_schur_decision(
     // system too, so it must respect the same thread budget. The `par` comes
     // from the confinement, never computed alongside it — see
     // `with_solver_pool`.
-    with_solver_pool(options.threads, |par| {
+    with_solver_pool(options.effective_threads(), |par| {
         factorize::auto_schur_enabled(problem, &a_ext, m_ext, options, &timeout_ctx, par)
     })
 }

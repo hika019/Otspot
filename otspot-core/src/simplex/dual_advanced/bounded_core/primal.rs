@@ -80,18 +80,12 @@ fn check_plateau_stop_conditions(
     giveup_obj_trigger: usize,
     compute_obj: impl Fn() -> f64,
 ) -> Option<SimplexOutcome> {
-    *iters = iters.saturating_add(1);
-    if options.external_stop_requested() {
-        return Some(SimplexOutcome::Timeout(compute_obj()));
+    if let Err(stop) = crate::simplex::standard_form::begin_iteration(options, iters, &compute_obj)
+    {
+        return Some(stop);
     }
     if let Some(t) = trace.as_mut() {
         t.log(*iters, compute_obj(), basis, bland_mode);
-    }
-    if options
-        .max_iters
-        .is_some_and(|limit| *iters as u64 >= limit)
-    {
-        return Some(SimplexOutcome::Stalled(compute_obj()));
     }
     if iters.is_multiple_of(OBJ_PLATEAU_CHECK_INTERVAL) {
         let obj = compute_obj();

@@ -76,12 +76,25 @@ fn aat_apply(
 /// DD-guard (refine_dual_lsq) がその y を refine する。NaN/Inf のときのみ None。
 ///
 /// `deadline` 超過時は best-seen y で打ち切る (CG_DEADLINE_CHECK_STRIDE iter 毎に判定)。
+#[cfg(test)]
 fn solve_aat_cg(
     a_sub: &CscMatrix,
     n: usize,
     m_sub: usize,
     target_dd: &[twofloat::TwoFloat],
     deadline: Option<std::time::Instant>,
+) -> (Option<Vec<f64>>, bool) {
+    solve_aat_cg_until(a_sub, n, m_sub, target_dd, || {
+        deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    })
+}
+
+fn solve_aat_cg_until(
+    a_sub: &CscMatrix,
+    n: usize,
+    m_sub: usize,
+    target_dd: &[twofloat::TwoFloat],
+    stopped: impl Fn() -> bool,
 ) -> (Option<Vec<f64>>, bool) {
     use twofloat::TwoFloat;
     let zero = TwoFloat::from(0.0);
@@ -134,9 +147,7 @@ fn solve_aat_cg(
         cg_iters = iter_idx + 1;
         // 暴走 CG を deadline で打ち切り best-seen y を返す (size gate 除去で
         // m_sub が大規模化し得るため)。下流 DD-guard が best-effort y を refine/reject。
-        if iter_idx % CG_DEADLINE_CHECK_STRIDE == 0
-            && deadline.is_some_and(|d| std::time::Instant::now() >= d)
-        {
+        if iter_idx % CG_DEADLINE_CHECK_STRIDE == 0 && stopped() {
             break;
         }
         let ap = aat_apply(a_sub, n, m_sub, &p, reg, &mut tmp);
@@ -188,23 +199,19 @@ fn solve_aat_direct_ir(
     n: usize,
     m_sub: usize,
     target_dd: &[twofloat::TwoFloat],
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) -> Option<Vec<f64>> {
     use twofloat::TwoFloat;
     let zero = TwoFloat::from(0.0);
 
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return None;
     }
     let aat = build_aat_upper_csc(a_sub, n, m_sub)?;
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return None;
     }
-    let factor = otspot_num::linalg::ldl::factorize_budget(
-        &aat,
-        otspot_num::linalg::kkt_solver::max_l_nnz_from_budget(),
-    )
-    .ok()?;
+    let mut factor = crate::qp::postsolve::lsq_factor(aat, opts)?;
 
     let build_rhs = |v_dd: &[TwoFloat]| -> Vec<f64> {
         let mut acc: Vec<TwoFloat> = vec![zero; m_sub];
@@ -225,7 +232,7 @@ fn solve_aat_direct_ir(
 
     let rhs0 = build_rhs(target_dd);
     let mut y = vec![0.0_f64; m_sub];
-    factor.solve(&rhs0, &mut y);
+    factor.solve(&rhs0, &mut y).ok()?;
     if any_nonfinite(&y) {
         return None;
     }
@@ -235,7 +242,7 @@ fn solve_aat_direct_ir(
     const IR_PROGRESS_EPS: f64 = 1e-18;
     let mut prev_r_inf = f64::INFINITY;
     loop {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
             break;
         }
         let mut aty_dd: Vec<TwoFloat> = vec![zero; n];
@@ -261,7 +268,7 @@ fn solve_aat_direct_ir(
         prev_r_inf = r_inf;
         let rhs_dy = build_rhs(&r_dd);
         let mut dy = vec![0.0_f64; m_sub];
-        factor.solve(&rhs_dy, &mut dy);
+        factor.solve(&rhs_dy, &mut dy).ok()?;
         if any_nonfinite(&dy) {
             break;
         }
@@ -289,20 +296,22 @@ fn solve_aat(
     n: usize,
     m_sub: usize,
     target_dd: &[twofloat::TwoFloat],
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) -> Option<Vec<f64>> {
     // CG — upper limit = m_sub (Krylov theory: converges in ≤ dim, exact arithmetic).
-    let (y_cg, _converged) = solve_aat_cg(a_sub, n, m_sub, target_dd, deadline);
+    let (y_cg, _converged) = solve_aat_cg_until(a_sub, n, m_sub, target_dd, || {
+        opts.is_some_and(crate::SolverOptions::external_stop_requested)
+    });
     if y_cg.is_some() {
         return y_cg;
     }
-    solve_aat_direct_ir(a_sub, n, m_sub, target_dd, deadline)
+    solve_aat_direct_ir(a_sub, n, m_sub, target_dd, opts)
 }
 
 pub(crate) fn compute_lsq_dual_y(
     problem: &QpProblem,
     result: &crate::problem::SolverResult,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::SolverOptions>,
 ) -> Option<Vec<f64>> {
     use twofloat::TwoFloat;
     let n = problem.num_vars;
@@ -313,7 +322,7 @@ pub(crate) fn compute_lsq_dual_y(
     // 規模ガードは固定 size proxy で行わない: 主経路は matrix-free CG (solve_aat_cg、
     // AAT 非構築で OOM 無縁)、CG 失敗時のみ direct LDL fallback が build_aat の
     // memory_budget と factorize_budget の L_nnz 予算で skip 判定する。
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
         return None;
     }
     let x = &result.solution;
@@ -432,7 +441,7 @@ pub(crate) fn compute_lsq_dual_y(
     }
 
     if n_fixed == 0 {
-        return solve_aat(&problem.a, n, m, &target_dd, deadline);
+        return solve_aat(&problem.a, n, m, &target_dd, opts);
     }
 
     let mut free_row_local = vec![usize::MAX; m];
@@ -477,9 +486,9 @@ pub(crate) fn compute_lsq_dual_y(
         }
     }
 
-    let y_free = match solve_aat(&a_free, n, m_free, &target_adj_dd, deadline) {
+    let y_free = match solve_aat(&a_free, n, m_free, &target_adj_dd, opts) {
         Some(v) => v,
-        None => return solve_aat(&problem.a, n, m, &target_dd, deadline),
+        None => return solve_aat(&problem.a, n, m, &target_dd, opts),
     };
 
     let mut y_full = vec![0.0_f64; m];

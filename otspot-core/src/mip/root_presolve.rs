@@ -61,8 +61,8 @@ use crate::mip::problem::MilpProblem;
 use crate::options::{MipConfig, SolverOptions};
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};
 use crate::tolerances::INT_ROUND_TOL;
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
+use otspot_num::SolveControl;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -1158,11 +1158,22 @@ impl RedState {
 }
 
 /// Run the root structural reduction. See module docs for the safety contract.
+#[cfg(test)]
 pub(crate) fn reduce(problem: &MilpProblem, deadline: Option<Instant>) -> ReduceOutcome {
+    reduce_with_control(
+        problem,
+        SolveControl {
+            deadline,
+            cancel: None,
+        },
+    )
+}
+
+fn reduce_with_control(problem: &MilpProblem, control: SolveControl<'_>) -> ReduceOutcome {
     let mut st = RedState::new(problem);
     let mut infeasible = false;
     for round in 0..ROOT_PRESOLVE_MAX_ROUNDS {
-        if deadline_reached(deadline) {
+        if control.check().is_err() {
             st.info.hit_deadline = true;
             st.info.rounds = round;
             return finalize(problem, st);
@@ -1320,7 +1331,13 @@ pub(crate) fn apply(
 ) -> Result<RootPresolveStep, ApplyEarlyReturn> {
     let t0 = Instant::now();
     let outcome = if cfg.root_presolve {
-        reduce(&input, deadline)
+        reduce_with_control(
+            &input,
+            SolveControl {
+                deadline,
+                cancel: Some(options),
+            },
+        )
     } else {
         ReduceOutcome::NotApplied {
             info: RootPresolveInfo::default(),
@@ -1347,6 +1364,14 @@ pub(crate) fn apply(
         m.root_presolve_cols_removed = info.cols_removed;
         m.root_presolve_substitutions = info.substitutions;
     };
+    if let Some(status) = super::control::stopped(options) {
+        let mut stats = MipStats {
+            root_probing_us: probing_us,
+            ..Default::default()
+        };
+        counters(&mut stats);
+        return Err(Box::new((super::no_solution_result(status), stats)));
+    }
     let (problem, postsolve) = match outcome {
         ReduceOutcome::Infeasible { .. } => {
             let mut stats = MipStats {
