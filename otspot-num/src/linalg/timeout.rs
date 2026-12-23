@@ -23,7 +23,13 @@ impl TimeoutCtx {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
         let deadline = deadline.or_else(|| {
-            timeout_secs.map(|seconds| Instant::now() + Duration::from_secs_f64(seconds))
+            timeout_secs.map(|seconds| {
+                let now = Instant::now();
+                Duration::try_from_secs_f64(seconds)
+                    .ok()
+                    .and_then(|d| now.checked_add(d))
+                    .unwrap_or(now)
+            })
         });
         let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         Self {

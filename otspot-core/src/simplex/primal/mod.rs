@@ -13,7 +13,9 @@ pub(crate) use crossover::{
 };
 #[cfg(test)]
 pub(crate) use reconcile::pivot_out_degenerate_artificials as test_pivot_out_degenerate_artificials;
-pub(crate) use reconcile::{extract_solution, reconcile_final_basis_state};
+#[cfg(test)]
+pub(crate) use reconcile::reconcile_final_basis_state;
+pub(crate) use reconcile::{extract_solution, reconcile_with_options};
 
 use self::reconcile::{check_eq_feasibility, pivot_out_degenerate_artificials, try_apply_crash};
 use super::dual_common::{basic_obj, lp_unbounded_ray_witness, LpRayWitness};
@@ -213,7 +215,7 @@ fn extract_farkas_certificate(
     if art_rows.is_empty() {
         return vec![];
     }
-    let mut basis_mgr = match LuBasis::new_timed(a_ext, basis, options.max_etas, options.deadline) {
+    let mut basis_mgr = match LuBasis::new_with_options(a_ext, basis, options) {
         Ok(bm) => bm,
         Err(_) => return vec![],
     };
@@ -332,37 +334,15 @@ fn extract_timeout_solution_reconciled(
     basis: &[usize],
     x_b: &[f64],
     col_scale: &[f64],
-    max_etas: usize,
-    deadline: Option<std::time::Instant>,
+    options: &SolverOptions,
 ) -> Vec<f64> {
     let mut x_b_reconciled = x_b.to_vec();
     let mut y = vec![0.0_f64; basis.len()];
-    if reconcile_final_basis_state(
-        a,
-        b,
-        c,
-        basis,
-        &mut x_b_reconciled,
-        &mut y,
-        max_etas,
-        deadline,
-    )
-    .is_ok()
-    {
+    if reconcile_with_options(a, b, c, basis, &mut x_b_reconciled, &mut y, options).is_ok() {
         extract_solution(sf, basis, &x_b_reconciled, col_scale)
     } else {
         extract_solution(sf, basis, x_b, col_scale)
     }
-}
-
-fn objective_from_solution(sf: &StandardForm, problem: &LpProblem, solution: &[f64]) -> f64 {
-    problem
-        .c
-        .iter()
-        .zip(solution.iter())
-        .map(|(&ci, &xi)| ci * xi)
-        .sum::<f64>()
-        + sf.obj_offset
 }
 
 fn adjust_xb_for_scaled_diag(a: &CscMatrix, basis: &[usize], x_b: &mut [f64], m: usize) {
@@ -418,16 +398,7 @@ fn build_phase1_system(
 
     let crashed =
         if options.warm_start.is_none() && options.use_lp_crash_basis && sf.num_artificial > 0 {
-            try_apply_crash(
-                &a_ext,
-                m,
-                sf.n_shifted,
-                sf.n_total,
-                b,
-                options.max_etas,
-                options.deadline,
-                &basis,
-            )
+            try_apply_crash(&a_ext, m, sf.n_shifted, sf.n_total, b, options, &basis)
         } else {
             None
         };
@@ -472,24 +443,16 @@ fn verify_phase1_feasibility(
             break;
         }
         let mut y_dummy = vec![0.0f64; m];
-        let rec_obj = match reconcile_final_basis_state(
-            a_ext,
-            b,
-            c_phase1,
-            basis,
-            x_b,
-            &mut y_dummy,
-            options.max_etas,
-            options.deadline,
-        ) {
-            Ok(()) => (0..m)
-                .map(|i| c_phase1[basis[i]] * x_b[i].max(0.0))
-                .sum::<f64>(),
-            Err(_) => {
-                trace_stage("phase1 reconcile failed");
-                break;
-            }
-        };
+        let rec_obj =
+            match reconcile_with_options(a_ext, b, c_phase1, basis, x_b, &mut y_dummy, options) {
+                Ok(()) => (0..m)
+                    .map(|i| c_phase1[basis[i]] * x_b[i].max(0.0))
+                    .sum::<f64>(),
+                Err(_) => {
+                    trace_stage("phase1 reconcile failed");
+                    break;
+                }
+            };
         if rec_obj <= PIVOT_TOL {
             return Ok(());
         }
@@ -524,17 +487,8 @@ fn verify_phase1_feasibility(
             SimplexOutcome::Unbounded => break,
             SimplexOutcome::Timeout(_) | SimplexOutcome::Stalled(_) => {
                 let mut y_check = vec![0.0f64; m];
-                if reconcile_final_basis_state(
-                    a_ext,
-                    b,
-                    c_phase1,
-                    basis,
-                    x_b,
-                    &mut y_check,
-                    options.max_etas,
-                    options.deadline,
-                )
-                .is_ok()
+                if reconcile_with_options(a_ext, b, c_phase1, basis, x_b, &mut y_check, options)
+                    .is_ok()
                 {
                     let rec_obj_retry: f64 =
                         (0..m).map(|i| c_phase1[basis[i]] * x_b[i].max(0.0)).sum();
@@ -589,37 +543,19 @@ fn transition_to_phase2(
     c_phase2[..sf.n_total].copy_from_slice(&c[..sf.n_total]);
     {
         let mut y_transition = vec![0.0f64; m];
-        match reconcile_final_basis_state(
-            a_ext,
-            b,
-            &c_phase2,
-            basis,
-            x_b,
-            &mut y_transition,
-            options.max_etas,
-            options.deadline,
-        ) {
+        match reconcile_with_options(a_ext, b, &c_phase2, basis, x_b, &mut y_transition, options) {
             Ok(()) => {}
             Err(otspot_num::SolverError::DeadlineExceeded) => {
                 trace_stage("phase2 transition reconcile deadline");
-                let solution = extract_timeout_solution_reconciled(
+                return Err(super::stop_result_with_incumbent(
                     sf,
-                    a_ext,
-                    b,
-                    &c_phase2,
+                    problem,
                     basis,
                     x_b,
                     col_scale,
-                    options.max_etas,
-                    options.deadline,
-                );
-                return Err(SolverResult {
-                    status: SolveStatus::Timeout,
-                    objective: objective_from_solution(sf, problem, &solution),
-                    solution,
-                    iterations: total_iters,
-                    ..Default::default()
-                });
+                    total_iters,
+                    options,
+                ));
             }
             Err(_) => {
                 trace_stage("phase2 transition reconcile numerical");
@@ -679,29 +615,12 @@ fn finalize_phase2(
 
     match outcome {
         SimplexOutcome::Optimal(obj, mut y) => {
-            match reconcile_final_basis_state(
-                a,
-                b,
-                c,
-                basis,
-                x_b,
-                &mut y,
-                options.max_etas,
-                options.deadline,
-            ) {
+            match reconcile_with_options(a, b, c, basis, x_b, &mut y, options) {
                 Ok(()) => {}
                 Err(otspot_num::SolverError::DeadlineExceeded) => {
                     trace_stage("phase2 final reconcile deadline");
                     let solution = extract_timeout_solution_reconciled(
-                        sf,
-                        a,
-                        b,
-                        c,
-                        basis,
-                        x_b,
-                        col_scale,
-                        options.max_etas,
-                        options.deadline,
+                        sf, a, b, c, basis, x_b, col_scale, options,
                     );
                     return SolverResult {
                         status: SolveStatus::Timeout,
@@ -748,17 +667,8 @@ fn finalize_phase2(
             ..Default::default()
         },
         SimplexOutcome::Timeout(obj) | SimplexOutcome::Stalled(obj) => {
-            let solution = extract_timeout_solution_reconciled(
-                sf,
-                a,
-                b,
-                c,
-                basis,
-                x_b,
-                col_scale,
-                options.max_etas,
-                options.deadline,
-            );
+            let solution =
+                extract_timeout_solution_reconciled(sf, a, b, c, basis, x_b, col_scale, options);
             // Clock-recheck, not variant trust (see dual_common::outcome_to_result).
             let status = super::stop_status(!solution.is_empty(), options);
             SolverResult {
@@ -923,17 +833,17 @@ pub(crate) fn two_phase_simplex(
             // Near-feasible at timeout/stall: reconcile and verify.
             {
                 let mut y_dummy = vec![0.0_f64; m];
-                if reconcile_final_basis_state(
+                if reconcile_with_options(
                     &a_ext,
                     b,
                     &c_phase1,
                     &basis,
                     &mut x_b,
                     &mut y_dummy,
-                    options.max_etas,
-                    options.deadline,
+                    options,
                 )
                 .is_err()
+                    && !reconcile::diagonal_point(&a_ext, &basis, b, &mut x_b)
                 {
                     return SolverResult {
                         status: bail_status,
@@ -1023,6 +933,66 @@ mod eta_atomicity_tests {
     impl Drop for EtaUpdateGuard {
         fn drop(&mut self) {
             set_eta_update_disabled(self.0);
+        }
+    }
+
+    #[test]
+    fn stop_between_pricing_and_eta_preserves_incumbent() {
+        use crate::basis::LuBasis;
+        use crate::simplex::pricing::PricingStrategy;
+        use otspot_num::{MemoryLease, ScopeBudget, SolveContext, StopReason};
+        use std::cell::Cell;
+
+        struct Interrupt(SolveContext, StopReason, Cell<Option<MemoryLease>>);
+        impl PricingStrategy for Interrupt {
+            fn select_entering(&self, _: &[f64], _: usize) -> Option<usize> {
+                if self.1 == StopReason::Cancelled {
+                    self.0.cancel();
+                } else {
+                    let bytes = self.0.remaining_memory_bytes().unwrap();
+                    self.2.set(Some(self.0.try_reserve_memory(bytes).unwrap()));
+                }
+                Some(0)
+            }
+            fn update_weights(&mut self, _: &LuBasis, _: usize, _: usize, _: usize, _: &[f64]) {
+                panic!("uncommitted pivot updated pricing");
+            }
+            fn reset_weights(&mut self, _: usize) {}
+        }
+
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1.0, 1.0], 1, 2).unwrap();
+        for reason in [StopReason::Cancelled, StopReason::MemoryBudgetExceeded] {
+            let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(1 << 20));
+            let opts = SolverOptions::default().with_context(&ctx).unwrap();
+            let mut pricing = Interrupt(ctx.clone(), reason, Cell::new(None));
+            let mut x_b = [1.0];
+            let mut basis = [1usize];
+            let outcome = revised_simplex_core(
+                &a,
+                &mut x_b,
+                &[-1., 2.],
+                &[1.],
+                &mut basis,
+                1,
+                2,
+                2,
+                &mut pricing,
+                &opts,
+                &mut 0,
+                false,
+                None,
+                false,
+                None,
+            );
+            assert!(matches!(outcome, SimplexOutcome::Timeout(2.0)));
+            assert_eq!(
+                opts.solve_context.as_ref().unwrap().stop_reason(),
+                Some(reason)
+            );
+            assert_eq!(basis, [1]);
+            assert_eq!(x_b, [1.]);
+            drop(pricing);
+            assert_eq!(ctx.memory_used_bytes(), 0);
         }
     }
 

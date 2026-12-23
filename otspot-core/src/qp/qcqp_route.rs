@@ -15,8 +15,6 @@
 //! integrality info ([`crate::mip::MiqpProblem`] layers `integer_vars`
 //! on top instead), so this module only ever sees continuous problems.
 
-use std::time::Instant;
-
 use crate::conic::{
     self, qcqp_matrix_to_csc, ConicOptions, GQuadConstraint, GlobalOptions, GlobalResult,
     GlobalSeed, NonconvexQcqp, QcqpResult,
@@ -31,8 +29,9 @@ mod compact;
 use compact::{build_compact_raw, CompactProblem};
 
 pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
-    let deadline = resolve_deadline(options);
-    let c_opts = conic_options(options, deadline);
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
+    let c_opts = conic_options(options);
 
     // The convex-bridge conic IPM checks `options.cancel_flag` every
     // iteration via `ConicOptions::cancel_flag`/`stop_requested` (same
@@ -109,18 +108,7 @@ fn is_clean_convex_outcome(res: &QcqpResult) -> bool {
     }
 }
 
-/// Resolve `options.timeout_secs` / `options.deadline` into a single deadline,
-/// matching the QP/LP dispatch convention (`lp_dispatch::solve_as_lp`).
-fn resolve_deadline(options: &SolverOptions) -> Option<Instant> {
-    if options.deadline.is_some() {
-        return options.deadline;
-    }
-    options
-        .timeout_secs
-        .map(|secs| Instant::now() + std::time::Duration::from_secs_f64(secs))
-}
-
-fn conic_options(options: &SolverOptions, deadline: Option<Instant>) -> ConicOptions {
+fn conic_options(options: &SolverOptions) -> ConicOptions {
     let default = ConicOptions::default();
     // `ipm.max_iter` defaults to `usize::MAX` ("timeout is the primary guard",
     // see `IpmOptions::max_iter`); the conic IPM has no equivalent multi-attempt
@@ -134,7 +122,7 @@ fn conic_options(options: &SolverOptions, deadline: Option<Instant>) -> ConicOpt
     ConicOptions {
         tol: options.ipm_eps(),
         max_iter,
-        deadline,
+        deadline: options.deadline,
         // Same cancellation object as the LP/QP routes: the conic IPM loop
         // checks it alongside `deadline` (`ConicOptions::stop_requested`).
         cancel_flag: options.cancel_flag.clone(),
@@ -282,7 +270,7 @@ const CSC_ENTRY_BYTES: usize = std::mem::size_of::<usize>() + std::mem::size_of:
 /// Demand = `sum(retained) + max(single-row transient)`: transients die
 /// within their row, so only the largest can coincide with the full retained
 /// set. Compared against `kkt_solver::memory_budget_bytes()` — the same
-/// budget the AAT builder gates on (`qp::aat::build_aat_upper_csc_scaled`),
+/// budget the AAT builder gates on (`qp::aat::assemble`),
 /// so the solver refuses dense expansion exactly where its factorizations
 /// would also be refused. Saturating `u128`: the estimate must never itself
 /// overflow into a pass.

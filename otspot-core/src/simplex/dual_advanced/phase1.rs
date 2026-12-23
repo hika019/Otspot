@@ -67,7 +67,7 @@ fn fresh_positive_artificial(
         }
     }
 
-    let mut bm = LuBasis::new_timed(a_aug, basis_aug, options.max_etas, options.deadline)?;
+    let mut bm = LuBasis::new_with_options(a_aug, basis_aug, options)?;
     let mut x_b_fresh = b.to_vec();
     bm.ftran_dense(&mut x_b_fresh);
     Ok((0..m).any(|i| basis_aug[i] >= n_total && x_b_fresh[i] > options.primal_tol))
@@ -160,11 +160,10 @@ fn farkas_infeasibility_certified(
         return false;
     }
 
-    let mut basis_mgr =
-        match LuBasis::new_timed(a_aug, basis_aug, options.max_etas, options.deadline) {
-            Ok(bm) => bm,
-            Err(_) => return false,
-        };
+    let mut basis_mgr = match LuBasis::new_with_options(a_aug, basis_aug, options) {
+        Ok(bm) => bm,
+        Err(_) => return false,
+    };
 
     let b_norm = b.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let tol = options.dual_tol * (1.0_f64).max(b_norm);
@@ -559,15 +558,14 @@ fn try_build_crash_phase1_state(
         }
     }
 
-    let mut basis_mgr =
-        match LuBasis::new_timed(&a_aug, &basis_aug, options.max_etas, options.deadline) {
-            Ok(bm) => bm,
-            Err(_) => {
-                #[cfg(test)]
-                crash_probe::record(crash_probe::Outcome::LuFailed);
-                return None;
-            }
-        };
+    let mut basis_mgr = match LuBasis::new_with_options(&a_aug, &basis_aug, options) {
+        Ok(bm) => bm,
+        Err(_) => {
+            #[cfg(test)]
+            crash_probe::record(crash_probe::Outcome::LuFailed);
+            return None;
+        }
+    };
 
     // x_B = B^{-1} b
     let mut x_b_sv = SparseVec::from_dense(b);
@@ -829,12 +827,7 @@ pub(crate) fn big_m_cold_start(
                     SimplexOutcome::SingularBasis => return SolverResult::numerical_error(),
                     SimplexOutcome::Optimal(_, _) => {
                         // Phase I 完了: Phase II へ fall-through (下の Optimal 分岐と同一処理)
-                        if let Ok(mut bm) = LuBasis::new_timed(
-                            &a_aug,
-                            &basis_aug,
-                            options.max_etas,
-                            options.deadline,
-                        ) {
+                        if let Ok(mut bm) = LuBasis::new_with_options(&a_aug, &basis_aug, options) {
                             let mut rhs = SparseVec::from_dense(b);
                             bm.ftran(&mut rhs);
                             let fresh = rhs.to_dense();
@@ -871,9 +864,7 @@ pub(crate) fn big_m_cold_start(
         SimplexOutcome::Optimal(_, _) => {
             // Flush numerical drift accumulated during Phase I cycling by
             // recomputing x_B = B^{-1} b before Phase II (Maros §6 hygiene).
-            if let Ok(mut bm) =
-                LuBasis::new_timed(&a_aug, &basis_aug, options.max_etas, options.deadline)
-            {
+            if let Ok(mut bm) = LuBasis::new_with_options(&a_aug, &basis_aug, options) {
                 let mut rhs = SparseVec::from_dense(b);
                 bm.ftran(&mut rhs);
                 let fresh = rhs.to_dense();

@@ -6,15 +6,11 @@
 //!
 //! 設計選択: symbolic factorize に `SupernodalThreshold::FORCE_SIMPLICIAL` を渡し
 //! simplicial 経路を恒久的に強制する。faer 0.24.0 の AUTO ヒューリスティックは
-//! 構造的特異基底で usize underflow を起こす (`factorize_timed` 内コメント参照) ため、
+//! 構造的特異基底で usize underflow を起こす ため、
 //! supernodal 自動選択は採用しない。ETA 機構 (`src/basis/eta.rs`) は LU の上に被せる
 //! 更新層で、本 module の変更とは独立に動作する。
 
-use otspot_num::sparse::CscMatrix;
-use otspot_num::{ScopeBudget, SolveContext, SolverError, StopReason};
-
-/// (col_ptr, row_ind, values) triple for a reconstructed basis CSC matrix.
-type BasisCscParts = (Vec<usize>, Vec<usize>, Vec<f64>);
+use super::memory;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::sparse::linalg::lu::{
     factorize_symbolic_lu, LuRef, LuSymbolicParams, NumericLu, SymbolicLu,
@@ -22,13 +18,18 @@ use faer::sparse::linalg::lu::{
 use faer::sparse::linalg::{LuError, SupernodalThreshold};
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
 use faer::{Conj, MatMut, Par};
+use otspot_num::sparse::CscMatrix;
+use otspot_num::{MemoryLease, SolveContext, SolverError};
+#[cfg(test)]
+use otspot_num::{ScopeBudget, StopReason};
+#[cfg(test)]
 use std::time::Instant;
 
 /// LU分解の結果を保持する構造体。
 ///
 /// faer の (`SymbolicLu`, `NumericLu`) ペアを保持し、必要時に `LuRef` を
 /// 構築して solve に使う。基底次元 `n` を併せて保持。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct LuFactorization {
     pub(crate) symbolic: SymbolicLu<usize>,
     pub(crate) numeric: NumericLu<usize, f64>,
@@ -41,294 +42,166 @@ thread_local! {
 }
 
 impl LuFactorization {
-    /// deadline 付き LU 分解。入口・symbolic 後・numeric 後・probe 後の境界に加え、
-    /// deadline ドライブの stop closure を
-    /// faer の simplicial numeric LU へ渡して列頭で中断可能にする
-    /// (issue 137)。停止の確認間隔は列の処理時間に依存する。
+    #[cfg(test)]
     pub(crate) fn factorize_timed(
         a: &CscMatrix,
         basis: &[usize],
         deadline: Option<Instant>,
     ) -> Result<Self, SolverError> {
-        match deadline {
-            // 無制限経路: 修正前からある faer の既存 API (fork 内で常時
-            // false closure への委譲) を通る。数値挙動は bit 同一。
-            None => Self::factorize_inner(a, basis, None, None),
-            Some(d) => {
-                let ctx = SolveContext::root(ScopeBudget::new().with_deadline(d));
-                Self::factorize_with_context(a, basis, &ctx)
-            }
-        }
+        Self::factorize_inner(a, basis, deadline, None)
     }
 
-    /// Hierarchical [`SolveContext`] 付き LU 分解 (issue 125)。
-    ///
-    /// 従来の `factorize_timed` は `Instant::now() >= deadline` のみで
-    /// `cancel_flag`・メモリ予算・work budget と非連動だった。本関数は入口・
-    /// CSC 再構築後・symbolic LU 後・scratch 確保前 (RAII [`otspot_num::MemoryLease`])・
-    /// simplicial numeric LU の各列頭 (`ctx.charge_work(1)`)・probe 確保前と終了後で
-    /// `ctx` を照会する。
-    ///
-    /// 非協調境界: `factorize_symbolic_lu` 内部および単一列演算の途中は
-    /// 外部ライブラリ (`faer`) の非協調区間であり途中中断できない。中断時の
-    /// 優先順位付き停止理由は `ctx.stop_reason()` に保持される。
-    pub(crate) fn factorize_with_context(
-        a: &CscMatrix,
-        basis: &[usize],
-        ctx: &SolveContext,
-    ) -> Result<Self, SolverError> {
-        let m = basis.len();
-        if m == 0 {
-            return Err(SolverError::EmptyInput { context: "basis" });
-        }
-        if ctx.check().is_err() {
-            return Err(SolverError::DeadlineExceeded);
-        }
-
-        let csc = build_basis_csc(a, basis, m);
-        ctx.check().map_err(|_| SolverError::DeadlineExceeded)?;
-        let (col_ptr, row_ind, values) = csc?;
-        if !values.iter().all(|v| v.is_finite()) {
-            ctx.record_stop(StopReason::NumericalError);
-            return Err(SolverError::SingularBasis { step: 0 });
-        }
-        if ctx.check().is_err() {
-            return Err(SolverError::DeadlineExceeded);
-        }
-
-        let a_sym = unsafe {
-            SymbolicSparseColMatRef::<usize>::new_unchecked(m, m, &col_ptr, None, &row_ind)
-        };
-        let symbolic_params = LuSymbolicParams {
-            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
-            ..Default::default()
-        };
-        let symbolic = factorize_symbolic_lu(a_sym, symbolic_params);
-        ctx.check().map_err(|_| SolverError::DeadlineExceeded)?;
-        let symbolic = symbolic.map_err(|_| {
-            ctx.record_stop(StopReason::NumericalError);
-            SolverError::SingularBasis { step: 0 }
-        })?;
-
-        let a_num = SparseColMatRef::<'_, usize, f64>::new(a_sym, &values);
-        let mut numeric = NumericLu::<usize, f64>::new();
-        let req = symbolic.factorize_numeric_lu_scratch::<f64>(Par::Seq, Default::default());
-        let _scratch_lease = ctx
-            .try_reserve_memory(req.size_bytes())
-            .map_err(|_| SolverError::DeadlineExceeded)?;
-        let mut mem = MemBuffer::new(req);
-        let stack = MemStack::new(&mut mem);
-
-        let numeric_result = symbolic.factorize_numeric_lu_cancel(
-            &mut numeric,
-            a_num,
-            Par::Seq,
-            stack,
-            Default::default(),
-            &|| ctx.charge_work(1).is_err(),
-        );
-        ctx.check_cancel_and_deadline()
-            .map_err(|_| SolverError::DeadlineExceeded)?;
-        numeric_result.map_err(|e| match e {
-            LuError::Cancelled => SolverError::DeadlineExceeded,
-            LuError::SymbolicSingular { index } => {
-                ctx.record_stop(StopReason::NumericalError);
-                SolverError::SingularBasis { step: index }
-            }
-            _ => {
-                ctx.record_stop(StopReason::NumericalError);
-                SolverError::SingularBasis { step: 0 }
-            }
-        })?;
-
-        let mut probe = vec![0.0_f64; m];
-        probe[0] = 1.0;
-        let probe_req = symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
-        let _probe_lease = ctx
-            .try_reserve_memory(probe_req.size_bytes())
-            .map_err(|_| SolverError::DeadlineExceeded)?;
-        let mut probe_mem = MemBuffer::new(probe_req);
-        let probe_stack = MemStack::new(&mut probe_mem);
-        let probe_lu = LuRef::new_unchecked(&symbolic, &numeric);
-        let probe_mat = MatMut::from_column_major_slice_mut(&mut probe, m, 1);
-        probe_lu.solve_in_place_with_conj(Conj::No, probe_mat, Par::Seq, probe_stack);
-        #[cfg(test)]
-        if STOP_AFTER_PROBE.replace(false) {
-            ctx.cancel();
-        }
-        ctx.check_cancel_and_deadline()
-            .map_err(|_| SolverError::DeadlineExceeded)?;
-        if !probe.iter().all(|v| v.is_finite()) {
-            ctx.record_stop(StopReason::NumericalError);
-            return Err(SolverError::SingularBasis { step: 0 });
-        }
-
-        Ok(LuFactorization {
-            symbolic,
-            numeric,
-            n: m,
-        })
-    }
-
-    /// 分解本体。`stop` が Some のとき faer が simplicial numeric LU の
-    /// 各列頭で照会し、`true` なら `LuError::Cancelled` が返り
-    /// `SolverError::DeadlineExceeded` へ写る。`deadline` は各段階の
-    /// 境界チェック用。stop closure を分離したのは、テストが実時間に
-    /// 依存しない回数ベースの決定論的中断で sentinel を書けるようにする
-    /// ため (issue 137)。
+    #[cfg(test)]
     fn factorize_inner(
         a: &CscMatrix,
         basis: &[usize],
         deadline: Option<Instant>,
         stop: Option<&dyn Fn() -> bool>,
     ) -> Result<Self, SolverError> {
+        let ctx = SolveContext::root(ScopeBudget {
+            deadline,
+            ..Default::default()
+        });
+        Self::build(a, basis, &ctx, &|| stop.is_some_and(|s| s())).map(|(lu, _)| lu)
+    }
+
+    // A standalone factorization counts columns. Inside simplex the caller
+    // counts iterations instead, including the final iteration's recovery.
+    #[cfg(test)]
+    pub(crate) fn factorize_with_context(
+        a: &CscMatrix,
+        basis: &[usize],
+        ctx: &SolveContext,
+    ) -> Result<Self, SolverError> {
+        ctx.check().map_err(|_| SolverError::DeadlineExceeded)?;
+        Self::build(a, basis, ctx, &|| ctx.charge_work(1).is_err()).map(|(lu, _)| lu)
+    }
+
+    pub(super) fn build(
+        a: &CscMatrix,
+        basis: &[usize],
+        ctx: &SolveContext,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Self, MemoryLease), SolverError> {
         let m = basis.len();
         if m == 0 {
             return Err(SolverError::EmptyInput { context: "basis" });
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(SolverError::DeadlineExceeded);
+        let poll = || {
+            ctx.check_cancel_and_deadline()
+                .map_err(|_| SolverError::DeadlineExceeded)
+        };
+        poll()?;
+        let nnz = basis.iter().try_fold(0usize, |sum, &col| {
+            poll()?;
+            if col >= a.ncols() {
+                return Err(SolverError::IndexOutOfBounds {
+                    context: "basis_column",
+                    index: col,
+                    bound: a.ncols(),
+                });
+            }
+            sum.checked_add(a.col_ptr()[col + 1] - a.col_ptr()[col])
+                .ok_or_else(|| memory::denied(ctx))
+        })?;
+        let _csc = memory::reserve(ctx, memory::csc_bytes(m, nnz))?;
+        let mut col_ptr = Vec::with_capacity(m + 1);
+        let mut row_ind = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
+        col_ptr.push(0);
+        for &col in basis {
+            poll()?;
+            // Validated CSC columns are already sorted. A basis can omit trailing rows.
+            let (rows, vals) = a.column(col);
+            let len = if a.nrows() == m {
+                rows.len()
+            } else {
+                rows.partition_point(|&i| i < m)
+            };
+            row_ind.extend_from_slice(&rows[..len]);
+            values.extend_from_slice(&vals[..len]);
+            col_ptr.push(row_ind.len());
         }
-
-        let csc = build_basis_csc(a, basis, m);
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(SolverError::DeadlineExceeded);
-        }
-        let (col_ptr, row_ind, values) = csc?;
         if !values.iter().all(|v| v.is_finite()) {
             return Err(SolverError::SingularBasis { step: 0 });
         }
-
+        poll()?;
         let a_sym = unsafe {
             SymbolicSparseColMatRef::<usize>::new_unchecked(m, m, &col_ptr, None, &row_ind)
         };
-        // simplicial を明示的に強制する。`LuSymbolicParams::default()` の
-        // `supernodal_flop_ratio_threshold` は AUTO (1.0) で、faer は supernodal/
-        // simplicial 自動判定の col-count ヒューリスティックを走らせる。この経路
-        // (faer 0.24.0 lu.rs:2245 `h_col_counts[parent] += h_col_counts[j] - 1`)
-        // は構造的特異な基底 (空行を持つ m×m など) で usize 減算 underflow を起こし、
-        // debug では panic、release では wrap して supernodal 判定を汚染する。
-        // FORCE_SIMPLICIAL は当該ブロックをスキップして両方を根絶する。構造的特異な
-        // 基底は numeric 段で SymbolicSingular として検出され SingularBasis に写る。
-        // なお AUTO とは FP rounding が異なるため退化問題では simplex の pivot 系列が
-        // 変わり得る (当該特異基底に到達しない経路を辿る場合もある) が、LP corpus
-        // (feasible 109 / infeasible 29) で status・obj 不変を実測済み。
         let symbolic_params = LuSymbolicParams {
             supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
             ..Default::default()
         };
+        // Retain the two column permutations until the factor is replaced.
+        let mut storage = memory::reserve(ctx, m.checked_mul(2 * size_of::<usize>()))?;
+        let symbolic_scratch = memory::reserve(ctx, memory::symbolic_bytes(m, values.len()))?;
         let symbolic = factorize_symbolic_lu(a_sym, symbolic_params);
-
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(SolverError::DeadlineExceeded);
-        }
-
-        let symbolic = symbolic.map_err(|_| SolverError::SingularBasis { step: 0 })?;
+        drop(symbolic_scratch);
+        poll()?;
+        let symbolic = symbolic.map_err(|_| memory::denied(ctx))?;
+        let bytes = memory::factor_bytes(ctx, &col_ptr, &row_ind, symbolic.col_perm().arrays().0)?;
+        storage
+            .try_grow(bytes)
+            .map_err(|_| SolverError::DeadlineExceeded)?;
         let a_num = SparseColMatRef::<'_, usize, f64>::new(a_sym, &values);
-
         let mut numeric = NumericLu::<usize, f64>::new();
         let req = symbolic.factorize_numeric_lu_scratch::<f64>(Par::Seq, Default::default());
-        let mut mem = MemBuffer::new(req);
-        let stack = MemStack::new(&mut mem);
-
-        let numeric_result = match stop {
-            None => symbolic.factorize_numeric_lu(
-                &mut numeric,
-                a_num,
-                Par::Seq,
-                stack,
-                Default::default(),
-            ),
-            Some(stop) => symbolic.factorize_numeric_lu_cancel(
-                &mut numeric,
-                a_num,
-                Par::Seq,
-                stack,
-                Default::default(),
-                stop,
-            ),
-        };
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(SolverError::DeadlineExceeded);
-        }
-
+        let scratch = memory::reserve(ctx, Some(req.size_bytes()))?;
+        let mut mem = MemBuffer::try_new(req).map_err(|_| memory::denied(ctx))?;
+        let numeric_result = symbolic.factorize_numeric_lu_cancel(
+            &mut numeric,
+            a_num,
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Default::default(),
+            stop,
+        );
+        drop(mem);
+        drop(scratch);
+        poll()?;
         numeric_result.map_err(|e| match e {
             LuError::Cancelled => SolverError::DeadlineExceeded,
             LuError::SymbolicSingular { index } => SolverError::SingularBasis { step: index },
-            _ => SolverError::SingularBasis { step: 0 },
+            LuError::Generic(_) => memory::denied(ctx),
         })?;
 
-        // 数値 singularity post-check: faer の partial pivoting は 0 pivot を
-        // 許容して進む (LuError::SymbolicSingular は pivot 不在ケースのみ raise)
-        // ため、Mehrotra IPM の Markowitz pivoting で検出されていた数値 singular
-        // (test_lu_singular_detection の [1,2,3;4,5,6;1,2,3] 等) が後段に漏れる。
-        // 単位 vector を 1 回 solve → 結果が非有限なら singular とみなす。
-        // O(nnz) コストで factorize 全体のコストに対して 1% 未満。
-        let mut probe = vec![0.0_f64; m];
-        probe[0] = 1.0;
+        // Partial pivoting may leave a zero pivot. Test a solve before publishing.
         let probe_req = symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
-        let mut probe_mem = MemBuffer::new(probe_req);
-        let probe_stack = MemStack::new(&mut probe_mem);
+        let _probe = memory::reserve(
+            ctx,
+            probe_req.size_bytes().checked_add(m * size_of::<f64>()),
+        )?;
+        let mut probe = vec![0.; m];
+        probe[0] = 1.;
+        let mut probe_mem = MemBuffer::try_new(probe_req).map_err(|_| memory::denied(ctx))?;
         let probe_lu = LuRef::new_unchecked(&symbolic, &numeric);
         let probe_mat = MatMut::from_column_major_slice_mut(&mut probe, m, 1);
-        probe_lu.solve_in_place_with_conj(Conj::No, probe_mat, Par::Seq, probe_stack);
+        probe_lu.solve_in_place_with_conj(
+            Conj::No,
+            probe_mat,
+            Par::Seq,
+            MemStack::new(&mut probe_mem),
+        );
         #[cfg(test)]
-        let deadline = if STOP_AFTER_PROBE.replace(false) {
-            Some(Instant::now())
-        } else {
-            deadline
-        };
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(SolverError::DeadlineExceeded);
+        if STOP_AFTER_PROBE.replace(false) {
+            ctx.cancel();
         }
+        poll()?;
         if !probe.iter().all(|v| v.is_finite()) {
             return Err(SolverError::SingularBasis { step: 0 });
         }
-
-        Ok(LuFactorization {
+        let factor = LuFactorization {
             symbolic,
             numeric,
             n: m,
-        })
+        };
+        Ok((factor, storage))
     }
-}
-
-/// 基底列を CSC 形式 (m×m) で再構築する。faer は列内 row 昇順を期待するため
-/// (`SymbolicSparseColMatRef::new_unchecked` の前提)、列ごとにソートする。
-fn build_basis_csc(a: &CscMatrix, basis: &[usize], m: usize) -> Result<BasisCscParts, SolverError> {
-    let mut col_ptr = vec![0usize; m + 1];
-    let mut row_ind: Vec<usize> = Vec::new();
-    let mut values: Vec<f64> = Vec::new();
-    let mut tmp: Vec<(usize, f64)> = Vec::new();
-
-    for (j, &col_idx) in basis.iter().enumerate() {
-        if col_idx >= a.ncols() {
-            return Err(SolverError::IndexOutOfBounds {
-                context: "basis_column",
-                index: col_idx,
-                bound: a.ncols(),
-            });
-        }
-        let start = a.col_ptr()[col_idx];
-        let end = a.col_ptr()[col_idx + 1];
-        tmp.clear();
-        for k in start..end {
-            let row = a.row_ind()[k];
-            if row < m {
-                tmp.push((row, a.values()[k]));
-            }
-        }
-        tmp.sort_by_key(|&(r, _)| r);
-        for &(r, v) in &tmp {
-            row_ind.push(r);
-            values.push(v);
-        }
-        col_ptr[j + 1] = row_ind.len();
-    }
-    Ok((col_ptr, row_ind, values))
 }
 
 /// FTRAN: `B × x = rhs` を LU 因子で解く。in-place で rhs を書き換える。
+#[cfg(test)]
 pub(crate) fn solve_ftran(lu: &LuFactorization, rhs: &mut [f64]) {
     let lu_ref = LuRef::new_unchecked(&lu.symbolic, &lu.numeric);
     let req = lu.symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
@@ -339,6 +212,7 @@ pub(crate) fn solve_ftran(lu: &LuFactorization, rhs: &mut [f64]) {
 }
 
 /// BTRAN: `B^T × x = rhs` を LU 因子で解く。in-place で rhs を書き換える。
+#[cfg(test)]
 pub(crate) fn solve_btran(lu: &LuFactorization, rhs: &mut [f64]) {
     let lu_ref = LuRef::new_unchecked(&lu.symbolic, &lu.numeric);
     let req = lu
@@ -350,19 +224,17 @@ pub(crate) fn solve_btran(lu: &LuFactorization, rhs: &mut [f64]) {
     lu_ref.solve_transpose_in_place_with_conj(Conj::No, rhs_mat, Par::Seq, stack);
 }
 
-pub(crate) fn make_solve_scratch(lu: &LuFactorization) -> MemBuffer {
+pub(super) fn solve_requirement(lu: &LuFactorization) -> StackReq {
     let req_f = lu.symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
     let req_b = lu
         .symbolic
         .solve_transpose_in_place_scratch::<f64>(1, Par::Seq);
-    MemBuffer::new(StackReq::any_of(&[req_f, req_b]))
+    StackReq::any_of(&[req_f, req_b])
 }
 
 pub(crate) fn solve_ftran_cached(lu: &LuFactorization, rhs: &mut [f64], scratch: &mut MemBuffer) {
     let req = lu.symbolic.solve_in_place_scratch::<f64>(1, Par::Seq);
-    if scratch.len() < req.size_bytes() {
-        *scratch = MemBuffer::new(req);
-    }
+    debug_assert!(scratch.len() >= req.size_bytes());
     let lu_ref = LuRef::new_unchecked(&lu.symbolic, &lu.numeric);
     let stack = MemStack::new(scratch);
     let rhs_mat = MatMut::from_column_major_slice_mut(rhs, lu.n, 1);
@@ -373,9 +245,7 @@ pub(crate) fn solve_btran_cached(lu: &LuFactorization, rhs: &mut [f64], scratch:
     let req = lu
         .symbolic
         .solve_transpose_in_place_scratch::<f64>(1, Par::Seq);
-    if scratch.len() < req.size_bytes() {
-        *scratch = MemBuffer::new(req);
-    }
+    debug_assert!(scratch.len() >= req.size_bytes());
     let lu_ref = LuRef::new_unchecked(&lu.symbolic, &lu.numeric);
     let stack = MemStack::new(scratch);
     let rhs_mat = MatMut::from_column_major_slice_mut(rhs, lu.n, 1);

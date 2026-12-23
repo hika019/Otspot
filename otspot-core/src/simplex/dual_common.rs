@@ -431,15 +431,11 @@ pub(super) fn lp_unbounded_ray_witness(
     n_enter: usize,
     options: &SolverOptions,
 ) -> Option<LpRayWitness> {
-    // Entry check (Codex PR #31 re-review): `LuBasis::new_timed` only
-    // consults `options.deadline`, not `cancel_flag`, and the BTRAN just
-    // below runs unconditionally either way. Without this, a cancel_flag
-    // preset before this function is ever called still pays for a full LU
-    // factorization + BTRAN before the loop's own checks get a chance.
+    // Skip even the basis setup when cancellation is already visible.
     if options.external_stop_requested() {
         return None;
     }
-    let mut basis_mgr = match LuBasis::new_timed(a, basis, options.max_etas, options.deadline) {
+    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
         Ok(bm) => bm,
         Err(_) => return None,
     };

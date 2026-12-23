@@ -552,3 +552,24 @@ fn changed_opposite_partner_cannot_delete_half_a_pair() {
     assert_eq!(after.row_map, (0..5).map(Some).collect::<Vec<_>>());
     assert!(!after.was_reduced);
 }
+
+#[test]
+fn rank_proof_honors_parent_memory_before_removing_rows() {
+    let row = &[(0, 1.)][..];
+    let p = problem(1, &[(row, 1., 1.); 3]);
+    for bytes in [0, 1 << 20] {
+        let parent = otspot_num::SolveContext::root(
+            otspot_num::ScopeBudget::new().with_memory_limit_bytes(bytes),
+        );
+        let opts = SolverOptions::default().with_context(&parent).unwrap();
+        let mut removed = [false; 6];
+        assert!(equality_constraint_qr(&p, &mut removed, &opts));
+        assert_eq!(
+            removed.iter().filter(|&&b| b).count(),
+            if bytes == 0 { 0 } else { 4 }
+        );
+        assert_eq!(parent.memory_peak_bytes() > 0, bytes > 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        assert!(parent.check().is_ok());
+    }
+}

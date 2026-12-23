@@ -16,17 +16,21 @@ mod qcqp_fbbt;
 #[cfg(test)]
 mod tests;
 
-pub use misocp::{solve_miqcp, solve_misocp, BbOptions, MisocpProblem, MisocpResult};
+pub use misocp::{
+    solve_miqcp, solve_miqcp_with_context, solve_misocp, solve_misocp_with_context, BbOptions,
+    MisocpProblem, MisocpResult,
+};
 #[cfg(test)]
 pub(crate) use nonconvex::solve_global_compact_qcqp;
 pub use nonconvex::{
-    solve_global_miqcp, solve_global_qcqp, GQuadConstraint, GlobalOptions, GlobalResult,
-    GlobalSeed, NonconvexQcqp,
+    solve_global_miqcp, solve_global_miqcp_with_context, solve_global_qcqp,
+    solve_global_qcqp_with_context, GQuadConstraint, GlobalOptions, GlobalResult, GlobalSeed,
+    NonconvexQcqp,
 };
 pub(crate) use nonconvex::{solve_projected_compact_qcqp, CompactRow, GlobalProblem};
 pub use qcqp::{
-    qcqp_from_qp_problem, solve_qcqp, solve_qp_problem_as_qcqp, to_conic, QcqpProblem, QcqpResult,
-    QuadConstraint,
+    qcqp_from_qp_problem, solve_qcqp, solve_qcqp_with_context, solve_qp_problem_as_qcqp,
+    solve_qp_problem_as_qcqp_with_context, to_conic, QcqpProblem, QcqpResult, QuadConstraint,
 };
 pub(crate) use qcqp::{qcqp_matrix_to_csc, solve_qp_problem_as_qcqp_in_context};
 pub(crate) use qcqp_classify::effective_rows;
@@ -373,37 +377,44 @@ impl ConicOptions {
 /// solution/duals/certificates back to `problem`'s original space. Exact up
 /// to rounding — changes neither optimum nor feasible set.
 pub fn solve_socp(problem: &ConicProblem, opts: &ConicOptions) -> ConicResult {
-    solve_socp_in_context(problem, opts, opts.kkt_context(None))
+    solve_socp_with_context(problem, opts, &opts.to_solve_context())
 }
 
 impl ConicOptions {
-    fn kkt_context(&self, parent: Option<&otspot_num::SolveContext>) -> otspot_num::SolveContext {
-        let budget = otspot_num::ScopeBudget {
-            memory_limit_bytes: Some(otspot_num::linalg::kkt_solver::DEFAULT_MEMORY_BUDGET_BYTES),
-            // With a parent, its clock governs the child. The local absolute
-            // deadline stays on the system clock passed to the IPM kernels.
-            deadline: if parent.is_some() {
-                None
-            } else {
-                self.deadline
+    /// Root for a search or convex-to-global fallback. The IPM iteration
+    /// cap applies separately to each relaxation, not to the entire tree.
+    pub fn search_context(&self) -> otspot_num::SolveContext {
+        otspot_num::SolveContext::root_with_cancel_flags(
+            otspot_num::ScopeBudget {
+                memory_limit_bytes: Some(
+                    otspot_num::linalg::kkt_solver::DEFAULT_MEMORY_BUDGET_BYTES,
+                ),
+                deadline: self.deadline,
+                ..Default::default()
             },
+            std::sync::Arc::new(otspot_num::SystemClock),
+            self.cancel_flag.clone(),
+            &self.extra_cancel_flags,
+        )
+    }
+
+    // Acquire one worker for the whole call. Nested LP and IPM solves
+    // borrow that lease and charge the same live parent.
+    fn admit(
+        &self,
+        parent: &otspot_num::SolveContext,
+    ) -> Result<(Self, crate::SolverOptions), SolveStatus> {
+        self.validate().map_err(SolveStatus::NotSupported)?;
+        let control = crate::SolverOptions {
+            threads: 1,
+            deadline: self.deadline,
+            cancel_flag: self.cancel_flag.clone(),
+            extra_cancel_flags: self.extra_cancel_flags.clone(),
             ..Default::default()
-        };
-        match parent {
-            Some(parent) => parent.child_with_cancel_flags(
-                budget,
-                self.cancel_flag
-                    .iter()
-                    .chain(&self.extra_cancel_flags)
-                    .cloned(),
-            ),
-            None => otspot_num::SolveContext::root_with_cancel_flags(
-                budget,
-                std::sync::Arc::new(otspot_num::SystemClock),
-                self.cancel_flag.clone(),
-                &self.extra_cancel_flags,
-            ),
         }
+        .with_context(parent)
+        .map_err(SolveStatus::from_stop_reason)?;
+        Ok((self.with_context(parent), control))
     }
 }
 
@@ -414,16 +425,17 @@ pub fn solve_socp_with_context(
     opts: &ConicOptions,
     parent: &otspot_num::SolveContext,
 ) -> ConicResult {
-    let opts = opts.with_context(parent);
-    let scope = opts.kkt_context(Some(parent));
-    if opts.stop_requested() {
-        return invalid_result(problem, SolveStatus::Timeout);
+    match opts.admit(parent) {
+        Ok((opts, control)) => solve_socp_in_context(problem, &opts, control.kkt_context()),
+        Err(status) => invalid_result(
+            problem,
+            problem
+                .validate()
+                .err()
+                .map(SolveStatus::NotSupported)
+                .unwrap_or(status),
+        ),
     }
-    let _lease = match scope.try_acquire_workers(1) {
-        Ok(lease) => lease,
-        Err(reason) => return invalid_result(problem, SolveStatus::from_stop_reason(reason)),
-    };
-    solve_socp_in_context(problem, &opts, scope)
 }
 
 fn timed_out(memory: &otspot_num::SolveContext) -> bool {

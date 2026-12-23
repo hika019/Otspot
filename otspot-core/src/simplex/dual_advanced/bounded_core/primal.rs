@@ -147,12 +147,11 @@ pub(crate) fn phase2_primal_bounded(
         return (timeout_obj(&state), state);
     }
 
-    let mut basis_mgr =
-        match LuBasis::new_timed(a, &state.basis, options.max_etas, options.deadline) {
-            Ok(bm) => bm,
-            Err(SolverError::DeadlineExceeded) => return (timeout_obj(&state), state),
-            Err(_) => return (SimplexOutcome::SingularBasis, state),
-        };
+    let mut basis_mgr = match LuBasis::new_with_options(a, &state.basis, options) {
+        Ok(bm) => bm,
+        Err(SolverError::DeadlineExceeded) => return (timeout_obj(&state), state),
+        Err(_) => return (SimplexOutcome::SingularBasis, state),
+    };
 
     let mut y = vec![0.0f64; m];
     let mut rc = vec![0.0f64; n_total];
@@ -372,6 +371,7 @@ pub(crate) fn phase2_primal_bounded(
             Err(otspot_num::SolverError::SingularBasis { .. }) => {
                 return (SimplexOutcome::SingularBasis, state);
             }
+            Err(otspot_num::SolverError::DeadlineExceeded) => return (timeout_obj(&state), state),
             Err(err) => panic!("internal bounded-primal eta invariant violated: {err}"),
         }
 
@@ -549,12 +549,11 @@ pub(super) fn primal_simplex_aug(
         return timeout_obj(state);
     }
 
-    let mut basis_mgr =
-        match LuBasis::new_timed(a_aug, &state.basis, options.max_etas, options.deadline) {
-            Ok(bm) => bm,
-            Err(SolverError::DeadlineExceeded) => return timeout_obj(state),
-            Err(_) => return SimplexOutcome::SingularBasis,
-        };
+    let mut basis_mgr = match LuBasis::new_with_options(a_aug, &state.basis, options) {
+        Ok(bm) => bm,
+        Err(SolverError::DeadlineExceeded) => return timeout_obj(state),
+        Err(_) => return SimplexOutcome::SingularBasis,
+    };
 
     let mut y = vec![0.0f64; m];
     let mut rc = vec![0.0f64; n_struct];
@@ -756,6 +755,7 @@ pub(super) fn primal_simplex_aug(
             Err(otspot_num::SolverError::SingularBasis { .. }) => {
                 return SimplexOutcome::SingularBasis;
             }
+            Err(otspot_num::SolverError::DeadlineExceeded) => return timeout_obj(state),
             Err(err) => panic!("internal augmented-primal eta invariant violated: {err}"),
         }
 

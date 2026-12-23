@@ -15,6 +15,22 @@ use std::sync::atomic::Ordering;
 /// re-factorizes; 3 rounds is sufficient for observed mid-scale ill LPs.
 const CRASH_REVERT_MAX_ROUNDS: usize = 3;
 
+/// A diagonal crash basis has a known primal point even if LU cannot start.
+pub(super) fn diagonal_point(a: &CscMatrix, basis: &[usize], b: &[f64], out: &mut [f64]) -> bool {
+    for (i, &col) in basis.iter().enumerate() {
+        let (rows, vals) = a.column(col);
+        if rows != [i] || vals[0].abs() <= PIVOT_TOL {
+            return false;
+        }
+        let x = b[i] / vals[0];
+        if !x.is_finite() || x < -PIVOT_TOL {
+            return false;
+        }
+        out[i] = x;
+    }
+    true
+}
+
 /// Crash basis: cover artificial rows with structural columns to reduce Phase I pivots.
 ///
 /// Returns `Some((crash_basis, x_b))` on success, `None` if the crash is no better
@@ -31,8 +47,7 @@ pub(super) fn try_apply_crash(
     n_shifted: usize,
     n_total: usize,
     b_scaled: &[f64],
-    max_etas: usize,
-    deadline: Option<std::time::Instant>,
+    options: &SolverOptions,
     cold_basis: &[usize],
 ) -> Option<(Vec<usize>, Vec<f64>)> {
     use super::super::crash;
@@ -52,7 +67,7 @@ pub(super) fn try_apply_crash(
         n_shifted,
         cold_basis,
         &needs_artificial,
-        deadline,
+        options.deadline,
     );
 
     if num_art_out == num_art_in {
@@ -65,7 +80,10 @@ pub(super) fn try_apply_crash(
     let mut x_b = vec![0.0_f64; m];
     let mut crashed_count = num_art_in - num_art_out;
     for round in 0..=CRASH_REVERT_MAX_ROUNDS {
-        let mut basis_mgr = match LuBasis::new_timed(a_ext, &basis, max_etas, deadline) {
+        if diagonal_point(a_ext, &basis, b_scaled, &mut x_b) {
+            break;
+        }
+        let mut basis_mgr = match LuBasis::new_with_options(a_ext, &basis, options) {
             Ok(b) => b,
             Err(_) => {
                 return None;
@@ -216,6 +234,7 @@ fn pivot_out_sequential(
             match basis_mgr.update(j, i, &d_sv) {
                 Ok(()) => {}
                 Err(otspot_num::SolverError::SingularBasis { .. }) => return,
+                Err(otspot_num::SolverError::DeadlineExceeded) => return,
                 Err(err) => panic!("internal reconciliation eta invariant violated: {err}"),
             }
             is_basic[basis[i]] = false;
@@ -306,9 +325,7 @@ pub(crate) fn pivot_out_degenerate_artificials(
 
     if matches.is_empty() {
         // Nothing the batch can do: run sequential for all degenerate rows.
-        if let Ok(mut basis_mgr) =
-            LuBasis::new_timed(a_ext, basis, options.max_etas, options.deadline)
-        {
+        if let Ok(mut basis_mgr) = LuBasis::new_with_options(a_ext, basis, options) {
             pivot_out_sequential(
                 a_ext,
                 basis,
@@ -326,7 +343,7 @@ pub(crate) fn pivot_out_degenerate_artificials(
         //  1. Post-batch FTRAN stability check (non-singular ≠ well-conditioned).
         //  2. Sequential fallback if the stability check fails.
         let mut b_before_opt: Option<LuBasis> =
-            LuBasis::new_timed(a_ext, &basis_before, options.max_etas, options.deadline).ok();
+            LuBasis::new_with_options(a_ext, &basis_before, options).ok();
 
         // Multi-level batch: each iteration commits as many matches as possible via a
         // single LU, then recurses on the remainder.  For rank-saturated LPs the second
@@ -353,33 +370,29 @@ pub(crate) fn pivot_out_degenerate_artificials(
             #[cfg(test)]
             super::PIVOT_OUT_BATCH_LU_COUNT.with(|c| c.set(c.get() + 1));
 
-            let committed =
-                if LuBasis::new_timed(a_ext, &trial_basis, options.max_etas, options.deadline)
-                    .is_ok()
-                {
-                    // Full slice is non-singular: commit all.
-                    slice.len()
-                } else {
-                    // Binary-search for maximum non-singular prefix in [0, slice.len()-1].
-                    // Invariant: lo = largest confirmed-valid prefix length (0 = always valid).
-                    let mut lo = 0usize;
-                    let mut hi = slice.len().saturating_sub(1);
-                    while lo < hi {
-                        let mid = lo + (hi - lo).div_ceil(2); // ceiling midpoint ensures progress
-                        let mut t = basis.to_vec();
-                        for &(r, j) in &slice[..mid] {
-                            t[r] = j;
-                        }
-                        if LuBasis::new_timed(a_ext, &t, options.max_etas, options.deadline).is_ok()
-                        {
-                            lo = mid;
-                        } else {
-                            hi = mid - 1;
-                        }
+            let committed = if LuBasis::new_with_options(a_ext, &trial_basis, options).is_ok() {
+                // Full slice is non-singular: commit all.
+                slice.len()
+            } else {
+                // Binary-search for maximum non-singular prefix in [0, slice.len()-1].
+                // Invariant: lo = largest confirmed-valid prefix length (0 = always valid).
+                let mut lo = 0usize;
+                let mut hi = slice.len().saturating_sub(1);
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2); // ceiling midpoint ensures progress
+                    let mut t = basis.to_vec();
+                    for &(r, j) in &slice[..mid] {
+                        t[r] = j;
                     }
+                    if LuBasis::new_with_options(a_ext, &t, options).is_ok() {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
 
-                    lo
-                };
+                lo
+            };
 
             if committed == 0 {
                 // No progress in this iteration: all remaining candidate columns are
@@ -491,9 +504,7 @@ pub(crate) fn pivot_out_degenerate_artificials(
             };
             let has_residual = !unmatched_rows.is_empty() || !uncommitted_rows.is_empty();
             if has_residual {
-                if let Ok(mut basis_mgr) =
-                    LuBasis::new_timed(a_ext, basis, options.max_etas, options.deadline)
-                {
+                if let Ok(mut basis_mgr) = LuBasis::new_with_options(a_ext, basis, options) {
                     let mut seq_is_basic = vec![false; a_ext.ncols()];
                     for &col in basis.iter() {
                         seq_is_basic[col] = true;
@@ -521,12 +532,13 @@ pub(crate) fn pivot_out_degenerate_artificials(
     }
 
     // Final guard: revert if the resulting basis cannot be factorized.
-    if LuBasis::new_timed(a_ext, basis, options.max_etas, options.deadline).is_err() {
+    if LuBasis::new_with_options(a_ext, basis, options).is_err() {
         basis.copy_from_slice(&basis_before);
     }
 }
 
 /// Recompute x_B = B^{-1} b and y = B^{-T} c_B from a fresh LU.
+#[cfg(test)]
 pub(crate) fn reconcile_final_basis_state(
     a: &CscMatrix,
     b: &[f64],
@@ -537,8 +549,24 @@ pub(crate) fn reconcile_final_basis_state(
     max_etas: usize,
     deadline: Option<std::time::Instant>,
 ) -> Result<(), otspot_num::SolverError> {
-    let mut basis_mgr = LuBasis::new_timed(a, basis, max_etas, deadline)?;
+    let options = SolverOptions {
+        max_etas,
+        deadline,
+        ..Default::default()
+    };
+    reconcile_with_options(a, b, c, basis, x_b, y, &options)
+}
 
+pub(crate) fn reconcile_with_options(
+    a: &CscMatrix,
+    b: &[f64],
+    c: &[f64],
+    basis: &[usize],
+    x_b: &mut [f64],
+    y: &mut [f64],
+    options: &SolverOptions,
+) -> Result<(), otspot_num::SolverError> {
+    let mut basis_mgr = LuBasis::new_with_options(a, basis, options)?;
     x_b.copy_from_slice(b);
     basis_mgr.ftran_dense(x_b);
     for value in x_b.iter_mut() {

@@ -16,7 +16,8 @@ const SCALE_IDENTITY_TOL: f64 = 1e-15;
 
 /// A·A^T (m×m, 上三角 CSC) + 対角 ε 正則化 (rank-deficient でも factorize 可)。
 /// nnz upper bound × 80 B が memory_budget 超なら None を返し caller は skip。
-pub(crate) fn build_aat_upper_csc(a: &CscMatrix, n: usize, m: usize) -> Option<CscMatrix> {
+#[cfg(test)]
+fn build_aat_upper_csc(a: &CscMatrix, n: usize, m: usize) -> Option<CscMatrix> {
     build_aat_upper_csc_scaled(a, n, m, None)
 }
 
@@ -29,26 +30,63 @@ pub(crate) fn build_aat_upper_csc(a: &CscMatrix, n: usize, m: usize) -> Option<C
 /// IRLS 重み √w 適用の per-iteration clone + 別パッセージュールを省く目的。
 /// `|s - 1| < SCALE_IDENTITY_TOL` の列は掛け算をスキップする (v*1.0==v のため
 /// スキップ与否は無関係にビット同一だが、既存手順の演算回数を忠実に保つ)。
-pub(crate) fn build_aat_upper_csc_scaled(
+#[cfg(test)]
+fn build_aat_upper_csc_scaled(
     a: &CscMatrix,
     n: usize,
     m: usize,
     col_scale: Option<&[f64]>,
 ) -> Option<CscMatrix> {
+    let ctx = crate::SolverOptions::default().kkt_context();
+    assemble(a, n, m, col_scale, &ctx).map(|(mat, _)| mat)
+}
+
+pub(crate) fn factor_aat(
+    a: &CscMatrix,
+    scale: Option<&[f64]>,
+    opts: Option<&crate::SolverOptions>,
+) -> Option<otspot_num::linalg::ldl::ScopedLdl> {
+    let (cap, deadline, ctx) = super::postsolve::factor_settings(opts);
+    let assembly = ctx.child_from_system_budget(
+        otspot_num::ScopeBudget {
+            deadline,
+            ..Default::default()
+        },
+        std::iter::empty(),
+    );
+    let (mat, _storage) = assemble(a, a.ncols(), a.nrows(), scale, &assembly)?;
+    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        return None;
+    }
+    otspot_num::linalg::ldl::ScopedLdl::factorize(&mat, cap, deadline, &ctx).ok()?
+}
+
+fn assemble(
+    a: &CscMatrix,
+    n: usize,
+    m: usize,
+    col_scale: Option<&[f64]>,
+    ctx: &otspot_num::SolveContext,
+) -> Option<(CscMatrix, otspot_num::MemoryLease)> {
     use std::collections::BTreeMap;
     let m_u = m as u128;
+    let mut widest = 0;
     let mut col_pair_sum: u128 = 0;
     for k in 0..n {
         let c_k = (a.col_ptr()[k + 1] - a.col_ptr()[k]) as u128;
+        widest = widest.max(c_k);
         col_pair_sum = col_pair_sum.saturating_add(c_k.saturating_mul(c_k + 1) / 2);
     }
-    let nnz_upper_bound = (m_u.saturating_mul(m_u + 1) / 2).min(col_pair_sum);
-    let bytes_estimate = nnz_upper_bound.saturating_mul(AAT_BUILD_BYTES_PER_ENTRY);
-    if bytes_estimate > otspot_num::linalg::kkt_solver::memory_budget_bytes() as u128 {
-        return None;
-    }
+    // Include the regularizing diagonal, even for structurally empty rows.
+    let nnz_upper_bound = (m_u.checked_mul(m_u + 1)? / 2).min(col_pair_sum.checked_add(m_u)?);
+    let map = nnz_upper_bound.checked_mul(AAT_BUILD_BYTES_PER_ENTRY)?;
+    let column = widest.checked_mul(size_of::<(usize, f64)>() as u128)?;
+    let mut storage = ctx
+        .try_reserve_memory(usize::try_from(map.checked_add(column)?).ok()?)
+        .ok()?;
     let mut acc: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for k in 0..n {
+        ctx.check_cancel_and_deadline().ok()?;
         let start = a.col_ptr()[k];
         let end = a.col_ptr()[k + 1];
         let s = col_scale.map(|cs| cs[k]);
@@ -60,6 +98,9 @@ pub(crate) fn build_aat_upper_csc_scaled(
             })
             .collect();
         for (idx_a, &(i, v_i)) in cols_in_k.iter().enumerate() {
+            if idx_a > 0 {
+                ctx.check_cancel_and_deadline().ok()?;
+            }
             for &(j, v_j) in &cols_in_k[idx_a..] {
                 let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
                 *acc.entry((hi, lo)).or_insert(0.0) += v_i * v_j;
@@ -75,6 +116,12 @@ pub(crate) fn build_aat_upper_csc_scaled(
     for i in 0..m {
         *acc.entry((i, i)).or_insert(0.0) += reg;
     }
+    let payload = acc
+        .len()
+        .checked_mul(size_of::<(usize, f64)>())?
+        .checked_add(m.checked_add(1)?.checked_mul(size_of::<usize>())?)?;
+    storage.shrink(usize::try_from(map).ok()?);
+    storage.try_grow(payload).ok()?;
     let mut col_ptr = vec![0_usize; m + 1];
     let mut row_ind: Vec<usize> = Vec::with_capacity(acc.len());
     let mut values: Vec<f64> = Vec::with_capacity(acc.len());
@@ -88,7 +135,11 @@ pub(crate) fn build_aat_upper_csc_scaled(
             col_ptr[i] = col_ptr[i - 1];
         }
     }
-    Some(CscMatrix::from_raw_parts(m, m, col_ptr, row_ind, values))
+    storage.shrink(payload);
+    Some((
+        CscMatrix::from_raw_parts(m, m, col_ptr, row_ind, values),
+        storage,
+    ))
 }
 
 #[cfg(test)]

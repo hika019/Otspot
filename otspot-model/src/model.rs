@@ -645,20 +645,7 @@ impl Model {
         let problem = LpProblem::new_general(c, a, b, constraint_types, bounds, self.name.clone())
             .map_err(map_lp_build_err)?;
 
-        let mut lp_opts = otspot_core::options::SolverOptions::default();
-        if let Some(t) = self.timeout_secs {
-            lp_opts.timeout_secs = Some(t);
-        }
-        if let Some(tol) = self.tolerance {
-            lp_opts.tolerance = Some(tol);
-        }
-        if let Some(flag) = self.presolve {
-            lp_opts.presolve = flag;
-        }
-        if let Some(n) = self.threads {
-            lp_opts.threads = n;
-        }
-        lp_opts.cancel_flag = self.cancel_flag.clone();
+        let lp_opts = self.solver_options();
         let solver_result = otspot_core::lp::solve_lp_with(&problem, &lp_opts);
 
         // SolverResult の dual/rc/slack は extract_dual_info によって
@@ -1146,6 +1133,20 @@ mod truncate_conic_solution_tests {
 }
 
 impl Model {
+    fn solver_options(&self) -> otspot_core::options::SolverOptions {
+        let mut opts = otspot_core::options::SolverOptions::default();
+        opts.timeout_secs = self.timeout_secs;
+        opts.tolerance = self.tolerance;
+        opts.cancel_flag = self.cancel_flag.clone();
+        if let Some(flag) = self.presolve {
+            opts.presolve = flag;
+        }
+        if let Some(n) = self.threads {
+            opts.threads = n;
+        }
+        opts
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn solve_qcqp_internal(
         &self,
@@ -1158,10 +1159,12 @@ impl Model {
         q_obj: Option<CscMatrix>,
     ) -> Result<ModelResult, ModelError> {
         let n = self.variables.len();
-        // The conic bridge bypasses the LP/QP constructors, so their finite /
-        // same-model input validation is re-established here (foreign variables,
-        // NaN/Inf constraint data, NaN/Inf quadratic + SOC coefficients).
+        // The conic bridge bypasses LP/QP constructor validation.
         self.validate_conic_inputs(&a, &b)?;
+        let control = self.solver_options();
+        let parent = control.to_solve_context();
+        let deadline = parent.system_deadline();
+        let tol = control.ipm_eps();
 
         // Linear inequality / equality rows from the model constraints only.
         // Variable bounds are handled separately below: as extra `g` rows for
@@ -1210,16 +1213,6 @@ impl Model {
             a_eq: eq_with_bounds,
             b_eq: b_eq_with_bounds,
         };
-        let deadline = self
-            .timeout_secs
-            .map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t));
-        // Honor `set_tolerance` on the conic path (mirrors LP/QP/MIP paths):
-        // map the model tolerance preset to the IPM eps used by the whole stack.
-        let tol = {
-            let mut so = otspot_core::options::SolverOptions::default();
-            so.tolerance = self.tolerance;
-            so.ipm_eps()
-        };
         let opts = otspot_core::conic::ConicOptions {
             tol,
             deadline,
@@ -1265,11 +1258,8 @@ impl Model {
         };
         let (status, raw_obj, solution, route) = if self.soc_constraints.is_empty() {
             if integer_vars.is_empty() {
-                // Continuous QCQP: try the convex SOCP bridge, and defer to the
-                // spatial (McCormick) global solver when the reformulation is
-                // clamped or fails — matching `qp::qcqp_route` so the Model API
-                // never presents an approximation as a proven optimum.
-                let convex = otspot_core::conic::solve_qcqp(&qp, &opts);
+                // The convex bridge and spatial retry share one search budget.
+                let convex = otspot_core::conic::solve_qcqp_with_context(&qp, &opts, &parent);
                 if use_convex_result(&convex)? {
                     (
                         convex.status,
@@ -1280,11 +1270,12 @@ impl Model {
                 } else {
                     match build_nonconvex() {
                         Ok(nc) => {
-                            let g = otspot_core::conic::solve_global_qcqp(
+                            let g = otspot_core::conic::solve_global_qcqp_with_context(
                                 &nc,
                                 &opts,
                                 &global_opts,
                                 None,
+                                &parent,
                             );
                             (g.status, g.objective, g.x, SolveRoute::ConicQcqpNonconvex)
                         }
@@ -1307,8 +1298,15 @@ impl Model {
                 self.ensure_finite_integer_bounds(&integer_vars, &bounds)?;
                 let lb: Vec<f64> = integer_vars.iter().map(|&j| bounds[j].0).collect();
                 let ub: Vec<f64> = integer_vars.iter().map(|&j| bounds[j].1).collect();
-                let r =
-                    otspot_core::conic::solve_miqcp(&qp, &integer_vars, &lb, &ub, &opts, &bb_opts);
+                let r = otspot_core::conic::solve_miqcp_with_context(
+                    &qp,
+                    &integer_vars,
+                    &lb,
+                    &ub,
+                    &opts,
+                    &bb_opts,
+                    &parent,
+                );
                 (r.status, r.objective, r.x, SolveRoute::ConicQcqpConvex)
             }
         } else {
@@ -1327,7 +1325,7 @@ impl Model {
             }
             self.append_soc(&mut conic, nvar, n)?;
             if integer_vars.is_empty() {
-                let r = otspot_core::conic::solve_socp(&conic, &opts);
+                let r = otspot_core::conic::solve_socp_with_context(&conic, &opts, &parent);
                 let (sol, raw) = socp_candidate(&qp, &r)?;
                 (r.status, raw, sol, SolveRoute::ConicQcqpConvex)
             } else {
@@ -1340,7 +1338,8 @@ impl Model {
                     int_lb: lb,
                     int_ub: ub,
                 };
-                let r = otspot_core::conic::solve_misocp(&mp, &opts, &bb_opts);
+                let r =
+                    otspot_core::conic::solve_misocp_with_context(&mp, &opts, &bb_opts, &parent);
                 let sol = if r.x.is_empty() {
                     Vec::new()
                 } else {
@@ -1654,20 +1653,7 @@ impl Model {
     ) -> Result<ModelResult, ModelError> {
         let qp_problem = self.build_qp_problem(c, bounds, q_orig)?;
 
-        let mut opts = otspot_core::options::SolverOptions::default();
-        if let Some(t) = self.timeout_secs {
-            opts.timeout_secs = Some(t);
-        }
-        if let Some(tol) = self.tolerance {
-            opts.tolerance = Some(tol);
-        }
-        if let Some(flag) = self.presolve {
-            opts.presolve = flag;
-        }
-        if let Some(n) = self.threads {
-            opts.threads = n;
-        }
-        opts.cancel_flag = self.cancel_flag.clone();
+        let opts = self.solver_options();
         let qp_result = otspot_core::qp::solve_qp_with(&qp_problem, &opts);
         let qp_stats = qp_result.stats.clone();
 
@@ -1765,20 +1751,7 @@ impl Model {
         bounds: Vec<(f64, f64)>,
         integer_vars: Vec<usize>,
     ) -> Result<ModelResult, ModelError> {
-        let mut opts = otspot_core::options::SolverOptions::default();
-        if let Some(t) = self.timeout_secs {
-            opts.timeout_secs = Some(t);
-        }
-        if let Some(tol) = self.tolerance {
-            opts.tolerance = Some(tol);
-        }
-        if let Some(flag) = self.presolve {
-            opts.presolve = flag;
-        }
-        if let Some(n) = self.threads {
-            opts.threads = n;
-        }
-        opts.cancel_flag = self.cancel_flag.clone();
+        let opts = self.solver_options();
         let cfg = otspot_core::options::MipConfig::default();
 
         // `opts.presolve` above reaches both branches, but its B&B-search-level
@@ -4566,6 +4539,16 @@ mod conic_dsl_tests {
     // BbOptions::deadline). A zero timeout expires before the first IPM
     // iteration / B&B node, so an unwired path would instead solve to
     // Optimal — each test fails if its deadline plumbing is dropped.
+
+    #[test]
+    fn conic_unrepresentable_timeout_is_not_an_unlimited_solve() {
+        let mut m = Model::new("overflow-timeout");
+        let x = m.add_var("x", 0., 2.);
+        m.add_qc_le(x * x, 1.);
+        m.maximize(1. * x);
+        m.try_set_timeout(f64::MAX).unwrap();
+        assert!(matches!(m.solve(), Err(ModelError::Timeout)));
+    }
 
     #[test]
     fn miqcp_zero_timeout_returns_timeout_error() {

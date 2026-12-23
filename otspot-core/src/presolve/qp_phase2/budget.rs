@@ -12,6 +12,7 @@ const LOCAL_LIMIT: Duration = Duration::from_secs(1);
 
 pub(super) struct Budget<'a> {
     opts: &'a SolverOptions,
+    lease: Option<otspot_num::MemoryLease>,
     pub(super) deadline: Instant,
     pub(super) bytes: usize,
     pub(super) work: usize,
@@ -32,6 +33,7 @@ impl<'a> Budget<'a> {
         }
         Self {
             opts,
+            lease: super::super::workspace::lease(opts),
             deadline,
             bytes: BYTE_LIMIT,
             work: WORK_LIMIT,
@@ -46,7 +48,10 @@ impl<'a> Budget<'a> {
     }
 
     pub(super) fn account<T>(&mut self, count: usize) -> Option<()> {
-        self.bytes = self.bytes.checked_sub(count.checked_mul(size_of::<T>())?)?;
+        let extra = count.checked_mul(size_of::<T>())?;
+        let remaining = self.bytes.checked_sub(extra)?;
+        self.lease.as_mut()?.try_grow(extra).ok()?;
+        self.bytes = remaining;
         Some(())
     }
 

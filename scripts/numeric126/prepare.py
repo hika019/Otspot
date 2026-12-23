@@ -35,12 +35,22 @@ def append(file, body):
 
 
 lu = core / "basis/lu.rs"
+# Include only the diagnostic LU entry points in this instrumented copy.
+for item in [
+    "use otspot_num::{ScopeBudget, StopReason};",
+    "use std::time::Instant;",
+    "    pub(crate) fn factorize_timed(",
+    "    fn factorize_inner(",
+    "    pub(crate) fn factorize_with_context(",
+    "pub(crate) fn solve_ftran(",
+]:
+    insert(lu, "#[cfg(test)]\n" + item, item.lstrip())
 key = "let symbolic = factorize_symbolic_lu(a_sym, symbolic_params);"
 insert(lu, key, "fire(ctx, 0); " + key)
-insert(lu, "&|| ctx.charge_work(1).is_err(),", """&|| match ctx.charge_work(1) {
+insert(lu, "&|| ctx.charge_work(1).is_err()", """&|| match ctx.charge_work(1) {
     Err(_) => true, Ok(col) => { fire(ctx, col as usize); false }
-},""")
-key = "Ok(LuFactorization {"
+}""")
+key = "let factor = LuFactorization {"
 insert(lu, key, """if let Ok(mut b) = BASIS.lock() {
     if b.as_ref().is_none_or(|p| p.nnz() < values.len()) {
         *b = Some(CscMatrix::from_raw_parts(m, m, col_ptr, row_ind, values));

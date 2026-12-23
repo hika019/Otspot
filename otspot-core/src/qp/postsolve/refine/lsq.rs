@@ -4,7 +4,7 @@
 //!   DD 残差で改善した場合のみ採用 (退行防止)。
 //! - `refine_dual_lsq_irls`: IRLS で componentwise rel を最小化 (L∞ 漸近)。
 
-use crate::qp::aat::build_aat_upper_csc_scaled;
+use crate::qp::aat::factor_aat;
 use crate::qp::kkt_resid;
 use crate::qp::postsolve::postprocess::compute_lsq_dual_y;
 use crate::qp::problem::QpProblem;
@@ -228,11 +228,7 @@ pub(crate) fn refine_dual_lsq_irls(
         // 構築」に対し、各成分の掛け算・accumulate 順序が一致し結果はビット同一
         // (build_aat_upper_csc_scaled の doc 参照)。per-iteration の CscMatrix clone を消す。
         let col_scales: Vec<f64> = (0..n).map(|k| weights[k].sqrt()).collect();
-        let aat_w = match build_aat_upper_csc_scaled(&problem.a, n, m, Some(&col_scales)) {
-            Some(mat) => mat,
-            None => break,
-        };
-        let Some(mut factor) = crate::qp::postsolve::lsq_factor(aat_w, opts) else {
+        let Some(mut factor) = factor_aat(&problem.a, Some(&col_scales), opts) else {
             break;
         };
 

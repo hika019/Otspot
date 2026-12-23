@@ -317,14 +317,13 @@ fn reconcile_bounded_terminal_state(
         }
     }
 
-    let mut basis_mgr =
-        match LuBasis::new_timed(a, &state.basis, options.max_etas, options.deadline) {
-            Ok(bm) => bm,
-            Err(otspot_num::SolverError::DeadlineExceeded) => {
-                return BoundedTerminalReconcile::Timeout(bounded_obj_from_state(c, ubs, state));
-            }
-            Err(_) => return BoundedTerminalReconcile::SingularBasis,
-        };
+    let mut basis_mgr = match LuBasis::new_with_options(a, &state.basis, options) {
+        Ok(bm) => bm,
+        Err(otspot_num::SolverError::DeadlineExceeded) => {
+            return BoundedTerminalReconcile::Timeout(bounded_obj_from_state(c, ubs, state));
+        }
+        Err(_) => return BoundedTerminalReconcile::SingularBasis,
+    };
     let mut x_b_sv = SparseVec::from_dense(&rhs);
     basis_mgr.ftran(&mut x_b_sv);
     state.x_b = x_b_sv.to_dense();
@@ -444,7 +443,7 @@ pub(crate) fn solve_dual_advanced(
             };
             let mut basis = warm.basis.clone();
 
-            match LuBasis::new_timed(&a, &basis, options.max_etas, options.deadline) {
+            match LuBasis::new_with_options(&a, &basis, options) {
                 Ok(mut basis_mgr) => {
                     // x_B = B^{-1} b_new (FTRANで計算)
                     let mut x_b_sv = SparseVec::from_dense(&b);

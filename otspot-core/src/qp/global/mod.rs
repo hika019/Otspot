@@ -169,12 +169,8 @@ pub fn solve_qp_global_with_stats(
     if crate::problem::first_infeasible_bound(&problem.bounds).is_some() {
         return (SolverResult::infeasible(), GlobalStats::default());
     }
-    // deadline 計算: options.deadline 優先、無ければ timeout_secs から固定。
-    let mut shared_opts = options
-        .materialize_deadline()
-        .unwrap_or_else(|| options.clone());
+    let mut shared_opts = options.for_solve().into_owned();
     let deadline = shared_opts.deadline;
-    shared_opts.timeout_secs = None;
     shared_opts.multistart = None;
     shared_opts.global_optimization = None;
 

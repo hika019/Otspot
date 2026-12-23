@@ -150,9 +150,13 @@ pub fn solve_qp_with(problem: &QpProblem, options: &SolverOptions) -> SolverResu
     if let Some(result) = check_entry(problem, options) {
         return result;
     }
+    let scoped = options.for_solve();
+    if let Some(stop) = projected_stop(&scoped) {
+        return stop;
+    }
     run_on_stack(
         SOLVE_STACK_SIZE,
-        || dispatch_solve_qp(problem, options),
+        || dispatch_solve_qp(problem, &scoped),
         |failure| failure,
     )
 }
@@ -174,14 +178,17 @@ fn check_entry(problem: &QpProblem, options: &SolverOptions) -> Option<SolverRes
 
 /// A projected budget can be consumed by a sibling after options were cloned.
 fn projected_stop(options: &SolverOptions) -> Option<SolverResult> {
-    let status = options.projected_stop_status()?;
+    options.projected_stop_status().map(stopped_result)
+}
+
+fn stopped_result(status: crate::SolveStatus) -> SolverResult {
     let mut result = SolverResult {
         status,
         objective: f64::INFINITY,
         ..Default::default()
     };
     result.stats.deadline_triggered = result.status == crate::SolveStatus::Timeout;
-    Some(result)
+    result
 }
 
 /// A borrowed capability for one search thread. It cannot be sent to a sibling.
@@ -204,7 +211,7 @@ impl SearchStack {
         if let Some(result) = check_entry(problem, options) {
             return result;
         }
-        dispatch_solve_qp(problem, options)
+        dispatch_solve_qp(problem, &options.for_solve())
     }
 }
 
@@ -257,11 +264,6 @@ fn run_on_stack<T: Send>(
 /// problems; mixed-integer QCQP is out of scope here.
 fn dispatch_solve_qp(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     use crate::problem::{SolveRoute, SolveStatus};
-    // Materialize timeout_secs → deadline HERE so the deadline_triggered clock
-    // check below sees the deadline the solve ran against (all three branches
-    // resolve timeout_secs to the same derived deadline internally).
-    let materialized = options.materialize_deadline();
-    let options = materialized.as_ref().unwrap_or(options);
     // Presolve-independent bound-consistency guard: an empty box (lb > ub) is
     // trivially infeasible and must be reported before any branch, since the QP
     // IPM initial point assumes lb <= ub (midpoint / clamp) and presolve — the

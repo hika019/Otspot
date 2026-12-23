@@ -838,15 +838,14 @@ impl SolveContext {
             });
         }
 
-        let chain = self.ancestor_chain();
-        for (acquired, node) in chain.iter().enumerate() {
+        for (acquired, node) in self.ancestor_chain().enumerate() {
             if !try_add_bounded_usize(
                 &node.memory_used_bytes,
                 &node.memory_peak_bytes,
                 node.memory_limit_bytes,
                 bytes,
             ) {
-                for rollback in &chain[..acquired] {
+                for rollback in self.ancestor_chain().take(acquired) {
                     rollback
                         .memory_used_bytes
                         .fetch_sub(bytes, Ordering::AcqRel);
@@ -879,15 +878,14 @@ impl SolveContext {
             });
         }
 
-        let chain = self.ancestor_chain();
-        for (acquired, node) in chain.iter().enumerate() {
+        for (acquired, node) in self.ancestor_chain().enumerate() {
             if !try_add_bounded_usize(
                 &node.active_workers,
                 &node.peak_workers,
                 Some(node.worker_limit),
                 count,
             ) {
-                for rollback in &chain[..acquired] {
+                for rollback in self.ancestor_chain().take(acquired) {
                     rollback.active_workers.fetch_sub(count, Ordering::AcqRel);
                 }
                 self.node.record_stop(StopReason::WorkerBudgetExceeded);
@@ -921,19 +919,16 @@ impl SolveContext {
             return Ok(self.node.work_used.load(Ordering::Acquire));
         }
 
-        let chain = self.ancestor_chain();
-        let mut charged = 0usize;
         let mut self_after = 0u64;
-        for (idx, node) in chain.iter().enumerate() {
+        for (idx, node) in self.ancestor_chain().enumerate() {
             match try_add_bounded_u64(&node.work_used, node.work_limit, units) {
                 Some(next) => {
                     if idx == 0 {
                         self_after = next;
                     }
-                    charged += 1;
                 }
                 None => {
-                    for rollback in &chain[..charged] {
+                    for rollback in self.ancestor_chain().take(idx) {
                         rollback.work_used.fetch_sub(units, Ordering::AcqRel);
                     }
                     self.node.record_stop(StopReason::WorkBudgetExceeded);
@@ -988,15 +983,8 @@ impl SolveContext {
         false
     }
 
-    fn ancestor_chain(&self) -> Vec<Arc<ContextNode>> {
-        let mut chain = Vec::with_capacity(4);
-        let mut cursor = Some(Arc::clone(&self.node));
-        while let Some(node) = cursor {
-            let parent = node.parent.clone();
-            chain.push(node);
-            cursor = parent;
-        }
-        chain
+    fn ancestor_chain(&self) -> impl Iterator<Item = &ContextNode> {
+        std::iter::successors(Some(self.node.as_ref()), |node| node.parent.as_deref())
     }
 }
 
@@ -1014,6 +1002,19 @@ impl MemoryLease {
     /// Number of bytes currently held by this lease.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Reserve additional bytes under the same ancestors. Failure leaves
+    /// the existing reservation intact, including on arithmetic overflow.
+    pub fn try_grow(&mut self, additional: usize) -> Result<(), StopReason> {
+        let ctx = SolveContext {
+            node: Arc::clone(&self.node),
+        };
+        let mut extra = ctx.try_reserve_memory(additional)?;
+        // The checked atomic sum already includes the previous reservation.
+        self.bytes += extra.bytes;
+        extra.bytes = 0;
+        Ok(())
     }
 
     /// Shrink this lease to `new_bytes` (no-op if `new_bytes >= self.bytes`),
@@ -1123,7 +1124,7 @@ fn resolve_deadline(
     timeout: Option<Duration>,
     deadline: Option<Instant>,
 ) -> Option<Instant> {
-    let from_timeout = timeout.map(|d| now + d);
+    let from_timeout = timeout.map(|d| projected_deadline(now, d));
     min_opt(deadline, from_timeout)
 }
 
@@ -1282,6 +1283,36 @@ mod tests {
         assert_eq!(root.check(), Err(StopReason::Cancelled));
         assert_eq!(child.check(), Err(StopReason::Cancelled));
         assert_eq!(grandchild.check(), Err(StopReason::Cancelled));
+    }
+
+    #[test]
+    fn unrepresentable_duration_expires_both_root_and_child() {
+        let budget = ScopeBudget::new().with_timeout(Duration::MAX);
+        let root = SolveContext::default();
+        for scope in [root.child(budget.clone()), SolveContext::root(budget)] {
+            assert_eq!(scope.check(), Err(StopReason::DeadlineExceeded));
+        }
+        assert_eq!(root.check(), Ok(()));
+    }
+
+    #[test]
+    fn growing_lease_rolls_back_without_losing_existing_capacity() {
+        let root = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(12));
+        let child = root.child(ScopeBudget::new());
+        let sibling = root.try_reserve_memory(4).unwrap();
+        let mut lease = child.try_reserve_memory(5).unwrap();
+        lease.try_grow(3).unwrap();
+        for delta in [1, usize::MAX] {
+            assert_eq!(lease.try_grow(delta), Err(StopReason::MemoryBudgetExceeded));
+            assert_eq!(lease.bytes(), 8);
+            assert_eq!(child.memory_used_bytes(), 8);
+            assert_eq!(root.memory_used_bytes(), 12);
+        }
+        drop(sibling);
+        root.cancel();
+        assert_eq!(lease.try_grow(1), Err(StopReason::Cancelled));
+        drop(lease);
+        assert_eq!(root.memory_used_bytes(), 0);
     }
 
     #[test]

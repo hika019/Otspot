@@ -23,11 +23,8 @@ pub fn solve_lp_with(problem: &LpProblem, options: &SolverOptions) -> SolverResu
         result.stats.route = SolveRoute::LpDirect;
         return result;
     }
-    // Materialize timeout_secs → deadline HERE so the deadline_triggered clock
-    // check below sees the same deadline the solve actually ran against
-    // (a raw timeout_secs-only option set is clock-blind at this layer).
-    let materialized = options.materialize_deadline();
-    let options = materialized.as_ref().unwrap_or(options);
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
     // 独立連結成分分割が効くときのみ分解求解し、単一成分・ガード発動時は
     // `simplex::solve_with` をそのまま通す (lp_split の doc 参照)。直入口は
     // sensitivity の presolve=false 規約を守る (lp_split::solve_with_split)。
@@ -113,8 +110,8 @@ pub(crate) fn solve_lp_forwarded_from_qp(
     problem: &LpProblem,
     options: &SolverOptions,
 ) -> SolverResult {
-    let materialized = options.materialize_deadline();
-    let options = materialized.as_ref().unwrap_or(options);
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
     // 転送経路は lp_dispatch が段分工順上 presolve を落とすため、直入口の
     // sensitivity ガードは適用しない (lp_split::solve_with_split の doc 参照)。
     let mut result = crate::lp_split::solve_with_split(problem, options, false);

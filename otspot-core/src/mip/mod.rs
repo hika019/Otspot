@@ -261,7 +261,7 @@ pub fn solve_milp_with_stats(
             MipStats::default(),
         );
     }
-    let opts_with_dl = control::search_options(options);
+    let opts_with_dl = options.for_solve().into_owned();
     if let Some(status) = control::stopped(&opts_with_dl) {
         return (no_solution_result(status), MipStats::default());
     }
@@ -446,7 +446,7 @@ pub fn solve_miqp_with_stats(
             MipStats::default(),
         );
     }
-    let options = &control::search_options(options);
+    let options = &options.for_solve().into_owned();
     if let Some(status) = control::stopped(options) {
         return (no_solution_result(status), MipStats::default());
     }
@@ -760,8 +760,10 @@ fn prepare_mip_search<R: Relaxation>(
         ..MipStats::default()
     };
 
-    let mut shared = control::search_options(options);
-    shared.share_kkt_budget();
+    let mut shared = options.for_solve().into_owned();
+    if !matches!(problem.worker_model(), session::WorkerModel::Lp(_)) {
+        shared.share_kkt_budget();
+    }
     let deadline = shared.deadline;
     shared.multistart = None;
     shared.global_optimization = None;

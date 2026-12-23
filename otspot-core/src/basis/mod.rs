@@ -5,14 +5,15 @@
 
 pub(crate) mod eta;
 pub(crate) mod lu;
-pub(crate) mod refactor;
+mod memory;
+mod refactor;
 
 #[cfg(test)]
 pub(crate) mod test_utils;
 
 use faer::dyn_stack::MemBuffer;
 use otspot_num::sparse::{CscMatrix, SparseVec};
-use otspot_num::SolverError;
+use otspot_num::{MemoryLease, SolveContext, SolverError};
 use std::time::Instant;
 
 /// 改訂単体法の基底管理トレイト
@@ -95,6 +96,12 @@ pub(crate) struct LuBasis {
     ever_refactor_failed: bool,
     ever_singular_basis: bool,
     solve_scratch: MemBuffer,
+    scope: SolveContext,
+    cancel_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<Instant>,
+    factor: MemoryLease,
+    workspace: MemoryLease,
+    fixed_bytes: usize,
 }
 
 impl LuBasis {
@@ -109,14 +116,47 @@ impl LuBasis {
         max_etas: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<Self, SolverError> {
-        let lu = lu::LuFactorization::factorize_timed(a, basis, deadline)?;
+        let opts = crate::SolverOptions {
+            max_etas,
+            deadline,
+            ..Default::default()
+        };
+        Self::new_with_options(a, basis, &opts)
+    }
+
+    pub(crate) fn new_with_options(
+        a: &CscMatrix,
+        basis: &[usize],
+        options: &crate::SolverOptions,
+    ) -> Result<Self, SolverError> {
+        let scope = options
+            .solve_context
+            .clone()
+            .unwrap_or_else(|| options.to_solve_context());
+        let cancel_flags: Vec<_> = options
+            .cancel_flag
+            .iter()
+            .chain(&options.extra_cancel_flags)
+            .cloned()
+            .collect();
+        let deadline = options.deadline;
+        let max_etas = options.max_etas;
+        let (lu, factor) = refactor::refactor_timed(a, basis, deadline, &scope, &cancel_flags)?;
         // max_etas == 0 を auto と解釈し m から動的計算 (CLAUDE.md 固定値排除)。
         let effective_max_etas = if max_etas == 0 {
             crate::options::default_max_etas(basis.len())
         } else {
             max_etas
         };
-        let solve_scratch = lu::make_solve_scratch(&lu);
+        let req = lu::solve_requirement(&lu);
+        // Basis indices and one dense RHS for sparse FTRAN/BTRAN.
+        let bytes = basis
+            .len()
+            .checked_mul(size_of::<usize>() + size_of::<f64>())
+            .and_then(|b| b.checked_add(req.size_bytes()));
+        let workspace = memory::reserve(&scope, bytes)?;
+        let fixed_bytes = workspace.bytes();
+        let solve_scratch = MemBuffer::try_new(req).map_err(|_| memory::denied(&scope))?;
         Ok(Self {
             lu,
             eta_file: eta::EtaFile::new(effective_max_etas),
@@ -127,6 +167,12 @@ impl LuBasis {
             ever_refactor_failed: false,
             ever_singular_basis: false,
             solve_scratch,
+            scope,
+            deadline,
+            cancel_flags,
+            factor,
+            workspace,
+            fixed_bytes,
         })
     }
 
@@ -199,13 +245,21 @@ impl LuBasis {
         basis: &[usize],
         deadline: Option<Instant>,
     ) -> Result<(), RefactorFailureReason> {
-        match refactor::refactor_timed(a, basis, deadline) {
-            Ok(new_lu) => {
+        let deadline = deadline.into_iter().chain(self.deadline).min();
+        if basis.len() != self.basis_indices.len() {
+            self.current_refactor_error = Some(RefactorFailureReason::NumericalError);
+            self.ever_refactor_failed = true;
+            return Err(RefactorFailureReason::NumericalError);
+        }
+        match refactor::refactor_timed(a, basis, deadline, &self.scope, &self.cancel_flags) {
+            Ok((new_lu, factor)) => {
                 self.lu = new_lu;
-                self.eta_file.etas.clear();
+                self.factor = factor;
+                self.eta_file.etas = Vec::new();
+                self.workspace.shrink(self.fixed_bytes);
                 if self.basis_indices.as_slice() != basis {
                     self.basis_generation = self.basis_generation.wrapping_add(1);
-                    self.basis_indices = basis.to_vec();
+                    self.basis_indices.copy_from_slice(basis);
                 }
                 self.factor_generation = self.basis_generation;
                 self.current_refactor_error = None;
@@ -250,7 +304,7 @@ impl LuBasis {
 impl BasisManager for LuBasis {
     fn ftran(&mut self, rhs: &mut SparseVec) {
         let mut dense = rhs.to_dense();
-        lu::solve_ftran(&self.lu, &mut dense);
+        lu::solve_ftran_cached(&self.lu, &mut dense, &mut self.solve_scratch);
         eta::apply_ftran(&self.eta_file.etas, &mut dense);
         *rhs = SparseVec::from_dense(&dense);
     }
@@ -258,7 +312,7 @@ impl BasisManager for LuBasis {
     fn btran(&mut self, rhs: &mut SparseVec) {
         let mut dense = rhs.to_dense();
         eta::apply_btran(&self.eta_file.etas, &mut dense);
-        lu::solve_btran(&self.lu, &mut dense);
+        lu::solve_btran_cached(&self.lu, &mut dense, &mut self.solve_scratch);
         *rhs = SparseVec::from_dense(&dense);
     }
 
@@ -314,6 +368,30 @@ impl BasisManager for LuBasis {
             .filter(|p| p.is_finite() && p.abs() > crate::tolerances::PIVOT_TOL)
             .ok_or(SolverError::SingularBasis { step: leaving_row })?;
         debug_assert!(pivot.is_finite());
+        if self.deadline.is_some_and(|d| Instant::now() >= d)
+            || self
+                .cancel_flags
+                .iter()
+                .any(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(SolverError::DeadlineExceeded);
+        }
+        let etas = &self.eta_file.etas;
+        let growth = if etas.len() == etas.capacity() {
+            // Rust Vec grows to four small structs on its first insertion, then doubles.
+            etas.capacity().max(4)
+        } else {
+            0
+        };
+        let bytes = pivot_col
+            .indices()
+            .len()
+            .checked_mul(size_of::<(usize, f64)>())
+            .and_then(|v| v.checked_add(growth.checked_mul(size_of::<eta::EtaMatrix>())?))
+            .ok_or_else(|| memory::denied(&self.scope))?;
+        self.workspace
+            .try_grow(bytes)
+            .map_err(|_| SolverError::DeadlineExceeded)?;
         let eta = eta::add_eta_sparse(pivot_col, leaving_row, pivot);
         self.eta_file.etas.push(eta);
         self.basis_indices[leaving_row] = entering_col;
@@ -712,3 +790,6 @@ mod tests {
         t_ok.join().unwrap();
     }
 }
+
+#[cfg(test)]
+mod context_tests;

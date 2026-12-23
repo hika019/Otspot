@@ -9,7 +9,7 @@
 //! ```
 //! Each `Pi` (and `P0`) must be symmetric positive semidefinite (convex case).
 
-use super::{solve_socp, ConeSpec, ConicOptions, ConicProblem, ConicResult};
+use super::{ConeSpec, ConicOptions, ConicProblem, ConicResult};
 use crate::problem::SolveStatus;
 use otspot_num::sparse::CscMatrix;
 
@@ -300,7 +300,7 @@ impl Triplets {
 /// can build a mis-sized instance; without this check `to_conic` would panic
 /// (`copy_from_slice`, indexing) or silently drop a mis-sized objective matrix
 /// via `qcqp_objective`'s fallback.
-fn validate_dims(qp: &QcqpProblem) -> Result<(), String> {
+pub(super) fn validate_dims(qp: &QcqpProblem) -> Result<(), String> {
     let n = qp.n;
     if qp.q0.len() != n {
         return Err(format!("q0 length {} != n {}", qp.q0.len(), n));
@@ -506,49 +506,48 @@ pub struct QcqpResult {
     pub convexity_unproven: bool,
 }
 
-/// `QcqpResult` for a solve that never ran because `opts.stop_requested()`
-/// (deadline expired / cancel flag set) already fired, before this
-/// convex-bridge attempt could even start. `convexity_unproven` is `false`:
-/// that field specifically flags a Cholesky pivot clamp (see
-/// `QcqpResult::convexity_unproven`'s doc), which cannot have happened when
-/// `to_conic` never ran, and callers (`qp::qcqp_route::is_clean_convex_outcome`,
-/// `model::Model::solve_qcqp_internal`'s `is_clean_convex`) already treat
-/// *any* clean (non-unproven) `Timeout` from this attempt as reportable via
-/// the convex-bridge route, independent of when the deadline/cancel fired
-/// during it -- matching a stop that fires deep inside `to_conic`/`solve_socp`
-/// instead of before either ran.
-fn stopped_qcqp_result(n: usize) -> QcqpResult {
+/// Validation failures leave convexity unproven. An early timeout before
+/// Cholesky is a clean stop and must not trigger a global retry.
+fn stopped_qcqp_result(n: usize, status: SolveStatus) -> QcqpResult {
+    let refused = status == SolveStatus::ResourceExhausted;
+    let convexity_unproven = matches!(status, SolveStatus::NotSupported(_));
     QcqpResult {
-        status: SolveStatus::Timeout,
-        objective: f64::NAN,
-        x: vec![0.0; n],
+        status,
+        objective: if refused { f64::INFINITY } else { f64::NAN },
+        x: if refused { Vec::new() } else { vec![0.0; n] },
         iterations: 0,
-        convexity_unproven: false,
+        convexity_unproven,
     }
 }
 
 /// Solve a convex QCQP by reformulating to an SOCP.
 pub fn solve_qcqp(qp: &QcqpProblem, opts: &ConicOptions) -> QcqpResult {
-    // Check before paying for `to_conic` (sparse Cholesky + cone build): an
-    // already-expired deadline or preset cancel flag must return `Timeout`
-    // immediately rather than after that work runs on data nobody will use
-    // (mirrors `solve_socp`'s own up-front check, PR #25 review INLINE-N).
-    if opts.stop_requested() {
-        return stopped_qcqp_result(qp.n);
-    }
-    let (conic, _nvar, convexity_unproven) = match to_conic(qp) {
-        Ok(v) => v,
-        Err(e) => {
-            return QcqpResult {
-                status: SolveStatus::NotSupported(e),
-                objective: f64::NAN,
-                x: vec![0.0; qp.n],
-                iterations: 0,
-                convexity_unproven: true,
-            }
+    solve_qcqp_with_context(qp, opts, &opts.to_solve_context())
+}
+
+/// Solve a convex QCQP under a live parent budget.
+pub fn solve_qcqp_with_context(
+    qp: &QcqpProblem,
+    opts: &ConicOptions,
+    parent: &otspot_num::SolveContext,
+) -> QcqpResult {
+    let (opts, control) = match opts.admit(parent) {
+        Ok(admitted) => admitted,
+        Err(status) => {
+            return stopped_qcqp_result(
+                qp.n,
+                validate_dims(qp)
+                    .err()
+                    .map(SolveStatus::NotSupported)
+                    .unwrap_or(status),
+            )
         }
     };
-    let res: ConicResult = solve_socp(&conic, opts);
+    let (conic, _nvar, convexity_unproven) = match to_conic(qp) {
+        Ok(v) => v,
+        Err(e) => return stopped_qcqp_result(qp.n, SolveStatus::NotSupported(e)),
+    };
+    let res: ConicResult = super::solve_socp_in_context(&conic, &opts, control.kkt_context());
     project_result(res, qp.n, convexity_unproven, |x| qcqp_objective(qp, x))
 }
 
@@ -1121,7 +1120,27 @@ fn qp_problem_objective(src: &QpProblem, x: &[f64]) -> f64 {
 /// triplets, so peak memory tracks the problem's total `nnz` rather than
 /// `n * m` over `m` constraints of `n` variables.
 pub fn solve_qp_problem_as_qcqp(src: &QpProblem, opts: &ConicOptions) -> QcqpResult {
-    solve_qp_problem_as_qcqp_in_context(src, opts, opts.kkt_context(None))
+    solve_qp_problem_as_qcqp_with_context(src, opts, &opts.to_solve_context())
+}
+
+/// Solve a sparse QCQP under a live parent budget.
+pub fn solve_qp_problem_as_qcqp_with_context(
+    src: &QpProblem,
+    opts: &ConicOptions,
+    parent: &otspot_num::SolveContext,
+) -> QcqpResult {
+    match opts.admit(parent) {
+        Ok((opts, control)) => {
+            solve_qp_problem_as_qcqp_in_context(src, &opts, control.kkt_context())
+        }
+        Err(status) => stopped_qcqp_result(
+            src.num_vars,
+            src.validate()
+                .err()
+                .map(|e| SolveStatus::NotSupported(e.to_string()))
+                .unwrap_or(status),
+        ),
+    }
 }
 
 pub(crate) fn solve_qp_problem_as_qcqp_in_context(
@@ -1133,20 +1152,15 @@ pub(crate) fn solve_qp_problem_as_qcqp_in_context(
     // is the sibling entry point `qp::qcqp_route::solve_qcqp_via_conic`'s
     // convex-bridge attempt calls into, and it runs `qp_problem_to_conic`
     // (the same sparse-Cholesky-and-cone-build cost) unconditionally too.
-    if opts.stop_requested() {
-        return stopped_qcqp_result(src.num_vars);
+    if opts.stop_requested() || super::timed_out(&memory) {
+        return stopped_qcqp_result(src.num_vars, SolveStatus::Timeout);
+    }
+    if memory.remaining_work() == Some(0) {
+        return stopped_qcqp_result(src.num_vars, SolveStatus::MaxIterations);
     }
     let (conic, _nvar, convexity_unproven) = match qp_problem_to_conic(src) {
         Ok(v) => v,
-        Err(e) => {
-            return QcqpResult {
-                status: SolveStatus::NotSupported(e),
-                objective: f64::NAN,
-                x: vec![0.0; src.num_vars],
-                iterations: 0,
-                convexity_unproven: true,
-            }
-        }
+        Err(e) => return stopped_qcqp_result(src.num_vars, SolveStatus::NotSupported(e)),
     };
     let res: ConicResult = super::solve_socp_in_context(&conic, opts, memory);
     project_result(res, src.num_vars, convexity_unproven, |x| {

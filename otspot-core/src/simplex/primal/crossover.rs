@@ -4,7 +4,7 @@ use super::super::pricing::SteepestEdgePricing;
 use super::super::{build_standard_form, extract_dual_info, SimplexOutcome};
 use super::core::revised_simplex_core;
 use super::reconcile::{
-    extract_solution, pivot_out_degenerate_artificials, reconcile_final_basis_state,
+    extract_solution, pivot_out_degenerate_artificials, reconcile_with_options,
 };
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
@@ -244,7 +244,7 @@ pub(crate) fn crossover_dual_from_primal(
     // nonbasic, so seating slacks too is required or B⁻¹b ≠ x*.
     {
         let t_seat = std::time::Instant::now();
-        let mut basis_mgr = LuBasis::new_timed(&a_ext, &basis, options.max_etas, deadline).ok()?;
+        let mut basis_mgr = LuBasis::new_with_options(&a_ext, &basis, &options).ok()?;
         let mut is_basic = vec![false; n_ext];
         for &col in basis.iter() {
             is_basic[col] = true;
@@ -279,6 +279,7 @@ pub(crate) fn crossover_dual_from_primal(
                 match basis_mgr.update(j, row, &d_sv) {
                     Ok(()) => {}
                     Err(otspot_num::SolverError::SingularBasis { .. }) => return None,
+                    Err(otspot_num::SolverError::DeadlineExceeded) => return None,
                     Err(err) => panic!("internal crossover eta invariant violated: {err}"),
                 }
                 is_basic[basis[row]] = false;
@@ -311,15 +312,8 @@ pub(crate) fn crossover_dual_from_primal(
     let mut y_tmp = vec![0.0_f64; m];
     let mut c_phase1 = vec![0.0_f64; n_ext];
     c_phase1[n_total..].fill(1.0);
-    reconcile_final_basis_state(
-        &a_ext,
-        &sf.b,
-        &c_phase1,
-        &basis,
-        &mut x_b,
-        &mut y_tmp,
-        options.max_etas,
-        deadline,
+    reconcile_with_options(
+        &a_ext, &sf.b, &c_phase1, &basis, &mut x_b, &mut y_tmp, &options,
     )
     .ok()?;
     clamp_negative_basics(&mut x_b);
@@ -374,7 +368,7 @@ pub(crate) fn crossover_dual_from_primal(
         }
         // Artificials are zeroed and c_phase1 is zero for structurals, so
         // phase1_obj is identically 0 — basis singularity is caught by
-        // reconcile_final_basis_state below.
+        // reconcile_with_options below.
         let t_pivot_out = std::time::Instant::now();
         pivot_out_degenerate_artificials(&a_ext, &mut basis, &x_b, &sf, &options);
         trace_crossover(format_args!(
@@ -394,17 +388,7 @@ pub(crate) fn crossover_dual_from_primal(
 
     let mut y = vec![0.0_f64; m];
     let t_dual1 = std::time::Instant::now();
-    if reconcile_final_basis_state(
-        &a_ext,
-        &sf.b,
-        &c_phase2,
-        &basis,
-        &mut x_b,
-        &mut y,
-        options.max_etas,
-        deadline,
-    )
-    .is_err()
+    if reconcile_with_options(&a_ext, &sf.b, &c_phase2, &basis, &mut x_b, &mut y, &options).is_err()
     {
         return None;
     }
@@ -464,15 +448,8 @@ pub(crate) fn crossover_dual_from_primal(
                 t_phase2.elapsed().as_secs_f64(),
                 t_total.elapsed().as_secs_f64()
             ));
-            if reconcile_final_basis_state(
-                &a_ext,
-                &sf.b,
-                &c_phase2,
-                &basis,
-                &mut x_b,
-                &mut y2,
-                options.max_etas,
-                deadline,
+            if reconcile_with_options(
+                &a_ext, &sf.b, &c_phase2, &basis, &mut x_b, &mut y2, &options,
             )
             .is_err()
             {
@@ -501,15 +478,14 @@ pub(crate) fn crossover_dual_from_primal(
         }
         _ => {
             let mut y_partial = vec![0.0_f64; m];
-            let partial = if reconcile_final_basis_state(
+            let partial = if reconcile_with_options(
                 &a_ext,
                 &sf.b,
                 &c_phase2,
                 &basis,
                 &mut x_b,
                 &mut y_partial,
-                options.max_etas,
-                deadline,
+                &options,
             )
             .is_ok()
             {
@@ -569,7 +545,10 @@ fn crossover_options(caller: &SolverOptions) -> SolverOptions {
         cancel_flag: caller.cancel_flag.clone(),
         extra_cancel_flags: caller.extra_cancel_flags.clone(),
         worker_lease: caller.worker_lease.clone(),
-        solve_context: caller.solve_context.clone(),
+        solve_context: caller
+            .solve_context
+            .as_ref()
+            .map(|p| caller.child_context(p)),
         ..Default::default()
     }
 }

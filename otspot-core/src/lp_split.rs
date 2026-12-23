@@ -85,8 +85,8 @@ pub(crate) fn solve_with_split(
     if options.validate().is_err() {
         return SolverResult::numerical_error();
     }
-    let materialized = options.materialize_deadline();
-    let options = materialized.as_ref().unwrap_or(options);
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
     if let Some(status) = options.projected_stop_status() {
         return SolverResult {
             status,
@@ -95,14 +95,14 @@ pub(crate) fn solve_with_split(
         };
     }
     let Some(components) = split_plan(problem, options, honor_user_no_presolve) else {
-        return crate::simplex::solve_with(problem, options);
+        return solve_component(problem, options);
     };
     let mut row_local = vec![usize::MAX; problem.num_constraints];
     let mut subs: Vec<SubLp> = Vec::with_capacity(components.len());
     for comp in &components {
         let Some(sub) = build_sub_lp(problem, comp, &mut row_local) else {
             // 副問題構築に失敗したら全体求解へ退避 (分割は最適化であり意味を変えない)。
-            return crate::simplex::solve_with(problem, options);
+            return solve_component(problem, options);
         };
         subs.push(sub);
     }
@@ -128,6 +128,40 @@ pub(crate) fn solve_with_split(
         }
     }
     join_components(problem, k, &subs, results)
+}
+
+// Each simplex call records LU refusals locally. A sibling's refusal
+// must not poison a successful component, or the parent search.
+fn solve_component(problem: &LpProblem, options: &SolverOptions) -> SolverResult {
+    let mut local = options.clone();
+    local.solve_context = options
+        .solve_context
+        .as_ref()
+        .map(|parent| options.child_context(parent));
+    let mut result = crate::simplex::solve_with(problem, &local);
+    if !matches!(
+        result.status,
+        SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Unbounded
+    ) && local
+        .solve_context
+        .as_ref()
+        .and_then(otspot_num::SolveContext::stop_reason)
+        == Some(otspot_num::StopReason::MemoryBudgetExceeded)
+    {
+        result = SolverResult {
+            status: if local.external_stop_requested() {
+                SolveStatus::Timeout
+            } else {
+                SolveStatus::ResourceExhausted
+            },
+            objective: f64::INFINITY,
+            iterations: result.iterations,
+            stats: result.stats,
+            timing_breakdown: result.timing_breakdown,
+            ..Default::default()
+        };
+    }
+    result
 }
 
 /// QP 転送経路 (`qp::lp_dispatch::solve_as_lp`) 用の分割入口。
