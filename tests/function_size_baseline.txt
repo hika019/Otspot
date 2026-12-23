@@ -1,7 +1,7 @@
 # functions over 220 lines; growth is forbidden, shrink/removal is allowed
 otspot-core/src/conic/ipm.rs	solve_in_context	184	319
 otspot-core/src/presolve/postsolve.rs	run_postsolve_for_options	264	233
-otspot-core/src/qp/ipm_core/ippmm/iter.rs	solve_ippmm_inner_confined	121	634
+otspot-core/src/qp/ipm_core/ippmm/iter.rs	solve_ippmm_inner_confined	122	625
 otspot-core/src/qp/postsolve/postprocess/dual_ir.rs	try_dual_only_ir	27	390
 otspot-core/src/qp/postsolve/refine/kkt_iterative/extended.rs	refine_kkt_extended_precision	135	321
 otspot-core/src/qp/postsolve/refine/kkt_iterative/iterative.rs	refine_kkt_iterative	24	434
@@ -9,7 +9,7 @@ otspot-core/src/qp/postsolve/refine/projected_gradient.rs	refine_dual_projected_
 otspot-core/src/qp/postsolve/refine/worst_active.rs	refine_dual_worst_active_block	27	329
 otspot-core/src/simplex/dual_advanced/bounded_core/primal.rs	phase2_primal_bounded	124	294
 otspot-core/src/simplex/dual_advanced/bounded_core/primal.rs	primal_simplex_aug	520	290
-otspot-core/src/simplex/dual_advanced/core.rs	dual_simplex_core_advanced	304	556
+otspot-core/src/simplex/dual_advanced/core.rs	dual_simplex_core_advanced	303	556
 otspot-core/src/simplex/dual_advanced/phase1.rs	big_m_cold_start	637	412
 otspot-core/src/simplex/entry.rs	solve_with	79	257
 otspot-core/src/simplex/primal/core.rs	revised_simplex_core	154	621

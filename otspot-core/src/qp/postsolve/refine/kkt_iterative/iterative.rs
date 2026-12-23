@@ -27,13 +27,13 @@ pub(crate) fn refine_kkt_iterative(
     eliminated_cols: &[bool],
     max_iters: usize,
     target_pf: f64,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
     threads: usize,
 ) -> usize {
     use crate::problem::ConstraintType;
     use crate::qp::ipm_solver::kkt::kkt_residual_rel;
 
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return 0;
     }
 
@@ -120,13 +120,13 @@ pub(crate) fn refine_kkt_iterative(
             break;
         }
         prev_kkt = cur_kkt;
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
     }
     if n_dual_total > 0 {
         *result = best_result;
-        if best_kkt < target_pf || opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if best_kkt < target_pf || opts.external_stop_requested() {
             return n_dual_total;
         }
     }
@@ -191,7 +191,7 @@ pub(crate) fn refine_kkt_iterative(
         let mut current_k = k_mat.clone();
         let mut retry_count = 0usize;
         loop {
-            if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+            if opts.external_stop_requested() {
                 return 0;
             }
             match crate::qp::postsolve::factor_kkt(&current_k, opts) {
@@ -380,7 +380,7 @@ pub(crate) fn refine_kkt_iterative(
     let df_limit = (pre_df_rel * RESID_TOLERANCE_FACTOR).max(resid_floor);
 
     for _iter in 0..max_iters {
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
         let (r_d, r_p, pf_cur, df_cur) =
@@ -399,7 +399,7 @@ pub(crate) fn refine_kkt_iterative(
 
         let mut sol = vec![0.0_f64; n + m];
         if factor
-            .solve_with_deadline(&rhs, &mut sol, opts.and_then(|o| o.deadline))
+            .solve_with_deadline(&rhs, &mut sol, opts.deadline)
             .is_err()
         {
             break;
@@ -571,7 +571,15 @@ mod tests {
             ..Default::default()
         };
 
-        let n_accepted = super::refine_kkt_iterative(&problem, &mut result, &[], 10, 1e-6, None, 1);
+        let n_accepted = super::refine_kkt_iterative(
+            &problem,
+            &mut result,
+            &[],
+            10,
+            1e-6,
+            &crate::qp::test_options(),
+            1,
+        );
 
         assert!(n_accepted > 0, "saddle IR must accept at least one step");
 

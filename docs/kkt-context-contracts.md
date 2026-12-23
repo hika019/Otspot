@@ -48,7 +48,9 @@ ResourceExhausted で返せる情報は次のとおり。資源不足だけで O
 通常の求解入口は `SolverOptions::for_solve` または `ConicOptions::admit` で実行予算を用意する。
 Model の変換、LP 分割、QP 再試行・多点開始、整数探索の緩和は親の期限・取消・残量を引き継ぐ。
 複数の求解で親を共有するには `SolverOptions::with_context` または円錐系の `solve_*_with_context` を使う。
-`ConicOptions::with_context` 単独では親の残量を設定に写すだけで、消費を親へ通知しない。
+円錐系には親を直接渡す。上限の有無にかかわらず、求解で消費した反復を親に計上する。
+QP の初期化・反復・証明書の受理前は `SolverOptions::external_stop_requested` で親の時計と取消も確認する。
+KKT と QP 補正は求解開始時に確保したスコープから子を作る。
 
 単体法と IP-PMM、SOCP は各反復、空でない無制約 QP の直接求解は 1 回を 1 単位とする。
 補正内部の反復、前処理の変換、探索ノードの上限は別に扱う。
@@ -138,9 +140,9 @@ faer の記号解析には入らなかった。AMD 順では予約ピーク 8,51
 回帰検査は [QP の値更新と再構築の比較](../otspot-core/src/qp/ipm_core/kkt.rs#L678)、
 [QP の配列再利用と残差](../otspot-core/src/qp/ipm_core/kkt.rs#L764)、
 [同じ非零数で位置が異なる QP を並行更新したときの行列積](../otspot-core/src/qp/ipm_core/kkt.rs#L882)、
-[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2390)、
-[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2436)、
-[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2501)、
+[Conic の境界スケールでの密解比較](../otspot-core/src/conic/kkt.rs#L2388)、
+[Conic の配列再利用](../otspot-core/src/conic/kkt.rs#L2434)、
+[Conic の正則化再試行と因子の保持](../otspot-core/src/conic/kkt.rs#L2499)、
 [入力行列の破棄後に同じ LDL 因子を共有する 2 RHS の並行求解](../otspot-num/src/linalg/ldl.rs#L806)。
 精度切替中の停止は今後の検査対象とする。
 [#153](https://github.com/hika019/Otspot/issues/153) の置換順と演算順を保った比較と順序変更の比較を分ける。

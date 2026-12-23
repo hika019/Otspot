@@ -257,7 +257,7 @@ fn test_refine_dual_worst_active_block_updates_row_and_bound_duals_together() {
         &result.dual_solution,
         &result.bound_duals,
     );
-    refine_dual_worst_active_block(&problem, &mut result, &[], None);
+    refine_dual_worst_active_block(&problem, &mut result, &[], &crate::qp::test_options());
     let post = crate::qp::ipm_solver::kkt::kkt_residual_rel(
         &view,
         &result.solution,

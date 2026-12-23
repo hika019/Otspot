@@ -131,3 +131,32 @@ fn unrepresentable_timeout_cannot_remove_a_local_deadline() {
     );
     assert_eq!(root.active_workers(), 0);
 }
+
+#[test]
+fn unlimited_parent_records_work_from_separate_qp_calls() {
+    let parent = otspot_num::SolveContext::root(Default::default());
+    // min x² - 2x has x = 1. Each direct solve requires exactly one factor.
+    let p = qp::QpProblem::new_all_le(
+        CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+        vec![-2.],
+        CscMatrix::new(0, 1),
+        vec![],
+        vec![(f64::NEG_INFINITY, f64::INFINITY)],
+    )
+    .unwrap();
+    for expected in 1..=2 {
+        let opts = SolverOptions {
+            presolve: false,
+            ..Default::default()
+        }
+        .with_context(&parent)
+        .unwrap();
+        let result = qp::solve_qp_with(&p, &opts);
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.solution[0] - 1.).abs() < opts.ipm_eps());
+        assert_eq!(parent.work_used(), expected);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        drop(opts);
+        assert_eq!(parent.active_workers(), 0);
+    }
+}

@@ -35,7 +35,14 @@ fn test_dual_recovery_postprocess_can_improve_without_dual_ir() {
         &result.dual_solution,
         &result.bound_duals,
     );
-    let post = run_dual_recovery_postprocess(&problem, &view, &mut result, None, 1e-6, 1);
+    let post = run_dual_recovery_postprocess(
+        &problem,
+        &view,
+        &mut result,
+        &crate::qp::test_options(),
+        1e-6,
+        1,
+    );
 
     assert!(post < pre);
     assert!(post < 1e-12);
@@ -68,7 +75,7 @@ fn test_dual_only_ir_uses_active_rows_and_keeps_inactive_le_zero() {
         ..SolverResult::default()
     };
 
-    let accepted = try_dual_only_ir(&problem, &mut result, &[], 1e-8, None);
+    let accepted = try_dual_only_ir(&problem, &mut result, &[], 1e-8, &crate::qp::test_options());
 
     assert!(accepted > 0);
     assert!((result.dual_solution[0] - 1.0).abs() < 1e-9);
@@ -107,7 +114,7 @@ fn test_dual_only_ir_couples_row_and_bound_duals() {
         &result.dual_solution,
         &result.bound_duals,
     );
-    let accepted = try_dual_only_ir(&problem, &mut result, &[], 1e-8, None);
+    let accepted = try_dual_only_ir(&problem, &mut result, &[], 1e-8, &crate::qp::test_options());
     let post = crate::qp::ipm_solver::kkt::kkt_residual_rel(
         &view,
         &result.solution,
@@ -158,7 +165,13 @@ fn test_dual_only_ir_weighted_gram_prioritizes_worst_component() {
     };
 
     let target_pf = 5e-7;
-    let accepted = try_dual_only_ir(&problem, &mut result, &[], target_pf, None);
+    let accepted = try_dual_only_ir(
+        &problem,
+        &mut result,
+        &[],
+        target_pf,
+        &crate::qp::test_options(),
+    );
 
     assert!(accepted > 0);
 
@@ -245,7 +258,8 @@ fn compute_lsq_dual_y_recovers_exact_solution_on_well_conditioned() {
         bound_duals: vec![],
         ..SolverResult::default()
     };
-    let y = compute_lsq_dual_y(&problem, &result, None).expect("LSQ should succeed");
+    let y = compute_lsq_dual_y(&problem, &result, &crate::qp::test_options())
+        .expect("LSQ should succeed");
     // CG 正則化 (ε ≈ 4e-12) によるバイアス ≈ 3e-12 を考慮した許容誤差。
     assert!((y[0] - (-3.0)).abs() < 1e-9, "got {}", y[0]);
 }
@@ -274,7 +288,8 @@ fn compute_lsq_dual_y_ir_improves_ill_conditioned_problem() {
         bound_duals: vec![],
         ..SolverResult::default()
     };
-    let y = compute_lsq_dual_y(&problem, &result, None).expect("LSQ should succeed");
+    let y = compute_lsq_dual_y(&problem, &result, &crate::qp::test_options())
+        .expect("LSQ should succeed");
 
     use twofloat::TwoFloat;
     let target = [1.0_f64, 1.0];
@@ -307,7 +322,8 @@ fn compute_lsq_dual_y_respects_singleton_row_fixed_value() {
         ..SolverResult::default()
     };
 
-    let y = compute_lsq_dual_y(&problem, &result, None).expect("LSQ should succeed");
+    let y = compute_lsq_dual_y(&problem, &result, &crate::qp::test_options())
+        .expect("LSQ should succeed");
 
     assert_eq!(y.len(), 2);
     assert!(y[0].abs() < 1e-10, "got {}", y[0]);
@@ -330,7 +346,7 @@ fn refine_dual_lsq_keeps_y_when_lsq_does_not_strictly_improve() {
         bound_duals: vec![],
         ..SolverResult::default()
     };
-    refine_dual_lsq(&problem, &mut result, &[], None);
+    refine_dual_lsq(&problem, &mut result, &[], &crate::qp::test_options());
     assert!(
         result.dual_solution[0].abs() < 1e-12,
         "got {}",

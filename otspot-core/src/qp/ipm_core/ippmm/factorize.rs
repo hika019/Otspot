@@ -3,6 +3,7 @@
 use super::state::{
     LDL_FALLBACK_DELTA_MIN, LDL_REG_CEILING, LDL_REG_GROWTH, LDL_REG_RETRY_MAX, REG_LIMIT_MIN,
 };
+use crate::options::SolverOptions;
 use crate::qp::diagnostics::with_ippmm_sink;
 use crate::qp::ipm_core::kkt::{build_augmented_cache, build_schur_system, AugmentedKktCache};
 use crate::qp::problem::QpProblem;
@@ -12,7 +13,6 @@ use otspot_num::linalg::kkt_solver::{
     factorize_kkt_with_cached_perm_par_with_context, factorize_kkt_with_reserved_solve, KktConfig,
     KktError, KktFactor,
 };
-use otspot_num::linalg::timeout::TimeoutCtx;
 use otspot_num::sparse::CscMatrix;
 
 #[cfg(test)]
@@ -105,7 +105,7 @@ pub(super) struct FactorizeContext<'a> {
     pub delta_matrix: f64,
     pub inertia_correction: f64,
     pub use_schur: bool,
-    pub timeout_ctx: &'a TimeoutCtx,
+    pub options: &'a SolverOptions,
     pub par: Par,
     pub n: usize,
     /// KKT factorization configuration from IpmOptions.
@@ -129,7 +129,7 @@ pub(super) fn factorize_kkt_with_retry(
 ) -> FactorizeOutcome {
     // 不定 Q 用に rho_retry を inertia_correction で下限し、Q+ρI を初回から PSD に。
     let stopped = |memory: &otspot_num::SolveContext| {
-        ctx.timeout_ctx.should_stop() || memory.check_cancel_and_deadline().is_err()
+        ctx.options.external_stop_requested() || memory.check_cancel_and_deadline().is_err()
     };
     let mut rho_retry = ctx.rho_matrix.max(ctx.inertia_correction);
     let ldl_reg_ceiling = LDL_REG_CEILING.max(ctx.inertia_correction);
@@ -157,7 +157,7 @@ pub(super) fn factorize_kkt_with_retry(
                 caches.aug_permuted.as_ref().unwrap().matrix(),
                 mat_for_factor,
                 perm,
-                ctx.timeout_ctx.deadline,
+                ctx.options.deadline,
                 &ctx.kkt_cfg,
                 caches.symbolic_cholesky.clone(),
                 ctx.par,
@@ -170,7 +170,7 @@ pub(super) fn factorize_kkt_with_retry(
             factorize_kkt_with_cached_perm_par_with_context(
                 mat_for_factor,
                 perm,
-                ctx.timeout_ctx.deadline,
+                ctx.options.deadline,
                 &ctx.kkt_cfg,
                 ctx.par,
                 &caches.memory,
@@ -256,7 +256,7 @@ pub(super) fn factorize_kkt_with_retry(
         let fb_result = factorize_kkt_with_cached_perm_par_with_context(
             aug_mat_fb,
             &identity_perm,
-            ctx.timeout_ctx.deadline,
+            ctx.options.deadline,
             &ctx.kkt_cfg,
             ctx.par,
             &caches.memory,
@@ -344,7 +344,7 @@ fn prepare_factorization(
             matrix.nrows(),
             matrix.col_ptr(),
             matrix.row_ind(),
-            ctx.timeout_ctx.deadline,
+            ctx.options.deadline,
         ));
         let amd_us = t_amd.elapsed().as_micros() as u64;
         #[cfg(test)]
@@ -410,7 +410,7 @@ fn probe_ldl_health(f: &KktFactor, mat_for_factor: &CscMatrix, ctx: &FactorizeCo
         f,
         mat_for_factor,
         &probe_rhs,
-        ctx.timeout_ctx.deadline,
+        ctx.options.deadline,
     );
     let probe_us = t_probe.elapsed().as_micros() as u64;
     with_ippmm_sink(|s| {
@@ -426,7 +426,6 @@ pub(crate) fn auto_schur_enabled(
     a_ext: &CscMatrix,
     m_ext: usize,
     options: &crate::options::SolverOptions,
-    timeout_ctx: &TimeoutCtx,
     par: Par,
 ) -> bool {
     use crate::qp::ipm_core::kkt::build_augmented_system;
@@ -441,7 +440,7 @@ pub(crate) fn auto_schur_enabled(
         probe_aug.nrows(),
         probe_aug.col_ptr(),
         probe_aug.row_ind(),
-        timeout_ctx.deadline,
+        options.deadline,
     );
     let cfg = KktConfig {
         max_l_nnz: options.ipm.effective_max_l_nnz(),
@@ -451,7 +450,7 @@ pub(crate) fn auto_schur_enabled(
         factorize_kkt_with_cached_perm_par_with_context(
             &probe_aug,
             &probe_perm,
-            timeout_ctx.deadline,
+            options.deadline,
             &cfg,
             par,
             &options.kkt_context(),
@@ -472,7 +471,6 @@ mod r1_materialize_accounting_tests {
         begin_attempt, capture_diagnostics, finish_attempt, AttemptKind, AttemptOutcomeBits,
     };
     use crate::qp::ipm_core::kkt::build_extended_constraints;
-    use otspot_num::linalg::timeout::TimeoutCtx;
 
     struct Fixture {
         problem: QpProblem,
@@ -537,7 +535,7 @@ mod r1_materialize_accounting_tests {
         crate::qp::diagnostics::AttemptDiagnostics,
         FactorizeCaches,
     ) {
-        let timeout_ctx = TimeoutCtx::new(None, None, None);
+        let options = SolverOptions::default();
         let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
         let cfg = KktConfig {
             dd_ldl,
@@ -564,7 +562,7 @@ mod r1_materialize_accounting_tests {
                 delta_matrix: if singular_setup { 0.0 } else { 1e-4 },
                 inertia_correction: 0.0,
                 use_schur,
-                timeout_ctx: &timeout_ctx,
+                options: &options,
                 par: faer::Par::Seq,
                 n: fx.problem.num_vars,
                 kkt_cfg: cfg,
@@ -788,7 +786,7 @@ mod r1_materialize_accounting_tests {
     #[test]
     fn qp_rejects_ldl_fill_over_budget_before_newton_probe() {
         let fx = fixture(true);
-        let live = TimeoutCtx::new(None, None, None);
+        let live = SolverOptions::default();
         let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
         let ctx = FactorizeContext {
             problem: &fx.problem,
@@ -802,7 +800,7 @@ mod r1_materialize_accounting_tests {
             delta_matrix: 1.,
             inertia_correction: 0.,
             use_schur: false,
-            timeout_ctx: &live,
+            options: &live,
             par: Par::Seq,
             n: fx.problem.num_vars,
             kkt_cfg: KktConfig {
@@ -839,8 +837,7 @@ mod r1_materialize_accounting_tests {
                 &fx.problem,
                 &fx.a_ext,
                 fx.sigma_vec.len(),
-                options,
-                &options.timeout_ctx(),
+                &options.for_solve(),
                 Par::Seq,
             )
         };
@@ -858,8 +855,11 @@ mod r1_materialize_accounting_tests {
     fn retained_ldl_factors_survive_cancel_fill_rejection_and_diagonal_refresh() {
         use std::sync::{atomic::AtomicBool, Arc};
         let fx = fixture(true);
-        let live = TimeoutCtx::new(None, None, None);
-        let stopped = TimeoutCtx::new(None, None, Some(Arc::new(AtomicBool::new(true))));
+        let live = SolverOptions::default();
+        let stopped = SolverOptions {
+            cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+            ..Default::default()
+        };
         let mut caches = FactorizeCaches::new(&fx.problem.q, &fx.a_ext);
         let mut ctx = FactorizeContext {
             problem: &fx.problem,
@@ -873,7 +873,7 @@ mod r1_materialize_accounting_tests {
             delta_matrix: 1.,
             inertia_correction: 0.,
             use_schur: false,
-            timeout_ctx: &live,
+            options: &live,
             par: Par::Seq,
             n: fx.problem.num_vars,
             kkt_cfg: KktConfig::default(),
@@ -888,12 +888,12 @@ mod r1_materialize_accounting_tests {
             ctx.rho_matrix = rho;
             ctx.kkt_cfg.dd_ldl = dd_ldl;
             ctx.kkt_cfg.max_l_nnz = max_l_nnz;
-            ctx.timeout_ctx = &stopped;
+            ctx.options = &stopped;
             assert!(matches!(
                 factorize_kkt_with_retry(&ctx, &mut caches),
                 FactorizeOutcome::Timeout
             ));
-            ctx.timeout_ctx = &live;
+            ctx.options = &live;
             let out = factorize_kkt_with_retry(&ctx, &mut caches);
             if max_l_nnz == 1 {
                 assert!(matches!(out, FactorizeOutcome::ResourceExhausted));

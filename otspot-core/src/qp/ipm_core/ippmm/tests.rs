@@ -728,7 +728,7 @@ fn test_box_only_nondiag_q_multi_pattern() {
 /// fire が `MIN_CONSECUTIVE_INFEAS` に達し証明を確定する直前に cancel_flag が
 /// 立った場合、Infeasible ではなく Timeout を返すこと。
 ///
-/// Sentinel: `iter.rs` の受理直前 `timeout_ctx.should_stop()` チェックを
+/// Sentinel: `iter.rs` の受理直前 `options.external_stop_requested()` チェックを
 /// revert すると、cancel が立っても最終連続検出の commit がそのまま進み
 /// status は Infeasible のまま返るため、このテストは FAIL する。
 fn infeasible_1var_qp() -> QpProblem {

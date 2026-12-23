@@ -1,8 +1,7 @@
 //! Reduced-cost pricing for the bounded primal simplex cores.
 
-use otspot_num::linalg::timeout::deadline_reached;
+use crate::options::SolverOptions;
 use otspot_num::sparse::CscMatrix;
-use std::time::Instant;
 
 /// Deadline check interval for the RC inner loop.
 ///
@@ -150,11 +149,11 @@ fn compute_reduced_costs_window(
     rc_out: &mut [f64],
     start: usize,
     end: usize,
-    deadline: Option<Instant>,
+    options: &SolverOptions,
 ) -> bool {
     let mut j = start;
     while j < end {
-        if deadline_reached(deadline) {
+        if options.external_stop_requested() {
             return false;
         }
         #[cfg(test)]
@@ -206,7 +205,7 @@ pub(super) fn partial_price_entering<F>(
     rc_out: &mut [f64],
     n_price: usize,
     price_start: usize,
-    deadline: Option<Instant>,
+    options: &SolverOptions,
     mut score: F,
 ) -> PartialPrice
 where
@@ -231,7 +230,7 @@ where
         let seg_len = chunk.min(remaining).min(n_price - start);
         let end = start + seg_len;
 
-        if !compute_reduced_costs_window(a, c, is_basic, y, rc_out, start, end, deadline) {
+        if !compute_reduced_costs_window(a, c, is_basic, y, rc_out, start, end, options) {
             return PartialPrice::Deadline;
         }
         #[cfg(test)]

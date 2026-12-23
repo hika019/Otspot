@@ -69,7 +69,7 @@ const POLISH_TIMEOUT_SECS: f64 = 5.0;
 #[cfg(test)]
 thread_local! {
     /// Test-only cancel injection for the B&B loop's own per-iteration stop
-    /// check (the loop previously broke only on `deadline_reached`,
+    /// check (the loop previously broke only on deadline expiry,
     /// never observing `cancel_flag`/`external_stop_requested` directly —
     /// a Ctrl-C racing in mid-search, far from the wall-clock deadline, was
     /// invisible to the loop's own control flow. It still eventually drained
@@ -497,7 +497,7 @@ fn finalize_search_outcome(
 }
 
 /// Folds `node`'s inherited `lower_bound` into `discard_lb` and marks the
-/// search incomplete, for the loop-top `deadline_reached`/`max_nodes` breaks
+/// search incomplete, for the loop-top deadline/`max_nodes` breaks
 /// in `solve_qp_global_with_stats`. `tree.pop()` is best-bound-first, so
 /// `node` holds the smallest lower_bound of everything still unexplored at
 /// this instant (including whatever remains in `tree`); discarding it
@@ -1402,7 +1402,7 @@ mod tests {
     }
 
     /// SENTINEL (task 7, review of `fix/inf-incumbent-optimal`): the loop's
-    /// `deadline_reached`/`max_nodes` breaks discard the just-popped node
+    /// deadline/`max_nodes` breaks discard the just-popped node
     /// without folding its `lower_bound` into `discard_lb`. `tree.pop()` is
     /// best-bound-first, so that node holds the smallest pending bound of
     /// everything unexplored; dropping it lets `remaining_lb` skew optimistic
@@ -2912,7 +2912,7 @@ mod tests {
     //
     // Fact established by grep before this fix: `otspot-core/src/qp/global/`
     // had zero references to `cancel_flag`/`stop_requested`/`external_stop`
-    // anywhere; the loop broke only on `deadline_reached`/`max_nodes`. Each
+    // anywhere; the loop broke only on deadline/`max_nodes`. Each
     // node's own local/α-BB/McCormick sub-solve already honors `cancel_flag`
     // transitively (they all route through `solve_qp_with`, which clones
     // `base_opts` — Arc-sharing `cancel_flag` — before solving), so
@@ -2969,7 +2969,7 @@ mod tests {
     }
 
     /// SENTINEL: the B&B loop's top-of-iteration stop check must
-    /// observe `cancel_flag` directly, not only `deadline_reached`. Same
+    /// observe `cancel_flag` directly, not only deadline expiry. Same
     /// fixture/config as the baseline above (`max_nodes=1000`, `timeout_secs
     /// =10.0`, both far from firing), but cancel is injected right as the
     /// very first node is popped from the tree (after root, at loop
@@ -2980,7 +2980,7 @@ mod tests {
     ///
     /// Revert-fail (confirmed): reverting the loop-top check from
     /// `shared_opts.external_stop_requested()` back to
-    /// `deadline_reached(deadline)` makes this FAIL with `nodes_processed ==
+    /// a deadline-only check makes this FAIL with `nodes_processed ==
     /// 3` — the loop still eventually stops (each already-queued node's own
     /// `solve_qp_with` call independently honors `cancel_flag`, so no further
     /// branching occurs past the point cancel fires), but only after

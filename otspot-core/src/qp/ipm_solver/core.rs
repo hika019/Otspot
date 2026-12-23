@@ -71,6 +71,8 @@ fn run_ipm_with(
     user_eps: f64,
     inner_solver: InnerSolver,
 ) -> IpmOutcome {
+    let scoped = opts.for_solve();
+    let opts = scoped.as_ref();
     let reduced = &presolve_result.reduced;
     let lp_crossover_will_certify = orig_problem.is_zero_q();
 

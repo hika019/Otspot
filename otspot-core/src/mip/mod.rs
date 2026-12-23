@@ -34,7 +34,6 @@ use crate::options::{MipBranching, MipConfig, SolverOptions, WarmStartBasis};
 use crate::problem::certificate::BoundGapCertificate;
 use crate::problem::{ConstraintType, SolveStatus, SolverResult, TimingBreakdown};
 use crate::qp::global::pruning::{should_prune, within_gap};
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::CscMatrix;
 use otspot_num::SolveControl;
 use std::collections::HashMap;
@@ -656,7 +655,8 @@ fn solve_relaxation_with_scaling_retry<R: Relaxation>(
     let res = problem.solve(bounds, fast_opts);
     if fast_opts.use_ruiz_scaling
         || !needs_scaled_retry(&res)
-        || deadline_reached(fast_opts.deadline)
+        // Cancellation can be local to the fast attempt. The retry owns its stop flags.
+        || fast_opts.local_deadline_expired()
         || control::stopped(retry_opts).is_some()
     {
         return res;
@@ -1871,7 +1871,6 @@ fn pick_branch_var<R: Relaxation>(
     j_to_k: &HashMap<usize, usize>,
     shared: &SolverOptions,
     cfg: &MipConfig,
-    deadline: &Option<Instant>,
     parent_warm_start: Option<&WarmStartBasis>,
     pc: &mut PseudocostState,
     stats: &mut MipStats,
@@ -1880,7 +1879,7 @@ fn pick_branch_var<R: Relaxation>(
     if use_reliability {
         let sb_cands = strong_branch_candidates(sol, mask, integer_vars, cfg.integer_feas_tol, pc);
         let strong_scores = if !sb_cands.is_empty()
-            && !deadline_reached(*deadline)
+            && !shared.external_stop_requested()
             && effort::may_run_strong_branch(stats)
         {
             measure_strong_branch_scores(
@@ -2221,7 +2220,6 @@ fn process_node_outcome<R: Relaxation>(
             j_to_k,
             shared,
             cfg,
-            deadline,
             res.warm_start_basis.as_ref(),
             pc,
             stats,

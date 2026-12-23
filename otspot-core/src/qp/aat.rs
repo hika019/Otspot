@@ -37,14 +37,14 @@ fn build_aat_upper_csc_scaled(
     m: usize,
     col_scale: Option<&[f64]>,
 ) -> Option<CscMatrix> {
-    let ctx = crate::SolverOptions::default().kkt_context();
+    let ctx = crate::qp::test_options().kkt_context();
     assemble(a, n, m, col_scale, &ctx).map(|(mat, _)| mat)
 }
 
 pub(crate) fn factor_aat(
     a: &CscMatrix,
     scale: Option<&[f64]>,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> Option<otspot_num::linalg::ldl::ScopedLdl> {
     let (cap, deadline, ctx) = super::postsolve::factor_settings(opts);
     let assembly = ctx.child_from_system_budget(
@@ -55,7 +55,7 @@ pub(crate) fn factor_aat(
         std::iter::empty(),
     );
     let (mat, _storage) = assemble(a, a.ncols(), a.nrows(), scale, &assembly)?;
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return None;
     }
     otspot_num::linalg::ldl::ScopedLdl::factorize(&mat, cap, deadline, &ctx).ok()?

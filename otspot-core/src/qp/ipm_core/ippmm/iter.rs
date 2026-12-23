@@ -31,7 +31,6 @@ use crate::tolerances::any_nonfinite;
 use faer::Par;
 use otspot_num::linalg::kkt_solver::{KktConfig, KktError, KktFactor};
 use otspot_num::linalg::parallelism::with_solver_pool;
-use otspot_num::linalg::timeout::TimeoutCtx;
 
 #[cfg(test)]
 thread_local! {
@@ -40,7 +39,7 @@ thread_local! {
     /// (invoked right before the consecutive-fire detector's conclusion is
     /// accepted); once the count reaches `CANCEL_AFTER_INFEAS_COMMIT`, flips
     /// `CANCEL_SIGNAL` -- the same shared `AtomicBool` a test threads through
-    /// `SolverOptions::cancel_flag` -- so `timeout_ctx.should_stop()`
+    /// `SolverOptions::cancel_flag` -- so `options.external_stop_requested()`
     /// observes a freshly-fired cancellation exactly at the commit point,
     /// without racing wall-clock time. Mirrors
     /// `presolve::qp_transforms::driver`'s
@@ -68,10 +67,10 @@ fn test_record_infeas_commit() {
 /// Consecutive-fire commit stop check, factored out so the call
 /// site is a single condition instead of a `#[cfg(test)]` hook line plus the
 /// real check.
-fn should_stop_before_infeas_commit(timeout_ctx: &TimeoutCtx) -> bool {
+fn should_stop_before_infeas_commit(options: &SolverOptions) -> bool {
     #[cfg(test)]
     test_record_infeas_commit();
-    timeout_ctx.should_stop()
+    options.external_stop_requested()
 }
 
 /// IP-PMM 内部ソルバー (Ruiz scaling 後の problem を受け取る)。
@@ -99,6 +98,8 @@ pub(crate) fn solve_ippmm_inner(
     options: &SolverOptions,
     eps_orig: f64,
 ) -> SolverResult {
+    let scoped = options.for_solve();
+    let options = scoped.as_ref();
     let (result, worker_sink) = with_solver_pool(options.effective_threads(), |par| {
         crate::qp::diagnostics::run_diagnostics_collected(|| {
             solve_ippmm_inner_confined(problem, options, eps_orig, par)
@@ -127,9 +128,8 @@ fn solve_ippmm_inner_confined(
     let n = problem.num_vars;
     // 診断: init bucket の開始点 (loop 直前までを init とみなす)。
     let dbg_t0 = std::time::Instant::now();
-    let timeout_ctx = options.timeout_ctx();
 
-    if timeout_ctx.should_stop() || options.projected_stop_requested() {
+    if options.external_stop_requested() {
         return SolverResult::timeout();
     }
 
@@ -158,15 +158,7 @@ fn solve_ippmm_inner_confined(
     let m_ineq = m_ext - eq_count;
 
     let init = match build_initial_point(
-        problem,
-        options,
-        &a_ext,
-        &b_ext,
-        &is_eq_ext,
-        m_orig,
-        m_ext,
-        &timeout_ctx,
-        par,
+        problem, options, &a_ext, &b_ext, &is_eq_ext, m_orig, m_ext, par,
     ) {
         Ok(init) => init,
         Err(err) => return kkt_failure(n, err, 0),
@@ -234,7 +226,7 @@ fn solve_ippmm_inner_confined(
     // augmented LDL が memory budget 超過なら Schur (n×n SPD) に切替。
     let use_schur = options
         .schur_hint
-        .unwrap_or_else(|| auto_schur_enabled(problem, &a_ext, m_ext, options, &timeout_ctx, par));
+        .unwrap_or_else(|| auto_schur_enabled(problem, &a_ext, m_ext, options, par));
 
     // ループ内 break は Optimal / Timeout / Stalled / NumericalError / Infeasible /
     // Unbounded を設定する。break せず max_iter を使い切った場合のみ MaxIterations。
@@ -269,7 +261,7 @@ fn solve_ippmm_inner_confined(
     for iter in 0..options.ipm.max_iter {
         // 診断: フェーズ境界カーソル (residual_update はループ先頭〜sigma 算出まで)。
         let dbg_cursor = std::time::Instant::now();
-        if timeout_ctx.should_stop() || options.projected_stop_requested() {
+        if options.external_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -410,7 +402,7 @@ fn solve_ippmm_inner_confined(
         // 診断: ループ先頭〜sigma 算出までを residual_update と呼ぶ排他的 bucket に積む。
         dbg.residual_update_us += dbg_cursor.elapsed().as_micros() as u64;
 
-        if timeout_ctx.should_stop() || options.projected_stop_requested() {
+        if options.external_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -427,7 +419,7 @@ fn solve_ippmm_inner_confined(
             delta_matrix,
             inertia_correction,
             use_schur,
-            timeout_ctx: &timeout_ctx,
+            options,
             par,
             n,
             kkt_cfg: KktConfig {
@@ -496,7 +488,7 @@ fn solve_ippmm_inner_confined(
                 return kkt_failure(n, err, iterations_consumed);
             }
         };
-        if timeout_ctx.should_stop() || options.projected_stop_requested() {
+        if options.external_stop_requested() {
             status = Some(SolveStatus::Timeout);
             break;
         }
@@ -537,7 +529,7 @@ fn solve_ippmm_inner_confined(
             &mut consecutive_infeas_triggers,
             &mut status,
             &mut certified,
-            (&timeout_ctx, best_score, eps_orig),
+            (options, best_score, eps_orig),
             (&x, &dx, &ds, &dy),
             (problem, &a_ext),
             (m_orig, m_ext, iter),
@@ -796,7 +788,7 @@ fn solve_direction(
         sigma_vec,
         a_ext,
         n,
-        timeout_ctx,
+        options,
         ..
     } = *ctx;
     let m_ext = s.len();
@@ -815,7 +807,7 @@ fn solve_direction(
             a_ext,
             m_ext,
             mu,
-            timeout_ctx.deadline,
+            options.deadline,
         )?;
         corrector_step_schur(
             s,
@@ -834,7 +826,7 @@ fn solve_direction(
             dx,
             dy,
             ds,
-            timeout_ctx.deadline,
+            options.deadline,
         )
     } else {
         let pred = predictor_step(
@@ -850,7 +842,7 @@ fn solve_direction(
             n,
             m_ext,
             mu,
-            timeout_ctx.deadline,
+            options.deadline,
         )?;
         corrector_step(
             s,
@@ -868,7 +860,7 @@ fn solve_direction(
             dx,
             dy,
             ds,
-            timeout_ctx.deadline,
+            options.deadline,
         )
     }?;
 
@@ -894,7 +886,7 @@ fn solve_direction(
                 dx,
                 dy,
                 ds,
-                timeout_ctx.deadline,
+                options.deadline,
             )
         } else {
             gondzio_correctors(
@@ -915,7 +907,7 @@ fn solve_direction(
                 dx,
                 dy,
                 ds,
-                timeout_ctx.deadline,
+                options.deadline,
             )
         }?;
     }
@@ -1045,7 +1037,7 @@ fn check_infeas_verdict(
     consecutive: &mut usize,
     status: &mut Option<SolveStatus>,
     certified: &mut Option<AcceptedCert>,
-    (timeout_ctx, best_score, eps_orig): (&TimeoutCtx, f64, f64),
+    (options, best_score, eps_orig): (&SolverOptions, f64, f64),
     (x, dx, ds, dy): (&[f64], &[f64], &[f64], &[f64]),
     (problem, a_ext): (&QpProblem, &otspot_num::sparse::CscMatrix),
     (m_orig, m_ext, iter): (usize, usize, usize),
@@ -1068,7 +1060,7 @@ fn check_infeas_verdict(
     *consecutive = 0;
     // stop check は base 同一に best 破棄の Timeout を返す (cancel race sentinel
     // `cancel_race_before_infeasible_certificate_prefers_timeout` が pin する契約)。
-    if should_stop_before_infeas_commit(timeout_ctx) {
+    if should_stop_before_infeas_commit(options) {
         *status = Some(SolveStatus::Timeout);
         return InfeasGate::Break;
     }
@@ -1639,7 +1631,10 @@ mod gate_ordering_tests {
         let dx = vec![0.0, 1.0];
         let ds = vec![0.0; f.m_ext];
         let dy = vec![0.0; f.m_ext];
-        let timeout_ctx = TimeoutCtx::new(None, Some(60.0), None);
+        let options = SolverOptions {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        };
         let mut consecutive = MIN_CONSECUTIVE_INFEAS - 1;
         let mut status = None;
         let mut certified: Option<AcceptedCert> = None;
@@ -1647,7 +1642,7 @@ mod gate_ordering_tests {
             &mut consecutive,
             &mut status,
             &mut certified,
-            (&timeout_ctx, 1e-12, 1e-6),
+            (&options, 1e-12, 1e-6),
             (&x, &dx, &ds, &dy),
             (&f.problem, &f.a_ext),
             (f.m_orig, f.m_ext, 6),
@@ -1678,7 +1673,10 @@ mod gate_ordering_tests {
         let dx = vec![0.0, 1.0];
         let ds = vec![0.0; f.m_ext];
         let dy = vec![0.0; f.m_ext];
-        let timeout_ctx = TimeoutCtx::new(None, Some(60.0), None);
+        let options = SolverOptions {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        };
         let mut consecutive = MIN_CONSECUTIVE_INFEAS - 1;
         let mut status = None;
         let mut certified: Option<AcceptedCert> = None;
@@ -1686,7 +1684,7 @@ mod gate_ordering_tests {
             &mut consecutive,
             &mut status,
             &mut certified,
-            (&timeout_ctx, 1e-12, 1e-6),
+            (&options, 1e-12, 1e-6),
             (&x, &dx, &ds, &dy),
             (&f.problem, &f.a_ext),
             (f.m_orig, f.m_ext, 6),
@@ -1711,7 +1709,10 @@ mod gate_ordering_tests {
         let dx = vec![0.0, 1.0];
         let ds = vec![0.0; f.m_ext];
         let dy = vec![0.0; f.m_ext];
-        let timeout_ctx = TimeoutCtx::new(None, Some(60.0), None);
+        let options = SolverOptions {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        };
         let run = |x: &[f64]| {
             let mut consecutive = MIN_CONSECUTIVE_INFEAS - 1;
             let mut status = None;
@@ -1720,7 +1721,7 @@ mod gate_ordering_tests {
                 &mut consecutive,
                 &mut status,
                 &mut certified,
-                (&timeout_ctx, 1e-12, 1e-6),
+                (&options, 1e-12, 1e-6),
                 (x, &dx, &ds, &dy),
                 (&f.problem, &f.a_ext),
                 (f.m_orig, f.m_ext, 6),
@@ -1802,5 +1803,27 @@ mod gate_ordering_tests {
             published.ray_certificate.is_some(),
             "verified Unbounded with a feasible base must keep publishing the payload"
         );
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    use otspot_num::{MockClock, ScopeBudget, SolveContext};
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn certificate_commit_observes_parent_clock_expiry() {
+        let clock = Arc::new(MockClock::new());
+        let limit = Duration::from_secs(60);
+        let root = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(limit),
+            clock.clone(),
+            None,
+        );
+        let options = SolverOptions::default().with_context(&root).unwrap();
+        assert!(!should_stop_before_infeas_commit(&options));
+        clock.advance(limit);
+        assert!(should_stop_before_infeas_commit(&options));
     }
 }

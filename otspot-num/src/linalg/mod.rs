@@ -6,5 +6,4 @@ pub mod ldl_dd;
 pub mod ldl_psd;
 pub mod parallelism;
 pub mod ruiz;
-pub mod timeout;
 pub mod verification;

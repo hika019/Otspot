@@ -728,16 +728,17 @@ impl Default for SolverOptions {
 }
 
 impl SolverOptions {
+    pub(crate) fn local_deadline_expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
     /// Whether the caller-visible stop condition is external: the wall-clock
     /// deadline expired or the cancel flag fired. Distinguishes an honest
     /// `Timeout` from an internal stop (`Stalled`/`MaxIterations`).
     /// Sound at result assembly: a deadline-triggered bail implies `now >= d`
     /// (monotonic), while a stall bail normally leaves budget on the clock.
     pub(crate) fn external_stop_requested(&self) -> bool {
-        self.deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-            || self.cancel_requested()
-            || self.projected_stop_requested()
+        self.local_deadline_expired() || self.cancel_requested() || self.projected_stop_requested()
     }
 
     pub(crate) fn projected_stop_requested(&self) -> bool {
@@ -766,15 +767,6 @@ impl SolverOptions {
                 .extra_cancel_flags
                 .iter()
                 .any(|f| f.load(std::sync::atomic::Ordering::Acquire))
-    }
-
-    pub(crate) fn timeout_ctx(&self) -> otspot_num::linalg::timeout::TimeoutCtx {
-        otspot_num::linalg::timeout::TimeoutCtx::new(
-            self.deadline,
-            self.timeout_secs,
-            self.cancel_flag.clone(),
-        )
-        .with_extra_cancel_flags(self.extra_cancel_flags.clone())
     }
 
     /// Effective IPM eps: derived from `tolerance` if set, otherwise `ipm.eps`.
@@ -946,8 +938,17 @@ impl SolverOptions {
         }
         if self.solve_context.is_none() {
             let out = options.to_mut();
-            let ctx = if out.worker_lease.is_some() {
-                out.kkt_context()
+            let ctx = if let Some(lease) = &out.worker_lease {
+                lease.child_context_with_cancel_flags(
+                    otspot_num::ScopeBudget {
+                        work_limit: out.max_iters,
+                        ..Default::default()
+                    },
+                    out.cancel_flag
+                        .iter()
+                        .chain(&out.extra_cancel_flags)
+                        .cloned(),
+                )
             } else {
                 let ctx = out.to_solve_context();
                 // The root owns the full pool. A pre-existing stop leaves no
@@ -987,11 +988,9 @@ impl SolverOptions {
     /// A projected iteration is spent once, including across retries and siblings.
     pub(crate) fn charge_iteration(&self) -> Result<(), crate::SolveStatus> {
         if let Some(parent) = &self.solve_context {
-            if parent.work_limit().is_some() {
-                parent
-                    .charge_work(1)
-                    .map_err(crate::SolveStatus::from_stop_reason)?;
-            }
+            parent
+                .charge_work(1)
+                .map_err(crate::SolveStatus::from_stop_reason)?;
         }
         Ok(())
     }
@@ -1005,13 +1004,6 @@ impl SolverOptions {
     pub(crate) fn kkt_context(&self) -> otspot_num::SolveContext {
         let budget = otspot_num::ScopeBudget {
             memory_limit_bytes: Some(self.ipm.effective_kkt_memory_budget_bytes()),
-            // The IPM checks the local deadline on the system clock. A leased
-            // child must inherit only the deadline on its parent's clock.
-            deadline: if self.worker_lease.is_some() {
-                None
-            } else {
-                self.deadline
-            },
             ..Default::default()
         };
         let flags = self
@@ -1019,18 +1011,10 @@ impl SolverOptions {
             .iter()
             .chain(&self.extra_cancel_flags)
             .cloned();
-        if let Some(parent) = &self.solve_context {
-            return parent.child_with_cancel_flags(budget, flags);
-        }
-        match &self.worker_lease {
-            Some(lease) => lease.child_context_with_cancel_flags(budget, flags),
-            None => otspot_num::SolveContext::root_with_cancel_flags(
-                budget,
-                Arc::new(otspot_num::SystemClock),
-                self.cancel_flag.clone(),
-                &self.extra_cancel_flags,
-            ),
-        }
+        self.solve_context
+            .as_ref()
+            .expect("KKT requires an admitted solve")
+            .child_with_cancel_flags(budget, flags)
     }
 
     /// Build a [`otspot_num::ScopeBudget`] reflecting this option set's
@@ -1084,13 +1068,13 @@ impl SolverOptions {
     }
 
     /// Project a [`otspot_num::SolveContext`] onto a cloned [`SolverOptions`]
-    /// for legacy subsolve routes without ever widening or resetting parent
+    /// for nested solves without widening or resetting parent
     /// budgets (issue 125).
     ///
     /// Preserves live cancellation flags and holds a worker lease for the
     /// projected threads. That lease also parents KKT memory reservations.
     /// A stopped context or unavailable worker pool returns
-    /// the stop reason before any legacy solver can start.
+    /// the stop reason before a solver can start.
     pub fn with_context(
         &self,
         ctx: &otspot_num::SolveContext,
@@ -1242,7 +1226,7 @@ mod tests {
                 parent.deadline()
             );
             assert_eq!(qp.with_context(&parent).unwrap().deadline, Some(local));
-            assert_eq!(conic.with_context(&parent).deadline, Some(local));
+            assert_eq!(conic.admit(&parent).unwrap().deadline, Some(local));
             let wider = SolverOptions {
                 deadline: Some(now + 4 * timeout),
                 ..Default::default()
@@ -1902,7 +1886,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_projection_propagates_to_legacy_checks_and_timeout_ctx() {
+    fn projected_kkt_observes_live_external_cancel() {
         let ext = Arc::new(AtomicBool::new(false));
         let ctx = otspot_num::SolveContext::root_with_clock(
             otspot_num::ScopeBudget::new(),
@@ -1912,17 +1896,15 @@ mod tests {
         let projected = SolverOptions::default().with_context(&ctx).unwrap();
         assert!(!projected.external_stop_requested());
 
-        let tctx = otspot_num::linalg::timeout::TimeoutCtx::new(
-            projected.deadline,
-            projected.timeout_secs,
-            projected.cancel_flag.clone(),
-        )
-        .with_extra_cancel_flags(projected.extra_cancel_flags.clone());
-        assert!(!tctx.should_stop());
+        let kkt = projected.kkt_context();
+        assert_eq!(kkt.check_cancel_and_deadline(), Ok(()));
 
         ext.store(true, std::sync::atomic::Ordering::Release);
         assert!(projected.external_stop_requested());
-        assert!(tctx.should_stop());
+        assert_eq!(
+            kkt.check_cancel_and_deadline(),
+            Err(otspot_num::StopReason::Cancelled)
+        );
     }
 
     #[test]

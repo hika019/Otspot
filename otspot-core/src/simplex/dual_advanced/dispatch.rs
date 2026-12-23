@@ -9,7 +9,6 @@ use crate::basis::{BasisManager, LuBasis};
 use crate::presolve::{LpEquilibration, LpScalingResult};
 use crate::problem::{LpProblem, SolverResult};
 use crate::tolerances::DROP_TOL;
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use std::sync::atomic::Ordering;
 
@@ -44,7 +43,7 @@ pub(super) fn try_bounded(
     problem: &LpProblem,
     options: &SolverOptions,
 ) -> Option<SolverResult> {
-    if deadline_reached(options.deadline) {
+    if options.external_stop_requested() {
         return Some(SolverResult::timeout());
     }
     let Some((a, b, c, row_scale, col_scale)) = scale_bounded_standard_form(bsf, options) else {
@@ -241,7 +240,7 @@ pub(super) fn try_bounded_phase1_eq(
     problem: &LpProblem,
     options: &SolverOptions,
 ) -> Option<SolverResult> {
-    if deadline_reached(options.deadline) {
+    if options.external_stop_requested() {
         return Some(SolverResult::timeout());
     }
     let Some((a, b, c, row_scale, col_scale)) = scale_bounded_standard_form(bsf, options) else {

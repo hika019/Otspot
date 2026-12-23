@@ -14,7 +14,6 @@ use crate::presolve::LpScalingResult;
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
 use bounded_core::extract::bounded_obj;
 use bounded_core::BoundedDualState;
-use otspot_num::linalg::timeout::deadline_reached;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -389,7 +388,8 @@ pub(crate) fn solve_dual_advanced(
     problem: &LpProblem,
     options: &SolverOptions,
 ) -> SolverResult {
-    if deadline_reached(options.deadline) {
+    // The first basis check preserves the initial objective on cancellation.
+    if options.local_deadline_expired() {
         return SolverResult::timeout();
     }
     // Bounded path: problems with finite upper bounds use BFRT-aware iteration.

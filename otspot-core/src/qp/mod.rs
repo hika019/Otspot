@@ -295,4 +295,9 @@ fn dispatch_solve_qp(problem: &QpProblem, options: &SolverOptions) -> SolverResu
 pub(crate) use crate::tolerances::FX_TOL;
 
 #[cfg(test)]
+fn test_options() -> crate::SolverOptions {
+    crate::SolverOptions::default().for_solve().into_owned()
+}
+
+#[cfg(test)]
 mod tests;

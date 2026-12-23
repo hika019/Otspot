@@ -29,7 +29,7 @@ pub(crate) fn try_dual_only_ir(
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
     target_pf: f64,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> usize {
     use crate::qp::kkt_resid::bound_contrib;
     use twofloat::TwoFloat;
@@ -95,7 +95,7 @@ pub(crate) fn try_dual_only_ir(
         return 0;
     }
 
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return 0;
     }
 
@@ -195,7 +195,7 @@ pub(crate) fn try_dual_only_ir(
     const DUAL_IR_ACCEPT_REL_TOL: f64 = 1e-12;
     const DUAL_IR_MIN_PROGRESS_RATIO: f64 = 1e-4;
     loop {
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
         let mut provisional_residual = vec![0.0_f64; problem.num_vars];
@@ -273,7 +273,7 @@ pub(crate) fn try_dual_only_ir(
             col_ptr[j + 1] = row_ind.len();
         }
         let gram_csc = CscMatrix::from_raw_parts(ulen, ulen, col_ptr, row_ind, values);
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
         let Some(mut factor) = crate::qp::postsolve::lsq_factor(gram_csc, opts) else {

@@ -445,7 +445,7 @@ fn failed_unscaled_dual_repair_keeps_the_candidate_without_proof() {
             objective: -2. + 5e-9,
             ..Default::default()
         };
-        let result = verification::verify_unscaled(candidate, &problem, &[], &options);
+        let result = verification::verify_unscaled(candidate, &problem, &[], &options.for_solve());
         assert_eq!(result.status, SolveStatus::Stalled);
         assert_eq!(result.solution, vec![2.0001]);
         assert_eq!(result.dual_solution, vec![0.]);

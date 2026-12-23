@@ -100,8 +100,8 @@ pub(crate) enum SimplexOutcome {
     SingularBasis,
 }
 
-/// A shared work charge reserves the last unit for its caller. The legacy
-/// local cap counts the terminal check itself as an iteration.
+/// Count only admitted iterations. A successful charge buys the complete
+/// iteration, including the last unit of a shared work budget.
 pub(super) fn reserve_iteration(
     options: &crate::options::SolverOptions,
     iterations: &mut usize,
@@ -109,21 +109,14 @@ pub(super) fn reserve_iteration(
     if options.external_stop_requested() {
         return Err(SolveStatus::Timeout);
     }
-    let capped = |done: usize| options.max_iters.is_some_and(|limit| done as u64 >= limit);
-    let shared = options
-        .solve_context
-        .as_ref()
-        .is_some_and(|ctx| ctx.work_limit().is_some());
-    if shared {
-        if capped(*iterations) {
-            return Err(SolveStatus::MaxIterations);
-        }
-        options.charge_iteration()?;
-    }
-    *iterations = iterations.saturating_add(1);
-    if !shared && capped(*iterations) {
+    if options
+        .max_iters
+        .is_some_and(|limit| *iterations as u64 >= limit)
+    {
         return Err(SolveStatus::MaxIterations);
     }
+    options.charge_iteration()?;
+    *iterations = iterations.saturating_add(1);
     Ok(())
 }
 
@@ -938,4 +931,24 @@ pub(crate) fn extract_dual_info(
     }
 
     (dual_solution, reduced_costs, slack)
+}
+
+#[test]
+fn local_iteration_reservation_never_bills_a_refused_pivot() {
+    use crate::options::SolverOptions;
+    for limit in [0, 1, 3] {
+        let opts = SolverOptions {
+            max_iters: Some(limit),
+            ..Default::default()
+        };
+        let mut done = 0;
+        for _ in 0..limit {
+            assert_eq!(reserve_iteration(&opts, &mut done), Ok(()));
+        }
+        assert_eq!(
+            reserve_iteration(&opts, &mut done),
+            Err(SolveStatus::MaxIterations)
+        );
+        assert_eq!(done as u64, limit);
+    }
 }

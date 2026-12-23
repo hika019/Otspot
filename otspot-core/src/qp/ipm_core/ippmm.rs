@@ -25,14 +25,13 @@ pub(crate) fn probe_schur_decision(
     use otspot_num::linalg::parallelism::with_solver_pool;
     let scoped = options.for_solve();
     let options = scoped.as_ref();
-    let timeout_ctx = options.timeout_ctx();
     let (a_ext, _, m_ext, _, _, _) = build_extended_constraints(problem);
     // Same confinement as `solve_ippmm_inner`: this probe factorizes the KKT
     // system too, so it must respect the same thread budget. The `par` comes
     // from the confinement, never computed alongside it — see
     // `with_solver_pool`.
     with_solver_pool(options.effective_threads(), |par| {
-        factorize::auto_schur_enabled(problem, &a_ext, m_ext, options, &timeout_ctx, par)
+        factorize::auto_schur_enabled(problem, &a_ext, m_ext, options, par)
     })
 }
 

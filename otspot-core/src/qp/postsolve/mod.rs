@@ -17,26 +17,22 @@ use otspot_num::linalg::ldl::ScopedLdl;
 use otspot_num::sparse::CscMatrix;
 
 pub(super) fn factor_settings(
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> (usize, Option<std::time::Instant>, otspot_num::SolveContext) {
-    let default;
-    let o = match opts {
-        Some(o) => o,
-        None => {
-            default = crate::SolverOptions::default();
-            &default
-        }
-    };
-    (o.ipm.effective_max_l_nnz(), o.deadline, o.kkt_context())
+    (
+        opts.ipm.effective_max_l_nnz(),
+        opts.deadline,
+        opts.kkt_context(),
+    )
 }
 
 // Optional refinements may decline a correction if their workspace does not fit.
-fn lsq_factor(mat: CscMatrix, opts: Option<&crate::SolverOptions>) -> Option<ScopedLdl> {
+fn lsq_factor(mat: CscMatrix, opts: &crate::SolverOptions) -> Option<ScopedLdl> {
     let (cap, deadline, ctx) = factor_settings(opts);
     ScopedLdl::factorize(&mat, cap, deadline, &ctx).ok()?
 }
 
-fn factor_kkt(mat: &CscMatrix, opts: Option<&crate::SolverOptions>) -> Result<KktFactor, KktError> {
+fn factor_kkt(mat: &CscMatrix, opts: &crate::SolverOptions) -> Result<KktFactor, KktError> {
     let (max_l_nnz, deadline, ctx) = factor_settings(opts);
     let perm = otspot_num::linalg::amd::amd_with_deadline(
         mat.nrows(),
@@ -77,7 +73,7 @@ mod tests {
                 solution: vec![2.],
                 ..Default::default()
             };
-            crate::qp::refine_primal_lsq(&p, &mut candidate, Some(&opts));
+            crate::qp::refine_primal_lsq(&p, &mut candidate, &opts);
             if limit == 0 {
                 assert_eq!(candidate.solution, vec![2.]);
             } else {

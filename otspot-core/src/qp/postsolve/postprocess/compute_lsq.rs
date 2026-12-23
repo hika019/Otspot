@@ -199,12 +199,12 @@ fn solve_aat_direct_ir(
     n: usize,
     m_sub: usize,
     target_dd: &[twofloat::TwoFloat],
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> Option<Vec<f64>> {
     use twofloat::TwoFloat;
     let zero = TwoFloat::from(0.0);
 
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return None;
     }
     let (_, _, scope) = crate::qp::postsolve::factor_settings(opts);
@@ -244,7 +244,7 @@ fn solve_aat_direct_ir(
     const IR_PROGRESS_EPS: f64 = 1e-18;
     let mut prev_r_inf = f64::INFINITY;
     loop {
-        if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+        if opts.external_stop_requested() {
             break;
         }
         let mut aty_dd: Vec<TwoFloat> = vec![zero; n];
@@ -298,7 +298,7 @@ fn solve_aat(
     n: usize,
     m_sub: usize,
     target_dd: &[twofloat::TwoFloat],
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> Option<Vec<f64>> {
     // CG — upper limit = m_sub (Krylov theory: converges in ≤ dim, exact arithmetic).
     // RHS in double-double, plus r, row_sq, y, p, best_y, Ap and the n-vector tmp.
@@ -308,7 +308,7 @@ fn solve_aat(
     let (_, _, ctx) = crate::qp::postsolve::factor_settings(opts);
     let lease = ctx.try_reserve_memory(scratch).ok()?;
     let (y_cg, _converged) = solve_aat_cg_until(a_sub, n, m_sub, target_dd, || {
-        opts.is_some_and(crate::SolverOptions::external_stop_requested)
+        opts.external_stop_requested()
     });
     if y_cg.is_some() {
         return y_cg;
@@ -366,7 +366,7 @@ fn free_matrix(
 pub(crate) fn compute_lsq_dual_y(
     problem: &QpProblem,
     result: &crate::problem::SolverResult,
-    opts: Option<&crate::SolverOptions>,
+    opts: &crate::SolverOptions,
 ) -> Option<Vec<f64>> {
     use twofloat::TwoFloat;
     let n = problem.num_vars;
@@ -374,7 +374,7 @@ pub(crate) fn compute_lsq_dual_y(
     if m == 0 || result.solution.len() != n {
         return None;
     }
-    if opts.is_some_and(crate::SolverOptions::external_stop_requested) {
+    if opts.external_stop_requested() {
         return None;
     }
     let (_, _, scope) = crate::qp::postsolve::factor_settings(opts);
@@ -586,7 +586,7 @@ mod comp_slackness_tests {
             solution: x,
             ..Default::default()
         };
-        compute_lsq_dual_y(problem, &result, None)
+        compute_lsq_dual_y(problem, &result, &crate::qp::test_options())
             .expect("LSQ should succeed on a tiny well-conditioned fixture")
     }
 
@@ -730,7 +730,7 @@ mod comp_slackness_tests {
             solution: vec![0.5; dim],
             ..Default::default()
         };
-        let y = compute_lsq_dual_y(&qp, &result, None)
+        let y = compute_lsq_dual_y(&qp, &result, &crate::qp::test_options())
             .expect("large-sparse LSQ must run (no fixed size gate; within memory budget)");
         assert_eq!(y.len(), dim);
         assert!(
@@ -788,7 +788,7 @@ fn shared_cg_scratch_refusal_does_not_poison_the_parent() {
     for bytes in [0, 1024] {
         let ctx = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(bytes));
         let opts = crate::SolverOptions::default().with_context(&ctx).unwrap();
-        let y = solve_aat(&a, 1, 1, &target, Some(&opts));
+        let y = solve_aat(&a, 1, 1, &target, &opts);
         if bytes == 0 {
             assert!(y.is_none());
         } else {
