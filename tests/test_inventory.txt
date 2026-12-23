@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3956 testcases, 45 ignored
+# totals: 3957 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1662,6 +1662,7 @@ otspot-core	qp::ipm_solver::core::duality_gap::tests::duality_gap_rejects_short_
 otspot-core	qp::ipm_solver::core::duality_gap::tests::duality_gap_rel_is_invariant_to_objective_constant	active
 otspot-core	qp::ipm_solver::core::eps_tighten::eps_tighten_tests::custom_tolerance_does_not_bypass_attempt_tighten	active
 otspot-core	qp::ipm_solver::core::eps_tighten::eps_tighten_tests::no_custom_tolerance_unchanged	active
+otspot-core	qp::ipm_solver::core::extended_ir_postsolve_path_tests::cancel_after_worker_admission_returns_no_synthetic_primal	active
 otspot-core	qp::ipm_solver::core::extended_ir_postsolve_path_tests::extended_ir_postsolve_path_does_not_hide_wrong_sign_dual_from_prove_optimal	active
 otspot-core	qp::ipm_solver::core::post_processing::gate_predicate_tests::already_passes_false_for_degenerate_inputs	active
 otspot-core	qp::ipm_solver::core::post_processing::gate_predicate_tests::already_passes_false_when_comp_fails	active

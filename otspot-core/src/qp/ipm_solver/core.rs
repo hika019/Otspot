@@ -84,9 +84,15 @@ fn run_ipm_with(
     translate_warm_start_for_presolve(&mut opts_for_ipm, presolve_result, reduced);
 
     let mut result = inner_solver(reduced, &opts_for_ipm);
-    if result.status == SolveStatus::ResourceExhausted {
+    // A worker stopped before producing a point has nothing to postsolve.
+    let stop = match result.status {
+        SolveStatus::ResourceExhausted => Some(IpmTermination::ResourceExhausted),
+        SolveStatus::Timeout if result.solution.is_empty() => Some(IpmTermination::Deadline),
+        _ => None,
+    };
+    if let Some(termination) = stop {
         return IpmOutcome {
-            termination: IpmTermination::ResourceExhausted,
+            termination,
             iterations: result.iterations,
             ..IpmOutcome::empty()
         };
@@ -567,6 +573,36 @@ mod extended_ir_postsolve_path_tests {
     use crate::qp::kkt_resid::dual_sign_violation;
     use crate::qp::problem::QpProblem;
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn cancel_after_worker_admission_returns_no_synthetic_primal() {
+        // min x² - 2x has optimum x = 1. No iteration has constructed a point.
+        let problem = QpProblem::new_all_le(
+            CscMatrix::from_triplets(&[0], &[0], &[2.], 1, 1).unwrap(),
+            vec![-2.],
+            CscMatrix::new(0, 1),
+            vec![],
+            vec![(f64::NEG_INFINITY, f64::INFINITY)],
+        )
+        .unwrap();
+        let parent = otspot_num::SolveContext::root(Default::default());
+        let opts = SolverOptions::default().with_context(&parent).unwrap();
+        let outcome = run_ipm_with(
+            &problem,
+            &QpPresolveResult::no_reduction(&problem),
+            &opts,
+            opts.ipm_eps(),
+            |p, o| {
+                o.solve_context.as_ref().unwrap().cancel();
+                crate::qp::ipm_core::ippmm::solve_ippmm_inner(p, o, o.ipm_eps())
+            },
+        );
+        assert_eq!(outcome.termination, super::IpmTermination::Deadline);
+        assert_eq!(outcome.iterations, 0);
+        assert!(outcome.solution.is_empty(), "{:?}", outcome.solution);
+        assert_eq!(outcome.objective, f64::INFINITY);
+        assert!(!outcome.numerical_failure);
+    }
 
     fn stationarity_requires_wrong_sign_le_inner(
         _problem: &QpProblem,

@@ -17,7 +17,7 @@ use super::state::{
 use crate::options::SolverOptions;
 use crate::problem::{SolveStatus, SolverResult};
 use crate::qp::ipm_core::common::{
-    check_infeasible_or_unbounded, numerical_error_result, solve_unconstrained, timeout_result,
+    check_infeasible_or_unbounded, numerical_error_result, solve_unconstrained,
 };
 use crate::qp::ipm_core::kkt::{
     build_extended_constraints, collapse_extended_dual, norm_inf, spmtv, spmv,
@@ -106,7 +106,7 @@ pub(crate) fn solve_ippmm_inner(
     });
     crate::qp::diagnostics::merge_worker_attempt_sink(worker_sink);
     if result.status != SolveStatus::Timeout && options.projected_stop_requested() {
-        return stopped_result(problem.num_vars, result.iterations);
+        return stopped_result(result.iterations);
     }
     result
 }
@@ -130,7 +130,7 @@ fn solve_ippmm_inner_confined(
     let timeout_ctx = options.timeout_ctx();
 
     if timeout_ctx.should_stop() || options.projected_stop_requested() {
-        return timeout_result(n);
+        return SolverResult::timeout();
     }
 
     if problem.num_constraints == 0
@@ -753,16 +753,16 @@ fn solve_ippmm_inner_confined(
     )
 }
 
-fn stopped_result(n: usize, iterations: usize) -> SolverResult {
+fn stopped_result(iterations: usize) -> SolverResult {
     SolverResult {
         iterations,
-        ..timeout_result(n)
+        ..SolverResult::timeout()
     }
 }
 
 fn kkt_failure(n: usize, err: KktError, iterations: usize) -> SolverResult {
     let mut result = match err {
-        KktError::DeadlineExceeded => return stopped_result(n, iterations),
+        KktError::DeadlineExceeded => return stopped_result(iterations),
         KktError::WouldExceedMemory => SolverResult {
             status: SolveStatus::ResourceExhausted,
             objective: f64::INFINITY,
