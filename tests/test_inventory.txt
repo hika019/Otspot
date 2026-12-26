@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3986 testcases, 45 ignored
+# totals: 3991 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1450,6 +1450,8 @@ otspot-core	qp::ipm_core::common::tests::verify_ray_accepts_true_ray_with_slack_
 otspot-core	qp::ipm_core::common::tests::verify_ray_accepts_true_unbounded_ray	active
 otspot-core	qp::ipm_core::common::tests::verify_ray_accepts_unbounded_with_identically_zero_constraint_row	active
 otspot-core	qp::ipm_core::common::tests::verify_ray_accepts_zero_row_with_zero_rhs_next_to_bound	active
+otspot-core	qp::ipm_core::common::tests::verify_ray_rejects_bound_or_row_exit_hidden_by_another_slack	active
+otspot-core	qp::ipm_core::common::tests::verify_ray_rejects_bound_or_row_exit_with_zero_or_tiny_equality	active
 otspot-core	qp::ipm_core::common::tests::verify_ray_rejects_direction_exiting_finite_bound	active
 otspot-core	qp::ipm_core::common::tests::verify_ray_rejects_flatness_loosened_by_unrelated_huge_q_row	active
 otspot-core	qp::ipm_core::common::tests::verify_ray_rejects_noise_level_descent_on_large_c	active
@@ -1540,6 +1542,7 @@ otspot-core	qp::ipm_core::kkt::tests::test_spmv_basic	active
 otspot-core	qp::ipm_core::kkt::tests::test_update_augmented_values_matches_build	active
 otspot-core	qp::ipm_core::scaling::tests::compute_amplification_includes_dual_side	active
 otspot-core	qp::ipm_core::scaling::tests::compute_amplification_primal_dominant	active
+otspot-core	qp::ipm_core::scaling::tests::ruiz_ray_recovery_is_independent_of_solution_storage	active
 otspot-core	qp::ipm_core::scaling::tests::scaled_eps_finite_path_matches_original_expression_bitwise	active
 otspot-core	qp::ipm_core::scaling::tests::scaled_eps_finite_when_quotient_overflows	active
 otspot-core	qp::ipm_core::scaling::tests::scaled_eps_floor_lower_bound_still_applied	active
@@ -1589,6 +1592,8 @@ otspot-core	qp::ipm_solver::attempt::pipeline_tests::malformed_dual_layout_canno
 otspot-core	qp::ipm_solver::attempt::pipeline_tests::missing_dual_keeps_only_the_finite_primal_as_a_diagnostic	active
 otspot-core	qp::ipm_solver::attempt::pipeline_tests::nonfinite_objective_cannot_reuse_clean_residuals	active
 otspot-core	qp::ipm_solver::attempt::pipeline_tests::q_diagonal_optimal_requires_original_stationarity	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::q_diagonal_ray_uses_original_coordinates	active
+otspot-core	qp::ipm_solver::attempt::pipeline_tests::q_diagonal_rejection_preserves_the_parent_stop	active
 otspot-core	qp::ipm_solver::attempt::pipeline_tests::q_diagonal_scaling_preserves_finite_bound_dual_slots	active
 otspot-core	qp::ipm_solver::attempt::pipeline_tests::real_presolve_recovers_fixed_variable_before_publishing_qp_optimum	active
 otspot-core	qp::ipm_solver::attempt::pipeline_tests::rejected_postsolve_cannot_displace_a_finite_diagnostic_candidate	active

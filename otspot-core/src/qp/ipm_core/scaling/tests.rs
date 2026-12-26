@@ -168,3 +168,29 @@ fn scaled_eps_floor_lower_bound_still_applied() {
         "通常の tighten は floor に触れない"
     );
 }
+
+#[test]
+fn ruiz_ray_recovery_is_independent_of_solution_storage() {
+    use crate::problem::RayCertificate;
+    let mut problem = one_var_problem();
+    problem.c[0] = -1.;
+    let mut scale = RuizScaler::new(1, 0);
+    scale.d[0] = 2.;
+    // min -x, x >= 0. Transform x = 2 x', including base and direction.
+    let mut result = SolverResult::unbounded();
+    result.stats.unbounded_ray_certified = true;
+    result.ray_certificate = Some(RayCertificate {
+        direction: vec![1.],
+        base_point: vec![3.],
+    });
+    let unscaled = unscale_ipm_result(result.clone(), &scale, &problem);
+    assert!(unscaled.solution.is_empty());
+    let ray = unscaled.ray_certificate.unwrap();
+    assert_eq!(ray.base_point, [6.]);
+    assert_eq!(ray.direction, [2.]);
+    // A finite upper bound excludes every positive direction.
+    problem.bounds[0].1 = 8.;
+    assert!(unscale_ipm_result(result, &scale, &problem)
+        .ray_certificate
+        .is_none());
+}

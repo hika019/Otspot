@@ -466,3 +466,65 @@ fn q_diagonal_scaling_preserves_finite_bound_dual_slots() {
     // The scaled upper bound MAX * 1024 cannot be represented as a finite f64.
     assert!(try_q_diagonal_scaling(&problem).is_none());
 }
+
+#[test]
+fn q_diagonal_ray_uses_original_coordinates() {
+    // s*x=1. Increasing z along (0,0,1) decreases the objective without
+    // changing either the equality or the quadratic term.
+    for s in [1024., 2048., 1. / 1024.] {
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0, 1], &[0, 1], &[s * s, 1.], 3, 3).unwrap(),
+            vec![0., 0., -5e-8],
+            CscMatrix::from_triplets(&[0], &[0], &[s], 1, 3).unwrap(),
+            vec![1.],
+            vec![(f64::NEG_INFINITY, f64::INFINITY); 3],
+            vec![crate::problem::ConstraintType::Eq],
+        )
+        .unwrap();
+        let mut options = SolverOptions {
+            presolve: false,
+            ..Default::default()
+        };
+        options.ipm.eps = 1e-8;
+        let result = solve_ipm(&problem, &options);
+        assert_eq!(result.status, SolveStatus::Unbounded);
+        assert!(result.stats.unbounded_ray_certified && result.solution.is_empty());
+        let ray = result.ray_certificate.unwrap();
+        assert!((s * ray.base_point[0] - 1.).abs() < 1e-12, "{s}: {ray:?}");
+        assert!(ray.direction[2] > 0.);
+        assert!((s * s * ray.direction[0]).abs() < 1e-12 && ray.direction[1].abs() < 1e-12);
+    }
+}
+
+#[test]
+fn q_diagonal_rejection_preserves_the_parent_stop() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let problem = quadratic();
+    for cancel in [false, true] {
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+        let opts = SolverOptions::default().with_context(&parent).unwrap();
+        parent.charge_work(1).unwrap();
+        if cancel {
+            parent.cancel();
+        }
+        // The gradient at the restored point is 1e-4, outside tolerance.
+        let point = SolverResult {
+            status: SolveStatus::Optimal,
+            solution: vec![2.0001],
+            objective: -2. + 5e-9,
+            ..Default::default()
+        };
+        let result = verification::verify_unscaled(point, &problem, &[], &opts);
+        let expected = if cancel {
+            SolveStatus::Timeout
+        } else {
+            SolveStatus::MaxIterations
+        };
+        assert_eq!(result.status, expected);
+        assert_eq!(result.stats.deadline_triggered, cancel);
+        assert_eq!(result.solution, vec![2.0001]);
+        assert_eq!(result.objective, -2. + 5e-9);
+        assert!(result.opt_cert.is_none());
+        assert_eq!(parent.remaining_work(), Some(0));
+    }
+}

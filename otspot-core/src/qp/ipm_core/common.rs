@@ -1,7 +1,7 @@
 //! IPM/IP-PMM 共通関数。
 
 use super::kkt::{norm_inf, spmv};
-use crate::problem::{SolveStatus, SolverResult};
+use crate::problem::{RayCertificate, SolveStatus, SolverResult};
 use crate::qp::problem::QpProblem;
 use crate::SolverOptions;
 use otspot_num::linalg::ldl;
@@ -284,6 +284,9 @@ pub(crate) fn verify_unbounded_ray(
         .map(|i| ds[i].abs())
         .sum();
 
+    if !dx1.is_finite() || !ds1.is_finite() {
+        return false;
+    }
     // 1. 平坦性: delta_p なしの Q·dx を行ごとに判定。
     let mut qdx = vec![0.0_f64; n];
     spmv(&problem.q, dx, &mut qdx);
@@ -302,7 +305,10 @@ pub(crate) fn verify_unbounded_ray(
             curv_scale += dx[i].abs() * problem.q.values()[ptr].abs() * dx[j].abs();
         }
     }
-    if curvature > CURV_BACKWARD_FACTOR * curv_scale {
+    if !curvature.is_finite()
+        || !curv_scale.is_finite()
+        || curvature > CURV_BACKWARD_FACTOR * curv_scale
+    {
         return false;
     }
 
@@ -313,7 +319,7 @@ pub(crate) fn verify_unbounded_ray(
         .zip(dx.iter())
         .map(|(&ci, &dxi)| ci * dxi)
         .sum();
-    if c_dx >= -dot_tol(scales.c1, dx1) {
+    if !c_dx.is_finite() || c_dx >= -dot_tol(scales.c1, dx1) {
         return false;
     }
 
@@ -332,7 +338,14 @@ pub(crate) fn verify_unbounded_ray(
         if ray_row_vacuous(scales.a_rows[i], b_ext[i], is_eq_ext[i]) {
             continue;
         }
-        if (a_dx[i] + ds[i]).abs() > dot_tol(scales.a_rows[i], dx1) + DETECT_REL_EPS * ds1 {
+        // A large slack in another row cannot justify leaving this row
+        // or a finite bound. Check the direction itself before the slack.
+        let row_tol = dot_tol(scales.a_rows[i], dx1);
+        let violation = if is_eq_ext[i] { a_dx[i].abs() } else { a_dx[i] };
+        if !row_tol.is_finite() || !violation.is_finite() || violation > row_tol {
+            return false;
+        }
+        if (a_dx[i] + ds[i]).abs() > row_tol + DETECT_REL_EPS * ds1 {
             return false;
         }
         if !is_eq_ext[i] && ds[i] < -ds_sign_tol {
@@ -378,12 +391,39 @@ pub(crate) fn base_point_primal_feasible(
     (0..a_ext.nrows()).all(|i| {
         let tol = dot_tol(scales.a_rows[i], x1) + DETECT_REL_EPS * b_ext[i].abs();
         let viol = a_x[i] - b_ext[i];
+        if !viol.is_finite() || !tol.is_finite() {
+            return false;
+        }
         if is_eq_ext[i] {
             viol.abs() <= tol
         } else {
             viol <= tol
         }
     })
+}
+
+/// Validate a mapped payload against its destination model. Reconstruct
+/// inequality slack motion there; equality rows must have zero motion.
+pub(crate) fn verified_ray_payload(
+    problem: &QpProblem,
+    ray: RayCertificate,
+) -> Option<RayCertificate> {
+    if ray.direction.len() != problem.num_vars
+        || ray.base_point.len() != problem.num_vars
+        || !l1(&ray.direction).is_finite()
+        || !l1(&ray.base_point).is_finite()
+    {
+        return None;
+    }
+    let (a, b, _, _, _, eq) = super::kkt::build_extended_constraints(problem);
+    let scales = DetectionScales::compute(problem, &a, &b);
+    let mut ds = a.mat_vec_mul(&ray.direction).ok()?;
+    for (v, &is_eq) in ds.iter_mut().zip(&eq) {
+        *v = if is_eq { 0. } else { -*v };
+    }
+    (verify_unbounded_ray(&ray.direction, &ds, problem, &a, &b, &eq, &scales)
+        && base_point_primal_feasible(&ray.base_point, &a, &b, &eq, &scales))
+    .then_some(ray)
 }
 
 /// 検出器受理時に求める独立 Farkas 証明: 方向 dy を**拡張系全体**
@@ -642,6 +682,79 @@ mod tests {
         let (a_ext, b_ext, _m_ext, _m_orig, _n_lb, is_eq_ext) = build_extended_constraints(problem);
         let scales = DetectionScales::compute(problem, &a_ext, &b_ext);
         (a_ext, b_ext, is_eq_ext, scales)
+    }
+
+    #[test]
+    fn verify_ray_rejects_bound_or_row_exit_hidden_by_another_slack() {
+        // min -x with x <= 1 (or x = 1) is bounded below by -1. The
+        // unrelated row -1e12 y <= 0 cannot authorize a positive dx.
+        let free = (f64::NEG_INFINITY, f64::INFINITY);
+        for (kind, bound, ds) in [
+            (Some(crate::problem::ConstraintType::Eq), free, 0.),
+            (Some(crate::problem::ConstraintType::Le), free, -1.),
+            (None, (f64::NEG_INFINITY, 1.), -1.),
+        ] {
+            let mut rows = vec![crate::problem::ConstraintType::Le];
+            let mut rhs = vec![0.];
+            let a = if let Some(ct) = kind {
+                rows.push(ct);
+                rhs.push(1.);
+                CscMatrix::from_triplets(&[0, 1], &[1, 0], &[-1e12, 1.], 2, 2).unwrap()
+            } else {
+                CscMatrix::from_triplets(&[0], &[1], &[-1e12], 1, 2).unwrap()
+            };
+            let p = QpProblem::new(
+                CscMatrix::new(2, 2),
+                vec![-1., 0.],
+                a,
+                rhs,
+                vec![bound, free],
+                rows,
+            )
+            .unwrap();
+            let (a, b, eq, scales) = lp_like(&p);
+            assert!(!verify_unbounded_ray(
+                &[1., 1.],
+                &[1e12, ds],
+                &p,
+                &a,
+                &b,
+                &eq,
+                &scales
+            ));
+        }
+    }
+
+    #[test]
+    fn verify_ray_rejects_bound_or_row_exit_with_zero_or_tiny_equality() {
+        // 0x=1 is impossible; 1e-30 x=0 fixes x=0. Neither allows d=1.
+        for (a, rhs) in [
+            (CscMatrix::new(1, 1), 1.),
+            (
+                CscMatrix::from_raw_parts(1, 1, vec![0, 1], vec![0], vec![1e-30]),
+                0.,
+            ),
+        ] {
+            let p = QpProblem::new(
+                CscMatrix::new(1, 1),
+                vec![-1.],
+                a,
+                vec![rhs],
+                vec![(f64::NEG_INFINITY, f64::INFINITY)],
+                vec![crate::problem::ConstraintType::Eq],
+            )
+            .unwrap();
+            let (a, b, eq, scales) = lp_like(&p);
+            assert!(!verify_unbounded_ray(
+                &[1.],
+                &[0.],
+                &p,
+                &a,
+                &b,
+                &eq,
+                &scales
+            ));
+        }
     }
 
     /// 真 ray が通る: min -x₁ (s.t. x₂ ≥ 0 のみ)。dx = e₁ は実行可能性を保ち

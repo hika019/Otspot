@@ -54,72 +54,50 @@ pub(crate) fn build_extended_constraints(
         .count();
     let m_ext = m + n_lb + n_ub;
 
-    let mut rows: Vec<usize> = Vec::new();
-    let mut cols: Vec<usize> = Vec::new();
-    let mut vals: Vec<f64> = Vec::new();
-    let mut b_ext = Vec::with_capacity(m_ext);
-    let mut is_eq_ext = Vec::with_capacity(m_ext);
-
-    for col in 0..n {
-        for k in problem.a.col_ptr()[col]..problem.a.col_ptr()[col + 1] {
-            let row = problem.a.row_ind()[k];
-            let sign = if problem.constraint_types[row] == ConstraintType::Ge {
-                -1.0
-            } else {
-                1.0
-            };
-            rows.push(row);
-            cols.push(col);
-            vals.push(problem.a.values()[k] * sign);
-        }
+    // Copy the original CSC without a second drop tolerance. Bound rows
+    // follow every original row, so adding them preserves column order.
+    let nnz = problem.a.nnz() + n_lb + n_ub;
+    let mut rows = Vec::with_capacity(nnz);
+    let mut vals = Vec::with_capacity(nnz);
+    let mut ptr = Vec::with_capacity(n + 1);
+    let mut b_ext = vec![0.; m_ext];
+    let mut is_eq_ext = vec![false; m_ext];
+    for (i, &ct) in problem.constraint_types.iter().enumerate() {
+        b_ext[i] = if ct == ConstraintType::Ge {
+            -problem.b[i]
+        } else {
+            problem.b[i]
+        };
+        is_eq_ext[i] = ct == ConstraintType::Eq;
     }
-    for i in 0..m {
-        match problem.constraint_types[i] {
-            ConstraintType::Eq => {
-                b_ext.push(problem.b[i]);
-                is_eq_ext.push(true);
-            }
-            ConstraintType::Le => {
-                b_ext.push(problem.b[i]);
-                is_eq_ext.push(false);
-            }
-            ConstraintType::Ge => {
-                b_ext.push(-problem.b[i]);
-                is_eq_ext.push(false);
-            }
-        }
-    }
-
-    // x_j ≥ lb_j → -x_j ≤ -lb_j
     let mut lb_row = m;
-    for (j, &(lb, _)) in problem.bounds.iter().enumerate() {
+    let mut ub_row = m + n_lb;
+    ptr.push(0);
+    for (j, &(lb, ub)) in problem.bounds.iter().enumerate() {
+        let (indices, coefficients) = problem.a.column(j);
+        for (&i, &v) in indices.iter().zip(coefficients) {
+            rows.push(i);
+            vals.push(if problem.constraint_types[i] == ConstraintType::Ge {
+                -v
+            } else {
+                v
+            });
+        }
         if lb.is_finite() {
             rows.push(lb_row);
-            cols.push(j);
-            vals.push(-1.0);
-            b_ext.push(-lb);
-            is_eq_ext.push(false);
+            vals.push(-1.);
+            b_ext[lb_row] = -lb;
             lb_row += 1;
         }
-    }
-
-    let mut ub_row = m + n_lb;
-    for (j, &(_, ub)) in problem.bounds.iter().enumerate() {
         if ub.is_finite() {
             rows.push(ub_row);
-            cols.push(j);
-            vals.push(1.0);
-            b_ext.push(ub);
-            is_eq_ext.push(false);
+            vals.push(1.);
+            b_ext[ub_row] = ub;
             ub_row += 1;
         }
+        ptr.push(rows.len());
     }
-
-    let a_ext = if m_ext == 0 || rows.is_empty() {
-        CscMatrix::new(0, n)
-    } else {
-        CscMatrix::from_triplets(&rows, &cols, &vals, m_ext, n).unwrap()
-    };
+    let a_ext = CscMatrix::from_raw_parts(m_ext, n, ptr, rows, vals);
 
     (a_ext, b_ext, m_ext, m, n_lb, is_eq_ext)
 }
