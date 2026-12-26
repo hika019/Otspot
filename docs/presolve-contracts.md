@@ -210,3 +210,100 @@ release + parallel、1スレッド、eps=1e-6、timeout=1000 s。合成問題は
 Maros の GENHS28、HS52、HS76、QADLITTL、QAFIRO、QPCBLEND を jobs=6 で各1回測定した。
 変更前後とも6/6 PASS、各問の表示目的値・主双対残差・反復数が一致し、計82反復、82回の因子化。求解合計は 15.300 → 12.938 ms。
 v0.7.7 の既存138問計測中の同6問は6/6 PASS、82反復、約16 ms。短時間かつ実行集団も異なるため速度差の根拠には用いない。
+
+## 局所変更後の伝播と中断
+
+[#127 の設計判断](https://github.com/hika019/Otspot/issues/127#issuecomment-7347239801) に従い、
+[LinearRows](../otspot-core/src/mip/presolve.rs) が行リストと列から行への索引を 1 回の走査で構築する。
+[探索](../otspot-core/src/mip/mod.rs) では親の伝播後に境界が変わった列を初期集合にする。
+探索中は行列を共有し、変更した境界を行の索引に書き込まない。根や差分が不明な場合は全行を走査する。
+[差分を作る側の契約](architecture.md) は、分枝に加えて reduced cost による固定も含む。
+行列そのものを変えた場合は索引を再構築する。
+
+`ae96caef` で [検査用コード](../scripts/presolve127.rs) を一時コピーに加え、独立な 256 組の
+二値変数 a,b,c,d に各 3 本の等式 a=b、b=c、c=d を課した。計 1,024 変数、768 行、1,536 非零。
+各組の任意の 1 変数を固定すると、同じ組の 4 変数は全て同じ値を取り、他の組は 0 と 1 の両方を取れる。
+この手計算を基準に、局所変更 256 通りと全組同時変更 1 通り、正順・逆順、全走査・差分の 1,028 通りを照合した。
+各回、2 行目の処理直前に取消を入れ、`Interrupted` を確認して同じ入力から再実行した。
+
+中断 1,028 件と再実行 1,028 件は全て期待通りで、検査全体は 0.241 秒。
+次の表は行順ごとの再実行分の合計。正順・逆順で集計値が一致した。
+
+| 境界変更 | 全走査の行数 | 差分の行数 | 全走査の非零数 | 差分の非零数 |
+|---|---:|---:|---:|---:|
+| 1 組ずつ、256 回 | 540,672 | 1,536 | 1,081,344 | 3,072 |
+| 256 組同時、1 回 | 3,072 | 3,072 | 6,144 | 6,144 |
+
+非零数は調べた行に含まれる係数の延べ数。中断した側は集計から除く。各行順で行リストと索引の構築は各 1 回。
+この小さな連結成分では手計算の境界に到達した。一般に反復上限に達したときは全走査と差分の境界一致を要求しない。
+[整数点の全列挙と中断の検査](../otspot-core/src/mip/presolve.rs)、
+[QP の単独列の消去順と中断時の履歴破棄](../otspot-core/src/presolve/qp_transforms/tests_per_step.rs) も含め、下記の 183 件は全て合格した（2.905 秒）。
+この比較は行の再訪量を対象とする。全ルールの個別予算、探索全体の時間、割当量や RSS の改善までは示さない。
+
+次の手順はリポジトリのルートで実行する。計数器はプロセス全体で共有するため nextest で検査を隔離する。
+
+```bash
+set -euo pipefail
+d=$(mktemp -d /tmp/opencode/propagation127.XXXXXXXX)
+git archive HEAD Cargo.toml Cargo.lock rust-toolchain.toml src otspot-{core,num,io,model,dev,py} | tar x -C "$d"
+ln -s "$PWD/data" "$d/data"
+cat scripts/presolve127.rs >> "$d/otspot-core/src/mip/presolve.rs"
+(cd "$d" && cargo nextest run --release --features parallel -p otspot-core --lib \
+  -E 'test(propagation127) | test(presolve::qp_transforms) | test(mip::presolve::) | test(qp_phase2::) | test(mip::root_presolve::)' --no-capture)
+```
+
+## 探索全体での差分伝播（#127）
+
+[固定した MILP 6 問](evaluation-178/inputs.csv) について、`ae96caef` の探索ノードで
+[境界伝播に渡す変更列](../otspot-core/src/mip/mod.rs) だけを切り替えた。全走査では毎回 `None`、
+現行方式では変更列を渡し、変更が広範囲に及べば全走査に戻す。変更列の収集・索引の構築費は両方に含む。
+[作業コピーの計装](../scripts/presolve127.sh) は両方式で同じ実行ファイルを使用し、計測後に解を出力する。
+release parallel、1 ジョブ、1 スレッド、eps 1e−6、内部 1,000 秒、外部 1,300 秒、12 GiB。
+6 問を一巡する順に、全走査と現行、現行と全走査、全走査と現行を各 1 回測る。
+
+[独立検査](../scripts/presolve127.py) は元の MPS の SHA-256 を確認し、出力された各 f64 の値を有理数で検査する。
+全行、上下限、整数性、参照目的値との絶対誤差、表示目的値の誤差の最大を `error` とした（許容差 1e−6）。
+整数に丸めた点には厳密な可行性と最適値への一致を要求する。容量制約の 2 問では各変数の個数を順に列挙する
+動的計画法で最小費用を計算した。被覆の 4 問では各被覆行を重み 1 で加え、各列の係数がその費用以下であることから
+下界を得る。いずれも保存済みの参照値と一致した。分枝限定木の個別の枝刈りはこの検査の対象外。
+
+[解ベクトルを含む全 36 回](evaluation-180/propagation.csv) で Optimal。各問の解は 6 回とも同一で、
+上の誤差は全て 0。時間切れと OOM kill はいずれも 0 件。実行ファイルの SHA-256 は
+`06aad6c60d54321a71c13347c5569b285fb8e0726ae3e884130eba092ed70876`。
+各問の 3 回の中央値を合計した。ピークだけは各方式 18 回の最大値を示す。
+
+| 指標 | 全走査 | 現行 |
+|---|---:|---:|
+| 探索ノード / 緩和 LP 反復 | 81 / 5,116 | 81 / 5,116 |
+| 伝播呼び出し / 訪問行 | 82 / 3,496 | 82 / 820 |
+| 訪問非零数 | 18,758 | 4,841 |
+| 伝播時間 μs | 605 | 179 |
+| 求解全体 ms | 99.952 | 99.268 |
+| プロセス経過 ms | 234 | 235 |
+| 累積割当 B / 回数 | 71,823,926 / 179,233 | 71,781,266 / 179,284 |
+| RSS ピーク B | 14,151,680 | 14,024,704 |
+| cgroup ピーク B | 9,469,952 | 9,474,048 |
+
+訪問非零数は 74.2% 減った。差が出たのは `medium_s1`（845 → 200）と `large_s1`（15,810 → 2,538）。
+容量制約が 1 行だけの 2 問、探索が 1 ノードで終わる 2 問では同数だった。
+伝播の時間は各呼び出しで μs 未満を切り捨てる。累積割当は読み込みと方式名の取得も含み、
+`seeded` は `full` より 2 B 長い。RSS には計測側のメモリも含み得る。
+6 問一巡の経過時間は全走査が 235、228、234 ms、現行が 223、234、241 ms。
+局所変更では既存の差分方式を維持する。全探索の時間や RSS に一貫した利得は確認できず、
+この結果から他の変換への個別予算導入や常時差分化は判断しない。
+
+再現時はリポジトリのルートから次を実行する。最初のブロックで保存した 36 件の解を照合できる。時間やメモリの再計測には次のブロックも実行する。
+
+```bash
+set -euo pipefail
+d=$(mktemp -d /tmp/opencode/milp127.XXXXXXXX)
+git archive 99c2c227 scripts | tar x -C "$d"
+python3 "$d/scripts/gen_measure_mvp.py" --tier ci --family milp --out-root "$d/mvp" --verify
+python3 scripts/presolve127.py docs/evaluation-180/propagation.csv "$d/mvp" > "$d/check.csv"
+cmp docs/evaluation-180/propagation.csv "$d/check.csv"
+```
+
+```bash
+bash scripts/presolve127.sh prepare "$d/ab" ae96caef
+bash scripts/presolve127.sh run "$d/ab" "$d/mvp"
+```

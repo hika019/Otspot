@@ -1,0 +1,148 @@
+{
+  "previous_manifest": "cumulative.json",
+  "started_utc": "Sat Dec 26 15:00:05 UTC 2026",
+  "inputs_sha256": "ba0bbe6e33f886e3d97a6bc06a18f3be3c9096994c9fe4f77afd80086403db2c",
+  "pinned_manifest_sha256": "f3d6feebf3002f1c142124b7bc7dbeffd4feda4231cd03a568f5bf2af5622ab2",
+  "source_harness": "646db107dc2eb503385fbc504b685a1b43742941",
+  "retained_baseline_and_tag_start_utc": "Sat Dec 26 14:53:23 UTC 2026",
+  "revisions": {
+    "baseline": {
+      "commit": "0d3deac0aa5645074eb3827588486a295a2d5593",
+      "cargo_lock": "0147cb1943a0d9390c7caf0065b60cd3e0711ae1de78a22e0afcfa4ce2a5b4f5",
+      "binary": {
+        "milp_solve": "2293c2ab51877094bfb268471faa5320bd5b3be834818014a40ec2dcbee011e3",
+        "qps_benchmark": "523cf80b4e606327aa5844919e65ea4bab2bd3992add57bab8031e12011a2742",
+        "solve_cbf": "b2bb501bce550f2fa95bdbb7f8eb989dbd7a9a6ab065e2e6dbfda4ff375d397a"
+      }
+    },
+    "current": {
+      "commit": "2048ccf41c5037188c72ab17a7b247bc658efb02",
+      "cargo_lock": "1591d4ded03eab577c6f019adbd6a00b60bb8effe32f907b5014679ce06e8439",
+      "binary": {
+        "milp_solve": "b6784eac1b5eccec640e6bdcc61b0ff5ae060ea425ae15fb328a7dee95326582",
+        "qps_benchmark": "c95d72a3e7f7cd6bc9a115f8d06857f63314a191c926d7f8a30fe095ce3a5356",
+        "solve_cbf": "5769b6889e94c4f666dbe6de53785591b790de9144e0e377cce8a08907d36aec"
+      }
+    },
+    "tag": {
+      "commit": "897e05679908f41ea298d6e48c69d2ebeeb252ea",
+      "cargo_lock": "ac3f553120af53ef4b7aa5892f3afdcce4e3b0ac531a0bafcd6a1399069b0cdf",
+      "binary": {
+        "milp_solve": "9ca3fde892a251b82031e19f4f09346276fd45019cba79e0132dec7ea99f21b8",
+        "qps_benchmark": "6205110249d3da7b2247362bd8820e7b592cbc5dcd1918210354c0525257143f",
+        "solve_cbf": "634a4bb28f67658269ea4f6849c54116ba53b00a00901a35aec07bf7a0116222"
+      }
+    }
+  },
+  "options": {
+    "profile": "release",
+    "features": [
+      "parallel"
+    ],
+    "jobs": 1,
+    "threads_mvp": 1,
+    "env": {
+      "RAYON_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_CORETYPE": "NEHALEM"
+    },
+    "eps": 1e-06,
+    "mvp_timeout_s": 1000,
+    "mvp_external_s": 1300,
+    "conic_external_s": 1000,
+    "kill_after_s": 10,
+    "memory_max_bytes": 12884901888,
+    "mvp_objective_rel": 1e-05,
+    "conic_objective_rel": 0.0001,
+    "conic_objective_abs": 1e-07,
+    "conic_certificate_eps": 1e-06,
+    "conic_oracle_timeout_s": 180,
+    "poll_interval_ms": 20
+  },
+  "environment": {
+    "os": "Ubuntu 24.04.4 LTS",
+    "kernel": "6.8.0-155-generic",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 5500GT with Radeon Graphics",
+    "cores": 8,
+    "mem_bytes": 20971290624,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "systemd": "systemd 255 (255.4-1ubuntu8.18)",
+    "python": "3.12.3",
+    "packages": {
+      "numpy": "2.4.6",
+      "scipy": "1.17.1",
+      "cvxpy": "1.9.1",
+      "clarabel": "0.11.1"
+    }
+  },
+  "exits": [
+    [
+      "baseline",
+      "mvp",
+      0
+    ],
+    [
+      "baseline",
+      "schema",
+      0
+    ],
+    [
+      "baseline",
+      "conic",
+      0
+    ],
+    [
+      "tag",
+      "mvp",
+      0
+    ],
+    [
+      "tag",
+      "schema",
+      1
+    ],
+    [
+      "tag",
+      "conic",
+      0
+    ],
+    [
+      "baseline",
+      "cert",
+      1
+    ],
+    [
+      "baseline",
+      "holdout",
+      0
+    ],
+    [
+      "current",
+      "mvp",
+      0
+    ],
+    [
+      "current",
+      "schema",
+      0
+    ],
+    [
+      "current",
+      "conic",
+      0
+    ],
+    [
+      "current",
+      "cert",
+      0
+    ],
+    [
+      "current",
+      "holdout",
+      0
+    ]
+  ]
+}
