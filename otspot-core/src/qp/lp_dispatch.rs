@@ -29,6 +29,7 @@ use super::QpProblem;
 // as if it returned Timeout with a reduced-space solution, bypassing wall-clock.
 #[cfg(test)]
 thread_local! {
+    static RETRY_INPUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static INJECT_REDUCED_TIMEOUT_QP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -317,7 +318,8 @@ fn solve_reduced_lp_from_qp(
         if postsolved_lp_needs_direct_retry(&lifted, original_lp, options)
             && options.stop_status().is_none()
         {
-            let keep_lifted = lifted.clone();
+            #[cfg(test)]
+            RETRY_INPUT.set(Some(lifted.solution.as_ptr() as usize));
             let mut fallback_opts = options.clone();
             fallback_opts.presolve = false;
             fallback_opts.warm_start = None;
@@ -338,7 +340,6 @@ fn solve_reduced_lp_from_qp(
                 }
                 return fallback;
             }
-            lifted = keep_lifted;
         }
         add_qp_obj_offset(&mut lifted, qp_obj_offset);
         return lifted;
@@ -1046,6 +1047,39 @@ mod tests {
         let ctypes = vec![crate::problem::ConstraintType::Eq; m];
         let bounds = vec![(0.0_f64, f64::INFINITY); n];
         LpProblem::new_general(c, a, b, ctypes, bounds, None).unwrap()
+    }
+
+    #[test]
+    fn lp_reuse_failed_retry_keeps_lifted_storage_and_offset() {
+        // Simulate inaccurate reduction: x+y=2 is optimal for the reduced LP,
+        // but the original needs x+y=3 (repairable) or -1 (impossible).
+        let reduced = eq_lp_fixture(2, 1);
+        for rhs in [3., -1.] {
+            let mut original = reduced.clone();
+            original.b[0] = rhs;
+            RETRY_INPUT.set(None);
+            let result = solve_reduced_lp_from_qp(
+                &original,
+                7.,
+                presolve::transforms::PresolveResult::no_reduction(&reduced),
+                &SolverOptions::default().for_solve(),
+                13,
+            );
+            let addr = RETRY_INPUT.get().expect("must attempt original LP");
+            assert_eq!(result.timing_breakdown.unwrap().presolve_us, 13);
+            let sum = result.solution.iter().sum::<f64>();
+            assert_eq!(result.objective, sum + 7.);
+            assert_eq!(result.stats.route, SolveRoute::LpForwardedFromQp);
+            if rhs > 0. {
+                assert_eq!(result.status, SolveStatus::Optimal);
+                assert_eq!(sum, 3.);
+            } else {
+                // The diagnostic point is not feasible for the original LP.
+                assert_eq!(result.status, SolveStatus::Stalled);
+                assert_eq!(sum, 2.);
+                assert_eq!(result.solution.as_ptr() as usize, addr);
+            }
+        }
     }
 
     /// 非有限な解を持つ point は postsolve 前原空間ゲートを通過できない契約の
