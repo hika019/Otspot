@@ -161,7 +161,7 @@ cp "${CARGO_TARGET_DIR:-target}/release/examples/solve_cbf" "$again/cumulative/b
 |---|---|
 | #125 実行予算 | [#219](https://github.com/hika019/Otspot/pull/219) までの [呼び出し元監査と経路別テスト](../kkt-context-contracts.md#求解経路別の監査) を採用。非凸 QCQP は根の境界伝播にも停止を伝える。予算は求解反復と明示的に予約した領域に適用される。長い行の途中の即時停止や RSS 全体の上限は保証しない。 |
 | #126 数値計算 | [HS76 の実因子の検算](../kkt-context-contracts.md#hs76-の因子化と求解の誤差分離) では、自然順にすると絶対残差は小さくなるが、正則化系のノルム別後退誤差は大きくなる。順序の一律変更は見送る。KKT の反復法 MINRES は [#192](https://github.com/hika019/Otspot/pull/192) で削除済み。 |
-| #127 前処理 | [局所変更後の伝播](../presolve-contracts.md#局所変更後の伝播と中断) と [探索全体](../presolve-contracts.md#探索全体での差分伝播127) で訪問非零数を削減。全体の時間と RSS の利得は未確認。[QPILOTNO の退行](../investigations/issue218/report.md) では固定列の厳密検査を外すと許容誤差内になる例があるが、元の等式と境界に微小な矛盾がある。検査を維持する。`21ef1635` で 176 反復後に STALLED となった事例は固定集合の外にある。拡大系での LDL 再試行により、[別の検査](https://github.com/hika019/Otspot/commit/1b35c51d) で 119 反復での合格を確認した。 |
+| #127 前処理 | [局所変更後の伝播](../presolve-contracts.md#局所変更後の伝播と中断) と [探索全体](../presolve-contracts.md#探索全体での差分伝播127) で訪問非零数を削減。全体の時間と RSS の利得は未確認。[QPILOTNO の退行](../investigations/issue218/report.md) では固定列の厳密検査を外すと許容誤差内になる例があるが、元の等式と境界に微小な矛盾がある。検査を維持する。`21ef1635` で 176 反復後に STALLED となった事例は固定集合の外にある。[拡大系で LDL を再試行した結果](https://github.com/hika019/Otspot/blob/1b96dfb0a3a1ee1bec715d6fa6694faf06fb14da/docs/investigations/issue218/report.md#再現と検算)、119 反復で合格した。 |
 | 整数探索の証明 | [#222](https://github.com/hika019/Otspot/pull/222) で連続緩和が非有界のときに、整数実行可能点と改善方向の両方を検証する。[反例と対照](../../otspot-core/src/mip/tests.rs) は自由整数 x,y に対する 2x+2y=1 と 2x+2y=2。追加検証の費用は初回の MILP 比較に含まれない。 |
 
 初回監査で保留した 2 案も区別する。`7890448c` は [Schur の BTreeMap](../../otspot-core/src/qp/ipm_core/kkt.rs) を
