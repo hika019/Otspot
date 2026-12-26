@@ -1,6 +1,7 @@
 # AGENTS.md
 
 エージェント向けメモ。運用規約の一次ソースは `CLAUDE.md` (編集にはユーザの明示許可が必要)。ベンチ実行・バグ調査・リリース・セッション復旧の着手前に必ず `.claude/skills/{bench,bug-frontier,release,session-recovery}/SKILL.md` を読む。
+PR の作成・更新（追加 push、本文・マージ先の変更を含む）に着手する前に必ず [PR と issue の完了判定](.claude/skills/pr/SKILL.md) を読む。
 
 ## 構成
 
