@@ -1,19 +1,12 @@
 //! Routes continuous QCQP (`QpProblem` with non-empty `quadratic_constraints`)
 //! to the conic solver stack.
 //!
-//! Convexity is screened by the conic bridge itself, not reimplemented
-//! here: [`conic::solve_qp_problem_as_qcqp`] rejects nonconvex problems
-//! (`NotSupported`, via Cholesky on `P0`/`Pi` or a quadratic `>=`/`=`
-//! constraint). This is **not a convexity proof**: the bridge's Cholesky
-//! clamps pivots in a small jitter band, so a slightly indefinite matrix
-//! can pass as "convex" (reported via `QcqpResult::convexity_unproven`).
-//! The route accepts the convex-bridge result only when exact **and**
-//! clean (`is_clean_convex_outcome`); everything else falls back to
-//! the spatial (McCormick) branch-and-bound solver (sound for convex
-//! too); a clamp-free `Timeout` never falls back (retrying past the
-//! deadline doubles the time spent). `QpProblem` itself carries no
-//! integrality info ([`crate::mip::MiqpProblem`] layers `integer_vars`
-//! on top instead), so this module only ever sees continuous problems.
+//! The bridge screens the objective and inequalities (negating >= rows).
+//! Quadratic equalities and failed Cholesky checks go to spatial search.
+//! Clamped pivots cannot certify the original problem, so automatic dispatch
+//! skips that approximate SOCP. Only clean outcomes end the convex attempt.
+//! `QpProblem` itself carries no integrality info ([`crate::mip::MiqpProblem`]
+//! layers `integer_vars` on top instead), so this module only sees continuous problems.
 
 use crate::conic::{
     self, qcqp_matrix_to_csc, ConicOptions, GQuadConstraint, GlobalOptions, GlobalResult,
@@ -80,16 +73,18 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
     let options = scoped.as_ref();
     let c_opts = conic_options(options);
 
-    // The convex-bridge conic IPM checks `options.cancel_flag` every
-    // iteration via `ConicOptions::cancel_flag`/`stop_requested` (same
-    // convention as the LP/QP routes' `external_stop_requested`), so a flag
-    // already set or fired during that attempt surfaces as `Timeout` from
-    // `convex` below without any extra handling here.
-    let convex =
-        conic::solve_qp_problem_as_qcqp_in_context(problem, &c_opts, options.kkt_context());
-    if convex.status == SolveStatus::ResourceExhausted || is_clean_convex_outcome(&convex) {
-        return qcqp_result_to_solver_result(convex, problem.obj_offset);
-    }
+    let rejected = match conic::solve_qp_problem_as_qcqp_in_context(
+        problem,
+        &c_opts,
+        options.kkt_context(),
+        conic::BridgeUse::Automatic,
+    ) {
+        Some(r) if r.status == SolveStatus::ResourceExhausted || is_clean_convex_outcome(&r) => {
+            return qcqp_result_to_solver_result(r, problem.obj_offset);
+        }
+        Some(r) => matches!(r.status, SolveStatus::NotSupported(_)),
+        None => false,
+    };
 
     let g_opts = global_options(options);
     let prepared = prepare_root(problem, g_opts.feas_tol, options);
@@ -106,7 +101,7 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
             // bridge-rejected problem; for a bridge numerical failure, report
             // NumericalError rather than fabricating a result from the
             // failed convexified solve.
-            return if matches!(convex.status, SolveStatus::NotSupported(_)) {
+            return if rejected {
                 SolverResult::not_supported(e)
             } else {
                 SolverResult::numerical_error()
