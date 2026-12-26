@@ -18,7 +18,7 @@ build() {
     )
 }
 build baseline 0d3deac0aa5645074eb3827588486a295a2d5593
-build current eedaa1f30e3c123c2fb6aeae1c166c4791411f5e
+build current "${1:-eedaa1f30e3c123c2fb6aeae1c166c4791411f5e}"
 build tag 897e05679908f41ea298d6e48c69d2ebeeb252ea
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=1
 # Recreate #178 using its original oracle, including exact reference values.
