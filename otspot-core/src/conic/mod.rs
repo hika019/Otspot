@@ -28,11 +28,13 @@ pub use nonconvex::{
     NonconvexQcqp,
 };
 pub(crate) use nonconvex::{solve_projected_compact_qcqp, CompactRow, GlobalProblem};
+#[doc(hidden)]
+pub use qcqp::try_convex_qcqp;
 pub use qcqp::{
     qcqp_from_qp_problem, solve_qcqp, solve_qcqp_with_context, solve_qp_problem_as_qcqp,
     solve_qp_problem_as_qcqp_with_context, to_conic, QcqpProblem, QcqpResult, QuadConstraint,
 };
-pub(crate) use qcqp::{qcqp_matrix_to_csc, solve_qp_problem_as_qcqp_in_context};
+pub(crate) use qcqp::{qcqp_matrix_to_csc, solve_qp_problem_as_qcqp_in_context, BridgeUse};
 pub(crate) use qcqp_classify::effective_rows;
 pub use qcqp_classify::{
     classify_bound_requirements, effective_bound_requirement, require_finite_bounds,

@@ -531,24 +531,78 @@ pub fn solve_qcqp_with_context(
     opts: &ConicOptions,
     parent: &otspot_num::SolveContext,
 ) -> QcqpResult {
+    solve_qcqp_bridge(qp, opts, parent, BridgeUse::Explicit)
+        .expect("the explicit QCQP API also solves clamped reformulations")
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BridgeUse {
+    Explicit,
+    Automatic,
+}
+
+/// Model shares the automatic router's rule: a clamped factor goes straight
+/// to spatial search. None means that no convex solve was attempted.
+#[doc(hidden)]
+pub fn try_convex_qcqp(
+    qp: &QcqpProblem,
+    opts: &ConicOptions,
+    parent: &otspot_num::SolveContext,
+) -> Option<QcqpResult> {
+    solve_qcqp_bridge(qp, opts, parent, BridgeUse::Automatic)
+}
+
+fn solve_qcqp_bridge(
+    qp: &QcqpProblem,
+    opts: &ConicOptions,
+    parent: &otspot_num::SolveContext,
+    usage: BridgeUse,
+) -> Option<QcqpResult> {
     let control = match opts.admit(parent) {
         Ok(admitted) => admitted,
         Err(status) => {
-            return stopped_qcqp_result(
+            return Some(stopped_qcqp_result(
                 qp.n,
                 validate_dims(qp)
                     .err()
                     .map(SolveStatus::NotSupported)
                     .unwrap_or(status),
-            )
+            ))
         }
     };
-    let (conic, _nvar, convexity_unproven) = match to_conic(qp) {
+    solve_reformulation(
+        to_conic(qp),
+        qp.n,
+        opts,
+        control.kkt_context(),
+        usage,
+        |x| qcqp_objective(qp, x),
+    )
+}
+
+fn solve_reformulation(
+    reformulation: Result<(ConicProblem, usize, bool), String>,
+    n: usize,
+    opts: &ConicOptions,
+    memory: otspot_num::SolveContext,
+    usage: BridgeUse,
+    objective: impl FnOnce(&[f64]) -> f64,
+) -> Option<QcqpResult> {
+    let (conic, _, unproven) = match reformulation {
         Ok(v) => v,
-        Err(e) => return stopped_qcqp_result(qp.n, SolveStatus::NotSupported(e)),
+        Err(e) => return Some(stopped_qcqp_result(n, SolveStatus::NotSupported(e))),
     };
-    let res: ConicResult = super::solve_socp_in_context(&conic, opts, control.kkt_context());
-    project_result(res, qp.n, convexity_unproven, |x| qcqp_objective(qp, x))
+    if unproven && matches!(usage, BridgeUse::Automatic) {
+        if opts.stop_requested() || super::timed_out(&memory) {
+            return Some(stopped_qcqp_result(n, SolveStatus::Timeout));
+        }
+        if memory.remaining_work() == Some(0) {
+            return Some(stopped_qcqp_result(n, SolveStatus::MaxIterations));
+        }
+        return None;
+    }
+    let res = super::solve_socp_in_context(&conic, opts, memory);
+    Some(project_result(res, n, unproven, objective))
 }
 
 fn project_result(
@@ -1130,7 +1184,13 @@ pub fn solve_qp_problem_as_qcqp_with_context(
     parent: &otspot_num::SolveContext,
 ) -> QcqpResult {
     match opts.admit(parent) {
-        Ok(control) => solve_qp_problem_as_qcqp_in_context(src, opts, control.kkt_context()),
+        Ok(control) => solve_qp_problem_as_qcqp_in_context(
+            src,
+            opts,
+            control.kkt_context(),
+            BridgeUse::Explicit,
+        )
+        .expect("the explicit QCQP API also solves clamped reformulations"),
         Err(status) => stopped_qcqp_result(
             src.num_vars,
             src.validate()
@@ -1145,25 +1205,29 @@ pub(crate) fn solve_qp_problem_as_qcqp_in_context(
     src: &QpProblem,
     opts: &ConicOptions,
     memory: otspot_num::SolveContext,
-) -> QcqpResult {
+    usage: BridgeUse,
+) -> Option<QcqpResult> {
     // Same up-front stop check as `solve_qcqp` (PR #25 review INLINE-N): this
     // is the sibling entry point `qp::qcqp_route::solve_qcqp_via_conic`'s
     // convex-bridge attempt calls into, and it runs `qp_problem_to_conic`
     // (the same sparse-Cholesky-and-cone-build cost) unconditionally too.
     if opts.stop_requested() || super::timed_out(&memory) {
-        return stopped_qcqp_result(src.num_vars, SolveStatus::Timeout);
+        return Some(stopped_qcqp_result(src.num_vars, SolveStatus::Timeout));
     }
     if memory.remaining_work() == Some(0) {
-        return stopped_qcqp_result(src.num_vars, SolveStatus::MaxIterations);
+        return Some(stopped_qcqp_result(
+            src.num_vars,
+            SolveStatus::MaxIterations,
+        ));
     }
-    let (conic, _nvar, convexity_unproven) = match qp_problem_to_conic(src) {
-        Ok(v) => v,
-        Err(e) => return stopped_qcqp_result(src.num_vars, SolveStatus::NotSupported(e)),
-    };
-    let res: ConicResult = super::solve_socp_in_context(&conic, opts, memory);
-    project_result(res, src.num_vars, convexity_unproven, |x| {
-        qp_problem_objective(src, x)
-    })
+    solve_reformulation(
+        qp_problem_to_conic(src),
+        src.num_vars,
+        opts,
+        memory,
+        usage,
+        |x| qp_problem_objective(src, x),
+    )
 }
 
 #[cfg(test)]

@@ -400,3 +400,104 @@ fn nonconvex_qcqp_preset_cancel_flag_stops_via_convex_bridge_precheck() {
     assert!(result.stats.deadline_triggered);
     assert_eq!(result.stats.route, SolveRoute::ConicQcqpConvex);
 }
+
+fn clamped_inactive_row() -> QpProblem {
+    // min x in [-1,1] with -1e-10 x² <= 1. The exact optimum is the left endpoint.
+    let mut problem = QpProblem::new(
+        CscMatrix::new(1, 1),
+        vec![1.],
+        CscMatrix::new(1, 1),
+        vec![1.],
+        vec![(-1., 1.)],
+        vec![ConstraintType::Le],
+    )
+    .unwrap();
+    problem
+        .set_quadratic_constraints(vec![QcqpMatrix {
+            n: 1,
+            triplets: vec![(0, 0, -2e-10)],
+        }])
+        .unwrap();
+    problem
+}
+
+#[test]
+fn clamped_auto_route_preserves_work_for_the_spatial_solver() {
+    use crate::conic::{solve_global_qcqp_with_context, ConicOptions, GlobalOptions};
+    use otspot_num::{ScopeBudget, SolveContext};
+    let problem = clamped_inactive_row();
+    let raw = qcqp_route::build_nonconvex_raw(&problem).unwrap();
+    let opts = SolverOptions::default();
+    let eps = opts.ipm_eps();
+    // Six units fit the spatial solve alone, but not an extra approximate SOCP.
+    let budget = ScopeBudget::new().with_work_limit(6);
+    let reference = SolveContext::root(budget.clone());
+    let global = solve_global_qcqp_with_context(
+        &raw,
+        &ConicOptions {
+            tol: eps,
+            ..Default::default()
+        },
+        &GlobalOptions {
+            gap_tol: eps,
+            feas_tol: eps,
+            ..Default::default()
+        },
+        None,
+        &reference,
+    );
+    assert_eq!(global.status, SolveStatus::Optimal);
+    assert!((global.objective + 1.).abs() < eps);
+    let parent = SolveContext::root(budget);
+    let result = solve_qp_with(&problem, &opts.with_context(&parent).unwrap());
+    assert_eq!(result.status, SolveStatus::Optimal);
+    assert_eq!(result.stats.route, SolveRoute::ConicQcqpNonconvex);
+    assert!((result.objective + 1.).abs() < eps);
+    assert_eq!(parent.work_used(), reference.work_used());
+    assert_eq!(parent.active_workers(), 0);
+    assert_eq!(parent.memory_used_bytes(), 0);
+}
+
+#[test]
+fn clamped_explicit_qcqp_apis_still_return_the_annotated_approximation() {
+    use crate::conic::{qcqp_from_qp_problem, solve_qcqp, solve_qp_problem_as_qcqp, ConicOptions};
+    let p = clamped_inactive_row();
+    let q = qcqp_from_qp_problem(&p).unwrap();
+    let opts = ConicOptions {
+        tol: 1e-6,
+        ..Default::default()
+    };
+    for r in [solve_qcqp(&q, &opts), solve_qp_problem_as_qcqp(&p, &opts)] {
+        assert!(r.convexity_unproven);
+        assert!(r.iterations > 0);
+        assert_eq!(r.status, SolveStatus::Optimal);
+        assert!((r.objective + 1.).abs() < opts.tol);
+    }
+}
+
+#[test]
+fn clamped_model_bridge_skips_ipm_and_obeys_parent_stops() {
+    use crate::conic::{qcqp_from_qp_problem, try_convex_qcqp, ConicOptions};
+    use otspot_num::{ScopeBudget, SolveContext};
+    let q = qcqp_from_qp_problem(&clamped_inactive_row()).unwrap();
+    let parent = SolveContext::root(
+        ScopeBudget::new()
+            .with_work_limit(1)
+            .with_memory_limit_bytes(0),
+    );
+    let run = || try_convex_qcqp(&q, &ConicOptions::default(), &parent);
+    assert!(run().is_none());
+    assert_eq!(parent.work_used(), 0);
+    assert_eq!(parent.active_workers(), 0);
+    parent.charge_work(1).unwrap();
+    assert_eq!(run().unwrap().status, SolveStatus::MaxIterations);
+    parent.cancel();
+    assert_eq!(run().unwrap().status, SolveStatus::Timeout);
+}
+
+#[test]
+fn clamped_unboxed_problem_preserves_numerical_rejection() {
+    let mut p = clamped_inactive_row();
+    p.bounds[0] = (f64::NEG_INFINITY, f64::INFINITY);
+    assert_eq!(solve_qp(&p).status, SolveStatus::NumericalError);
+}
