@@ -210,3 +210,44 @@ release + parallel、1スレッド、eps=1e-6、timeout=1000 s。合成問題は
 Maros の GENHS28、HS52、HS76、QADLITTL、QAFIRO、QPCBLEND を jobs=6 で各1回測定した。
 変更前後とも6/6 PASS、各問の表示目的値・主双対残差・反復数が一致し、計82反復、82回の因子化。求解合計は 15.300 → 12.938 ms。
 v0.7.7 の既存138問計測中の同6問は6/6 PASS、82反復、約16 ms。短時間かつ実行集団も異なるため速度差の根拠には用いない。
+
+## 局所変更後の伝播と中断
+
+[#127 の設計判断](https://github.com/hika019/Otspot/issues/127#issuecomment-7347239801) に従い、
+[LinearRows](../otspot-core/src/mip/presolve.rs) が行リストと列から行への索引を 1 回の走査で構築する。
+[探索](../otspot-core/src/mip/mod.rs) では親の伝播後に境界が変わった列を初期集合にする。
+探索中は行列を共有し、変更した境界を行の索引に書き込まない。根や差分が不明な場合は全行を走査する。
+[差分を作る側の契約](architecture.md) は、分枝に加えて reduced cost による固定も含む。
+行列そのものを変えた場合は索引を再構築する。
+
+`ae96caef` で [検査用コード](../scripts/presolve127.rs) を一時コピーに加え、独立な 256 組の
+二値変数 a,b,c,d に各 3 本の等式 a=b、b=c、c=d を課した。計 1,024 変数、768 行、1,536 非零。
+各組の任意の 1 変数を固定すると、同じ組の 4 変数は全て同じ値を取り、他の組は 0 と 1 の両方を取れる。
+この手計算を基準に、局所変更 256 通りと全組同時変更 1 通り、正順・逆順、全走査・差分の 1,028 通りを照合した。
+各回、2 行目の処理直前に取消を入れ、`Interrupted` を確認して同じ入力から再実行した。
+
+中断 1,028 件と再実行 1,028 件は全て期待通りで、検査全体は 0.241 秒。
+次の表は行順ごとの再実行分の合計。正順・逆順で集計値が一致した。
+
+| 境界変更 | 全走査の行数 | 差分の行数 | 全走査の非零数 | 差分の非零数 |
+|---|---:|---:|---:|---:|
+| 1 組ずつ、256 回 | 540,672 | 1,536 | 1,081,344 | 3,072 |
+| 256 組同時、1 回 | 3,072 | 3,072 | 6,144 | 6,144 |
+
+非零数は調べた行に含まれる係数の延べ数。中断した側は集計から除く。各行順で行リストと索引の構築は各 1 回。
+この小さな連結成分では手計算の境界に到達した。一般に反復上限に達したときは全走査と差分の境界一致を要求しない。
+[整数点の全列挙と中断の検査](../otspot-core/src/mip/presolve.rs)、
+[QP の単独列の消去順と中断時の履歴破棄](../otspot-core/src/presolve/qp_transforms/tests_per_step.rs) も含め、下記の 183 件は全て合格した（2.905 秒）。
+この比較は行の再訪量を対象とする。全ルールの個別予算、探索全体の時間、割当量や RSS の改善までは示さない。
+
+次の手順はリポジトリのルートで実行する。計数器はプロセス全体で共有するため nextest で検査を隔離する。
+
+```bash
+set -euo pipefail
+d=$(mktemp -d /tmp/opencode/propagation127.XXXXXXXX)
+git archive HEAD Cargo.toml Cargo.lock rust-toolchain.toml src otspot-{core,num,io,model,dev,py} | tar x -C "$d"
+ln -s "$PWD/data" "$d/data"
+cat scripts/presolve127.rs >> "$d/otspot-core/src/mip/presolve.rs"
+(cd "$d" && cargo nextest run --release --features parallel -p otspot-core --lib \
+  -E 'test(propagation127) | test(presolve::qp_transforms) | test(mip::presolve::) | test(qp_phase2::) | test(mip::root_presolve::)' --no-capture)
+```

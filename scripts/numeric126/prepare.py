@@ -68,3 +68,35 @@ insert(fac, key, """if use_pre_permuted {
 """ + key)
 append(fac, (here / "snapshot.rs").read_text())
 insert(core / "options.rs", "pub(crate) schur_hint:", "pub schur_hint:")
+
+linalg = out / "otspot-num/src/linalg"
+append(linalg / "ldl.rs", """
+impl LdlFactorizationAmd {
+    pub fn record_factor(&self, name: &str) {
+        let SymbolicCholeskyRaw::Simplicial(s) = self.symbolic.raw() else {
+            panic!("HS76 probe requires simplicial LDL");
+        };
+        let parts: Vec<_> = self.l_values.iter().map(|&v| [v, 0.]).collect();
+        println!("LDL {name} {:?} {:?} {:?} {:?}", self.perm, s.col_ptr(), s.row_idx(), parts);
+    }
+}
+""")
+append(linalg / "ldl_dd.rs", """
+impl LdlFactorizationDdAmd {
+    pub fn record_factor(&self, name: &str) {
+        let mut ptr = vec![0];
+        let mut idx = Vec::new();
+        let mut parts = Vec::new();
+        for j in 0..self.n {
+            idx.push(j);
+            parts.push([self.d[j].hi(), self.d[j].lo()]);
+            for k in self.l_col_ptr[j]..self.l_col_ptr[j + 1] {
+                idx.push(self.l_row_ind[k]);
+                parts.push([self.l_values[k].hi(), self.l_values[k].lo()]);
+            }
+            ptr.push(idx.len());
+        }
+        println!("LDL {name} {:?} {ptr:?} {idx:?} {parts:?}", self.perm);
+    }
+}
+""")

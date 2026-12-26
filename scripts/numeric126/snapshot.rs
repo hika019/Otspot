@@ -22,6 +22,12 @@ fn snapshot(
         pk.to_dense_rows(),
         perm
     );
+    for (name, factor) in [("amd", f), ("natural", &identity), ("dd", &higher)] {
+        match factor {
+            KktFactor::Direct(ldl) => ldl.record_factor(name),
+            KktFactor::DirectDd(ldl) => ldl.record_factor(name),
+        }
+    }
     let mut rhs = ctx.r_d_pmm.to_vec();
     for (i, &r) in ctx.r_p_pmm.iter().enumerate() {
         rhs.push(if ctx.is_eq_ext[i] { r } else { r + ctx.s[i] });
