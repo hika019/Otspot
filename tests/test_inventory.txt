@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3998 testcases, 45 ignored
+# totals: 4002 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -340,6 +340,9 @@ otspot-core	conic::tests::unbounded_lp_detected	active
 otspot-core	conic::tests::zero_q_qp_problem_bridges_to_linear_objective	active
 otspot-core	linalg::tests::ipm_options_control_kkt_memory_budget	active
 otspot-core	linalg::tests::ldl_defaults_match_ipm_precision_and_factor_limit	active
+otspot-core	lp::pipeline_tests::lp_pipeline_never_exports_reduced_ray	active
+otspot-core	lp::pipeline_tests::lp_pipeline_rejects_failed_or_nonfinite_recovery_and_retains_stop_point	active
+otspot-core	lp::pipeline_tests::lp_pipeline_restores_cost_and_fixed_column_once	active
 otspot-core	lp::tests::bigm_nonzero_lb_objective_double_count	active
 otspot-core	lp::tests::bounded_nonzero_lb_objective_correct	active
 otspot-core	lp::tests::demoted_incumbent_keeps_public_objective_offset	active
@@ -1414,7 +1417,7 @@ otspot-core	qp::global::tests::local_kkt_within_catches_componentwise_complement
 otspot-core	qp::global::tests::node_discard_is_conclusive_only_for_infeasible	active
 otspot-core	qp::global::tests::polish_acceptance_rejects_unconverged_status	active
 otspot-core	qp::global::tests::polish_acceptance_rejects_worse_obj	active
-otspot-core	qp::global::tests::polish_deadline_repairs_exhausted_budget	active
+otspot-core	qp::global::tests::polish_deadline_never_renews_the_callers_budget	active
 otspot-core	qp::global::tests::proptest_seed_43b5a909_subbox_duals_recovered	active
 otspot-core	qp::global::tests::proptest_seed_a46bde58_kkt_regression	active
 otspot-core	qp::global::tests::qp_global_finalize_backstop_demotes_cancelled_complete_search	active
@@ -2254,6 +2257,7 @@ otspot-core	simplex::entry::tests::empty_variable_box_is_infeasible_for_all_cons
 otspot-core	simplex::entry::tests::guard_lp_optimal_catches_corrupt_result	active
 otspot-core	simplex::entry::tests::guard_lp_optimal_passthrough_non_optimal	active
 otspot-core	simplex::entry::tests::invalid_options_rejected_at_simplex_entry	active
+otspot-core	simplex::entry::tests::lp_pipeline_cold_retry_stop_keeps_recovered_point	active
 otspot-core	simplex::entry::tests::nonzero_cost_empty_constraint_lp_picks_optimal_bound	active
 otspot-core	simplex::entry::tests::presolve_path_propagates_reduced_solve_stats	active
 otspot-core	simplex::entry::tests::presolve_timeout_solution_never_leaks_reduced_space	active
