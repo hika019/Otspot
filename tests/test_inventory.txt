@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3976 testcases, 45 ignored
+# totals: 3986 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -732,6 +732,12 @@ otspot-core	mip::tests::infinite_objective_incumbent_never_certified_optimal	act
 otspot-core	mip::tests::integer_infeasible_between_consecutive_integers	active
 otspot-core	mip::tests::integer_mask_marks_only_integer_vars	active
 otspot-core	mip::tests::integer_mask_rejects_out_of_range_index	active
+otspot-core	mip::tests::integer_ray_continuous_thirds_admit_exact_points	active
+otspot-core	mip::tests::integer_ray_even_rhs_is_unbounded	active
+otspot-core	mip::tests::integer_ray_mixed_equality_can_be_feasible	active
+otspot-core	mip::tests::integer_ray_odd_cycle_requires_a_split	active
+otspot-core	mip::tests::integer_ray_parity_infeasible	active
+otspot-core	mip::tests::integer_ray_root_substitution_rechecks_original_equation	active
 otspot-core	mip::tests::invalid_options_rejected_at_milp_entry	active
 otspot-core	mip::tests::invalid_options_rejected_at_miqp_entry	active
 otspot-core	mip::tests::knapsack_truncated_has_no_bound_gap_cert	active
@@ -840,6 +846,10 @@ otspot-core	mip::tests_parallel::parallel_search_returns_the_hand_computed_solut
 otspot-core	mip::tests_parallel::parallel_search_stays_within_the_thread_budget	active
 otspot-core	mip::tests_parallel::threads_eq_1_runs_everything_on_the_calling_thread	active
 otspot-core	mip::tests_parallel::worker_statistics_reduce_to_one_coherent_search	active
+otspot-core	mip::unbounded::tests::integer_ray_auxiliary_solves_share_budget_and_cancellation	active
+otspot-core	mip::unbounded::tests::integer_ray_exact_signs_survive_cancellation	active
+otspot-core	mip::unbounded::tests::integer_ray_quadratic_terms_matter	active
+otspot-core	mip::unbounded::tests::integer_ray_rational_candidate_rechecks_bounds_and_rows	active
 otspot-core	options::entry_tests::plain_lp_skips_closed_form_after_work_exhaustion	active
 otspot-core	options::entry_tests::plain_milp_checks_work_before_root_reduction	active
 otspot-core	options::entry_tests::plain_miqp_checks_work_before_root_reduction	active

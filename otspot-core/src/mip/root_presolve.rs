@@ -276,6 +276,37 @@ impl PostsolveMap {
         Some(true)
     }
 
+    pub(super) fn publish_or_rerun(
+        &self,
+        res: &SolverResult,
+        orig: &MilpProblem,
+        options: &SolverOptions,
+        cfg: &MipConfig,
+        stats: MipStats,
+    ) -> (SolverResult, MipStats) {
+        if let Some(mapped) = self.publish(res, orig, cfg.integer_feas_tol) {
+            return (mapped, stats);
+        }
+        let mut remaining = cfg.clone();
+        remaining.max_nodes = cfg.max_nodes.saturating_sub(stats.nodes_processed);
+        // Eliminating every integer can send the reduced LP directly to
+        // the continuous solver, bypassing the node iteration counter.
+        let spent = if stats.nodes_processed == 0 {
+            res.iterations as u64
+        } else {
+            stats.lp_iters_total
+        };
+        remaining.max_lp_iters = cfg.max_lp_iters.map(|limit| limit.saturating_sub(spent));
+        if let Some(reason) = super::control::stop_reason(options, &remaining, 0, 0) {
+            let status = match reason {
+                super::control::StopReason::Time => SolveStatus::Timeout,
+                _ => SolveStatus::MaxIterations,
+            };
+            return (super::no_solution_result(status), stats);
+        }
+        rerun_without_root_presolve(orig, options, &remaining, &stats)
+    }
+
     /// Map a reduced-space [`SolverResult`] back to the original problem and
     /// verify it *independently* before it is published.
     ///
@@ -299,6 +330,11 @@ impl PostsolveMap {
         orig: &MilpProblem,
         int_feas_tol: f64,
     ) -> Option<SolverResult> {
+        // A tolerance-based substitution can hide a nonintegral RHS.
+        // No inverse ray is available, so verify in the original space.
+        if res.status == SolveStatus::Unbounded {
+            return None;
+        }
         let mut out = res.clone();
         // Coordinate-dependent payloads are stated in the REDUCED space
         // (its column and row numbering). Reconstructing them needs a
@@ -311,9 +347,6 @@ impl PostsolveMap {
         // certificates included; `status` / `objective` / `solution` /
         // `iterations` and `bound_gap_cert` (objective-space scalars,
         // invariant under the bijection's constant offset) carry over.
-        // Unbounded status itself still holds (reduced unbounded ⇒
-        // original unbounded by the bijection contract), just without a
-        // ray this pass cannot re-derive in original coordinates.
         out.reduced_costs = Vec::new();
         out.dual_solution = Vec::new();
         out.slack = Vec::new();
