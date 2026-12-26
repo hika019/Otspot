@@ -1057,7 +1057,9 @@ fn check_infeas_verdict(
     if *consecutive < MIN_CONSECUTIVE_INFEAS {
         return InfeasGate::Continue;
     }
-    *consecutive = 0;
+    // Keep the overlapping detections. A rejected direction does not
+    // invalidate the streak, and the next direction needs its own proof.
+    *consecutive = MIN_CONSECUTIVE_INFEAS - 1;
     // stop check は base 同一に best 破棄の Timeout を返す (cancel race sentinel
     // `cancel_race_before_infeasible_certificate_prefers_timeout` が pin する契約)。
     if should_stop_before_infeas_commit(options) {
