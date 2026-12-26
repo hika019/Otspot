@@ -30,6 +30,11 @@ pub(crate) use primal::{
 
 pub(crate) use standard_form::build_standard_form;
 
+#[cfg(test)]
+thread_local! {
+    static LEGACY_SCALE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The scaling triple the legacy (non-bounded) simplex paths consume: the
 /// deterministic equilibration under `use_ruiz_scaling`, the matrix itself
 /// with identity scales otherwise (a clone, since consumers take `&`-typed
@@ -42,6 +47,8 @@ pub(crate) fn legacy_scale_triple(
     sf: &StandardForm,
     options: &crate::options::SolverOptions,
 ) -> Option<crate::presolve::LpScalingResult> {
+    #[cfg(test)]
+    LEGACY_SCALE_CALLS.set(LEGACY_SCALE_CALLS.get() + 1);
     if options.use_ruiz_scaling {
         crate::presolve::LpEquilibration::scale_with_deadline(&sf.a, &sf.b, &sf.c, options.deadline)
     } else {
