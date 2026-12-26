@@ -251,3 +251,59 @@ cat scripts/presolve127.rs >> "$d/otspot-core/src/mip/presolve.rs"
 (cd "$d" && cargo nextest run --release --features parallel -p otspot-core --lib \
   -E 'test(propagation127) | test(presolve::qp_transforms) | test(mip::presolve::) | test(qp_phase2::) | test(mip::root_presolve::)' --no-capture)
 ```
+
+## 探索全体での差分伝播（#127）
+
+[固定した MILP 6 問](evaluation-178/inputs.csv) について、`ae96caef` の探索ノードで
+[境界伝播に渡す変更列](../otspot-core/src/mip/mod.rs) だけを切り替えた。全走査では毎回 `None`、
+現行方式では変更列を渡し、変更が広範囲に及べば全走査に戻す。変更列の収集・索引の構築費は両方に含む。
+[作業コピーの計装](../scripts/presolve127.sh) は両方式で同じ実行ファイルを使用し、計測後に解を出力する。
+release parallel、1 ジョブ、1 スレッド、eps 1e−6、内部 1,000 秒、外部 1,300 秒、12 GiB。
+6 問を一巡する順に、全走査と現行、現行と全走査、全走査と現行を各 1 回測る。
+
+[独立検査](../scripts/presolve127.py) は元の MPS の SHA-256 を確認し、出力された各 f64 の値を有理数で検査する。
+全行、上下限、整数性、参照目的値との絶対誤差、表示目的値の誤差の最大を `error` とした（許容差 1e−6）。
+整数に丸めた点には厳密な可行性と最適値への一致を要求する。容量制約の 2 問では各変数の個数を順に列挙する
+動的計画法で最小費用を計算した。被覆の 4 問では各被覆行を重み 1 で加え、各列の係数がその費用以下であることから
+下界を得る。いずれも保存済みの参照値と一致した。分枝限定木の個別の枝刈りはこの検査の対象外。
+
+[解ベクトルを含む全 36 回](evaluation-180/propagation.csv) で Optimal。各問の解は 6 回とも同一で、
+上の誤差は全て 0。時間切れと OOM kill はいずれも 0 件。実行ファイルの SHA-256 は
+`06aad6c60d54321a71c13347c5569b285fb8e0726ae3e884130eba092ed70876`。
+各問の 3 回の中央値を合計した。ピークだけは各方式 18 回の最大値を示す。
+
+| 指標 | 全走査 | 現行 |
+|---|---:|---:|
+| 探索ノード / 緩和 LP 反復 | 81 / 5,116 | 81 / 5,116 |
+| 伝播呼び出し / 訪問行 | 82 / 3,496 | 82 / 820 |
+| 訪問非零数 | 18,758 | 4,841 |
+| 伝播時間 μs | 605 | 179 |
+| 求解全体 ms | 99.952 | 99.268 |
+| プロセス経過 ms | 234 | 235 |
+| 累積割当 B / 回数 | 71,823,926 / 179,233 | 71,781,266 / 179,284 |
+| RSS ピーク B | 14,151,680 | 14,024,704 |
+| cgroup ピーク B | 9,469,952 | 9,474,048 |
+
+訪問非零数は 74.2% 減った。差が出たのは `medium_s1`（845 → 200）と `large_s1`（15,810 → 2,538）。
+容量制約が 1 行だけの 2 問、探索が 1 ノードで終わる 2 問では同数だった。
+伝播の時間は各呼び出しで μs 未満を切り捨てる。累積割当は読み込みと方式名の取得も含み、
+`seeded` は `full` より 2 B 長い。RSS には計測側のメモリも含み得る。
+6 問一巡の経過時間は全走査が 235、228、234 ms、現行が 223、234、241 ms。
+局所変更では既存の差分方式を維持する。全探索の時間や RSS に一貫した利得は確認できず、
+この結果から他の変換への個別予算導入や常時差分化は判断しない。
+
+再現時はリポジトリのルートから次を実行する。最初のブロックで保存した 36 件の解を照合できる。時間やメモリの再計測には次のブロックも実行する。
+
+```bash
+set -euo pipefail
+d=$(mktemp -d /tmp/opencode/milp127.XXXXXXXX)
+git archive 99c2c227 scripts | tar x -C "$d"
+python3 "$d/scripts/gen_measure_mvp.py" --tier ci --family milp --out-root "$d/mvp" --verify
+python3 scripts/presolve127.py docs/evaluation-180/propagation.csv "$d/mvp" > "$d/check.csv"
+cmp docs/evaluation-180/propagation.csv "$d/check.csv"
+```
+
+```bash
+bash scripts/presolve127.sh prepare "$d/ab" ae96caef
+bash scripts/presolve127.sh run "$d/ab" "$d/mvp"
+```
