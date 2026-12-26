@@ -6199,3 +6199,181 @@ fn parallel_relaxations_share_one_kkt_budget_per_search() {
     }
     assert_eq!(parent.active_workers(), 0);
 }
+
+// The relaxation always admits (0, rhs/2, t) for arbitrary t. Its improving
+// ray proves nothing about the existence of an integer point.
+fn integer_ray_case(
+    rhs: f64,
+    quadratic: Option<f64>,
+    options: &SolverOptions,
+    cfg: &MipConfig,
+) -> SolverResult {
+    let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[2., 2.], 1, 3).unwrap();
+    let c = vec![0., 0., -1.];
+    let rows = vec![ConstraintType::Eq];
+    let bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); 3];
+    if let Some(q) = quadratic {
+        let h = CscMatrix::from_triplets(&[0], &[0], &[q], 3, 3).unwrap();
+        let p = QpProblem::new(h, c, a, vec![rhs], bounds, rows).unwrap();
+        solve_miqp(&MiqpProblem::new(p, vec![0, 1]).unwrap(), options, cfg)
+    } else {
+        let p = LpProblem::new_general(c, a, vec![rhs], rows, bounds, None).unwrap();
+        solve_milp(&milp(p, vec![0, 1]), options, cfg)
+    }
+}
+
+#[test]
+fn integer_ray_parity_infeasible() {
+    for q in [None, Some(0.), Some(2.)] {
+        for threads in [1, 2] {
+            for root_presolve in [false, true] {
+                let mut options = opts();
+                options.threads = threads;
+                let cfg = MipConfig {
+                    root_presolve,
+                    ..Default::default()
+                };
+                let r = integer_ray_case(1., q, &options, &cfg);
+                assert_eq!(
+                    r.status,
+                    SolveStatus::Infeasible,
+                    "{q:?} {threads} {root_presolve}"
+                );
+                assert!(r.solution.is_empty() && r.ray_certificate.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_ray_even_rhs_is_unbounded() {
+    // x=0, y=1, z=t, t increasing, has objective -t for both objectives.
+    for q in [None, Some(0.), Some(2.)] {
+        for threads in [1, 2] {
+            for root_presolve in [false, true] {
+                let mut options = opts();
+                options.threads = threads;
+                let cfg = MipConfig {
+                    root_presolve,
+                    ..Default::default()
+                };
+                let r = integer_ray_case(2., q, &options, &cfg);
+                assert_eq!(
+                    r.status,
+                    SolveStatus::Unbounded,
+                    "{q:?} {threads} {root_presolve}"
+                );
+                assert_eq!(r.objective, f64::NEG_INFINITY);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_ray_odd_cycle_requires_a_split() {
+    // x+y=y+z=x+z=1 forces all three integers to 1/2. Each row alone
+    // admits integers, and the fourth column gives a continuous ray.
+    let lp = build_lp(
+        vec![0., 0., 0., -1.],
+        &[0, 0, 1, 1, 2, 2],
+        &[0, 1, 1, 2, 0, 2],
+        &[1.; 6],
+        3,
+        vec![1.; 3],
+        vec![ConstraintType::Eq; 3],
+        vec![(-2., 2.), (-2., 2.), (-2., 2.), (0., f64::INFINITY)],
+    );
+    let p = milp(lp, vec![0, 1, 2]);
+    for threads in [1, 2] {
+        let mut options = opts();
+        options.threads = threads;
+        let mut cfg = MipConfig {
+            root_presolve: false,
+            max_nodes: 1,
+            ..Default::default()
+        };
+        let (r, stats) = solve_milp_with_stats(&p, &options, &cfg);
+        assert_eq!(stats.nodes_processed, 1);
+        assert_eq!(r.status, SolveStatus::MaxIterations);
+        cfg.max_nodes = 100;
+        let (r, stats) = solve_milp_with_stats(&p, &options, &cfg);
+        assert_eq!(r.status, SolveStatus::Infeasible);
+        // Children pruned by propagation do not need relaxation solves.
+        assert_eq!(stats.pruned, 2);
+    }
+}
+
+#[test]
+fn integer_ray_mixed_equality_can_be_feasible() {
+    // (0, 1/2, t) satisfies 2x+2y=1 because y is continuous.
+    let p = milp(
+        build_lp(
+            vec![0., 0., -1.],
+            &[0, 0],
+            &[0, 1],
+            &[2., 2.],
+            1,
+            vec![1.],
+            vec![ConstraintType::Eq],
+            vec![(0., 1.), (0., 1.), (0., f64::INFINITY)],
+        ),
+        vec![0],
+    );
+    assert_eq!(
+        solve_milp(&p, &opts(), &MipConfig::default()).status,
+        SolveStatus::Unbounded
+    );
+}
+
+#[test]
+fn integer_ray_root_substitution_rechecks_original_equation() {
+    // x+y is integral. A substitution allowed by the reduction's absolute
+    // tolerance must not erase a discrepancy larger than the requested one.
+    let cfg = MipConfig {
+        root_presolve: true,
+        integer_feas_tol: 1e-10,
+        ..Default::default()
+    };
+    for (rhs, expected) in [
+        (1., SolveStatus::Unbounded),
+        (1.0000005, SolveStatus::Infeasible),
+    ] {
+        let lp = build_lp(
+            vec![0., 0., -1.],
+            &[0, 0],
+            &[0, 1],
+            &[1., 1.],
+            1,
+            vec![rhs],
+            vec![ConstraintType::Eq],
+            vec![(f64::NEG_INFINITY, f64::INFINITY); 3],
+        );
+        let (r, stats) = solve_milp_with_stats(&milp(lp, vec![0, 1]), &opts(), &cfg);
+        assert_eq!(r.status, expected);
+        assert_eq!(stats.root_presolve_substitutions, 1);
+        assert_eq!(stats.root_presolve_fallbacks, 1);
+    }
+}
+
+#[test]
+fn integer_ray_continuous_thirds_admit_exact_points() {
+    // 3x=1, y integer, z free gives (1/3,0,t). Only y must be integral.
+    let lp = build_lp(
+        vec![0., 0., -1.],
+        &[0],
+        &[0],
+        &[3.],
+        1,
+        vec![1.],
+        vec![ConstraintType::Eq],
+        vec![(f64::NEG_INFINITY, f64::INFINITY); 3],
+    );
+    for root_presolve in [false, true] {
+        let cfg = MipConfig {
+            root_presolve,
+            ..Default::default()
+        };
+        let r = solve_milp(&milp(lp.clone(), vec![1]), &opts(), &cfg);
+        assert_eq!(r.status, SolveStatus::Unbounded);
+    }
+}

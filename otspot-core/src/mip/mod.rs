@@ -24,6 +24,7 @@ pub(crate) mod root_presolve;
 pub(crate) mod session;
 pub(crate) mod stats;
 pub(crate) mod symmetry;
+mod unbounded;
 
 pub use problem::{MilpProblem, MipProblemError, MiqpProblem};
 #[cfg(test)]
@@ -395,14 +396,7 @@ pub fn solve_milp_with_stats(
         stats.root_presolve_cols_removed = step.info.cols_removed;
         stats.root_presolve_substitutions = step.info.substitutions;
         if let Some(map) = &postsolve {
-            // Postsolve the final incumbent into the original space and
-            // verify it there before publishing (fail-closed on any doubt).
-            return match map.publish(&res, problem, cfg.integer_feas_tol) {
-                Some(mapped) => (mapped, stats),
-                None => {
-                    root_presolve::rerun_without_root_presolve(problem, &opts_with_dl, cfg, &stats)
-                }
-            };
+            return map.publish_or_rerun(&res, problem, &opts_with_dl, cfg, stats);
         }
         return (res, stats);
     }
@@ -938,7 +932,18 @@ fn apply_node_outcome<R: Relaxation>(
     iter_before: MipStats,
 ) {
     let trusted = matches!(res.status, SolveStatus::Optimal) && !res.solution.is_empty();
-    match process_node_outcome(problem, &mut node, res, trusted, ctx, s, is_root) {
+    let action = process_node_outcome(problem, &mut node, res, trusted, ctx, s, is_root);
+    apply_action(action, &node, s, iter_t0, iter_before);
+}
+
+fn apply_action(
+    action: NodeAction,
+    node: &MipNode,
+    s: &mut SearchState,
+    iter_t0: Instant,
+    iter_before: MipStats,
+) {
+    match action {
         NodeAction::Skip { end_dive } => {
             if end_dive && s.q.is_diving() {
                 s.q.end_dive();
@@ -1211,7 +1216,7 @@ fn propagate_node_bounds<R: Relaxation>(
 ///
 /// `nodes_done` — see [`check_stop_conditions`].
 fn run_node<R: Relaxation>(
-    problem: &R,
+    problem: &session::Session<'_, R>,
     mut node: MipNode,
     ctx: &SearchCtx<'_>,
     s: &mut SearchState,
@@ -1339,6 +1344,24 @@ fn run_node<R: Relaxation>(
     // late (`is_multiple_of` never matches again until the next
     // multiple).
     maybe_reset_separation_dry_streak(&mut s.stats);
+
+    if res.status == SolveStatus::Unbounded {
+        if let Some(action) = unbounded::resolve(
+            problem.source,
+            &node,
+            ctx,
+            &node_options,
+            &mut s.stats,
+            &mut res,
+        ) {
+            apply_action(action, &node, s, iter_t0, iter_before);
+            return if s.resource_stop {
+                NodeLoop::Break
+            } else {
+                NodeLoop::Continue
+            };
+        }
+    }
 
     // A completed proof can consume the last unit. An incomplete relaxation
     // with no remaining work leaves this region open, including the last leaf.
