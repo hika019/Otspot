@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3968 testcases, 45 ignored
+# totals: 3973 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1969,7 +1969,11 @@ otspot-core	qp::tests::psd_nonconvex::test_qp_nonconvex_with_bounds	active
 otspot-core	qp::tests::psd_nonconvex::test_qp_psd_large_diagonal_positive	active
 otspot-core	qp::tests::psd_nonconvex::test_qp_psd_semidefinite_q	active
 otspot-core	qp::tests::psd_nonconvex::test_solve_status_display_nonconvex	active
+otspot-core	qp::tests::qcqp_guard::clamped_auto_route_preserves_work_for_the_spatial_solver	active
 otspot-core	qp::tests::qcqp_guard::clamped_cholesky_forces_global_route_even_on_clean_status	active
+otspot-core	qp::tests::qcqp_guard::clamped_explicit_qcqp_apis_still_return_the_annotated_approximation	active
+otspot-core	qp::tests::qcqp_guard::clamped_model_bridge_skips_ipm_and_obeys_parent_stops	active
+otspot-core	qp::tests::qcqp_guard::clamped_unboxed_problem_preserves_numerical_rejection	active
 otspot-core	qp::tests::qcqp_guard::convex_qcqp_honors_preset_cancel_flag	active
 otspot-core	qp::tests::qcqp_guard::convex_qcqp_objective_includes_obj_offset	active
 otspot-core	qp::tests::qcqp_guard::convex_qcqp_propagates_timeout	active
@@ -2966,6 +2970,7 @@ otspot-model	model::conic_bridge_sparse_builder_tests::bounds_to_rows_matches_ha
 otspot-model	model::conic_bridge_sparse_builder_tests::csc_triplets_matches_hand_built_entries	active
 otspot-model	model::conic_bridge_sparse_builder_tests::split_linear_rows_matches_hand_computed_sign_flip_and_bucketing	active
 otspot-model	model::conic_bridge_sparse_builder_tests::vstack_csc_matches_hand_computed_stack	active
+otspot-model	model::conic_dsl_tests::clamped_model_uses_the_budget_for_spatial_search	active
 otspot-model	model::conic_dsl_tests::conic_unrepresentable_timeout_is_not_an_unlimited_solve	active
 otspot-model	model::conic_dsl_tests::fixed_var_qcqp_bridges_to_equality_row_not_infeasible_ineq_pair	active
 otspot-model	model::conic_dsl_tests::miqcp_disk_constraint_routes_to_conic_branch_and_bound	active

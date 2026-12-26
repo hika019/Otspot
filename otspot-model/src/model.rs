@@ -74,6 +74,8 @@ pub struct Model {
     invalid_inputs: BTreeMap<&'static str, String>,
     /// Timeout for QP solve in seconds (None = unlimited).
     timeout_secs: Option<f64>,
+    #[cfg(test)]
+    conic_parent: Option<otspot_core::SolveContext>,
     /// 収束精度プリセット（None = デフォルト Medium = 1e-6）
     tolerance: Option<Tolerance>,
     /// Presolve 有効/無効（None = SolverOptions::default() に従う = true）
@@ -107,6 +109,8 @@ impl Model {
             obj_expr_constant: 0.0,
             invalid_inputs: BTreeMap::new(),
             timeout_secs: None,
+            #[cfg(test)]
+            conic_parent: None,
             tolerance: None,
             presolve: None,
             threads: None,
@@ -1163,6 +1167,8 @@ impl Model {
         self.validate_conic_inputs(&a, &b)?;
         let control = self.solver_options();
         let parent = control.to_solve_context();
+        #[cfg(test)]
+        let parent = self.conic_parent.clone().unwrap_or(parent);
         let deadline = parent.system_deadline();
         let tol = control.ipm_eps();
 
@@ -1259,16 +1265,14 @@ impl Model {
         let (status, raw_obj, solution, route) = if self.soc_constraints.is_empty() {
             if integer_vars.is_empty() {
                 // The convex bridge and spatial retry share one search budget.
-                let convex = otspot_core::conic::solve_qcqp_with_context(&qp, &opts, &parent);
-                if use_convex_result(&convex)? {
-                    (
+                match otspot_core::conic::try_convex_qcqp(&qp, &opts, &parent) {
+                    Some(convex) if use_convex_result(&convex)? => (
                         convex.status,
                         convex.objective,
                         convex.x,
                         SolveRoute::ConicQcqpConvex,
-                    )
-                } else {
-                    match build_nonconvex() {
+                    ),
+                    convex => match build_nonconvex() {
                         Ok(nc) => {
                             let g = otspot_core::conic::solve_global_qcqp_with_context(
                                 &nc,
@@ -1285,14 +1289,14 @@ impl Model {
                         // classifier's R diagnostic) for a bridge-rejected
                         // problem; otherwise the bridge's numerical failure.
                         Err(msg) => {
-                            return match convex.status {
-                                SolveStatus::NotSupported(m) => {
+                            return match convex.map(|r| r.status) {
+                                Some(SolveStatus::NotSupported(m)) => {
                                     Err(ModelError::NotSupported(format!("{m}; {msg}")))
                                 }
                                 _ => Err(ModelError::SolveError(SolveError::NumericalError)),
                             };
                         }
-                    }
+                    },
                 }
             } else {
                 self.ensure_finite_integer_bounds(&integer_vars, &bounds)?;
@@ -1353,12 +1357,23 @@ impl Model {
                 (r.status, raw, sol, SolveRoute::ConicQcqpConvex)
             }
         };
+        self.conic_result(status, raw_obj, solution, route, !integer_vars.is_empty())
+    }
+
+    fn conic_result(
+        &self,
+        status: SolveStatus,
+        raw_obj: f64,
+        solution: Vec<f64>,
+        route: SolveRoute,
+        mixed_integer: bool,
+    ) -> Result<ModelResult, ModelError> {
         // A verified incumbent may be returned on a truncated search: the MI
         // conic B&B (`solve_miqcp`/`solve_misocp`) and the spatial global solver
         // both return feasible incumbents. A continuous convex SOCP Timeout /
         // MaxIterations point, by contrast, is an unconverged IPM iterate with
         // unproven feasibility, so it is surfaced as an error.
-        let has_incumbent = !integer_vars.is_empty() || route == SolveRoute::ConicQcqpNonconvex;
+        let has_incumbent = mixed_integer || route == SolveRoute::ConicQcqpNonconvex;
         let deadline_triggered = status == SolveStatus::Timeout;
         let build_ok = |status: SolveStatus, raw_obj: f64, solution: Vec<f64>| {
             let mut stats = SolveStats::default();
@@ -4420,6 +4435,23 @@ mod mip_model_tests {
 mod conic_dsl_tests {
     use super::*;
     use crate::constraint;
+
+    #[test]
+    fn clamped_model_uses_the_budget_for_spatial_search() {
+        let mut m = Model::new("clamped");
+        let x = m.add_var("x", -1., 1.);
+        m.add_qc_le(-1e-10 * (x * x), 1.);
+        m.minimize(1. * x);
+        // Six units suffice for spatial search alone. The row is inactive.
+        let parent =
+            otspot_core::SolveContext::root(otspot_core::ScopeBudget::new().with_work_limit(6));
+        m.conic_parent = Some(parent);
+        let r = m.solve().unwrap();
+        assert_eq!(r.status, SolveStatus::Optimal);
+        assert_eq!(r.stats.route, SolveRoute::ConicQcqpNonconvex);
+        assert!((r[x] + 1.).abs() < 1e-6);
+        assert!((r.objective_value + 1.).abs() < 1e-6);
+    }
 
     #[test]
     fn qcqp_disk_constraint_routes_to_conic_solver() {
