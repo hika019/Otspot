@@ -1,11 +1,10 @@
 //! Simplex public entry + presolve/postsolve orchestration + method dispatch.
 
+use crate::lp::pipeline::{lp_original_primal_bad, Reduced};
 use crate::options::{SimplexMethod, SolverOptions, WarmStartBasis};
 use crate::presolve;
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};
 use crate::qp::certificate::guard_lp_optimal;
-use crate::qp::ipm_solver::kkt::bound_violation;
-use crate::qp::kkt_resid::f64_impl::primal_residual_rel;
 
 use super::dual;
 use super::dual_advanced;
@@ -119,16 +118,7 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
                 );
             }
             Ok(presolve_result) if presolve_result.was_reduced => {
-                // Presolve renumbers variables, so a supplied warm_start is invalidated.
-                let opts_no_ws = if options.warm_start.is_some() {
-                    let mut o = options.clone();
-                    o.warm_start = None;
-                    o.presolve = false;
-                    Some(o)
-                } else {
-                    None
-                };
-                let eff_opts = opts_no_ws.as_ref().unwrap_or(options);
+                let eff_opts = &crate::lp::pipeline::reduced_options(options);
                 let t_presolve_done = std::time::Instant::now();
                 let presolve_us = t_presolve_done.duration_since(prof_t0).as_micros() as u64;
                 let raw = solve_without_presolve(&presolve_result.reduced_problem, eff_opts);
@@ -162,138 +152,19 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
                 // the sentinel doesn't depend on timing.
                 #[cfg(test)]
                 let deadline_expired = deadline_expired || INJECT_REDUCED_TIMEOUT.with(|v| v.get());
-                if raw.status == SolveStatus::Timeout && deadline_expired {
-                    // The reduced solve timed out and the deadline is exhausted.
-                    // `raw.solution` is in the *reduced* variable space — propagating
-                    // it would violate the SolverResult contract (solution must be in
-                    // the original variable space or empty).  Return an empty Timeout
-                    // result, consistent with the Infeasible/Unbounded early-returns.
-                    // `iterations` is reduced-space-independent diagnostic metadata, so
-                    // it IS carried over: dropping it reports a misleading `iters=0` for
-                    // a solve that actually ran many pivots (masks "slow" vs "stuck").
-                    return SolverResult {
-                        status: SolveStatus::Timeout,
-                        objective: f64::INFINITY,
-                        solution: vec![],
-                        dual_solution: vec![],
-                        reduced_costs: vec![],
-                        slack: vec![],
-                        warm_start_basis: None,
-                        iterations: raw.iterations,
-                        stats: raw.stats.clone(),
-                        timing_breakdown: Some(crate::problem::TimingBreakdown {
-                            presolve_us,
-                            solve_us,
-                            postsolve_us: 0,
-                            ..Default::default()
-                        }),
+                let candidate = Reduced {
+                    raw,
+                    map: &presolve_result,
+                    original: problem,
+                    timing: crate::problem::TimingBreakdown {
+                        presolve_us,
+                        solve_us,
                         ..Default::default()
-                    };
-                }
-                // The reduced LP can be unsolvable while the original is fine
-                // (SingularBasis on the reduced initial basis, Eq drift in Phase II,
-                // or guard_lp_optimal catching a KKT failure on the reduced form).
-                // SuboptimalSolution from the guard means KKT failed → fall back.
-                // Strip warm_start if present: a stale basis passed to the
-                // cold-start retry of the original LP can cause cycling.
-                if matches!(
-                    raw.status,
-                    SolveStatus::NumericalError | SolveStatus::SuboptimalSolution
-                ) {
-                    let fallback_opts;
-                    let fb = if options.warm_start.is_some() {
-                        fallback_opts = SolverOptions {
-                            warm_start: None,
-                            ..options.clone()
-                        };
-                        &fallback_opts
-                    } else {
-                        options
-                    };
-                    return solve_without_presolve(problem, fb);
-                }
-                if let Some(propagated) =
-                    reduced_infeasible_unbounded_result(raw.status.clone(), presolve_us, solve_us)
-                {
-                    return propagated;
-                }
-                let mut res = presolve::postsolve::run_postsolve_for_options(
-                    &raw,
-                    &presolve_result,
-                    problem,
-                    eff_opts,
-                );
-                crate::simplex::apply_recovered_warm_start_basis(&mut res, problem, options);
-                // Postsolve lifts the solution to original space but says nothing
-                // about how the reduced problem was solved; keep the solve metadata
-                // (bounded_eq_ub_path etc.), mirroring lp_dispatch's lifted.stats.
-                res.stats = raw.stats.clone();
-                res = guard_lp_optimal(res, problem);
-                let postsolve_us = t_solve_done.elapsed().as_micros() as u64;
-                res.timing_breakdown = Some(crate::problem::TimingBreakdown {
-                    presolve_us,
-                    solve_us,
-                    postsolve_us,
-                    ..Default::default()
+                    },
+                };
+                return finish_reduced(candidate, options, eff_opts, deadline_expired, |opts| {
+                    solve_without_presolve(problem, opts)
                 });
-                // Postsolve residuals above the requested LP tolerances mean the
-                // reduced solution did not reconstruct a valid original-space answer.
-                // The original LP solves cleanly, so re-attempt on the remaining deadline.
-                let (postsolve_pfeas, postsolve_bfeas) = lp_primal_residuals(problem, &res);
-                let accept_primal = options.lp_accept_primal_tol();
-                // `!(v <= tol)` は NaN も「悪い」側に倒す (`v > tol` だと NaN が
-                // 良品扱いになる)。集計器が非有限を INFINITY に伝播している間の
-                // 防御層として同型の他ゲート (lp.rs guard, lp_dispatch
-                // ::lp_original_primal_bad) と揃える。
-                #[allow(clippy::neg_cmp_op_on_partial_ord)]
-                let postsolve_bad = res
-                    .postsolve_dfeas
-                    .is_some_and(|d| !(d <= options.lp_accept_dual_tol()))
-                    || !(postsolve_pfeas <= accept_primal)
-                    || !(postsolve_bfeas <= accept_primal)
-                    || res.status == SolveStatus::SuboptimalSolution;
-                if matches!(
-                    res.status,
-                    SolveStatus::Optimal | SolveStatus::SuboptimalSolution
-                ) && postsolve_bad
-                {
-                    let deadline_ok = options
-                        .deadline
-                        .is_none_or(|d| std::time::Instant::now() < d);
-                    if deadline_ok {
-                        let mut opts_off = options.clone();
-                        opts_off.presolve = false;
-                        // Auto: bounded dual path handles Eq+UB problems (e.g. cycle)
-                        // where forced Primal Phase II hits false-Timeout from tiny
-                        // numerical violations in the primal feasibility guard.
-                        opts_off.simplex_method = crate::options::SimplexMethod::Auto;
-                        let t_alt_start = std::time::Instant::now();
-                        let mut alt = solve_without_presolve(problem, &opts_off);
-                        let alt_solve_us = t_alt_start.elapsed().as_micros() as u64;
-                        let (alt_pfeas, alt_bfeas) = lp_primal_residuals(problem, &alt);
-                        if alt.status == SolveStatus::Optimal
-                            && alt.postsolve_dfeas.is_none()
-                            && alt_pfeas <= accept_primal
-                            && alt_bfeas <= accept_primal
-                            && alt.objective.is_finite()
-                        {
-                            // Preserve the original presolve/postsolve times: both phases
-                            // ran (even if postsolve produced bad duals); only solve_us
-                            // reflects the alt direct-solve.
-                            alt.timing_breakdown = Some(crate::problem::TimingBreakdown {
-                                presolve_us,
-                                solve_us: alt_solve_us,
-                                postsolve_us,
-                                ..Default::default()
-                            });
-                            return alt;
-                        }
-                    }
-                }
-                if res.status == SolveStatus::Optimal && postsolve_bad {
-                    res.status = SolveStatus::SuboptimalSolution;
-                }
-                return res;
             }
             Ok(_) => {
                 // Presolve did not reduce; record elapsed for timing_breakdown below.
@@ -334,67 +205,59 @@ pub(crate) fn solve_with(problem: &LpProblem, options: &SolverOptions) -> Solver
     result
 }
 
-/// Propagate an `Infeasible`/`Unbounded` reduced-LP status directly to the
-/// original problem (presolve is feasibility-preserving). run_postsolve must
-/// not be called on this path: it would fill solution/dual vectors from the
-/// postsolve stack (e.g. SingletonRow fixed values), producing a spurious
-/// non-empty solution with Infeasible/Unbounded status.
-///
-/// This propagation skips the caller's postsolve acceptance, so any presolve
-/// transform that corrupts feasibility/unboundedness of the reduced LP shows
-/// up here unchecked. Both dependent-Eq P1s
-/// (`step12_rhs_rounding_model_rejects_inconsistent_1e12_rhs`,
-/// `step12_exact_witness_registration_solves_f3_repro_optimal_zero`) reached
-/// users through this bypass. Redesigning acceptance is out of scope; the
-/// transform-side fixes and those sentinels carry the guarantee.
-///
-/// Returns `Some` (empty solution vectors, phase timings preserved) when
-/// `status` is Infeasible or Unbounded, `None` otherwise.
-fn reduced_infeasible_unbounded_result(
-    status: SolveStatus,
-    presolve_us: u64,
-    solve_us: u64,
-) -> Option<SolverResult> {
-    if !matches!(status, SolveStatus::Infeasible | SolveStatus::Unbounded) {
-        return None;
+fn finish_reduced(
+    candidate: Reduced<'_>,
+    options: &SolverOptions,
+    cold: &SolverOptions,
+    expired: bool,
+    retry: impl FnOnce(&SolverOptions) -> SolverResult,
+) -> SolverResult {
+    let problem = candidate.original;
+    let cold_retry = candidate.raw.status == SolveStatus::SuboptimalSolution;
+    if (candidate.raw.status == SolveStatus::NumericalError
+        || (cold_retry && candidate.raw.solution.is_empty()))
+        && options.stop_status().is_none()
+    {
+        return retry(cold);
     }
-    let objective = if status == SolveStatus::Infeasible {
-        f64::INFINITY
-    } else {
-        f64::NEG_INFINITY
-    };
-    Some(SolverResult {
-        status,
-        objective,
-        solution: vec![],
-        dual_solution: vec![],
-        reduced_costs: vec![],
-        slack: vec![],
-        warm_start_basis: None,
-        timing_breakdown: Some(crate::problem::TimingBreakdown {
-            presolve_us,
-            solve_us,
-            postsolve_us: 0,
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-}
-
-/// Solve without presolve.
-pub(crate) fn lp_primal_residuals(problem: &LpProblem, result: &SolverResult) -> (f64, f64) {
-    if result.solution.len() != problem.num_vars {
-        return (f64::INFINITY, f64::INFINITY);
+    let checked = candidate.assess(cold, expired);
+    let mut result = checked.result;
+    if checked.needs_repair
+        && result.status == SolveStatus::SuboptimalSolution
+        && options.stop_status().is_none()
+    {
+        // A reduced solver failure needs a cold basis. For a postsolve
+        // rejection use Auto so bounded dual can repair Eq+UB problems.
+        let auto;
+        let opts = if cold_retry {
+            cold
+        } else {
+            auto = SolverOptions {
+                presolve: false,
+                simplex_method: SimplexMethod::Auto,
+                ..options.clone()
+            };
+            &auto
+        };
+        let start = std::time::Instant::now();
+        let mut alt = retry(opts);
+        let solve_us = start.elapsed().as_micros() as u64;
+        if cold_retry && matches!(alt.status, SolveStatus::Unbounded | SolveStatus::Infeasible) {
+            return alt;
+        }
+        if alt.status == SolveStatus::Optimal
+            && alt.postsolve_dfeas.is_none()
+            && !lp_original_primal_bad(&alt, problem, options.lp_accept_primal_tol())
+            && alt.objective.is_finite()
+        {
+            alt.timing_breakdown = result
+                .timing_breakdown
+                .map(|timing| crate::problem::TimingBreakdown { solve_us, ..timing });
+            return alt;
+        }
+        crate::lp::pipeline::project_stop(&mut result, options);
     }
-    (
-        primal_residual_rel(
-            &problem.a,
-            &problem.b,
-            &problem.constraint_types,
-            &result.solution,
-        ),
-        bound_violation(&problem.bounds, &result.solution),
-    )
+    result
 }
 
 pub(crate) fn solve_without_presolve(problem: &LpProblem, options: &SolverOptions) -> SolverResult {
@@ -607,6 +470,55 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn lp_pipeline_cold_retry_stop_keeps_recovered_point() {
+        use otspot_num::{ScopeBudget, SolveContext};
+        // x=2 is feasible at cost 2. Exhaust the remaining parent work
+        // in the cold retry, after the reduced solver returned a point.
+        let lp = LpProblem::new_general(
+            vec![1.],
+            CscMatrix::identity(1),
+            vec![2.],
+            vec![ConstraintType::Eq],
+            vec![(0., 3.)],
+            None,
+        )
+        .unwrap();
+        let map = presolve::transforms::PresolveResult::no_reduction(&lp);
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+        let mut options = SolverOptions::default().with_context(&parent).unwrap();
+        options.warm_start_lp = Some(crate::options::LpWarmStart {
+            basis: vec![0],
+            x_orig: None,
+            y_orig: None,
+        });
+        let raw = SolverResult {
+            status: SolveStatus::SuboptimalSolution,
+            solution: vec![2.],
+            objective: 2.,
+            ..Default::default()
+        };
+        let candidate = Reduced {
+            raw,
+            map: &map,
+            original: &lp,
+            timing: Default::default(),
+        };
+        let cold = crate::lp::pipeline::reduced_options(&options);
+        let r = finish_reduced(candidate, &options, &cold, false, |opts| {
+            assert!(opts.warm_start.is_none() && opts.warm_start_lp.is_none());
+            opts.charge_iteration().unwrap();
+            SolverResult {
+                status: SolveStatus::MaxIterations,
+                ..Default::default()
+            }
+        });
+        assert_eq!(parent.work_used(), 1);
+        assert_eq!(r.status, SolveStatus::MaxIterations);
+        assert_eq!(r.solution, [2.]);
+        assert_eq!(r.objective, 2.);
     }
 
     /// Empty variable box (lb > ub) is Infeasible for every constraint count.

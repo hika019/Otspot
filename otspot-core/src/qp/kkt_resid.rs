@@ -291,9 +291,7 @@ pub mod f64_impl {
         a.mat_vec_mul(x).expect(
             "a.ncols() == x.len(): ax is generic over the caller's A/x, so the \
              guarantee comes from each call site, not from this function. \
-             primal_residual_rel's three production callers: \
-             lp_dispatch.rs::lp_original_primal_residuals and \
-             simplex/entry.rs::lp_primal_residuals both guard \
+             lp/pipeline.rs::lp_original_primal_bad guards \
              result.solution.len() == problem.num_vars before calling in, \
              relying on LpProblem::new_general() to enforce a.ncols() == \
              num_vars (struct-literal construction bypasses this -- all \
