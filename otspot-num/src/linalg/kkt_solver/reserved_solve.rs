@@ -104,6 +104,7 @@ pub(super) fn select(
                 plan,
                 par,
                 ctx,
+                !cfg.dd_ldl,
             )
             .map_err(ldl_error)?
             .ok_or(KktError::WouldExceedMemory)?;

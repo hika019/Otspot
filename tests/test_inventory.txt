@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3991 testcases, 45 ignored
+# totals: 3994 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -3200,6 +3200,7 @@ otspot-num	linalg::kkt_solver::numeric_ledger::direct_precisions_reject_wrong_di
 otspot-num	linalg::kkt_solver::numeric_ledger::direct_precisions_solve_the_same_permuted_saddle_point_and_stop_after_cancel	active
 otspot-num	linalg::kkt_solver::numeric_ledger::direct_solve_exact_budget_and_atomic_denial_with_and_without_deadline	active
 otspot-num	linalg::kkt_solver::numeric_ledger::direction_verification_respects_live_cancel_and_expiry_after_matvec	active
+otspot-num	linalg::kkt_solver::numeric_ledger::kkt_pivot_sign_retry_preserves_original_equations	active
 otspot-num	linalg::kkt_solver::numeric_ledger::manually_wrapped_factors_reject_a_clamped_pivot	active
 otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_cancel_beats_insufficient_remaining_memory	active
 otspot-num	linalg::kkt_solver::numeric_ledger::solve_ledger_reusable_reservation_is_idempotent_and_released	active
@@ -3910,6 +3911,7 @@ otspot::parse_objsense	qps_objsense_max_negates_objective	active
 otspot::parse_objsense	qps_objsense_min_unchanged	active
 otspot::parse_objsense	qps_unknown_section_is_error	active
 otspot::pmm_reg_floor_consistency_sentinel	qgfrdxpn_converges_when_the_pivot_floor_is_limited_to_lp	active
+otspot::pmm_reg_floor_consistency_sentinel	qpilotno_retained_fixed_columns_meet_original_constraints	active
 otspot::pmm_reg_floor_consistency_sentinel	qshell_reaches_optimal_through_the_no_presolve_fallback	active
 otspot::postsolve_krylov_ir_gate	gate_skips_krylov_ir_when_already_converged	active
 otspot::proptest_fuzz	prop_nonneg_lp_not_infeasible	active
@@ -3977,6 +3979,7 @@ otspot::qp_ray_certificate_payload	optimal_result_carries_no_payload	active
 otspot::qp_ray_certificate_payload	published_base_point_is_primal_feasible_independently_recomputed	active
 otspot::qp_ray_certificate_payload	qforplan_unverified_verdict_carries_no_payload	active
 otspot::qp_ray_certificate_payload	u1_certified_unbounded_carries_recomputable_ray_payload	active
+otspot::qp_ray_certificate_payload	unbounded_ray_after_one_rejected_window	active
 otspot::qp_truly_unbounded_ray_certified_consistency	truly_unbounded_delta_1e_9_never_optimal_ray_certified_cross_eps	active
 otspot::qp_truly_unbounded_ray_certified_consistency	truly_unbounded_delta_5e_8_never_optimal_ray_certified_cross_eps	active
 otspot::qp_truly_unbounded_ray_certified_consistency	truly_unbounded_delta_eq_eps_ray_certified_deterministic_unbounded	active

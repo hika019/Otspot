@@ -647,6 +647,7 @@ pub fn factorize_quasidefinite_pre_permuted_cached_par(
         cached_symbolic,
         par,
         None,
+        false,
     )?
     .expect("no ledger reservation without a context");
     let n = pre_permuted_mat.nrows();
@@ -689,6 +690,7 @@ pub(super) fn pre_permuted_attempt(
     cached_symbolic: Option<Arc<SymbolicCholesky<usize>>>,
     par: faer::Par,
     ctx: Option<&SolveContext>,
+    retry_pivot_signs: bool,
 ) -> Result<Option<LdlFactorizationAmd>, LdlError> {
     check_ldl_stop(deadline, ctx)?;
     if let (Some(parent), None) = (ctx, &cached_symbolic) {
@@ -718,15 +720,15 @@ pub(super) fn pre_permuted_attempt(
         None
     };
     let signs = extract_diagonal_signs(n, &mat.col_ptr, &mat.row_ind, &mat.values);
-    let l_values = factorize_numeric_with_deadline_check(
-        &symbolic,
-        upper,
-        Some(&signs),
-        par,
-        deadline,
-        scratch,
-        ctx,
-    )?;
+    let factor = |signs| {
+        factorize_numeric_with_deadline_check(&symbolic, upper, signs, par, deadline, scratch, ctx)
+    };
+    // Forcing a large opposite-sign pivot to ±delta can overflow a Schur update.
+    // Checked KKT solves can retry using pivot signs at the same threshold.
+    let l_values = match factor(Some(&signs)) {
+        Err(LdlError::SingularOrIndefinite) if retry_pivot_signs => factor(None)?,
+        other => other?,
+    };
     drop(signs);
     if let Some((lease, held, _)) = &mut reservation {
         lease.shrink(*held);

@@ -116,3 +116,26 @@ fn qshell_reaches_optimal_through_the_no_presolve_fallback() {
         "QSHELL pfn={pfn:.3e} must be within user_eps=1e-6 (実測 5.8e-11)"
     );
 }
+
+#[test]
+fn qpilotno_retained_fixed_columns_meet_original_constraints() {
+    use otspot::qp::ipm_solver::{kkt::kkt_residual_rel, outcome::ProblemView};
+    let eps = 1e-6;
+    let (prob, result) = solve_maros("QPILOTNO.QPS", eps, 120.0);
+    let pfn = pfeas_normalized(&prob, &result.solution);
+    assert_eq!(result.status, SolveStatus::Optimal, "pfn={pfn:e}");
+    assert!(pfn <= eps);
+    for (&x, &(lb, ub)) in result.solution.iter().zip(&prob.bounds) {
+        assert!(x.is_finite() && x >= lb - eps && x <= ub + eps);
+    }
+    let stationarity = kkt_residual_rel(
+        &ProblemView::from_problem(&prob),
+        &result.solution,
+        &result.dual_solution,
+        &result.bound_duals,
+    );
+    assert!(stationarity <= eps, "stationarity={stationarity:e}");
+    // Numerical reference from data/baseline_objectives/maros_meszaros.csv.
+    let reference = 4.728586899006e6;
+    assert!((result.objective - reference).abs() <= eps * reference);
+}

@@ -787,3 +787,48 @@ fn workspace_lease_outlives_factor_and_honors_ancestor_cancellation() {
     assert_eq!(root.memory_used_bytes(), 0);
     assert_eq!(child.memory_used_bytes(), 0);
 }
+
+#[test]
+fn kkt_pivot_sign_retry_preserves_original_equations() {
+    // The second Schur pivot is 1 - a², despite its positive input diagonal.
+    // Forcing it to +1e-8 makes the third pivot -1 - a²/1e-8 overflow.
+    let a = 2_f64.powi(504);
+    let k = CscMatrix::from_triplets(
+        &[0, 0, 1, 1, 2],
+        &[0, 1, 1, 2, 2],
+        &[1., a, 1., a, -1.],
+        3,
+        3,
+    )
+    .unwrap();
+    use crate::linalg::ldl;
+    // Raw LDL callers do not verify a recovered factor against the original K.
+    assert!(matches!(
+        ldl::factorize_quasidefinite_pre_permuted_cached_par(
+            &k,
+            &[0, 1, 2],
+            None,
+            None,
+            None,
+            faer::Par::Seq,
+        ),
+        Err(ldl::LdlError::SingularOrIndefinite)
+    ));
+    let ctx = budget(1 << 20);
+    let f = factorize_kkt_with_reserved_solve(
+        &k,
+        &k,
+        &[0, 1, 2],
+        None,
+        &KktConfig::default(),
+        None,
+        faer::Par::Seq,
+        &ctx,
+    )
+    .unwrap();
+    let mut out = [0.; 3];
+    f.solve(&[1., a, 0.], &mut out).unwrap();
+    assert_eq!(out, [1., 0., 0.]);
+    drop(f);
+    assert_eq!(ctx.memory_used_bytes(), 0);
+}
