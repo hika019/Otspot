@@ -114,3 +114,72 @@ std::fs::write(std::env::var("QP_X").unwrap(), format!("{:?}", result.solution))
 - 反復履歴は `qp/ipm_core/ippmm/iter.rs` の `measures.converged(eps)` 判定の直前で
   `iter, eps, nr_p, nr_d, nr_p_rel, nr_d_rel, mu, gap.rel, total_reg_retries` を
   標準エラーへ出し、ハーネスが保存した `group_001.log` を試行ごとに比較する。
+
+## 追調査と修正（`9a0cef56`）
+
+### LDL 分解の破綻
+
+`ae96caef` で最初の縮約問題を追跡した。反復 48 で最初の LDL 分解失敗が発生し、
+この試行の正則化再試行 735 回すべてが faer の `ZeroPivot`（報告 index 5018）に対応した。
+最初の失敗時点で因子の格納領域に無限大が 3707 個あった。
+分解後の健全性プローブで拒否された回数は 0。反復 128 では PMM の係数が 1e-14 でも
+分解が通るまでに 6 回増やされ、実際に解いた系は ρ=δ≈1e-8 だった。
+
+対角の符号を指定する LDL では、大きくても想定と逆符号のピボットは
+小さな固定値（絶対値 1e-8）に置き換わる。これを分母とする後続の消去で桁溢れし得る。
+3 行の反例 `K = [[1,a,0],[a,1,a],[0,a,-1]]`、`a = 2^504` では、
+第 2 ピボットは `1−a²`。これを +1e-8 にすると、第 3 ピボット `−1−a²/1e-8` が
+binary64 の表現範囲を超える。計算した符号を使えば、元の第 1 列を右辺として解が
+`[1,0,0]` になる。この例は破綻の仕組みを小規模に検査するためのもの。
+
+### 再試行の範囲
+
+[修正箇所](../../../otspot-num/src/linalg/ldl.rs) では、
+[KKT 因子の生成](../../../otspot-num/src/linalg/kkt_solver/reserved_solve.rs) から依頼された
+f64 数値分解が `SingularOrIndefinite` を返した場合だけ、計算したピボット自身の符号で
+同じ行列を 1 回再分解する。微小ピボットへの閾値と補正量、行列の正則化係数、
+置換と記号分解は維持する。低水準 LDL の直接生成、倍々精度経路の事前分解、
+PSD 判定には適用しない。#207 の固定変数の消去条件も変えていない。
+
+再試行は同じメモリ予約内で行い、各分解の前後に期限と取消を確認する。
+メモリ不足や停止要求を再試行の理由にしない。再分解も失敗すれば従来のエラー処理へ戻す。
+`KktFactor::solve*` は元行列で残差を検査し、QP の最適性判定は元の許容値を使う。
+同じ係数での再分解は因子化時間に含まれ、係数を増やした回数 `ipm_reg_retries` には加算されない。
+
+### 再現と検算
+
+`ae96caef` と `9a0cef56` の各 worktree で上記のデータ検査後、次のベンチを順次実行する。
+修正後の計測はコミット前に行ったため、ハーネスの記録は `ae96caef` 上の `fix/fix218`。
+両測定時に他のビルドが並走していたため、時間から速度の差は評価しない。
+分解失敗を追う場合は単独実行用の作業ツリーで、`run_numeric_factorization` が
+`ZeroPivot` を変換する前に index と `l_values` 中の無限大の個数を記録する。
+`factorize_kkt_with_retry` では各回の `rho_retry`、`delta_retry`、
+分解結果と健全性プローブの成否を上記の反復履歴と突き合わせる。
+
+```bash
+mkdir -p /tmp/opencode
+out=$(mktemp -d /tmp/opencode/qp218.XXXXXXXX)
+BENCH_KEEP_LOGS=1 bash scripts/bench_parallel.sh --data-dir data/maros_meszaros \
+    --eps 1e-6 --timeout 1000 --jobs 6 --output "$out/maros.txt"
+```
+
+| QPILOTNO | 判定 | 秒 | iters | ipm_reg_retries | pfn |
+|---|---|---:|---:|---:|---:|
+| `ae96caef` | STALLED | 32.506 | 176 | 735 | 1.5e-3 |
+| `9a0cef56` | PASS | 4.069 | 119 | 0 | 6.1e-10 |
+
+全 138 問では PASS 133 → 134、STALLED 5 → 4、TIMEOUT は両版 0。
+QPILOTNO 以外の 137 問では判定、iters、正則化再試行数、表示精度での pfn と目的値が一致した。
+両版で STALLED のままなのは AUG2DCQP、QPCBOEI2、STADAT1、VALUES。
+
+原座標の検算には、単独実行時に保存した x と [check.py](check.py) を使える。
+修正後の解で最大正規化行違反は 6.09489e-10（RMMC02）、RMMC01 は 6.09479e-10、
+最大上下限違反は 0。ハーネスの相対双対残差 dfr は 1.4e-13 だった。
+
+修正後の 2 つの回帰テストは次のコマンドで再現できる。修正を外すと
+3 行の反例で分解エラー、QPILOTNO で STALLED となる。
+
+```bash
+cargo nextest run --release --features parallel \
+    -E 'test(kkt_pivot_sign_retry) | test(qpilotno_retained_fixed_columns)'
+```
