@@ -692,6 +692,7 @@ fn solve_misocp_admitted(
 
     #[cfg(test)]
     test_maybe_cancel_before_final_classification(opts);
+    let timed_out = timed_out || control.external_stop_requested();
 
     let proven = !timed_out && !node_limited && numerical_failures == 0;
 
@@ -702,9 +703,6 @@ fn solve_misocp_admitted(
             SolveStatus::MaxIterations
         } else if numerical_failures > 0 {
             SolveStatus::NumericalError
-        } else if control.external_stop_requested() {
-            // 証明受理直前の stop check: 関数 doc の contract 参照。
-            SolveStatus::Timeout
         } else {
             debug_assert!(proven);
             SolveStatus::Infeasible
@@ -717,9 +715,7 @@ fn solve_misocp_admitted(
         };
     }
     MisocpResult {
-        // `proven` shares the same stop-check backstop as the no-incumbent
-        // `Infeasible` branch above (contract: 関数 doc 参照, P2-A).
-        status: if timed_out || (proven && control.external_stop_requested()) {
+        status: if timed_out {
             SolveStatus::Timeout
         } else if proven {
             SolveStatus::Optimal

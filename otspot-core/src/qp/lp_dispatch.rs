@@ -12,13 +12,14 @@ use std::time::Instant;
 
 use super::certificate::guard_lp_optimal;
 use super::ipm_solver;
+#[cfg(test)]
+use crate::lp::pipeline::postsolved_lp_needs_direct_retry;
+use crate::lp::pipeline::{lp_original_primal_bad, Reduced};
 use crate::options::SolverOptions;
 use crate::presolve;
 #[cfg(test)]
 use crate::problem::ConstraintType;
 use crate::problem::{LpProblem, SolveRoute, SolveStatus, SolverResult};
-use crate::qp::ipm_solver::kkt::bound_violation;
-use crate::qp::kkt_resid::f64_impl::primal_residual_rel;
 #[cfg(test)]
 use crate::tolerances::any_nonfinite;
 use otspot_num::sparse::CscMatrix;
@@ -199,10 +200,7 @@ fn solve_reduced_lp_from_qp(
     presolve_us: u64,
 ) -> SolverResult {
     let reduced_lp = &presolve_result.reduced_problem;
-    let mut reduced_opts = options.clone();
-    reduced_opts.presolve = false;
-    reduced_opts.warm_start = None;
-    reduced_opts.warm_start_lp = None;
+    let reduced_opts = crate::lp::pipeline::reduced_options(options);
 
     let t_solve = Instant::now();
     let raw = solve_lp_backend_no_presolve_with_gate(reduced_lp, original_lp, &reduced_opts);
@@ -224,128 +222,57 @@ fn solve_reduced_lp_from_qp(
     } else {
         raw
     };
-    if (raw.status == SolveStatus::NumericalError
-        || (raw.status == SolveStatus::SuboptimalSolution && raw.solution.is_empty()))
-        && options.stop_status().is_none()
-    {
-        let mut fallback_opts = options.clone();
-        fallback_opts.presolve = false;
-        fallback_opts.warm_start = None;
-        fallback_opts.warm_start_lp = None;
-        let t_fallback = Instant::now();
-        let mut fallback = solve_original_lp_direct_retry(original_lp, &fallback_opts);
+    let retry = |postsolve_us| {
+        let start = Instant::now();
+        let mut fallback = solve_original_lp_direct_retry(original_lp, &reduced_opts);
         fill_lp_reduced_costs_from_dual(&mut fallback, original_lp);
         add_qp_obj_offset(&mut fallback, qp_obj_offset);
         fallback.timing_breakdown = Some(crate::problem::TimingBreakdown {
             presolve_us,
-            solve_us: t_fallback.elapsed().as_micros() as u64,
-            postsolve_us: 0,
+            solve_us: start.elapsed().as_micros() as u64,
+            postsolve_us,
             ..Default::default()
         });
-        return fallback;
-    }
-
-    // Stalled / MaxIterations も postsolve で元空間へ lift する: reduced 空間の
-    // solution をそのまま返すと SolverResult の「solution は元空間 or 空」契約を破る。
-    if matches!(
-        raw.status,
-        SolveStatus::Optimal
-            | SolveStatus::LocallyOptimal
-            | SolveStatus::SuboptimalSolution
-            | SolveStatus::Timeout
-            | SolveStatus::Stalled
-            | SolveStatus::MaxIterations
-    ) && (!raw.solution.is_empty() || reduced_lp.num_vars == 0)
+        fallback
+    };
+    if (raw.status == SolveStatus::NumericalError
+        || (raw.status == SolveStatus::SuboptimalSolution && raw.solution.is_empty()))
+        && options.stop_status().is_none()
     {
-        let deadline_expired = options.deadline.is_some_and(|d| Instant::now() >= d);
-        #[cfg(test)]
-        let deadline_expired = deadline_expired || INJECT_REDUCED_TIMEOUT_QP.with(|v| v.get());
-        if raw.status == SolveStatus::Timeout && deadline_expired {
-            // `raw.solution` is in the reduced variable space; propagating it would
-            // violate the SolverResult contract (solution must be in the original
-            // variable space or empty). Return an empty Timeout result — but carry
-            // `raw.iterations` through: it is reduced-space-independent diagnostic
-            // metadata, and dropping it reports a misleading `iters=0` for a solve
-            // that ran many pivots (this is the pds-20 QP→LP-dispatch artifact that
-            // masqueraded as an initial-LU hang).
-            let mut timeout = SolverResult {
-                status: SolveStatus::Timeout,
-                objective: f64::INFINITY,
-                solution: vec![],
-                dual_solution: vec![],
-                reduced_costs: vec![],
-                slack: vec![],
-                warm_start_basis: None,
-                iterations: raw.iterations,
-                timing_breakdown: Some(crate::problem::TimingBreakdown {
-                    presolve_us,
-                    solve_us,
-                    postsolve_us: 0,
-                    ..raw_timing
-                }),
-                stats: raw.stats.clone(),
-                ..Default::default()
-            };
-            timeout.stats.route = SolveRoute::LpForwardedFromQp;
-            // Guarded by `deadline_expired` above (incl. the test hook's
-            // simulated expiry), so `true` is the clock-checked value here.
-            timeout.stats.deadline_triggered = true;
-            return timeout;
-        }
-        let t_postsolve = Instant::now();
-        let mut lifted = presolve::postsolve::run_postsolve_for_options(
-            &raw,
-            &presolve_result,
-            original_lp,
-            options,
-        );
-        crate::simplex::apply_recovered_warm_start_basis(&mut lifted, original_lp, options);
-        lifted.stats = raw.stats.clone();
-        lifted.stats.route = SolveRoute::LpForwardedFromQp;
-        lifted.stats.deadline_triggered =
-            matches!(lifted.status, SolveStatus::Timeout) && options.external_stop_requested();
-        lifted = guard_lp_optimal(lifted, original_lp);
-        // reduced 空間の incumbent 検証 (`solve_lp_forwarded_from_qp` 内) は postsolve
-        // 前のもの。復元した元空間の点が行・bound を破っていれば、ここで降格する。
-        lifted = crate::lp::guard_lp_incumbent_claim(lifted, original_lp, options);
-        let postsolve_us = t_postsolve.elapsed().as_micros() as u64;
-        lifted.timing_breakdown = Some(crate::problem::TimingBreakdown {
+        return retry(0);
+    }
+    let expired = options.deadline.is_some_and(|d| Instant::now() >= d);
+    #[cfg(test)]
+    let expired = expired || INJECT_REDUCED_TIMEOUT_QP.with(|v| v.get());
+    let checked = Reduced {
+        raw,
+        map: &presolve_result,
+        original: original_lp,
+        timing: crate::problem::TimingBreakdown {
             presolve_us,
             solve_us,
-            postsolve_us,
+            postsolve_us: 0,
             ..raw_timing
-        });
-        if postsolved_lp_needs_direct_retry(&lifted, original_lp, options)
-            && options.stop_status().is_none()
-        {
-            #[cfg(test)]
-            RETRY_INPUT.set(Some(lifted.solution.as_ptr() as usize));
-            let mut fallback_opts = options.clone();
-            fallback_opts.presolve = false;
-            fallback_opts.warm_start = None;
-            fallback_opts.warm_start_lp = None;
-            let t_fallback = Instant::now();
-            let mut fallback = solve_original_lp_direct_retry(original_lp, &fallback_opts);
-            fill_lp_reduced_costs_from_dual(&mut fallback, original_lp);
-            add_qp_obj_offset(&mut fallback, qp_obj_offset);
-            if fallback.status == SolveStatus::Optimal {
-                fallback.timing_breakdown = Some(crate::problem::TimingBreakdown {
-                    presolve_us,
-                    solve_us: t_fallback.elapsed().as_micros() as u64,
-                    postsolve_us,
-                    ..Default::default()
-                });
-                if lp_original_primal_bad(&fallback, original_lp, options.lp_accept_primal_tol()) {
-                    fallback.status = SolveStatus::SuboptimalSolution;
-                }
-                return fallback;
-            }
-        }
-        add_qp_obj_offset(&mut lifted, qp_obj_offset);
-        return lifted;
+        },
     }
-
-    raw
+    .assess(options, expired);
+    let mut lifted = crate::lp::guard_lp_incumbent_claim(checked.result, original_lp, options);
+    lifted.stats.route = SolveRoute::LpForwardedFromQp;
+    if checked.needs_repair && options.stop_status().is_none() {
+        #[cfg(test)]
+        RETRY_INPUT.set(Some(lifted.solution.as_ptr() as usize));
+        let mut fallback = retry(lifted.timing_breakdown.unwrap().postsolve_us);
+        if fallback.status == SolveStatus::Optimal {
+            if lp_original_primal_bad(&fallback, original_lp, options.lp_accept_primal_tol()) {
+                fallback.status = SolveStatus::SuboptimalSolution;
+                fallback = crate::lp::guard_lp_incumbent_claim(fallback, original_lp, options);
+            }
+            return fallback;
+        }
+    }
+    crate::lp::pipeline::project_stop(&mut lifted, options);
+    add_qp_obj_offset(&mut lifted, qp_obj_offset);
+    lifted
 }
 
 fn solve_lp_backend_no_presolve(lp: &LpProblem, options: &SolverOptions) -> SolverResult {
@@ -788,53 +715,6 @@ fn lp_reduced_cost_kkt_violation(problem: &LpProblem, x: &[f64], rc: &[f64]) -> 
         max_abs = max_abs.max(viol);
     }
     max_abs
-}
-
-fn lp_original_primal_residuals(result: &SolverResult, original_lp: &LpProblem) -> (f64, f64) {
-    if result.solution.len() != original_lp.num_vars {
-        return (f64::INFINITY, f64::INFINITY);
-    }
-    (
-        primal_residual_rel(
-            &original_lp.a,
-            &original_lp.b,
-            &original_lp.constraint_types,
-            &result.solution,
-        ),
-        bound_violation(&original_lp.bounds, &result.solution),
-    )
-}
-
-fn lp_original_primal_bad(result: &SolverResult, original_lp: &LpProblem, primal_tol: f64) -> bool {
-    let (pfeas, bfeas) = lp_original_primal_residuals(result, original_lp);
-    // `!(v <= tol)` は NaN も「悪い」側に倒す (`v > tol` だと NaN が良品扱いになる)。
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    let bad = !(pfeas <= primal_tol) || !(bfeas <= primal_tol);
-    bad
-}
-
-fn postsolved_lp_needs_direct_retry(
-    result: &SolverResult,
-    original_lp: &LpProblem,
-    options: &SolverOptions,
-) -> bool {
-    if !matches!(
-        result.status,
-        SolveStatus::Optimal
-            | SolveStatus::SuboptimalSolution
-            | SolveStatus::Stalled
-            | SolveStatus::MaxIterations
-    ) {
-        return false;
-    }
-    let (postsolve_pfeas, postsolve_bfeas) = lp_original_primal_residuals(result, original_lp);
-    let accept_primal = options.lp_accept_primal_tol();
-    result
-        .postsolve_dfeas
-        .is_some_and(|d| d > options.lp_accept_dual_tol())
-        || postsolve_pfeas > accept_primal
-        || postsolve_bfeas > accept_primal
-        || !matches!(result.status, SolveStatus::Optimal)
 }
 
 /// LP→IPM 呼び出し時に presolve を無効化したオプションを生成 (Farkas cert 検証専用)。

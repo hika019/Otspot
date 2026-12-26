@@ -43,7 +43,7 @@ use super::standard_form::StandardForm;
 /// `None`: mapped direction zero/non-finite; either independent check
 /// rejects; an unverified `Unbounded` never reaches this function
 /// (`ray_certificate` stays `None`); and presolve-reduced propagations drop
-/// the payload at `entry.rs:230–252` (reduced-space coordinates ≠ original
+/// the payload at `lp/pipeline.rs` (reduced-space coordinates ≠ original
 /// space, same rule the IPM payload follows).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lp_ray_payload(

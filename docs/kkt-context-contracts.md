@@ -83,6 +83,33 @@ QP から非凸 QCQP に切り替える際は、[二次制約の局所表現](..
 事前の構造判定、行列変換、単一行の処理中には停止が遅れることがある。
 単独の解析 API `derive_root_box` は求解の実行予算を受け取らない。
 
+#### #125 再開後の呼び出し元と最終判定の照合
+
+`a7bcf93b` で上表の入口から、実行予算の生成、上限の上書き、子の停止理由を親に返す箇所を追跡した。
+
+* [Model](../otspot-model/src/model.rs) の QCQP 変換は同じ親を凸・非凸の両経路に渡す。
+  [LP 分割](../otspot-core/src/lp_split.rs) と [カット生成](../otspot-core/src/mip/cuts.rs)
+  の子は祖先の残量を共有し、個々の予約拒否は子の中に記録する。
+* [整数探索の伝播](../otspot-core/src/mip/mod.rs) は親を参照する `SolveControl` を渡す。
+  [再スケールと子 MIP](../otspot-core/src/mip/context_tests.rs) と
+  [QP の再試行](../otspot-core/src/qp/ipm_solver/attempt.rs) は次の試行前に残量を確認する。
+  [大域 QP の補正](../otspot-core/src/qp/global/mod.rs) は根での gap 達成、根の分枝不能、
+  探索終了のいずれも同じ設定を受け取る。補正と乗数復元は着手前に親の停止を確認し、
+  判定直後に期限を過ぎても延長しない。期限の指定がない場合だけ補正に 5 秒の上限を設ける。
+  `polish_deadline_never_renews_the_callers_budget` は期限切れ、期限内、指定なしを区別する。
+* [MIP の逐次・並列探索](../otspot-core/src/mip/mod.rs) では最終的に未確定の結果に対し、
+  子のメモリ予約拒否と競合した親の取消を優先する。確定した証明は維持する。
+  [worker 起動失敗](../otspot-core/src/mip/parallel.rs) 時は後始末用の取消を外部停止に数えない。
+  子 MIP の局所上限 `max_lp_iters` だけで停止した場合も `deadline_triggered` は偽とする。
+* [MISOCP](../otspot-core/src/conic/misocp.rs) と
+  [非凸 QCQP・MIQCP](../otspot-core/src/conic/nonconvex.rs) は、反復・ノード上限でも
+  最終判定時に親の取消を確認する。取得済みの候補を保持し、下界不明の gap は +∞ のままにする。
+
+再現には `cargo nextest run -p otspot-core --lib --release --features parallel -E 'test(parent_cancel_at_finalization)' --no-fail-fast` を使う。
+4 件は親の残量 0、1 単位で止まる緩和、2 ノードで候補を得る探索、1・2 worker の予約拒否を対象とする。
+この検査は停止の優先順位と資源解放の検査であり、#121 の未知・大規模問題での
+原問題の証明書、peak RSS、割当量、反復数、所要時間の比較は別途必要となる。
+
 ### #116 の LDL 求解
 
 [因子化](../otspot-num/src/linalg/kkt_solver/reserved_solve.rs) は f64 または double-double の

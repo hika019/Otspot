@@ -263,7 +263,7 @@ pub fn solve_milp_with_stats(
     }
     let opts_with_dl = options.for_solve().into_owned();
     if let Some(status) = control::stopped(&opts_with_dl) {
-        return (no_solution_result(status), MipStats::default());
+        return (control::stopped_result(status), MipStats::default());
     }
     let deadline = opts_with_dl.deadline;
 
@@ -294,7 +294,7 @@ pub fn solve_milp_with_stats(
         let presolve_us = presolve_elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
         if let Some(status) = control::stopped(&opts_with_dl) {
             return (
-                no_solution_result(status),
+                control::stopped_result(status),
                 MipStats {
                     root_probing_us: presolve_us,
                     ..Default::default()
@@ -441,7 +441,7 @@ pub fn solve_miqp_with_stats(
     }
     let options = &options.for_solve().into_owned();
     if let Some(status) = control::stopped(options) {
-        return (no_solution_result(status), MipStats::default());
+        return (control::stopped_result(status), MipStats::default());
     }
     if !problem.is_convex() {
         return (nonconvex_result(), MipStats::default());
@@ -477,7 +477,7 @@ pub fn solve_miqp_with_stats(
         ) {
             Err(presolve::NodePropStop::Interrupted) => {
                 return (
-                    no_solution_result(SolveStatus::Timeout),
+                    control::stopped_result(SolveStatus::Timeout),
                     MipStats::default(),
                 )
             }
@@ -582,7 +582,7 @@ fn measure_strong_branch_scores<R: Relaxation>(
         let r_down = solve_relaxation_with_scaling_retry(problem, &trial, down_o, down_ro);
         trial[j] = up_bounds[j];
         let r_up = if let Some(status) = control::stopped(shared) {
-            no_solution_result(status)
+            control::stopped_result(status)
         } else {
             stats.strong_branch_lp_solves += 1;
             solve_relaxation_with_scaling_retry(problem, &trial, up_o, up_ro)
@@ -765,7 +765,7 @@ fn prepare_mip_search<R: Relaxation>(
     if problem.integer_vars().is_empty() {
         return Err(Box::new((
             match control::stopped(&shared) {
-                Some(status) => no_solution_result(status),
+                Some(status) => control::stopped_result(status),
                 None => problem.solve(problem.root_bounds(), &shared),
             },
             stats,
@@ -1566,7 +1566,7 @@ fn run_search<R: Relaxation>(
     }
 
     let outcome = SearchOutcome::from(&s);
-    finalize_mip_result(problem, cfg, s.q, s.state, s.stats, outcome)
+    finalize_mip_result(problem, &shared, cfg, s.q, s.state, s.stats, outcome)
 }
 
 /// Terminal flags reduced out of one or more [`SearchState`]s for
@@ -1635,6 +1635,7 @@ impl SearchOutcome {
 /// `SuboptimalSolution`, or defers to [`finalize_no_incumbent`].
 fn finalize_mip_result<R: Relaxation>(
     problem: &R,
+    options: &SolverOptions,
     cfg: &MipConfig,
     mut q: NodeQueue,
     mut state: MipState,
@@ -1677,7 +1678,7 @@ fn finalize_mip_result<R: Relaxation>(
     // from `Optimal` to `SuboptimalSolution`.
     let fully_resolved = !interrupted && !had_open && q.is_empty();
 
-    match state.incumbent.take() {
+    let (mut result, stats) = match state.incumbent.take() {
         Some(mut inc) => {
             let inc_obj = state.incumbent_obj.expect("incumbent objective set");
             let proven = !proof_uncertain
@@ -1713,7 +1714,18 @@ fn finalize_mip_result<R: Relaxation>(
             finalize_no_incumbent(interrupted, had_open, q.is_empty(), deadline_stop),
             stats,
         ),
+    };
+    // A child can report a local limit or allocation failure after the
+    // last poll. Keep completed proofs and the best feasible point.
+    if !matches!(
+        result.status,
+        SolveStatus::Optimal | SolveStatus::Infeasible
+    ) && options.external_stop_requested()
+    {
+        result.status = SolveStatus::Timeout;
+        result.stats.deadline_triggered = true;
     }
+    (result, stats)
 }
 
 // ---------------------------------------------------------------------------

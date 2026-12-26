@@ -5,6 +5,8 @@
 //! module. `solve_qp_with(Q=0)` keeps backward compat by forwarding
 //! here; the two call sites are distinguishable via `SolverResult.stats.route`.
 
+pub(crate) mod pipeline;
+
 use crate::options::SolverOptions;
 use crate::problem::{LpProblem, SolveRoute, SolveStatus, SolverResult};
 
@@ -23,22 +25,32 @@ pub fn solve_lp_with(problem: &LpProblem, options: &SolverOptions) -> SolverResu
         result.stats.route = SolveRoute::LpDirect;
         return result;
     }
+    solve_entry(problem, options, SolveRoute::LpDirect)
+}
+
+fn solve_entry(problem: &LpProblem, options: &SolverOptions, route: SolveRoute) -> SolverResult {
     let scoped = options.for_solve();
     let options = scoped.as_ref();
     // 独立連結成分分割が効くときのみ分解求解し、単一成分・ガード発動時は
     // `simplex::solve_with` をそのまま通す (lp_split の doc 参照)。直入口は
     // sensitivity の presolve=false 規約を守る (lp_split::solve_with_split)。
-    let mut result = crate::lp_split::solve_with_split(problem, options, true);
+    let mut result =
+        crate::lp_split::solve_with_split(problem, options, route == SolveRoute::LpDirect);
     if matches!(
         result.status,
         SolveStatus::Optimal | SolveStatus::SuboptimalSolution | SolveStatus::Timeout
-    ) {
+    ) || (matches!(
+        result.status,
+        SolveStatus::MaxIterations | SolveStatus::Stalled
+    ) && !result.solution.is_empty())
+    {
         result.objective += problem.obj_offset;
     }
     // 目的値を公開空間へ直してから status を判定する。降格を先に行うと、同じ
     // 反復点なのに `obj_offset` の付かない内部空間の目的値で返ってしまう。
     let mut result = guard_lp_incumbent_claim(result, problem, options);
-    result.stats.route = SolveRoute::LpDirect;
+    pipeline::project_stop(&mut result, options);
+    result.stats.route = route;
     result.stats.deadline_triggered =
         matches!(result.status, SolveStatus::Timeout) && options.external_stop_requested();
     result
@@ -110,24 +122,7 @@ pub(crate) fn solve_lp_forwarded_from_qp(
     problem: &LpProblem,
     options: &SolverOptions,
 ) -> SolverResult {
-    let scoped = options.for_solve();
-    let options = scoped.as_ref();
-    // 転送経路は lp_dispatch が段分工順上 presolve を落とすため、直入口の
-    // sensitivity ガードは適用しない (lp_split::solve_with_split の doc 参照)。
-    let mut result = crate::lp_split::solve_with_split(problem, options, false);
-    if matches!(
-        result.status,
-        SolveStatus::Optimal | SolveStatus::SuboptimalSolution | SolveStatus::Timeout
-    ) {
-        result.objective += problem.obj_offset;
-    }
-    // 目的値を公開空間へ直してから status を判定する。降格を先に行うと、同じ
-    // 反復点なのに `obj_offset` の付かない内部空間の目的値で返ってしまう。
-    let mut result = guard_lp_incumbent_claim(result, problem, options);
-    result.stats.route = SolveRoute::LpForwardedFromQp;
-    result.stats.deadline_triggered =
-        matches!(result.status, SolveStatus::Timeout) && options.external_stop_requested();
-    result
+    solve_entry(problem, options, SolveRoute::LpForwardedFromQp)
 }
 
 #[cfg(test)]
@@ -791,3 +786,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pipeline_tests;
