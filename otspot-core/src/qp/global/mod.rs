@@ -56,14 +56,8 @@ const POLISH_KKT_ACCEPT_FACTOR: f64 = 100.0;
 /// regression threshold `EPS_KKT_NONCONVEX_LOCAL = 1e-3` を超えないよう制限する。
 const POLISH_KKT_ABS_CAP: f64 = 1e-3;
 
-/// polish solve の fallback timeout (秒)。
-///
-/// `polish_incumbent_duals` は B&B `deadline` の残時間を優先継承し、残時間が
-/// 0 (B&B budget 枯渇) の場合のみこの値を fresh budget として用いる。
-/// 5.0 sec は polish IPM の典型 iteration 数 (~10) と problem 規模 (B&B が
-/// 解ける範囲 = 数百変数) に対する経験値で、収束に十分なゆとりを持つ。
-/// B&B が timeout 前に正常終了した場合は残時間継承により timeout_secs 契約を
-/// 破らない。
+/// 呼び出し側に期限指定がない場合の polish 上限 (秒)。
+/// 数百変数・約 10 反復の IPM を想定した経験値。
 const POLISH_TIMEOUT_SECS: f64 = 5.0;
 
 #[cfg(test)]
@@ -378,20 +372,11 @@ fn frontier_exhausted(
     (state.incumbent_result, stats)
 }
 
-/// polish solve (`polish_incumbent_duals` の再解) が使う deadline。
-///
-/// B&B の残時間を優先継承し、枯渇時のみ [`POLISH_TIMEOUT_SECS`] の fresh budget を
-/// 使う (budget 枯渇後の後処理 fallback 契約)。deadline 到達で B&B が終了した
-/// 経路では `base_opts.deadline` は既に過去なので、これを補修せずに polish
-/// solve へ渡すと即 Timeout になる。dual recovery (2 段目の solve) はこの
-/// fallback を認めない — 呼び出し側の deadline を素通しにし、枯渇時は開始しない
-/// (`recover_incumbent_duals_in_place` 参照)。
+/// 停止確認後に期限を過ぎても呼び出し側の期限を維持する。
 fn polish_deadline(base_opts: &SolverOptions) -> Instant {
-    let now = Instant::now();
-    match base_opts.deadline {
-        Some(d) if d > now || base_opts.worker_lease.is_some() => d,
-        _ => now + Duration::from_secs_f64(POLISH_TIMEOUT_SECS),
-    }
+    base_opts
+        .deadline
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs_f64(POLISH_TIMEOUT_SECS))
 }
 
 /// 分枝不能な root の終端処理。
@@ -853,7 +838,7 @@ impl SearchState {
         gap_tol: f64,
         relax_for_nonconvex: bool,
     ) {
-        if super::projected_stop(base_opts).is_some() {
+        if base_opts.stop_status().is_some() {
             return;
         }
         if !self.incumbent_updated
@@ -912,21 +897,7 @@ impl SearchState {
         if local_kkt_within(problem, &self.incumbent_result, user_eps) {
             return;
         }
-        // 明示キャンセル後は追加の solve を始めない (deadline 枯渇との区別は
-        // `cancel_requested` の doc 参照)。乗数を復元できないので、呼び出し側の
-        // ゲートが `FeasiblePoint` へ降格する — status は正直なまま。
-        if base_opts.cancel_requested() || super::projected_stop(base_opts).is_some() {
-            return;
-        }
-        // deadline は `base_opts` (呼び出し側の timeout_secs 契約) を素通しにし、
-        // 枯渇したら復元を始めない。B&B が deadline 到達で終わった直後は
-        // `base_opts.deadline` は既に過去で、ここで `polish_deadline` による
-        // fresh budget をもう 1 段積むと timeout_secs 契約を上乗せする
-        // (polish + 復元で最大 +2×5s の越過 — Codex P1)。polish solve への
-        // 1 回分の fallback budget は既存契約 (budget 枯渇後の後処理) のまま
-        // なので、越過は polish 分の最大 1 回で頭打ちになる。復元を行わない
-        // incumbent は finalize の品質ゲートが正直な未証明 status へ降格する。
-        if base_opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if base_opts.stop_status().is_some() {
             return;
         }
         let mut opts = base_opts.clone();
@@ -2069,29 +2040,23 @@ mod tests {
         assert!(r.opt_cert.is_some(), "NonconvexGlobal must carry opt_cert");
     }
 
-    /// B&B が deadline 到達で終了した経路では `base_opts.deadline` は既に過去。
-    /// polish solve にそのまま渡すと即 Timeout になるため、枯渇時は fresh budget
-    /// へ補修されなければならない (dual recovery はこの fallback を認めず、
-    /// 枯渇時は開始しない — `dual_recovery_skipped_after_deadline_expiry` 参照)。
-    ///
-    /// ## Sentinel (no-op-fail)
-    /// `polish_deadline` を `base_opts.deadline` の素通しに戻すと、期限切れケースの
-    /// assert が FAIL する。
     #[test]
-    fn polish_deadline_repairs_exhausted_budget() {
-        let mut expired = SolverOptions::default();
-        expired.deadline = Some(Instant::now() - Duration::from_secs(1));
-        let repaired = polish_deadline(&expired);
-        assert!(
-            repaired > Instant::now(),
-            "期限切れ deadline は fresh budget へ補修されるべき"
-        );
-
-        // 残時間があるときは B&B の deadline をそのまま継承する (契約破り防止)。
-        let live_deadline = Instant::now() + Duration::from_secs(3600);
-        let mut live = SolverOptions::default();
-        live.deadline = Some(live_deadline);
-        assert_eq!(polish_deadline(&live), live_deadline);
+    fn polish_deadline_never_renews_the_callers_budget() {
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(1);
+        let live = now + Duration::from_secs(60);
+        for deadline in [expired, live] {
+            let opts = SolverOptions {
+                deadline: Some(deadline),
+                ..Default::default()
+            };
+            assert_eq!(polish_deadline(&opts), deadline);
+            assert_eq!(polish_deadline(&opts.for_solve()), deadline);
+        }
+        // A solve with no deadline still limits the optional polishing step.
+        let local = polish_deadline(&SolverOptions::default());
+        let limit = Duration::from_secs_f64(POLISH_TIMEOUT_SECS);
+        assert!((now + limit..=Instant::now() + limit).contains(&local));
     }
 
     /// proptest seed 43b5a909 の問題。x* = (lb₀, 0.4960) は元問題の KKT 点だが、
@@ -2137,10 +2102,6 @@ mod tests {
 
     /// 期限切れ deadline 後は乗数復元 solve を始めない (timeout_secs 契約)。
     ///
-    /// B&B が deadline 到達で終わった経路では、polish solve に限り既存契約の
-    /// `POLISH_TIMEOUT_SECS` fallback budget が使われるが、2 段目の dual recovery
-    /// は期限切れなら開始しない — 復元にも fresh budget を積むと
-    /// `timeout_secs` 契約の越過を 2 回分に上乗せするため (Codex P1)。
     /// 復元されなかった incumbent の乗数は汚染のまま残り、finalize の品質
     /// ゲートが正直な未証明 status (`FeasiblePoint` 等) へ降格する。
     ///
@@ -2150,8 +2111,7 @@ mod tests {
     /// いないことを dual_solution/bound_duals が不変であることで検出できる。
     ///
     /// ## Sentinel (no-op-fail)
-    /// 復元 solve に `polish_deadline` による fresh budget を積む実装に戻すと、
-    /// deadline が枯渇していても復元が実行され dual が変わって FAIL する。
+    /// 期限を延長して復元すると dual が変わる。
     #[test]
     fn dual_recovery_skipped_after_deadline_expiry() {
         let problem = seed_43b5a909_problem();

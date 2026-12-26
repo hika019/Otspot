@@ -93,8 +93,10 @@ QP から非凸 QCQP に切り替える際は、[二次制約の局所表現](..
 * [整数探索の伝播](../otspot-core/src/mip/mod.rs) は親を参照する `SolveControl` を渡す。
   [再スケールと子 MIP](../otspot-core/src/mip/context_tests.rs) と
   [QP の再試行](../otspot-core/src/qp/ipm_solver/attempt.rs) は次の試行前に残量を確認する。
-  [大域 QP の補正](../otspot-core/src/qp/global/mod.rs) は worker を確保済みなら既に過ぎた
-  期限を延長しない。未投影の設定を直接渡す単体試験には期限を補う条件が残る。
+  [大域 QP の補正](../otspot-core/src/qp/global/mod.rs) は根での gap 達成、根の分枝不能、
+  探索終了のいずれも同じ設定を受け取る。補正と乗数復元は着手前に親の停止を確認し、
+  判定直後に期限を過ぎても延長しない。期限の指定がない場合だけ補正に 5 秒の上限を設ける。
+  `polish_deadline_never_renews_the_callers_budget` は期限切れ、期限内、指定なしを区別する。
 * [MIP の逐次・並列探索](../otspot-core/src/mip/mod.rs) では最終的に未確定の結果に対し、
   子のメモリ予約拒否と競合した親の取消を優先する。確定した証明は維持する。
   [worker 起動失敗](../otspot-core/src/mip/parallel.rs) 時は後始末用の取消を外部停止に数えない。
