@@ -10,8 +10,7 @@ use crate::qp::problem::QpProblem;
 use faer::Par;
 use otspot_num::linalg::amd::amd_with_deadline;
 use otspot_num::linalg::kkt_solver::{
-    factorize_kkt_with_cached_perm_par_with_context, factorize_kkt_with_reserved_solve, KktConfig,
-    KktError, KktFactor,
+    factorize_kkt_with_cached_perm_par_with_context, KktConfig, KktError, KktFactor, PivotPolicy,
 };
 use otspot_num::sparse::CscMatrix;
 
@@ -153,7 +152,7 @@ pub(super) fn factorize_kkt_with_retry(
         let perm = caches.amd_perm.as_ref().unwrap();
         let t_factor = start_factorize_timer();
         let factor_result = if use_pre_permuted {
-            factorize_kkt_with_reserved_solve(
+            PivotPolicy::RetryWithPivotSigns.factorize_with_reserved_solve(
                 caches.aug_permuted.as_ref().unwrap().matrix(),
                 mat_for_factor,
                 perm,

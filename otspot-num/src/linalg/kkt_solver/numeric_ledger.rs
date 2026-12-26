@@ -815,17 +815,33 @@ fn kkt_pivot_sign_retry_preserves_original_equations() {
         Err(ldl::LdlError::SingularOrIndefinite)
     ));
     let ctx = budget(1 << 20);
-    let f = factorize_kkt_with_reserved_solve(
-        &k,
-        &k,
-        &[0, 1, 2],
-        None,
-        &KktConfig::default(),
-        None,
-        faer::Par::Seq,
-        &ctx,
-    )
-    .unwrap();
+    // The default path leaves recovery to the caller's regularization ladder.
+    assert!(matches!(
+        factorize_kkt_with_reserved_solve(
+            &k,
+            &k,
+            &[0, 1, 2],
+            None,
+            &KktConfig::default(),
+            None,
+            faer::Par::Seq,
+            &ctx,
+        ),
+        Err(KktError::SingularOrIndefinite)
+    ));
+    assert_eq!(ctx.memory_used_bytes(), 0);
+    let f = PivotPolicy::RetryWithPivotSigns
+        .factorize_with_reserved_solve(
+            &k,
+            &k,
+            &[0, 1, 2],
+            None,
+            &KktConfig::default(),
+            None,
+            faer::Par::Seq,
+            &ctx,
+        )
+        .unwrap();
     let mut out = [0.; 3];
     f.solve(&[1., a, 0.], &mut out).unwrap();
     assert_eq!(out, [1., 0., 0.]);
