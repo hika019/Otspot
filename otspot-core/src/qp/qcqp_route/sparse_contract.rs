@@ -273,3 +273,128 @@ fn compact_qcqp_work_cutoffs_never_certify_a_feasible_problem_as_empty() {
     assert_eq!(last.status, SolveStatus::Optimal);
     assert!((last.objective + 2e5).abs() < 1.);
 }
+
+// xy >= 1, repeated x <= 1. The linear rows force materialization but
+// cannot supply a lower bound on x or either bound on y.
+fn unboxed_product(rows: usize) -> QpProblem {
+    let mut senses = vec![ConstraintType::Le; rows + 1];
+    senses[0] = ConstraintType::Ge;
+    let mut problem = QpProblem::new(
+        CscMatrix::new(2, 2),
+        vec![1.; 2],
+        CscMatrix::from_triplets(
+            &(1..=rows).collect::<Vec<_>>(),
+            &vec![0; rows],
+            &vec![1.; rows],
+            rows + 1,
+            2,
+        )
+        .unwrap(),
+        vec![1.; rows + 1],
+        vec![(f64::NEG_INFINITY, f64::INFINITY); 2],
+        senses,
+    )
+    .unwrap();
+    let mut qc = vec![QcqpMatrix::new(2); rows + 1];
+    qc[0].triplets = vec![(0, 1, 1.), (1, 0, 1.)];
+    problem.set_quadratic_constraints(qc).unwrap();
+    assert!(sparse_root_box_rejection(&problem).is_none());
+    problem
+}
+
+#[test]
+fn root_fbbt_observes_parent_memory_before_rejection() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    let problem = unboxed_product(1);
+    let root = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(1 << 20));
+    let options = SolverOptions::default().with_context(&root).unwrap();
+    let busy = root
+        .try_reserve_memory(root.remaining_memory_bytes().unwrap() - 1)
+        .unwrap();
+    let stopped = solve_qcqp_via_conic(&problem, &options);
+    assert_eq!(stopped.status, SolveStatus::ResourceExhausted);
+    assert_eq!(stopped.stats.route, SolveRoute::ConicQcqpNonconvex);
+    assert_eq!(stopped.objective, f64::INFINITY);
+    assert!(stopped.solution.is_empty() && !stopped.stats.deadline_triggered);
+    assert_eq!(root.remaining_memory_bytes(), Some(1));
+    drop(busy);
+    let open = solve_qcqp_via_conic(&problem, &options);
+    assert!(matches!(open.status, SolveStatus::NotSupported(_)));
+    assert_eq!(root.memory_used_bytes(), 0);
+    assert_eq!(root.work_used(), 0);
+}
+
+#[test]
+fn root_fbbt_polls_parent_clock_before_rejecting_an_unbounded_box() {
+    use otspot_num::{Clock, ScopeBudget, SolveContext};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug)]
+    struct ClockByPoll(Instant, AtomicUsize, usize);
+    impl Clock for ClockByPoll {
+        fn now(&self) -> Instant {
+            let poll = self.1.fetch_add(1, Ordering::Relaxed);
+            if poll >= self.2 {
+                self.0 + Duration::from_secs(60)
+            } else {
+                self.0
+            }
+        }
+    }
+    let solve = |rows, limit| {
+        let clock = Arc::new(ClockByPoll(Instant::now(), AtomicUsize::new(0), limit));
+        let root = SolveContext::root_with_clock(
+            ScopeBudget::new().with_timeout(Duration::from_secs(60)),
+            clock.clone(),
+            None,
+        );
+        let options = SolverOptions::default().with_context(&root).unwrap();
+        let result = solve_qcqp_via_conic(&unboxed_product(rows), &options);
+        assert_eq!(root.work_used(), 0);
+        assert_eq!(root.memory_used_bytes(), 0);
+        (result, clock.1.load(Ordering::Relaxed))
+    };
+    let (open, polls) = solve(1, usize::MAX);
+    assert!(matches!(open.status, SolveStatus::NotSupported(_)));
+    // One extra check per row during construction cannot consume this
+    // allowance. Propagation itself must also poll within the pass.
+    let (stopped, _) = solve(32, polls + 32);
+    assert_eq!(stopped.status, SolveStatus::Timeout);
+    assert!(stopped.stats.deadline_triggered && stopped.solution.is_empty());
+    assert_eq!(stopped.objective, f64::INFINITY);
+}
+
+#[test]
+fn root_fbbt_retains_only_local_rows_after_conversion() {
+    let parent = otspot_num::SolveContext::default();
+    let options = SolverOptions::default().with_context(&parent).unwrap();
+    let src = product_problem(2, 1);
+    let root = prepare_root(&src, 1e-6, &options).unwrap();
+    // One two-column row with two nonzeros. The map, q, CSC offsets,
+    // row indices and values must all remain live during the search.
+    let minimum = size_of::<conic::CompactRow>() + 7 * size_of::<usize>() + 4 * size_of::<f64>();
+    assert!(parent.memory_used_bytes() >= minimum);
+    assert!(parent.memory_peak_bytes() > parent.memory_used_bytes());
+    drop(root);
+    assert_eq!(parent.memory_used_bytes(), 0);
+}
+
+#[test]
+fn root_fbbt_merges_sibling_work_exhaustion_with_local_refusal_and_cancel() {
+    use otspot_num::{ScopeBudget, SolveContext};
+    use PreparationError::Stopped;
+    let parent = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+    let options = SolverOptions::default().with_context(&parent).unwrap();
+    parent.charge_work(1).unwrap();
+    let refusal = || finish_preparation(Err(Stopped(SolveStatus::ResourceExhausted)), &options);
+    assert!(matches!(
+        refusal(),
+        Err(Stopped(SolveStatus::ResourceExhausted))
+    ));
+    parent.cancel();
+    assert!(matches!(refusal(), Err(Stopped(SolveStatus::Timeout))));
+}

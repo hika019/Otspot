@@ -6,10 +6,15 @@ use std::mem::size_of;
 
 pub(super) type CompactProblem = GlobalProblem<CompactRow>;
 
+pub(super) struct Expansion {
+    pub retained: usize,
+    pub peak: usize,
+}
+
 /// Retained local rows plus the largest single conversion scratch. A linear
 /// nonzero contributes at most one column per half of a split equality.
 /// This bounds row expansion, not the LP solver's subsequent basis fill.
-pub(super) fn compact_conversion_demand_bytes(src: &QpProblem) -> u128 {
+fn sizes(src: &QpProblem) -> (u128, u128) {
     let index = size_of::<usize>() as u128;
     let scalar = size_of::<f64>() as u128;
     let per_var = index * 2 + scalar; // vars, col_ptr, q
@@ -47,9 +52,30 @@ pub(super) fn compact_conversion_demand_bytes(src: &QpProblem) -> u128 {
         let endpoints = (linear_width + 2 * nnz) * index;
         scratch = scratch.max(endpoints + nnz * (2 * triplet + 2 * index + scalar));
     }
-    retained + scratch
+    (retained, retained + scratch)
 }
 
+pub(super) fn expansion(src: &QpProblem, budget: usize) -> Result<Expansion, QcqpConversionError> {
+    src.validate()
+        .map_err(|e| QcqpConversionError::Rejection(e.to_string()))?;
+    let (retained, peak) = sizes(src);
+    if peak > budget as u128 {
+        return Err(QcqpConversionError::DenseBudgetExceeded(format!(
+            "qcqp_route compact row expansion {peak} bytes exceeds the {budget}-byte solver memory budget"
+        )));
+    }
+    Ok(Expansion {
+        retained: retained as usize,
+        peak: peak as usize,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn compact_conversion_demand_bytes(src: &QpProblem) -> u128 {
+    sizes(src).1
+}
+
+#[cfg(test)]
 pub(super) fn build_compact_raw(src: &QpProblem) -> Result<CompactProblem, QcqpConversionError> {
     build_with_budget(
         src,
@@ -57,22 +83,16 @@ pub(super) fn build_compact_raw(src: &QpProblem) -> Result<CompactProblem, QcqpC
     )
 }
 
+#[cfg(test)]
 pub(super) fn build_with_budget(
     src: &QpProblem,
     budget: u128,
 ) -> Result<CompactProblem, QcqpConversionError> {
-    src.validate()
-        .map_err(|e| QcqpConversionError::Rejection(e.to_string()))?;
-    let demand = compact_conversion_demand_bytes(src);
-    if demand > budget {
-        return Err(QcqpConversionError::DenseBudgetExceeded(format!(
-            "qcqp_route compact row expansion {demand} bytes exceeds the {budget}-byte solver memory budget"
-        )));
-    }
+    expansion(src, usize::try_from(budget).unwrap_or(usize::MAX))?;
     super::build_rows(src, compact_row)
 }
 
-fn compact_row(
+pub(super) fn compact_row(
     qc: &QcqpMatrix,
     cols: &[usize],
     vals: &[f64],

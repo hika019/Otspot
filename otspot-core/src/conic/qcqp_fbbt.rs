@@ -29,7 +29,6 @@ use super::nonconvex::{GlobalProblem, NonconvexQcqp, QuadRow};
 use crate::presolve::activity::propagate_row_bounds;
 use crate::problem::ConstraintType;
 use otspot_num::sparse::CscMatrix;
-use otspot_num::{run_fixpoint, SolveControl};
 
 /// Maximum fixed-point rounds of [`derive_root_box`].
 ///
@@ -123,11 +122,15 @@ struct LinRow {
 /// linear parts live inside `quad[k].q` and never enter these lists —
 /// plan §4.1's warning that a quadratic row's linear part must not be fed to
 /// linear FBBT is structural here.
-fn build_lin_rows<R>(qp: &GlobalProblem<R>) -> Vec<LinRow> {
+fn build_lin_rows<R, E>(
+    qp: &GlobalProblem<R>,
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<Vec<LinRow>, E> {
     let mut rows = Vec::with_capacity(qp.h_lin.len() + qp.b_eq.len());
     let gl = qp.g_lin.transpose();
     let ae = qp.a_eq.transpose();
     for (i, &h) in qp.h_lin.iter().enumerate() {
+        check()?;
         let (cols, vals) = gl.column(i);
         rows.push(LinRow {
             entries: cols.iter().copied().zip(vals.iter().copied()).collect(),
@@ -136,6 +139,7 @@ fn build_lin_rows<R>(qp: &GlobalProblem<R>) -> Vec<LinRow> {
         });
     }
     for (i, &b) in qp.b_eq.iter().enumerate() {
+        check()?;
         let (cols, vals) = ae.column(i);
         rows.push(LinRow {
             entries: cols.iter().copied().zip(vals.iter().copied()).collect(),
@@ -143,7 +147,7 @@ fn build_lin_rows<R>(qp: &GlobalProblem<R>) -> Vec<LinRow> {
             rhs: b,
         });
     }
-    rows
+    Ok(rows)
 }
 
 /// One diagonal term `(a, b)` of `a·x² + b·x` for a single variable.
@@ -165,18 +169,22 @@ struct DiagQuadRow {
 /// `P_ij = -P_ji` is treated as off-diagonal — conservative: such rows are
 /// rare, and misclassifying a real bilinear pair as diagonal would break the
 /// containment argument). Non-finite coefficients disqualify the row.
-fn build_diag_quad_rows(qp: &GlobalProblem<impl QuadRow>) -> Vec<DiagQuadRow> {
-    qp.quad
-        .iter()
-        .filter_map(|row| {
-            let qc = row.local();
-            let mut diag = diag_terms(&qc.p, &qc.q, qc.r)?;
+fn build_diag_quad_rows<E>(
+    qp: &GlobalProblem<impl QuadRow>,
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<Vec<DiagQuadRow>, E> {
+    let mut rows = Vec::new();
+    for row in &qp.quad {
+        check()?;
+        let qc = row.local();
+        if let Some(mut diag) = diag_terms(&qc.p, &qc.q, qc.r) {
             for term in &mut diag.terms {
                 term.var = row.global(term.var);
             }
-            Some(diag)
-        })
-        .collect()
+            rows.push(diag);
+        }
+    }
+    Ok(rows)
 }
 
 /// `Some(row)` for a diagonal-only row, `None` when the row must be skipped.
@@ -327,14 +335,16 @@ impl CompSum {
 /// One fixed-point pass over the diagonal-only quadratic rows. Returns the
 /// number of bound moves; contradictions are counted into `contradictions`
 /// and never reported (module-doc contract).
-fn diag_quad_pass(
+fn diag_quad_pass<E>(
     rows: &[DiagQuadRow],
     bounds: &mut [(f64, f64)],
     feas_tol: f64,
     contradictions: &mut usize,
-) -> usize {
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<usize, E> {
     let mut moves = 0usize;
     'rows: for row in rows {
+        check()?;
         if row.terms.is_empty() {
             continue;
         }
@@ -419,7 +429,7 @@ fn diag_quad_pass(
             // part reading of this row is exactly plan §4.1's forbidden move).
         }
     }
-    moves
+    Ok(moves)
 }
 
 /// Apply one outward-relaxed implied interval `[new_lb, new_ub]` to
@@ -455,37 +465,43 @@ fn apply_outward(bounds: &mut [(f64, f64)], j: usize, new_lb: f64, new_ub: f64) 
 /// (a malformed problem is the route's/`global_core`'s error to report, not
 /// this function's).
 pub fn derive_root_box(qp: &NonconvexQcqp, feas_tol: f64) -> RootFbbtBox {
-    derive_box(qp, feas_tol)
+    derive_box(qp, feas_tol, || Ok::<_, std::convert::Infallible>(())).unwrap()
 }
 
-pub(crate) fn derive_box(qp: &GlobalProblem<impl QuadRow>, feas_tol: f64) -> RootFbbtBox {
-    let declared = (qp.lb.clone(), qp.ub.clone());
+pub(crate) fn derive_box<E>(
+    qp: &GlobalProblem<impl QuadRow>,
+    feas_tol: f64,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<RootFbbtBox, E> {
+    check()?;
     if qp.validate_rows().is_err() {
-        return RootFbbtBox {
-            lb: declared.0,
-            ub: declared.1,
+        return Ok(RootFbbtBox {
+            lb: qp.lb.clone(),
+            ub: qp.ub.clone(),
             rounds: 0,
             tightened: 0,
             linear_rows: 0,
             quad_diag_rows: 0,
             contradiction_rows: 0,
-        };
+        });
     }
     let feas_tol = if feas_tol.is_finite() && feas_tol > 0.0 {
         feas_tol
     } else {
         0.0
     };
-    let lin_rows = build_lin_rows(qp);
-    let quad_rows = build_diag_quad_rows(qp);
+    let lin_rows = build_lin_rows(qp, &check)?;
+    let quad_rows = build_diag_quad_rows(qp, &check)?;
     let mut bounds: Vec<(f64, f64)> = qp.lb.iter().zip(&qp.ub).map(|(&l, &u)| (l, u)).collect();
     let mut moved_vars = vec![false; qp.n];
     let mut contradictions = 0usize;
     let mut rounds = 0usize;
-    let _ = run_fixpoint::<()>(ROOT_FBBT_MAX_ROUNDS, SolveControl::default(), |_| {
+    for _ in 0..ROOT_FBBT_MAX_ROUNDS {
+        check()?;
         rounds += 1;
         let mut moves = 0usize;
         for row in &lin_rows {
+            check()?;
             match propagate_row_bounds(&row.entries, &bounds, row.ct, row.rhs, None) {
                 Some(updates) => {
                     for (j, nlb, nub) in updates {
@@ -500,13 +516,22 @@ pub(crate) fn derive_box(qp: &GlobalProblem<impl QuadRow>, feas_tol: f64) -> Roo
                 None => contradictions += 1,
             }
         }
-        moves += diag_quad_pass(&quad_rows, &mut bounds, feas_tol, &mut contradictions);
+        moves += diag_quad_pass(
+            &quad_rows,
+            &mut bounds,
+            feas_tol,
+            &mut contradictions,
+            &check,
+        )?;
         for (j, m) in moved_vars.iter_mut().enumerate() {
             *m |= bounds[j] != (qp.lb[j], qp.ub[j]);
         }
-        Ok::<_, ()>(moves > 0)
-    });
-    RootFbbtBox {
+        if moves == 0 {
+            break;
+        }
+    }
+    check()?;
+    Ok(RootFbbtBox {
         lb: bounds.iter().map(|&(l, _)| l).collect(),
         ub: bounds.iter().map(|&(_, u)| u).collect(),
         rounds,
@@ -514,7 +539,7 @@ pub(crate) fn derive_box(qp: &GlobalProblem<impl QuadRow>, feas_tol: f64) -> Roo
         linear_rows: lin_rows.len(),
         quad_diag_rows: quad_rows.len(),
         contradiction_rows: contradictions,
-    }
+    })
 }
 
 #[cfg(test)]
