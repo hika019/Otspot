@@ -8,7 +8,7 @@ description = "Dev/test utilities for otspot — not part of the public API"
 [dependencies]
 otspot-core = { workspace = true }
 otspot-io = { workspace = true }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 twofloat = "0.8"
 
 [dev-dependencies]
