@@ -2295,6 +2295,7 @@ fn global_core_in_context(
 
     #[cfg(test)]
     test_maybe_cancel_before_final_classification(opts);
+    let timed_out = timed_out || stopped();
 
     if inc_x.is_empty() {
         // Infeasibility requires exhaustive certified pruning and no open bounds.
@@ -2304,9 +2305,6 @@ fn global_core_in_context(
             SolveStatus::MaxIterations
         } else if numerical_failures > 0 || lower_bound < f64::INFINITY {
             SolveStatus::NumericalError
-        } else if stopped() {
-            // 証明受理直前の stop check: 関数 doc の contract 参照
-            SolveStatus::Timeout
         } else {
             SolveStatus::Infeasible
         };
@@ -2327,10 +2325,8 @@ fn global_core_in_context(
         // With an incumbent, a node/gap-limited search is `SuboptimalSolution`
         // (the incumbent is valid but unproven), matching `misocp::solve_misocp`
         // and `mip::solve_miqp`. `MaxIterations` is reserved for the
-        // no-incumbent node-limited case above. `certified` shares the same
-        // stop-check backstop as the no-incumbent `Infeasible` branch above
-        // (contract: 関数 doc 参照, P2-A).
-        status: if timed_out || (certified && stopped()) {
+        // no-incumbent node-limited case above.
+        status: if timed_out {
             SolveStatus::Timeout
         } else if certified {
             SolveStatus::Optimal
@@ -4412,6 +4408,46 @@ mod tests {
         );
         assert!(matches!(result.status, SolveStatus::NotSupported(_)));
         assert_eq!(result.nodes, 0);
+    }
+
+    #[test]
+    fn spatial_parent_cancel_at_finalization_precedes_work_limit() {
+        use otspot_num::{ScopeBudget, SolveContext};
+        let qp = hyperbola();
+        // x*y >= 1 and x,y > 0, so (1,1) is feasible at cost 2.
+        let seed = GlobalSeed {
+            x: vec![1., 1.],
+            f: 2.,
+            root_lb: qp.lb.clone(),
+            root_ub: qp.ub.clone(),
+        };
+        for initial in [Some(&seed), None] {
+            let parent =
+                SolveContext::root(ScopeBudget::new().with_worker_limit(1).with_work_limit(1));
+            let opts = ConicOptions {
+                cancel_flag: Some(parent.local_cancel_flag()),
+                ..Default::default()
+            };
+            FINAL_CLASSIFICATION_COMMIT_COUNT.with(|c| c.set(0));
+            CANCEL_AFTER_FINAL_CLASSIFICATION_COMMIT.with(|c| c.set(Some(1)));
+            let r = solve_global_qcqp_with_context(
+                &qp,
+                &opts,
+                &GlobalOptions::default(),
+                initial,
+                &parent,
+            );
+            CANCEL_AFTER_FINAL_CLASSIFICATION_COMMIT.with(|c| c.set(None));
+            assert!(parent.is_cancelled());
+            assert_eq!(parent.work_used(), 1);
+            assert_eq!(parent.active_workers(), 0);
+            assert_eq!(parent.memory_used_bytes(), 0);
+            assert_eq!(r.nodes, 1);
+            assert_eq!(r.x.as_slice(), initial.map_or(&[][..], |s| s.x.as_slice()));
+            assert_eq!(r.objective, initial.map_or(f64::INFINITY, |s| s.f));
+            assert_eq!(r.gap, f64::INFINITY);
+            assert_eq!(r.status, SolveStatus::Timeout);
+        }
     }
 
     #[test]

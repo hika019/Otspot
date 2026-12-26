@@ -17,9 +17,17 @@ pub(super) fn stopped(options: &SolverOptions) -> Option<SolveStatus> {
     options.stop_status()
 }
 
+/// Only for a stop observed on the shared clock or work ledger.
+/// The deterministic sub-MIP LP cap also uses Timeout but is local.
+pub(super) fn stopped_result(status: SolveStatus) -> SolverResult {
+    let mut result = no_solution_result(status);
+    result.stats.deadline_triggered = result.status == SolveStatus::Timeout;
+    result
+}
+
 pub(super) fn solve_lp(lp: &crate::problem::LpProblem, opts: &SolverOptions) -> SolverResult {
     match stopped(opts) {
-        Some(status) => no_solution_result(status),
+        Some(status) => stopped_result(status),
         None => crate::lp::solve_lp_with(lp, opts),
     }
 }

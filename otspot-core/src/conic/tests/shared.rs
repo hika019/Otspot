@@ -121,3 +121,41 @@ fn lu_refusal_is_reported_consistently_by_direct_and_forwarded_lp() {
         }
     }
 }
+
+#[test]
+fn mixed_parent_cancel_at_finalization_precedes_limits() {
+    // min x, integer 1/2 <= x <= 2. The second node supplies x = 1,
+    // while one work unit alone cannot finish the first relaxation.
+    for with_incumbent in [false, true] {
+        let mut budget = ScopeBudget::new().with_worker_limit(1);
+        if !with_incumbent {
+            budget = budget.with_work_limit(1);
+        }
+        let parent = SolveContext::root(budget);
+        let opts = ConicOptions {
+            cancel_flag: Some(parent.local_cancel_flag()),
+            ..Default::default()
+        };
+        let bb = BbOptions {
+            max_nodes: 2,
+            ..Default::default()
+        };
+        misocp::FINAL_CLASSIFICATION_COMMIT_COUNT.with(|c| c.set(0));
+        misocp::CANCEL_AFTER_FINAL_CLASSIFICATION_COMMIT.with(|c| c.set(Some(1)));
+        let r = solve_misocp_with_context(&half_int_lp(), &opts, &bb, &parent);
+        misocp::CANCEL_AFTER_FINAL_CLASSIFICATION_COMMIT.with(|c| c.set(None));
+        assert!(parent.is_cancelled());
+        assert_eq!(parent.active_workers(), 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        if with_incumbent {
+            assert_eq!(r.nodes, 2);
+            assert_eq!(r.x, vec![1.]);
+            assert_eq!(r.objective, 1.);
+        } else {
+            assert_eq!(r.nodes, 1);
+            assert!(r.x.is_empty());
+            assert_eq!(parent.work_used(), 1);
+        }
+        assert_eq!(r.status, SolveStatus::Timeout);
+    }
+}

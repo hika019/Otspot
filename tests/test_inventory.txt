@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3994 testcases, 45 ignored
+# totals: 3998 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -156,6 +156,7 @@ otspot-core	conic::nonconvex::tests::scaled_quad_row_keeps_oa_tangents_until_row
 otspot-core	conic::nonconvex::tests::seed_integer_must_survive_round_then_recheck_before_install	active
 otspot-core	conic::nonconvex::tests::seed_integral_within_int_tol_is_accepted_at_original_point_f	active
 otspot-core	conic::nonconvex::tests::sparse_relax_matches_dense_per_side_box_oracle	active
+otspot-core	conic::nonconvex::tests::spatial_parent_cancel_at_finalization_precedes_work_limit	active
 otspot-core	conic::nonconvex::tests::spatial_relaxation_spends_parent_work_once	active
 otspot-core	conic::nonconvex::tests::spatial_resource_failure_is_not_numerical	active
 otspot-core	conic::nonconvex::tests::unbounded_without_base_point_is_reasoned_not_supported	active
@@ -304,6 +305,7 @@ otspot-core	conic::tests::qp_problem_to_conic_still_rejects_indefinite_quadratic
 otspot-core	conic::tests::rank_deficient_quad_constraint_keeps_unbounded_direction	active
 otspot-core	conic::tests::shared::all_routes_observe_a_sibling_spending_the_last_unit_then_cancellation	active
 otspot-core	conic::tests::shared::lu_refusal_is_reported_consistently_by_direct_and_forwarded_lp	active
+otspot-core	conic::tests::shared::mixed_parent_cancel_at_finalization_precedes_limits	active
 otspot-core	conic::tests::soc_border_expansion_matches_dense_w2	active
 otspot-core	conic::tests::socp_degenerate_fixed_var_infeasible_gets_certificate	active
 otspot-core	conic::tests::socp_extreme_scale_never_falsely_conclusive	active
@@ -402,6 +404,8 @@ otspot-core	mip::conflict::tests::learn_skips_empty_clause	active
 otspot-core	mip::context_tests::exhausted_parent_work_stops_before_serial_and_parallel_relaxations	active
 otspot-core	mip::context_tests::failed_spawn_preserves_initial_incumbent_without_proof	active
 otspot-core	mip::context_tests::last_iteration_on_a_worker_distinguishes_proof_from_unresolved_node	active
+otspot-core	mip::context_tests::mip_parent_cancel_at_finalization_precedes_worker_resource_error	active
+otspot-core	mip::context_tests::mip_parent_cancel_at_finalization_records_external_stop	active
 otspot-core	mip::context_tests::projected_threads_cannot_reopen_worker_slots	active
 otspot-core	mip::context_tests::root_infeasibility_cannot_hide_expired_projected_clock	active
 otspot-core	mip::context_tests::spent_work_prevents_scaled_retry	active

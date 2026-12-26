@@ -302,7 +302,10 @@ impl PostsolveMap {
                 super::control::StopReason::Time => SolveStatus::Timeout,
                 _ => SolveStatus::MaxIterations,
             };
-            return (super::no_solution_result(status), stats);
+            let mut result = super::no_solution_result(status);
+            result.stats.deadline_triggered =
+                result.status == SolveStatus::Timeout && options.external_stop_requested();
+            return (result, stats);
         }
         rerun_without_root_presolve(orig, options, &remaining, &stats)
     }
@@ -1403,7 +1406,7 @@ pub(crate) fn apply(
             ..Default::default()
         };
         counters(&mut stats);
-        return Err(Box::new((super::no_solution_result(status), stats)));
+        return Err(Box::new((super::control::stopped_result(status), stats)));
     }
     let (problem, postsolve) = match outcome {
         ReduceOutcome::Infeasible { .. } => {

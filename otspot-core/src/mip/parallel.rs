@@ -389,6 +389,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
             outcome.proof_uncertain = true;
             return finalize_mip_result(
                 problem,
+                options,
                 cfg,
                 pool.into_queue(),
                 MipState::shared(incumbent),
@@ -406,7 +407,15 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
 
     let mut state = MipState::shared(Arc::clone(&incumbent));
     state.sync_shared();
-    finalize_mip_result(problem, cfg, pool.into_queue(), state, stats, outcome)
+    finalize_mip_result(
+        problem,
+        &shared_opts,
+        cfg,
+        pool.into_queue(),
+        state,
+        stats,
+        outcome,
+    )
 }
 
 /// One worker: pull nodes (local dive stack first, then the shared pool) and

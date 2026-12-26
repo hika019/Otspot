@@ -262,3 +262,110 @@ fn sub_mip_iteration_cap_only_tightens_the_remaining_parent_budget() {
     }
     assert_eq!(ctx.work_used(), 1);
 }
+
+#[test]
+fn mip_parent_cancel_at_finalization_records_external_stop() {
+    // min -x (or x²/2 - x), 0 <= x <= 1 integer. A cancelled
+    // parent prevents either search from processing the feasible root.
+    let bounds = vec![(0., 1.)];
+    let a = CscMatrix::identity(1);
+    let lp = crate::problem::LpProblem::new_general(
+        vec![-1.],
+        a.clone(),
+        vec![1.],
+        vec![ConstraintType::Le],
+        bounds.clone(),
+        None,
+    )
+    .unwrap();
+    let qp = crate::qp::QpProblem::new_all_le(a.clone(), vec![-1.], a, vec![1.], bounds).unwrap();
+    let lp = MilpProblem::new(lp, vec![0]).unwrap();
+    let qp = MiqpProblem::new(qp, vec![0]).unwrap();
+    for cancel in [false, true] {
+        let parent = SolveContext::root(ScopeBudget::new().with_work_limit(1));
+        let opts = SolverOptions::default().with_context(&parent).unwrap();
+        parent.charge_work(1).unwrap();
+        if cancel {
+            parent.cancel();
+        }
+        let cfg = MipConfig::default();
+        let results = [
+            solve_milp_with_stats(&lp, &opts, &cfg),
+            solve_miqp_with_stats(&qp, &opts, &cfg),
+        ];
+        drop(opts);
+        assert_eq!(parent.active_workers(), 0);
+        assert_eq!(parent.work_used(), 1);
+        for (r, stats) in results {
+            assert_eq!(stats.nodes_processed, 0);
+            assert!(r.solution.is_empty() && r.bound_gap_cert.is_none());
+            assert_eq!(
+                r.status,
+                if cancel {
+                    SolveStatus::Timeout
+                } else {
+                    SolveStatus::MaxIterations
+                }
+            );
+            assert_eq!(r.stats.deadline_triggered, cancel);
+        }
+    }
+}
+
+#[test]
+fn mip_parent_cancel_at_finalization_precedes_worker_resource_error() {
+    struct FailingChild;
+    impl Relaxation for FailingChild {
+        fn num_vars(&self) -> usize {
+            1
+        }
+        fn root_bounds(&self) -> &[(f64, f64)] {
+            &[(0., 1.)]
+        }
+        fn integer_vars(&self) -> &[usize] {
+            &[0]
+        }
+        fn solve(&self, _: &[(f64, f64)], opts: &SolverOptions) -> SolverResult {
+            let child = opts.kkt_context();
+            assert_eq!(
+                child.try_reserve_memory(1).unwrap_err(),
+                otspot_num::StopReason::MemoryBudgetExceeded
+            );
+            opts.cancel_flag
+                .as_ref()
+                .unwrap()
+                .store(true, Ordering::Release);
+            no_solution_result(SolveStatus::ResourceExhausted)
+        }
+    }
+    for threads in [1, 2] {
+        let parent = SolveContext::root(
+            ScopeBudget::new()
+                .with_worker_limit(threads)
+                .with_memory_limit_bytes(0),
+        );
+        let opts = SolverOptions {
+            threads,
+            ..Default::default()
+        }
+        .with_context(&parent)
+        .unwrap();
+        let (r, stats) = solve_mip_dispatch(
+            &FailingChild,
+            &opts,
+            &MipConfig::default(),
+            vec![true],
+            Some(incumbent()),
+        );
+        drop(opts);
+        assert_eq!(stats.nodes_processed, 1);
+        assert!(parent.is_cancelled());
+        assert_eq!(parent.active_workers(), 0);
+        assert_eq!(parent.memory_used_bytes(), 0);
+        assert_eq!(r.solution, vec![1.]);
+        assert_eq!(r.objective, 1.);
+        assert!(r.bound_gap_cert.is_none());
+        assert_eq!(r.status, SolveStatus::Timeout);
+        assert!(r.stats.deadline_triggered);
+    }
+}
