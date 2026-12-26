@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3964 testcases, 45 ignored
+# totals: 3968 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1847,6 +1847,10 @@ otspot-core	qp::qcqp_route::sparse_contract::compact_qcqp_work_cutoffs_never_cer
 otspot-core	qp::qcqp_route::sparse_contract::compact_relaxations_spend_projected_work	active
 otspot-core	qp::qcqp_route::sparse_contract::constant_support_does_not_retain_global_column_pointers	active
 otspot-core	qp::qcqp_route::sparse_contract::root_box_storage_survives_dense_rejection	active
+otspot-core	qp::qcqp_route::sparse_contract::root_fbbt_merges_sibling_work_exhaustion_with_local_refusal_and_cancel	active
+otspot-core	qp::qcqp_route::sparse_contract::root_fbbt_observes_parent_memory_before_rejection	active
+otspot-core	qp::qcqp_route::sparse_contract::root_fbbt_polls_parent_clock_before_rejecting_an_unbounded_box	active
+otspot-core	qp::qcqp_route::sparse_contract::root_fbbt_retains_only_local_rows_after_conversion	active
 otspot-core	qp::qcqp_route::sparse_contract::sparse_and_dense_global_recover_the_box_optimum	active
 otspot-core	qp::qcqp_route::tests::audit_root_seed_rejects_widened_nan_crossed	active
 otspot-core	qp::qcqp_route::tests::circle_equality_all_free_routes_through_derived_gate	active

@@ -26,7 +26,54 @@ use otspot_num::sparse::CscMatrix;
 use super::QpProblem;
 
 mod compact;
-use compact::{build_compact_raw, CompactProblem};
+#[cfg(test)]
+use compact::build_compact_raw;
+use compact::CompactProblem;
+
+struct PreparedRoot {
+    problem: CompactProblem,
+    seed: Option<GlobalSeed>,
+    _rows: otspot_num::MemoryLease,
+}
+
+#[derive(Debug)]
+enum PreparationError {
+    Conversion(QcqpConversionError),
+    Stopped(SolveStatus),
+}
+
+impl From<QcqpConversionError> for PreparationError {
+    fn from(err: QcqpConversionError) -> Self {
+        Self::Conversion(err)
+    }
+}
+
+// The parent may have stopped while we were classifying or allocating rows.
+fn finish_preparation(
+    prepared: Result<PreparedRoot, PreparationError>,
+    options: &SolverOptions,
+) -> Result<PreparedRoot, PreparationError> {
+    use PreparationError::{Conversion, Stopped};
+    match (options.stop_status(), prepared) {
+        (Some(SolveStatus::Timeout), _) => Err(Stopped(SolveStatus::Timeout)),
+        (_, failed @ Err(Stopped(_) | Conversion(QcqpConversionError::DenseBudgetExceeded(_)))) => {
+            failed
+        }
+        (Some(status), _) => Err(Stopped(status)),
+        (None, result) => result,
+    }
+}
+
+fn stopped_fallback(status: SolveStatus) -> SolverResult {
+    let mut result = SolverResult {
+        status,
+        objective: f64::INFINITY,
+        ..Default::default()
+    };
+    result.stats.route = SolveRoute::ConicQcqpNonconvex;
+    result.stats.deadline_triggered = result.status == SolveStatus::Timeout;
+    result
+}
 
 pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
     let scoped = options.for_solve();
@@ -44,30 +91,15 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
         return qcqp_result_to_solver_result(convex, problem.obj_offset);
     }
 
-    if let Some(status) = options.stop_status() {
-        let mut result = SolverResult {
-            status,
-            objective: f64::INFINITY,
-            ..Default::default()
-        };
-        result.stats.route = SolveRoute::ConicQcqpNonconvex;
-        result.stats.deadline_triggered = result.status == SolveStatus::Timeout;
-        return result;
-    }
-
     let g_opts = global_options(options);
-    let (nc_qp, seed) = match build_nonconvex_with_root_box(problem, g_opts.feas_tol) {
-        Ok(pair) => pair,
-        Err(QcqpConversionError::DenseBudgetExceeded(_)) => {
-            // The compact rows would exceed the conversion budget.
-            let mut result = SolverResult {
-                status: SolveStatus::ResourceExhausted,
-                ..SolverResult::default()
-            };
-            result.stats.route = SolveRoute::ConicQcqpNonconvex;
-            return result;
+    let prepared = prepare_root(problem, g_opts.feas_tol, options);
+    let root = match finish_preparation(prepared, options) {
+        Ok(root) => root,
+        Err(PreparationError::Stopped(status)) => return stopped_fallback(status),
+        Err(PreparationError::Conversion(QcqpConversionError::DenseBudgetExceeded(_))) => {
+            return stopped_fallback(SolveStatus::ResourceExhausted);
         }
-        Err(QcqpConversionError::Rejection(e)) => {
+        Err(PreparationError::Conversion(QcqpConversionError::Rejection(e))) => {
             // The global fallback needs a finite box on the bound-required
             // set R (after root FBBT had its chance — plan §3.2 line 89).
             // Without one, report the structural rejection for a
@@ -81,8 +113,13 @@ pub(crate) fn solve_qcqp_via_conic(problem: &QpProblem, options: &SolverOptions)
             };
         }
     };
-    let global =
-        conic::solve_projected_compact_qcqp(&nc_qp, &c_opts, &g_opts, seed.as_ref(), options);
+    let global = conic::solve_projected_compact_qcqp(
+        &root.problem,
+        &c_opts,
+        &g_opts,
+        root.seed.as_ref(),
+        options,
+    );
     global_result_to_solver_result(global, problem.obj_offset)
 }
 
@@ -356,7 +393,7 @@ fn quad_coo_rows(src: &QpProblem) -> impl Iterator<Item = conic::CooQuadRow<'_>>
 /// rejects quadratic `>=`/`=` as unable to certify convexity).
 ///
 /// The QP route itself uses root FBBT instead
-/// (`build_nonconvex_with_root_box`): Phase 2 (plan §3.2 line 89) judges
+/// (`prepare_root`): Phase 2 (plan §3.2 line 89) judges
 /// `R` finiteness on the derived root box, which this gated wrapper cannot
 /// express. The wrapper stays as the model-level/compat entry with the
 /// documented G1 semantics.
@@ -394,7 +431,7 @@ pub fn nonconvex_from_qp_problem(src: &QpProblem) -> Result<NonconvexQcqp, QcqpC
 /// Build the [`NonconvexQcqp`] with the *declared* bounds — no bound gate.
 ///
 /// Public because the Phase-2 acceptance rule is no longer expressible as a
-/// raw-bound filter: `build_nonconvex_with_root_box` derives a root box
+/// raw-bound filter: `prepare_root` derives a root box
 /// first (plan §4.1) and only then rejects. Callers that bypass the root-box
 /// path must run their own `R`-finiteness check (the
 /// `global_core` effective-root-box gate is the shared backstop).
@@ -514,6 +551,18 @@ fn build_rows<R>(
     })
 }
 
+#[cfg(test)]
+fn build_nonconvex_with_root_box(
+    src: &QpProblem,
+    feas_tol: f64,
+) -> Result<(CompactProblem, Option<GlobalSeed>), QcqpConversionError> {
+    match prepare_root(src, feas_tol, &SolverOptions::default().for_solve()) {
+        Ok(root) => Ok((root.problem, root.seed)),
+        Err(PreparationError::Conversion(error)) => Err(error),
+        Err(PreparationError::Stopped(status)) => panic!("unexpected stop: {status:?}"),
+    }
+}
+
 /// Phase-2 route preparation (plan §4.1/§4.3, research doc §4 steps 2+5):
 /// construct row-local support, run root-stage FBBT, and apply the
 /// Phase-2 acceptance rule "reject only when a bound-required variable is
@@ -530,17 +579,31 @@ fn build_rows<R>(
 ///
 /// The sparse pre-gate runs before the compact expansion budget check, so
 /// structurally unsupported inputs retain their original rejection reason.
-fn build_nonconvex_with_root_box(
+fn prepare_root(
     src: &QpProblem,
     feas_tol: f64,
-) -> Result<(CompactProblem, Option<GlobalSeed>), QcqpConversionError> {
+    options: &SolverOptions,
+) -> Result<PreparedRoot, PreparationError> {
+    let check = || match options.stop_status() {
+        Some(status) => Err(PreparationError::Stopped(status)),
+        None => Ok(()),
+    };
+    check()?;
     if let Some(msg) = sparse_root_box_rejection(src) {
-        return Err(QcqpConversionError::Rejection(msg));
+        return Err(QcqpConversionError::Rejection(msg).into());
     }
-    let nc = build_compact_raw(src)?;
+    check()?;
+    let plan = compact::expansion(src, otspot_num::linalg::kkt_solver::memory_budget_bytes())?;
+    let mut rows = options
+        .kkt_context()
+        .try_reserve_memory(plan.peak)
+        .map_err(|reason| PreparationError::Stopped(SolveStatus::from_stop_reason(reason)))?;
+    let nc = build_rows(src, compact::compact_row)?;
+    rows.shrink(plan.retained);
+    check()?;
     let req = conic::effective_rows(nc.n, nc.p0.as_ref(), &nc.quad, &nc.lb, &nc.ub)
         .map_err(QcqpConversionError::Rejection)?;
-    let derived = conic::derive_box(&nc, feas_tol);
+    let derived = conic::derive_box(&nc, feas_tol, check)?;
     let bad: Vec<(usize, f64, f64)> = req
         .required
         .iter()
@@ -559,10 +622,15 @@ fn build_nonconvex_with_root_box(
             (j, l, u),
             bad.len(),
             req.required.iter().filter(|b| **b).count(),
-        )));
+        ))
+        .into());
     }
     if !derived.tightens(&nc) {
-        return Ok((nc, None));
+        return Ok(PreparedRoot {
+            problem: nc,
+            seed: None,
+            _rows: rows,
+        });
     }
     let seed = GlobalSeed {
         x: Vec::new(),
@@ -571,11 +639,15 @@ fn build_nonconvex_with_root_box(
         root_ub: derived.ub,
     };
     audit_root_seed(&nc, &seed).map_err(QcqpConversionError::Rejection)?;
-    Ok((nc, Some(seed)))
+    Ok(PreparedRoot {
+        problem: nc,
+        seed: Some(seed),
+        _rows: rows,
+    })
 }
 
 /// The single Phase-2 rejection-message builder, shared by the materialized
-/// acceptance gate in [`build_nonconvex_with_root_box`] and the sparse
+/// acceptance gate in [`prepare_root`] and the sparse
 /// pre-gate [`sparse_root_box_rejection`] — byte-identity of the two paths'
 /// public-facing reason string is structural, not duplicated text (same
 /// pattern as `qcqp_classify::split_bounds_or_reject`).

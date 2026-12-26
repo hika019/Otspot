@@ -604,7 +604,7 @@ pub(crate) fn coo_quad_row_diag_support(
 ///
 /// G1 gate: `R` is the raw classification and the verdict is on the RAW
 /// bounds. The QCQP route no longer calls this — Phase 2 (plan §3.2 line 89,
-/// `crate::qp::qcqp_route::build_nonconvex_with_root_box`) rejects only on
+/// `crate::qp::qcqp_route::prepare_root`) rejects only on
 /// what stays non-finite after root FBBT derivation, on the
 /// [`effective_bound_requirement`] set. This gate remains the acceptance
 /// rule for the `otspot-model` QCQP fallback entry and for

@@ -60,6 +60,29 @@ KKT と QP 補正は求解開始時に確保したスコープから子を作る
 QP 補正の AAT 組立・LDL 数値因子・CG 作業配列を含む。LU の fill は上界、AAT のマップは推定値で計上する。
 入力モデルの複製や LDL の記号解析内部など対象外の割当があり、RSS 全体の上限は保証しない。
 
+#### 求解経路別の監査
+
+各行で親の期限・取消と反復残量を参照する。子の反復は祖先に一度ずつ計上し、
+予約の拒否は発生した子だけに記録する。下記の検査は個別の境界を対象とし、
+全入力に対する応答時間や RSS の上限を示すものではない。
+
+| 入口・分岐 | 子で扱う資源と停止時の動作 | 回帰検査 |
+|---|---|---|
+| LP・零 Hessian の QP | 分割成分で親の worker 枠を再利用。LU の予約拒否は未確定の成分から親へ伝える。 | [直接・転送の両経路](../otspot-core/src/conic/tests/shared.rs)、[基底の更新](../otspot-core/src/basis/context_tests.rs) |
+| QP・大域 QP | 再試行直前に反復残量を確認。多点開始の各試行は 1 スレッドとし、同時生存する因子の予約を祖先に合算。大域探索は最終判定前にも取消を確認。 | [再試行](../otspot-core/src/qp/ipm_solver/attempt.rs)、[多点開始](../otspot-core/src/qp/multistart.rs)、[大域探索](../otspot-core/src/qp/global/mod.rs) |
+| MILP・MIQP | 緩和・再スケール・子 MIP の上限は親の残量内。worker の一部起動失敗では確定済みの初期候補を保持し、最適性を主張しない。 | [子と並列探索](../otspot-core/src/mip/context_tests.rs)、[起動失敗](../otspot-core/src/mip/parallel.rs) |
+| SOCP・MISOCP・凸 QCQP・MIQCP | 反復と LDL の予約を共有。整数緩和を同一 worker 枠で処理し、資源不足から不可行を推論しない。 | [SOCP](../otspot-core/src/conic/mod.rs)、[混合整数](../otspot-core/src/conic/tests.rs) |
+| 非凸 QCQP・MIQCP | 大域探索の LP 緩和に残量を渡す。QP からの非凸 QCQP への切替では、下記の変換処理も親に従う。 | [空間分枝](../otspot-core/src/conic/nonconvex.rs)、[変換と停止](../otspot-core/src/qp/qcqp_route/sparse_contract.rs) |
+
+QP から非凸 QCQP に切り替える際は、[二次制約の局所表現](../otspot-core/src/qp/qcqp_route/compact.rs)
+の保持量と最大 1 行分の変換作業量を合わせて予約する。変換後に作業分を返し、保持分は探索終了まで残す。
+この推定には線形行・転置・目的関数の複製、境界伝播用の作業配列は含まない。
+[根の境界伝播](../otspot-core/src/conic/qcqp_fbbt.rs) は行の準備時と伝播時に停止を確認する。
+伝播の各パスは求解反復の単位を消費しない。
+途中で止まった場合は派生境界を破棄し、有限な境界を導けなかったという判定も返さない。
+事前の構造判定、行列変換、単一行の処理中には停止が遅れることがある。
+単独の解析 API `derive_root_box` は求解の実行予算を受け取らない。
+
 ### #116 の LDL 求解
 
 [因子化](../otspot-num/src/linalg/kkt_solver/reserved_solve.rs) は f64 または double-double の
