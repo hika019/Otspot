@@ -15,6 +15,8 @@ use std::time::Instant;
 // elide the cleanup LP / LSQ passes. Compiled out (no-op) in non-test builds.
 #[cfg(test)]
 thread_local! {
+    static DFEAS_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIFTED_DUAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static POSTSOLVE_PASS_TRACE: std::cell::RefCell<Vec<&'static str>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -209,6 +211,8 @@ fn recover_removed_row_dual(
 /// Free function rather than a closure in `run_postsolve`: identical
 /// semantics, but keeps `run_postsolve` inside its registered size budget.
 fn dfeas_bound(orig_problem: &LpProblem, solution: &[f64], y: &[f64]) -> f64 {
+    #[cfg(test)]
+    DFEAS_SCANS.set(DFEAS_SCANS.get() + 1);
     let mut max_viol = 0.0f64;
     for j in 0..solution.len() {
         let (lb_j, ub_j) = orig_problem.bounds[j];
@@ -272,6 +276,8 @@ pub(crate) fn run_postsolve_for_options(
 
     let mut solution = vec![0.0f64; n];
     let mut dual_solution = vec![0.0f64; m];
+    #[cfg(test)]
+    LIFTED_DUAL.set(dual_solution.as_ptr() as usize);
     let dual_required =
         matches!(result.status, SolveStatus::Optimal) || !result.dual_solution.is_empty();
     let input_dual_is_ipm = result.reduced_costs.is_empty() && !result.dual_solution.is_empty();
@@ -435,34 +441,19 @@ pub(crate) fn run_postsolve_for_options(
         }
     }
 
-    // Compute dual-recovery candidates (y_loop, crossover) and adopt the one
-    // with the smallest bound-aware dual-feasibility violation (`dfeas_bound`).
-    let y_loop = dual_solution.clone();
-
-    let df_loop = dfeas_bound(orig_problem, &solution, &y_loop);
-
-    // Try crossover at Optimal status when loop candidate is dual-infeasible.
-    // Crossover reconstructs a globally dual-feasible y = B⁻ᵀc_B at the primal
-    // optimum; this is what reconciles presolve rows serving multiple roles
-    // (forcing + pivot) that no local recovery can fix, e.g. pilot-ja.
-    let gate = PIVOT_TOL;
-    let crossover: Option<Vec<f64>> =
-        if matches!(result.status, SolveStatus::Optimal) && df_loop > gate {
-            trace_pass("crossover");
+    // Score both candidates at the lifted primal, even if crossover moved to another vertex.
+    let mut postsolve_dfeas = dfeas_bound(orig_problem, &solution, &dual_solution);
+    if result.status == SolveStatus::Optimal && postsolve_dfeas > PIVOT_TOL {
+        trace_pass("crossover");
+        if let Some((_, y, _)) =
             crate::simplex::crossover_dual_from_primal(orig_problem, &solution, options)
-                .map(|(_vertex, y, _rc)| y)
-        } else {
-            None
-        };
-    let df_xover = crossover
-        .as_ref()
-        .map_or(f64::INFINITY, |y| dfeas_bound(orig_problem, &solution, y));
-
-    // Select candidate with lowest dual infeasibility.
-    if df_loop <= df_xover {
-        dual_solution = y_loop;
-    } else {
-        dual_solution = crossover.expect("df_xover finite implies Some");
+        {
+            let violation = dfeas_bound(orig_problem, &solution, &y);
+            if violation < postsolve_dfeas {
+                dual_solution = y;
+                postsolve_dfeas = violation;
+            }
+        }
     }
 
     // Recompute simplex-convention reduced costs on the original problem now that
@@ -475,7 +466,6 @@ pub(crate) fn run_postsolve_for_options(
             *rc -= vals[k] * dual_solution[row];
         }
     }
-    let postsolve_dfeas_recomputed = dfeas_bound(orig_problem, &solution, &dual_solution);
 
     let objective = result.objective + presolve_result.obj_offset;
 
@@ -490,7 +480,7 @@ pub(crate) fn run_postsolve_for_options(
         reduced_costs,
         slack,
         iterations: result.iterations,
-        postsolve_dfeas: Some(postsolve_dfeas_recomputed),
+        postsolve_dfeas: Some(postsolve_dfeas),
         ..Default::default()
     }
 }
@@ -693,6 +683,43 @@ mod crossover_first_tests {
             dual_solution: y,
             reduced_costs: vec![0.0; solution.len()],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lp_reuse_scores_each_postsolve_dual_once() {
+        let (lp, x) = lp_clean_vertex();
+        let presolve = PresolveResult::no_reduction(&lp);
+        // At (1,0) the two reduced costs are (2-y,3-y), with x0 interior.
+        let mut observations = Vec::new();
+        for (status, initial, expected) in [
+            (SolveStatus::Optimal, 2., 2.),
+            (SolveStatus::Optimal, 0., 2.),
+            (SolveStatus::Stalled, 0., 0.),
+        ] {
+            let raw = result_with_dual(status, &x, vec![initial]);
+            DFEAS_SCANS.set(0);
+            let result = run_postsolve(&raw, &presolve, &lp, None, None);
+            assert_eq!(result.dual_solution, [expected]);
+            assert_eq!(result.reduced_costs, [2. - expected, 3. - expected]);
+            assert_eq!(result.postsolve_dfeas, Some(2. - expected));
+            let reused = result.dual_solution.as_ptr() as usize == LIFTED_DUAL.get();
+            observations.push((DFEAS_SCANS.get(), reused));
+        }
+        assert_eq!(observations, [(1, true), (2, false), (1, true)]);
+
+        // At the other vertex, y=3 violates x0's lower bound by one.
+        // Crossover moves to (1,0) with y=2, whose violation at (0,1)
+        // is also one. A tie or a cancelled crossover must retain y=3.
+        for (deadline, scans) in [(None, 2), (Some(Instant::now()), 1)] {
+            let raw = result_with_dual(SolveStatus::Optimal, &[0., 1.], vec![3.]);
+            DFEAS_SCANS.set(0);
+            let out = run_postsolve(&raw, &presolve, &lp, deadline, None);
+            assert_eq!(out.dual_solution, [3.]);
+            assert_eq!(out.reduced_costs, [-1., 0.]);
+            assert_eq!(out.postsolve_dfeas, Some(1.));
+            assert_eq!(DFEAS_SCANS.get(), scans);
+            assert_eq!(out.dual_solution.as_ptr() as usize, LIFTED_DUAL.get());
         }
     }
 

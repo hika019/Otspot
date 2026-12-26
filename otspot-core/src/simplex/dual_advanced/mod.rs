@@ -535,7 +535,7 @@ pub(crate) fn solve_dual_advanced(
     // standard-form matrix can be released before the LU + iteration window
     // below. The None-timeout mirrors the shape the deeper pass minted when
     // its own scaling lost the deadline.
-    let Some((a, b, c, row_scale, col_scale)) = super::legacy_scale_triple(&sf, options) else {
+    let Some(inputs) = super::legacy_scale_triple(&sf, options) else {
         return SolverResult {
             status: SolveStatus::Timeout,
             objective: f64::INFINITY,
@@ -543,50 +543,53 @@ pub(crate) fn solve_dual_advanced(
         };
     };
     if options.use_ruiz_scaling {
-        // Nothing further on this branch reads `sf.a`: the two-phase path
-        // consumes the scaled copy above, and so does the Big-M retry (under
-        // Ruiz its pre-restructure input was the same deterministic
-        // equilibration of the same matrix, see `big_m_retry_inputs`).
-        // Releasing it removes one full standard-form matrix from the
-        // residency window of every refactorization and iteration after.
+        // Both attempts consume the same scaled inputs.
         sf.a = CscMatrix::new(sf.m, sf.n_total);
     }
+    let (a, b, c, row_scale, col_scale) = &inputs;
     let primal_result = super::dual::two_phase_dual_simplex_scaled(
-        &sf, problem, options, &a, &b, &c, &row_scale, &col_scale,
+        &sf, problem, options, a, b, c, row_scale, col_scale,
     );
+    finish_two_phase(&sf, problem, options, &inputs, primal_result)
+}
+
+fn finish_two_phase(
+    sf: &StandardForm,
+    problem: &LpProblem,
+    options: &SolverOptions,
+    inputs: &LpScalingResult,
+    primal_result: SolverResult,
+) -> SolverResult {
+    let (a, b, c, row_scale, col_scale) = inputs;
+    let retry = || {
+        big_m_retry(
+            sf,
+            problem,
+            options,
+            a,
+            b,
+            c,
+            row_scale,
+            col_scale,
+            primal_result.iterations,
+        )
+    };
     match primal_result.status {
-        // No incumbent from the primal path: try Big-M. MaxIterations is the
-        // internal-stall analogue of the old empty-Timeout (stalls minted
-        // Timeout before the Stalled split) — the retry policy must not narrow.
         SolveStatus::Timeout | SolveStatus::MaxIterations if primal_result.solution.is_empty() => {
-            let iters = primal_result.iterations;
-            let bigm_extra = big_m_retry_inputs(&sf, options);
-            let (ba, bb, bc, brs, bcs) = match &bigm_extra {
-                Some((a_, b_, c_, r_, s_)) => (a_, &b_[..], &c_[..], &r_[..], &s_[..]),
-                None => (&a, &b[..], &c[..], &row_scale[..], &col_scale[..]),
-            };
-            let Some(bigm_result) = big_m_retry(&sf, problem, options, ba, bb, bc, brs, bcs, iters)
-            else {
+            let Some(bigm_result) = retry() else {
                 return primal_result;
             };
             if bigm_result.status == SolveStatus::Timeout {
-                let mut r = primal_result;
-                r.iterations = bigm_result.iterations;
-                r
+                SolverResult {
+                    iterations: bigm_result.iterations,
+                    ..primal_result
+                }
             } else {
                 bigm_result
             }
         }
-        SolveStatus::Infeasible if !primal_result.dual_solution.is_empty() => primal_result,
-        SolveStatus::Infeasible => {
-            let iters = primal_result.iterations;
-            let bigm_extra = big_m_retry_inputs(&sf, options);
-            let (ba, bb, bc, brs, bcs) = match &bigm_extra {
-                Some((a_, b_, c_, r_, s_)) => (a_, &b_[..], &c_[..], &r_[..], &s_[..]),
-                None => (&a, &b[..], &c[..], &row_scale[..], &col_scale[..]),
-            };
-            let Some(bigm_result) = big_m_retry(&sf, problem, options, ba, bb, bc, brs, bcs, iters)
-            else {
+        SolveStatus::Infeasible if primal_result.dual_solution.is_empty() => {
+            let Some(bigm_result) = retry() else {
                 return infeasible_without_ray_after_exhausted_retry(primal_result, options);
             };
             if bigm_result.status == SolveStatus::Timeout {
@@ -618,22 +621,6 @@ fn infeasible_without_ray_after_exhausted_retry(
     SolverResult {
         status: super::stop_status(!primal_result.solution.is_empty(), options),
         ..primal_result
-    }
-}
-
-/// The scale triple the Big-M retry receives. Pre-restructure this was the
-/// eager pre-warm scaling of the whole legacy path. With `use_ruiz_scaling`
-/// it equals the single equilibration the caller hoists before the
-/// two-phase attempt (`scale_with_deadline` is deterministic on identical
-/// inputs), so `None` tells the caller to reuse it and nothing new is
-/// materialized. Without Ruiz the retry consumed
-/// `(sf.a.clone(), identity scales)`, and that copy is built here — only
-/// once a retry actually runs — instead of pinning the two-phase window.
-fn big_m_retry_inputs(sf: &StandardForm, options: &SolverOptions) -> Option<LpScalingResult> {
-    if options.use_ruiz_scaling {
-        None
-    } else {
-        super::legacy_scale_triple(sf, options)
     }
 }
 
@@ -765,6 +752,61 @@ mod tests {
             vec![1.0; sf.m],
             vec![1.0; sf.n_total],
         )
+    }
+
+    #[test]
+    fn lp_reuse_big_m_requires_no_new_scaling_even_at_the_work_limit() {
+        use crate::simplex::{legacy_scale_triple, LEGACY_SCALE_CALLS};
+        let lp = LpProblem::new_general(
+            vec![3.],
+            CscMatrix::from_triplets(&[0], &[0], &[4.], 1, 1).unwrap(),
+            vec![8.],
+            vec![ConstraintType::Eq],
+            vec![(0., f64::INFINITY)],
+            None,
+        )
+        .unwrap();
+        let sf = build_standard_form(&lp);
+        let mut calls = Vec::new();
+        for ruiz in [true, false] {
+            for cap in [100, 1] {
+                for status in [
+                    SolveStatus::MaxIterations,
+                    SolveStatus::Timeout,
+                    SolveStatus::Infeasible,
+                ] {
+                    let options = SolverOptions {
+                        max_iters: Some(cap),
+                        use_ruiz_scaling: ruiz,
+                        ..Default::default()
+                    };
+                    let raw = SolverResult {
+                        status: status.clone(),
+                        iterations: 1,
+                        ..Default::default()
+                    };
+                    LEGACY_SCALE_CALLS.set(0);
+                    let inputs = legacy_scale_triple(&sf, &options).unwrap();
+                    let result = finish_two_phase(&sf, &lp, &options, &inputs, raw);
+                    if cap == 1 {
+                        let expected = if status == SolveStatus::Infeasible {
+                            SolveStatus::MaxIterations
+                        } else {
+                            status
+                        };
+                        assert_eq!(result.status, expected);
+                        assert_eq!(result.iterations, 1);
+                    } else {
+                        // 4x=8 fixes x at 2, independent of scaling.
+                        assert_eq!(result.status, SolveStatus::Optimal);
+                        assert_eq!(result.solution, [2.]);
+                        assert_eq!(result.objective, 6.);
+                    }
+                    calls.push(LEGACY_SCALE_CALLS.get());
+                }
+            }
+        }
+        assert_eq!(calls, [1; 12]);
     }
 
     /// SENTINEL (Codex round 3, P1): the Big-M retry's own `max_iters` is

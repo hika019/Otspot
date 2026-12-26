@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 3973 testcases, 45 ignored
+# totals: 3976 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -910,6 +910,7 @@ otspot-core	presolve::postsolve::bound_active_tol_tests::test_sentinel_c4_indepe
 otspot-core	presolve::postsolve::bound_active_tol_tests::test_sentinel_c4_large_scale_bound_active_tol	active
 otspot-core	presolve::postsolve::crossover_first_tests::cheap_feasible_dual_runs_no_recovery_pass	active
 otspot-core	presolve::postsolve::crossover_first_tests::crossover_first_certifies_and_skips_cleanup	active
+otspot-core	presolve::postsolve::crossover_first_tests::lp_reuse_scores_each_postsolve_dual_once	active
 otspot-core	presolve::postsolve::crossover_first_tests::non_optimal_status_skips_crossover	active
 otspot-core	presolve::postsolve::ipm_dual_convention_tests::ipm_dual_is_converted_before_reduced_cost_recovery	active
 otspot-core	presolve::postsolve::recover_removed_row_dual_tests::binding_eq_row_returns_nonzero_dual	active
@@ -1754,6 +1755,7 @@ otspot-core	qp::lp_dispatch::tests::lp_ipm_core_deadline_reserves_crossover_budg
 otspot-core	qp::lp_dispatch::tests::lp_ipm_gate_targets_dfl_ken_shape_without_pds_pilot	active
 otspot-core	qp::lp_dispatch::tests::lp_ipm_mint_gate_accepts_certifiable_and_rejects_cert_tol_drift	active
 otspot-core	qp::lp_dispatch::tests::lp_original_primal_bad_fails_closed_on_non_finite_solution	active
+otspot-core	qp::lp_dispatch::tests::lp_reuse_failed_retry_keeps_lifted_storage_and_offset	active
 otspot-core	qp::lp_dispatch::tests::parallel_solve_stats_independent	active
 otspot-core	qp::lp_dispatch::tests::postsolved_lp_retry_gate_keys_on_requested_accuracy	active
 otspot-core	qp::lp_dispatch::tests::postsolved_lp_retry_gate_treats_max_iterations_like_stalled	active
@@ -2195,6 +2197,7 @@ otspot-core	simplex::dual_advanced::tests::ge_with_ub_solves_via_bounded_path_wi
 otspot-core	simplex::dual_advanced::tests::infeasible_without_ray_after_exhausted_retry_does_not_self_report_as_infeasible	active
 otspot-core	simplex::dual_advanced::tests::legacy_warm_start_lb_violation_repairs_and_converges	active
 otspot-core	simplex::dual_advanced::tests::legacy_warm_start_shape_mismatch_is_counted	active
+otspot-core	simplex::dual_advanced::tests::lp_reuse_big_m_requires_no_new_scaling_even_at_the_work_limit	active
 otspot-core	simplex::dual_advanced::tests::p1_hypothesis_art_goes_positive_in_phase2	active
 otspot-core	simplex::dual_advanced::tests::perturb_noop_proof_reconcile_removes_perturbation	active
 otspot-core	simplex::dual_advanced::tests::perturb_on_off_same_optimal_degenerate_eq_ub	active
