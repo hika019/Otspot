@@ -5,8 +5,18 @@ use crate::{MemoryLease, SolveContext};
 use std::mem::size_of_val;
 type Plan = std::sync::Arc<faer::sparse::linalg::cholesky::SymbolicCholesky<usize>>;
 
+/// Policy for an f64 numeric failure before the outer regularization step.
+#[derive(Clone, Copy, Debug)]
+pub enum PivotPolicy {
+    /// Return the failure so the caller can adjust its regularization.
+    RequireDiagonalSigns,
+    /// Retry once at the same regularization using the computed pivot signs.
+    RetryWithPivotSigns,
+}
+
 /// Like [`super::factorize_kkt_pre_permuted_cached_par_with_context`], reserving one
 /// direct solve for sequential IPM probes and Newton steps.
+/// Keeps diagonal signs so the caller controls regularization retries.
 pub fn factorize_kkt_with_reserved_solve(
     pre_permuted_k: &CscMatrix,
     unpermuted_k: &CscMatrix,
@@ -17,17 +27,44 @@ pub fn factorize_kkt_with_reserved_solve(
     par: faer::Par,
     ctx: &SolveContext,
 ) -> Result<KktFactor, KktError> {
-    select(
+    PivotPolicy::RequireDiagonalSigns.factorize_with_reserved_solve(
+        pre_permuted_k,
         unpermuted_k,
-        Some(pre_permuted_k),
         perm,
         deadline,
         cfg,
         cached_symbolic,
         par,
-        Some(ctx),
-        true,
+        ctx,
     )
+}
+
+impl PivotPolicy {
+    /// Factor with this pivot policy and reserve one solve. Use
+    /// [`KktFactor::solve`] to check the result against the original operator.
+    pub fn factorize_with_reserved_solve(
+        self,
+        pre_permuted_k: &CscMatrix,
+        unpermuted_k: &CscMatrix,
+        perm: &[usize],
+        deadline: Option<Instant>,
+        cfg: &KktConfig,
+        cached_symbolic: Option<Plan>,
+        par: faer::Par,
+        ctx: &SolveContext,
+    ) -> Result<KktFactor, KktError> {
+        select(
+            unpermuted_k,
+            Some(pre_permuted_k),
+            perm,
+            deadline,
+            cfg,
+            cached_symbolic,
+            par,
+            Some(ctx),
+            Some(self),
+        )
+    }
 }
 
 pub(super) fn ldl_error(e: LdlError) -> KktError {
@@ -78,7 +115,7 @@ pub(super) fn select(
     plan: Option<Plan>,
     par: faer::Par,
     ctx: Option<&SolveContext>,
-    prepay: bool,
+    reserved_solve: Option<PivotPolicy>,
 ) -> Result<KktFactor, KktError> {
     check(deadline, ctx)?;
     if k.nrows() != k.ncols()
@@ -104,6 +141,7 @@ pub(super) fn select(
                 plan,
                 par,
                 ctx,
+                !cfg.dd_ldl && matches!(reserved_solve, Some(PivotPolicy::RetryWithPivotSigns)),
             )
             .map_err(ldl_error)?
             .ok_or(KktError::WouldExceedMemory)?;
@@ -122,7 +160,7 @@ pub(super) fn select(
             KktFactor::Direct(f) => f.attach_verification(k, ctx)?,
             KktFactor::DirectDd(f) => f.attach_verification(k, ctx)?,
         }
-        if prepay {
+        if reserved_solve.is_some() {
             factor.reserve_solve_workspace()?;
         }
         Ok(factor)

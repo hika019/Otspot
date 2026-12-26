@@ -14,10 +14,7 @@
 //! QCQP is consumed in G2b, not here.
 
 use crate::problem::{LpProblem, RayCertificate};
-use crate::qp::ipm_core::common::{
-    base_point_primal_feasible, verify_unbounded_ray, DetectionScales,
-};
-use crate::qp::ipm_core::kkt::build_extended_constraints;
+use crate::qp::ipm_core::common::verified_ray_payload;
 use crate::qp::QpProblem;
 use otspot_num::sparse::CscMatrix;
 
@@ -123,27 +120,13 @@ pub(crate) fn lp_ray_payload(
         quadratic_constraints: vec![],
         obj_offset: 0.0,
     };
-    let (a_ext, b_ext, _m_ext, _m_orig, _n_lb, is_eq_ext) = build_extended_constraints(&lp_as_qp);
-    let scales = DetectionScales::compute(&lp_as_qp, &a_ext, &b_ext);
-    let a_dx = a_ext.mat_vec_mul(&direction).ok()?;
-    // Extended-system slack motion: `s(t) = b_ext − A_ext·x(t)` decreases by
-    // `A_ext·d` per unit `t` on inequality rows; equality rows carry no slack
-    // (`ds = 0` forces the verifier to judge `A_eq·d ≈ 0` directly).
-    let ds: Vec<f64> = (0..a_ext.nrows())
-        .map(|i| if is_eq_ext[i] { 0.0 } else { -a_dx[i] })
-        .collect();
-    if !verify_unbounded_ray(
-        &direction, &ds, &lp_as_qp, &a_ext, &b_ext, &is_eq_ext, &scales,
-    ) {
-        return None;
-    }
-    if !base_point_primal_feasible(&base_point, &a_ext, &b_ext, &is_eq_ext, &scales) {
-        return None;
-    }
-    Some(RayCertificate {
-        direction,
-        base_point,
-    })
+    verified_ray_payload(
+        &lp_as_qp,
+        RayCertificate {
+            direction,
+            base_point,
+        },
+    )
 }
 
 #[cfg(test)]

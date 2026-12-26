@@ -154,6 +154,19 @@ pub(super) fn structural(outcome: &IpmOutcome) -> Option<Structural<'_>> {
 /// Column scaling changes the additive unit in relative KKT residuals.
 /// A certificate in those coordinates cannot certify the restored iterate.
 pub(super) fn verify_unscaled(
+    result: super::SolverResult,
+    problem: &super::QpProblem,
+    eliminated_cols: &[bool],
+    options: &super::SolverOptions,
+) -> super::SolverResult {
+    let mut checked = check_unscaled(result, problem, eliminated_cols, options);
+    // A scaled proof can become inconclusive after recovery. At that point
+    // a stop observed by the parent must also be visible to the caller.
+    super::apply_projected_stop(&mut checked, options);
+    checked
+}
+
+fn check_unscaled(
     mut result: super::SolverResult,
     problem: &super::QpProblem,
     eliminated_cols: &[bool],
@@ -194,7 +207,7 @@ pub(super) fn verify_unscaled(
     };
     let mut proof = check(&result);
     if let Err(failure) = &proof {
-        if failure.stationarity_rel > eps && !options.external_stop_requested() {
+        if failure.stationarity_rel > eps && options.stop_status().is_none() {
             let saved = result.dual_solution.clone();
             crate::qp::refine_dual_lsq(problem, &mut result, eliminated_cols, options);
             if result.dual_solution != saved {

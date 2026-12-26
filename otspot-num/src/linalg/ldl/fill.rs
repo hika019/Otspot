@@ -182,6 +182,7 @@ mod tests {
             None,
             faer::Par::Seq,
             Some(&ctx),
+            false,
         )
         .unwrap();
         assert!(factor.is_none());

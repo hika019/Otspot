@@ -4,8 +4,8 @@
 mod reserved_solve;
 pub mod residual;
 
-pub use reserved_solve::factorize_kkt_with_reserved_solve;
 use reserved_solve::select;
+pub use reserved_solve::{factorize_kkt_with_reserved_solve, PivotPolicy};
 
 use crate::linalg::verification::check;
 use crate::sparse::CscMatrix;
@@ -290,7 +290,7 @@ pub fn factorize_kkt_with_cached_perm_par(
     cfg: &KktConfig,
     par: faer::Par,
 ) -> Result<KktFactor, KktError> {
-    select(k, None, perm, deadline, cfg, None, par, None, false)
+    select(k, None, perm, deadline, cfg, None, par, None, None)
 }
 
 /// The shared-budget counterpart, reserving one direct solve for IPM.
@@ -302,7 +302,17 @@ pub fn factorize_kkt_with_cached_perm_par_with_context(
     par: faer::Par,
     ctx: &crate::SolveContext,
 ) -> Result<KktFactor, KktError> {
-    select(k, None, perm, deadline, cfg, None, par, Some(ctx), true)
+    select(
+        k,
+        None,
+        perm,
+        deadline,
+        cfg,
+        None,
+        par,
+        Some(ctx),
+        Some(PivotPolicy::RequireDiagonalSigns),
+    )
 }
 
 /// Pre-permuted fast path with full control (par + cached symbolic).
@@ -327,7 +337,7 @@ pub fn factorize_kkt_pre_permuted_cached_par(
         cached_symbolic,
         par,
         None,
-        false,
+        None,
     )
 }
 
@@ -358,7 +368,7 @@ pub fn factorize_kkt_pre_permuted_cached_par_with_context(
         cached_symbolic,
         par,
         Some(ctx),
-        false,
+        None,
     )
 }
 

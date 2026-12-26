@@ -143,16 +143,34 @@ pub(crate) fn compute_amplification(scaler: &RuizScaler) -> f64 {
     (1.0 / e_min).max(1.0 / (scaler.c * d_min))
 }
 
+/// Structural results may have a ray without a primal solution vector.
+/// Both the base point and the direction transform as x = D x_scaled.
+pub(crate) fn unscale_ray(result: &mut SolverResult, d: &[f64], problem: &QpProblem) {
+    if let Some(mut ray) = result.ray_certificate.take() {
+        if d.len() != problem.num_vars
+            || result.status != crate::problem::SolveStatus::Unbounded
+            || !result.stats.unbounded_ray_certified
+        {
+            return;
+        }
+        for ((x, v), scale) in ray.base_point.iter_mut().zip(&mut ray.direction).zip(d) {
+            *x *= scale;
+            *v *= scale;
+        }
+        result.ray_certificate = super::common::verified_ray_payload(problem, ray);
+    }
+}
+
 /// スケール済み IPM 結果を元スケールへ純粋に写像する (status は不変)。
 ///
-/// 解を持たない結果 (NumericalError / Infeasible / Unbounded / 空 Timeout) は
-/// そのまま返す。`final_residuals` は scaled 空間の診断値のまま残る (元空間の
+/// 証明書以外の解なし結果はそのまま返す。`final_residuals` は scaled 空間の診断値のまま残る (元空間の
 /// 残差は `run_ipm_with` が独立に再計算する)。
 pub(crate) fn unscale_ipm_result(
-    result: SolverResult,
+    mut result: SolverResult,
     scaler: &RuizScaler,
     problem: &QpProblem,
 ) -> SolverResult {
+    unscale_ray(&mut result, &scaler.d, problem);
     if result.solution.is_empty() {
         return result;
     }
@@ -162,33 +180,11 @@ pub(crate) fn unscale_ipm_result(
     } else {
         scaler.unscale_bound_duals(&result.bound_duals, &problem.bounds)
     };
-    // ray 証書ペイロードは解空間と同じ対角写像 (x = D·x_s)。対角正則写像は
-    // 後方誤差境界のゼロパターンと同次性を保存するため、検証成立は元空間の
-    // 同型条件 (A·dx ≈ 0 / Q·dx ≈ 0 / cᵀdx < 0) へ正確に移像される。
-    let ray_certificate = result.ray_certificate.as_ref().map(|ray| {
-        debug_assert_eq!(ray.direction.len(), scaler.d.len());
-        debug_assert_eq!(ray.base_point.len(), scaler.d.len());
-        crate::problem::RayCertificate {
-            direction: ray
-                .direction
-                .iter()
-                .zip(scaler.d.iter())
-                .map(|(v, d)| v * d)
-                .collect(),
-            base_point: ray
-                .base_point
-                .iter()
-                .zip(scaler.d.iter())
-                .map(|(v, d)| v * d)
-                .collect(),
-        }
-    });
     SolverResult {
         objective: result.objective / scaler.c,
         solution: x,
         dual_solution: y,
         bound_duals,
-        ray_certificate,
         ..result
     }
 }

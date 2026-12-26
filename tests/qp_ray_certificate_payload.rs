@@ -377,3 +377,30 @@ fn published_base_point_is_primal_feasible_independently_recomputed() {
         eprintln!("[{name}] base={:?} dx={:?} feasible", base, cert.direction);
     }
 }
+
+#[test]
+fn unbounded_ray_after_one_rejected_window() {
+    // With sx=1, (1/s,0,t) has objective 1/2 − t. The first detector
+    // window ends with positive curvature, then the exact z ray appears.
+    for s in [1024., 2048., 1. / 1024., 1. / 2048.] {
+        let problem = QpProblem::new(
+            CscMatrix::from_triplets(&[0, 1], &[0, 1], &[s * s, 1.], 3, 3).unwrap(),
+            vec![0., 0., -1.],
+            CscMatrix::from_triplets(&[0], &[0], &[s], 1, 3).unwrap(),
+            vec![1.],
+            vec![(f64::NEG_INFINITY, f64::INFINITY); 3],
+            vec![ConstraintType::Eq],
+        )
+        .unwrap();
+        let mut options = SolverOptions::default();
+        options.presolve = false;
+        options.ipm.eps = 1e-8;
+        let result = solve_ipm(&problem, &options);
+        assert_eq!(result.status, SolveStatus::Unbounded, "s={s}");
+        assert!(result.stats.unbounded_ray_certified);
+        let ray = result.ray_certificate.unwrap();
+        assert_eq!(s * ray.base_point[0], 1.);
+        assert_eq!(&ray.direction[..2], &[0., 0.]);
+        assert!(ray.direction[2] > 0.);
+    }
+}

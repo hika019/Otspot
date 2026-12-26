@@ -727,7 +727,9 @@ pub fn solve_ipm(problem: &QpProblem, options: &SolverOptions) -> SolverResult {
         return result;
     }
     let (result, eliminated_cols) = solve_ipm_with_runner(problem, options, run_ipm_with_user_eps);
-    guard_qp_optimal(result, problem, &eliminated_cols)
+    let mut result = guard_qp_optimal(result, problem, &eliminated_cols);
+    apply_projected_stop(&mut result, options);
+    result
 }
 
 /// warm_start_qp.x を Q-diag column scaling (x_orig = D·x_scaled) の inverse で scaled 空間に翻訳。
@@ -884,6 +886,7 @@ fn try_q_diagonal_scaling(problem: &QpProblem) -> Option<(QpProblem, Vec<f64>)> 
 /// `try_q_diagonal_scaling` で行った column scaling を逆変換する。
 /// x_orig = D × x_scaled, y は不変, y_lb/y_ub /= D.
 fn unscale_q_diagonal(result: &mut SolverResult, col_scales: &[f64], orig_problem: &QpProblem) {
+    crate::qp::ipm_core::scaling::unscale_ray(result, col_scales, orig_problem);
     let n = orig_problem.num_vars;
     if result.solution.len() == n {
         for j in 0..n {
