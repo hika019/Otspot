@@ -35,7 +35,11 @@
 
 ## 比較条件
 
-基準 `a7bcf93b` と候補 `3c0bf0c9` を比較した。Netlib 109 問のうち、従来の比較に使った 93 問を固定した。除外したのは
+基準 `a7bcf93b` と LP 変更だけを適用した手元の候補 `3c0bf0c9` を比較した。
+公開ブランチでは `a7bcf93b` に `71b31c6f` だけを cherry-pick すると同じ変更を再現できる。
+差分を基準に適用して、候補と Git ツリー `378ccaec37c9145b2afcfa78d7a7589dbf6d6271` が一致することを確認した。
+
+Netlib 109 問のうち、従来の比較に使った 93 問を固定した。除外したのは
 `cre-b cre-d d2q06c d6cube degen3 dfl001 fit2p greenbea greenbeb ken-13 ken-18 osa-60 pds-10 pds-20 pilot pilot87`。
 両版とも release parallel、eps 1e−6、1,000 秒、6 ジョブ、各問 1 回。
 `scripts/bench_parallel.sh` 経由で実行し、`OTSPOT_ALLOC_STATS=1` で割当量を取得。
