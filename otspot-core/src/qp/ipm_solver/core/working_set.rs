@@ -112,7 +112,7 @@ impl WorkingSet {
         // Move only as far as the first blocking inactive inequality.
         let ad = dd_impl::ax(&self.a, &step[..n]);
         let mut alpha = 1.;
-        let mut blocker = None;
+        let mut blockers = Vec::new();
         for (i, &on) in self.active.iter().enumerate() {
             if on {
                 continue;
@@ -123,15 +123,21 @@ impl WorkingSet {
                 let ratio = slack.max(0.) / change;
                 if ratio < alpha {
                     alpha = ratio;
-                    blocker = Some(i);
+                    blockers.clear();
+                }
+                if ratio == alpha && alpha < 1. {
+                    blockers.push(i);
                 }
             }
         }
         for (v, &dv) in self.x.iter_mut().zip(&step) {
             *v += alpha * dv;
         }
-        if let Some(i) = blocker {
-            self.active[i] = true;
+        if !blockers.is_empty() {
+            // A tie is one boundary event, including simultaneous zero steps.
+            for i in blockers {
+                self.active[i] = true;
+            }
             return Some(true);
         }
         let mut k = n;
@@ -304,6 +310,7 @@ fn correct(
 ) -> Option<SolverResult> {
     let mut ws = WorkingSet::new(p, r)?;
     let mut previous = f64::INFINITY;
+    let mut blocked_error = None;
     let mut system = ws.system(p, FaceMode::default(), opts);
     let mut checkpoint = ws.active.clone();
     let mut pivots = 0usize;
@@ -315,10 +322,21 @@ fn correct(
         if opts.external_stop_requested() {
             return None;
         }
-        if !blocked {
-            let mut trial = ws.candidate(p);
-            let error = score(p, &trial, eps);
-            if error == 0. || (reround(p, &mut trial, eps, opts) && score(p, &trial, eps) == 0.) {
+        let mut trial = ws.candidate(p);
+        let error = score(p, &trial, eps);
+        if error == 0. {
+            return Some(trial);
+        }
+        if blocked {
+            // Consecutive boundary pivots can leave the same KKT violation
+            // untouched even though the active sets differ.
+            if blocked_error == Some(error) {
+                return None;
+            }
+            blocked_error = Some(error);
+        } else {
+            blocked_error = None;
+            if reround(p, &mut trial, eps, opts) && score(p, &trial, eps) == 0. {
                 return Some(trial);
             }
             if !ws.release() {
@@ -348,22 +366,25 @@ fn correct(
     None
 }
 
+// A fixed equality face uses saddle refinement for nearly flat directions.
+pub(super) fn variable_face(p: &QpProblem) -> bool {
+    p.constraint_types
+        .iter()
+        .any(|ct| *ct != crate::problem::ConstraintType::Eq)
+        || p.bounds
+            .iter()
+            .any(|&(lo, hi)| lo.is_finite() || hi.is_finite())
+}
+
+pub(super) fn certified(p: &QpProblem, r: &SolverResult, eps: f64) -> bool {
+    score(p, r, eps) == 0.
+}
+
 pub(super) fn polish(p: &QpProblem, r: &mut SolverResult, opts: &SolverOptions, eps: f64) -> bool {
     if opts.external_stop_requested() {
         return false;
     }
-    // For a pure equality system the active set is fixed. Its saddle
-    // refinement already handles nearly flat feasible directions.
-    if p.constraint_types
-        .iter()
-        .all(|ct| *ct == crate::problem::ConstraintType::Eq)
-        && p.bounds
-            .iter()
-            .all(|&(lo, hi)| !lo.is_finite() && !hi.is_finite())
-    {
-        return false;
-    }
-    if score(p, r, eps) == 0. {
+    if certified(p, r, eps) {
         return true;
     }
     let Some(trial) = correct(p, r, opts, eps) else {
@@ -459,5 +480,30 @@ mod tests {
         };
         assert!(reround(&p, &mut r, 1e-6, &crate::qp::test_options()));
         assert_eq!(r.solution, vec![1., 2., 3., 4.]);
+    }
+
+    #[test]
+    fn tied_blockers_enter_together_at_zero_step() {
+        // min (x² + y²)/2 - x - y at the corner x <= 0, y <= 0.
+        let q = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1., 1.], 2, 2).unwrap();
+        let p = QpProblem::new_all_le(
+            q.clone(),
+            vec![-1.; 2],
+            q,
+            vec![0.; 2],
+            vec![(f64::NEG_INFINITY, f64::INFINITY); 2],
+        )
+        .unwrap();
+        let r = SolverResult {
+            solution: vec![0.; 2],
+            dual_solution: vec![0.; 2],
+            ..Default::default()
+        };
+        let opts = crate::qp::test_options();
+        let mut ws = WorkingSet::new(&p, &r).unwrap();
+        let mut system = ws.system(&p, FaceMode::default(), &opts);
+        assert_eq!(ws.advance(&p, &mut system, &opts, 1e-8), Some(true));
+        assert_eq!(ws.active, vec![true, true]);
+        assert_eq!(ws.x, vec![0.; 2]);
     }
 }

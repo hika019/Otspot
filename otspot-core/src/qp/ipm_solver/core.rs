@@ -342,27 +342,19 @@ fn refine_postsolve_solution(
         && matches!(result.status, SolveStatus::Optimal | SolveStatus::Stalled)
         && orig_problem.num_constraints > 0
         && orig_problem.q.nnz() > 0
-        && allow_primal_projection(orig_problem);
-    let certified = can_polish && working_set::polish(orig_problem, final_sol, opts, user_eps);
-    let joint_us = t_joint.elapsed().as_micros() as u64;
-    if certified {
-        sink_postsolve(PostsolveStage::Refine, joint_us);
-        return PostsolveRefinement {
-            eliminated_cols,
-            postsolve_lsq_us: 0,
-            postsolve_recovery_us: 0,
-            postsolve_refine_us: joint_us,
-            postsolve_krylov_ir_us: 0,
-            krylov_ir_skipped: true,
-        };
-    }
+        && allow_primal_projection(orig_problem)
+        && !opts.external_stop_requested()
+        && working_set::variable_face(orig_problem);
+    let recover_duals = !lp_crossover_will_certify
+        && presolve_result.was_reduced
+        && !presolve_result.postsolve_stack.steps.is_empty();
+    let preserve =
+        recover_duals && can_polish && working_set::certified(orig_problem, final_sol, user_eps);
+    let mut joint_us = t_joint.elapsed().as_micros() as u64;
     // Reduced-space LSQ は元空間残差を悪化させるため、元空間へ戻してから dual を refine。
     let t_lsq = std::time::Instant::now();
     let mut postsolve_recovery_us = 0u64;
-    if !lp_crossover_will_certify
-        && presolve_result.was_reduced
-        && !presolve_result.postsolve_stack.steps.is_empty()
-    {
+    if recover_duals && !preserve {
         refine_postsolve_dual_lsq(orig_problem, final_sol, &eliminated_cols, opts);
         let t_recovery = std::time::Instant::now();
         if result.iterations > 0 {
@@ -380,6 +372,24 @@ fn refine_postsolve_solution(
     sink_postsolve(PostsolveStage::Lsq, postsolve_lsq_us);
     sink_postsolve(PostsolveStage::Recovery, postsolve_recovery_us);
 
+    // Multipliers of eliminated rows determine which bounds are active.
+    // Finish recovering them before solving a sequence of face systems.
+    if can_polish {
+        let start = std::time::Instant::now();
+        let certified = preserve || working_set::polish(orig_problem, final_sol, opts, user_eps);
+        joint_us += start.elapsed().as_micros() as u64;
+        if certified {
+            sink_postsolve(PostsolveStage::Refine, joint_us);
+            return PostsolveRefinement {
+                eliminated_cols,
+                postsolve_lsq_us,
+                postsolve_recovery_us,
+                postsolve_refine_us: joint_us,
+                postsolve_krylov_ir_us: 0,
+                krylov_ir_skipped: true,
+            };
+        }
+    }
     // Cancel/timeout 前に iterate していない場合、postsolve が独自解を作らない。
     let ipm_made_progress = result.iterations > 0;
     let allow_primal = allow_primal_projection(orig_problem);

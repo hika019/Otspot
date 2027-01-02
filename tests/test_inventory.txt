@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4027 testcases, 45 ignored
+# totals: 4028 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1718,6 +1718,7 @@ otspot-core	qp::ipm_solver::core::structural_verification_tests::opposite_proof_
 otspot-core	qp::ipm_solver::core::working_set::tests::homogeneous_chain_rerounds_without_moving_earlier_pivots	active
 otspot-core	qp::ipm_solver::core::working_set::tests::original_ge_sign_and_transactional_failure	active
 otspot-core	qp::ipm_solver::core::working_set::tests::releases_lower_bound_then_stops_at_upper	active
+otspot-core	qp::ipm_solver::core::working_set::tests::tied_blockers_enter_together_at_zero_step	active
 otspot-core	qp::ipm_solver::kkt::tests::bound_violation_nan_x_returns_infinity	active
 otspot-core	qp::ipm_solver::kkt::tests::complementarity_componentwise_rel_maps_fixed_omitted_bound_duals	active
 otspot-core	qp::ipm_solver::kkt::tests::complementarity_residual_rel_panics_on_dimension_mismatch	active
