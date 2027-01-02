@@ -182,14 +182,26 @@ impl AugmentedKktCache {
 /// 不定 Q に対する慣性修正量 δ_ic (Q が上三角 CSC 前提)。
 /// まず LLT で PSD 判定 (Gershgorin の保守誤判定を回避)、indefinite なら共通 helper
 /// `linalg::gershgorin::psd_shift_from_gershgorin` で δ_ic = max(0, max_j(R_j − Q[j,j])) を返す。
-pub(crate) fn compute_inertia_correction(q: &CscMatrix) -> f64 {
-    if q.nrows() == 0 || q.values().iter().all(|&v| v == 0.0) {
-        return 0.0;
+pub(crate) fn compute_inertia_correction_with_stop(
+    q: &CscMatrix,
+    opts: &crate::SolverOptions,
+) -> Option<f64> {
+    if q.values().iter().all(|&v| v == 0.0) {
+        return (!opts.external_stop_requested()).then_some(0.0);
     }
-    if otspot_num::linalg::ldl::is_q_psd_by_cholesky(q) {
-        return 0.0;
+    let psd = otspot_num::linalg::ldl::is_q_psd_by_cholesky_with_stop(q, || {
+        opts.external_stop_requested()
+    })?;
+    if psd {
+        return Some(0.0);
     }
-    otspot_num::linalg::gershgorin::psd_shift_from_gershgorin(q)
+    let shift = otspot_num::linalg::gershgorin::psd_shift_from_gershgorin(q);
+    (!opts.external_stop_requested()).then_some(shift)
+}
+
+#[cfg(test)]
+fn compute_inertia_correction(q: &CscMatrix) -> f64 {
+    compute_inertia_correction_with_stop(q, &crate::SolverOptions::default()).unwrap()
 }
 
 /// `AugmentedKktCache` を構築。Q は上三角全要素格納前提。
