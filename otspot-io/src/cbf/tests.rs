@@ -1448,7 +1448,7 @@ F {NEAR_MAX_REAL_CBLIB_VARS}
     assert_eq!(problem.c.len(), NEAR_MAX_REAL_CBLIB_VARS);
 }
 
-fn conic_optimum(text: &str, expected: f64) {
+fn assert_conic_optimum(text: &str, expected: f64) {
     let p = unwrap_socp(parse_cbf_str(text).unwrap());
     let r = solve_socp(&p, &ConicOptions::default());
     assert_eq!(r.status, SolveStatus::Optimal, "{r:?}");
@@ -1458,24 +1458,24 @@ fn conic_optimum(text: &str, expected: f64) {
 #[test]
 fn exponential_epigraph_of_one() {
     // (t, 1, 1) in CBF EXP means t >= exp(1).
-    conic_optimum("VER 2 OBJSENSE MIN VAR 1 1 F 1 CON 3 1 EXP 3 OBJACOORD 1 0 1 ACOORD 1 0 0 1 BCOORD 2 1 1 2 1", std::f64::consts::E);
+    assert_conic_optimum("VER 2 OBJSENSE MIN VAR 1 1 F 1 CON 3 1 EXP 3 OBJACOORD 1 0 1 ACOORD 1 0 0 1 BCOORD 2 1 1 2 1", std::f64::consts::E);
 }
 
 #[test]
 fn exponential_variable_domain_log_two() {
-    conic_optimum("VER 2 OBJSENSE MAX VAR 3 1 EXP 3 CON 2 1 L= 2 OBJACOORD 1 2 1 ACOORD 2 0 0 1 1 1 1 BCOORD 2 0 -2 1 -1", -std::f64::consts::LN_2);
+    assert_conic_optimum("VER 2 OBJSENSE MAX VAR 3 1 EXP 3 CON 2 1 L= 2 OBJACOORD 1 2 1 ACOORD 2 0 0 1 1 1 1 BCOORD 2 0 -2 1 -1", -std::f64::consts::LN_2);
 }
 
 #[test]
 fn psd_constraint_schur_bound() {
     // [[t, 2], [2, 1]] PSD iff t >= 4.
-    conic_optimum("VER 1 OBJSENSE MIN VAR 1 1 F 1 PSDCON 1 2 OBJACOORD 1 0 1 HCOORD 1 0 0 0 0 1 DCOORD 2 0 1 0 2 0 1 1 1",4.);
+    assert_conic_optimum("VER 1 OBJSENSE MIN VAR 1 1 F 1 PSDCON 1 2 OBJACOORD 1 0 1 HCOORD 1 0 0 0 0 1 DCOORD 2 0 1 0 2 0 1 1 1",4.);
 }
 
 #[test]
 fn psd_variable_trace_pairing() {
     // Maximise 2 X_01 at trace 1. The optimum is X=11'/2.
-    conic_optimum("VER 1 OBJSENSE MAX PSDVAR 1 2 CON 1 1 L= 1 OBJFCOORD 1 0 1 0 1 FCOORD 2 0 0 0 0 1 0 0 1 1 1 BCOORD 1 0 -1",-1.);
+    assert_conic_optimum("VER 1 OBJSENSE MAX PSDVAR 1 2 CON 1 1 L= 1 OBJFCOORD 1 0 1 0 1 FCOORD 2 0 0 0 0 1 0 0 1 1 1 BCOORD 1 0 -1",-1.);
 }
 
 #[test]
