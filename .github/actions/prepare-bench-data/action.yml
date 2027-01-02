@@ -11,7 +11,7 @@ runs:
       with:
         path: data/
         # 基本セットと tier-2 付きセットで同一キーへの保存が競合しないようにする。
-        key: ${{ inputs.tier-2 == 'true' && 'bench-data-v4' || 'bench-data-v3' }}
+        key: ${{ inputs.tier-2 == 'true' && 'bench-data-v6' || 'bench-data-v5' }}
         restore-keys: |
           bench-data-
     - name: Restore git-tracked baselines
@@ -27,11 +27,6 @@ runs:
     - name: Prepare CI subset
       shell: bash
       run: bash scripts/download_all_bench_data.sh --ci-subset
-    - name: Prepare CBLIB cone fixtures
-      shell: bash
-      run: |
-        bash scripts/cblib_download.sh
-        bash scripts/download_all_bench_data.sh --check cblib_socp
     - name: Prepare NEOS
       if: inputs.tier-2 == 'true'
       shell: bash

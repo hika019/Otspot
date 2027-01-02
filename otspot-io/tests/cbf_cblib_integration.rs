@@ -1,12 +1,8 @@
 //! Integration: parse real CBLIB (`.cbf`) files and validate the resulting
 //! `ConicProblem`/`MisocpProblem`.
 //!
-//! Data is gitignored and downloaded out-of-band; the test skips gracefully
-//! when the directory is absent or empty. Files using cone types outside this
-//! bridge's scope (e.g. power cones) are expected to fail with
-//! `CbfError::Unsupported` — that is not a parser bug, so it is counted rather
-//! than treated as a failure. Any other error (`ParseError`/`IoError`) is a
-//! real regression and fails the test loudly.
+//! CI and local downloads include the six required EXP/PSD instances.
+//! The directory scan also reports unsupported cone types in optional files.
 
 use otspot_io::cbf::{parse_cbf, CbfError, CbfProblem};
 use std::path::Path;
@@ -109,4 +105,51 @@ fn cblib_extended_cones_match_clarabel() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn cblib_integer_exp_matches_minlplib_and_fixed_trusses_match_clarabel() {
+    use otspot_core::{
+        conic::{solve_misocp, BbOptions, ConicOptions},
+        problem::SolveStatus,
+    };
+    let options = ConicOptions {
+        tol: 1e-6,
+        ..Default::default()
+    };
+    for (name, oracle) in [
+        // CBF minimises the negative of https://www.minlplib.org/syn{10,15,20}m.html.
+        ("syn10m", -1267.35355),
+        ("syn15m", -853.28472920),
+        ("syn20m", -924.2633105),
+        // CVXPY + Clarabel, first bar size selected in every group of three.
+        ("2x3_3bars", 8.064495102),
+        ("2x4_3bars", 16.377054302),
+        ("2x5_3bars", 28.812719128),
+    ] {
+        let CbfProblem::Misocp { mut problem, .. } =
+            parse_cbf(&cblib_dir().join(format!("{name}.cbf"))).unwrap()
+        else {
+            panic!("{name}: missing integer variables")
+        };
+        if name.ends_with("_3bars") {
+            for (i, &j) in problem.integers.iter().enumerate() {
+                let selected = f64::from(j % 3 == 0);
+                assert!(problem.int_lb[i] <= selected && selected <= problem.int_ub[i]);
+                problem.int_lb[i] = selected;
+                problem.int_ub[i] = selected;
+            }
+        }
+        let r = solve_misocp(&problem, &options, &BbOptions::default());
+        assert_eq!(r.status, SolveStatus::Optimal, "{name}");
+        assert!(
+            (r.objective - oracle).abs() <= options.tol * r.objective.abs(),
+            "{name}: {}",
+            r.objective
+        );
+        assert!(
+            problem.integers.iter().all(|&j| r.x[j].fract() == 0.),
+            "{name}"
+        );
+    }
 }

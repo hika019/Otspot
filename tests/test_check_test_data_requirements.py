@@ -186,8 +186,8 @@ def test_format_helper_for_loop_array_is_detected():
     )
 
 
-def test_graceful_skip_dataset_warns_only():
-    src = 'const P: &str = "data/cblib_socp/classical_20_0.cbf";\n'
+def test_unsupported_qplib_warns_only():
+    src = 'const P: &str = "data/qplib_unsupported/sample.qplib";\n'
     with tempfile.TemporaryDirectory() as td:
         repo = _build_repo(Path(td), src)
         code, out = _run(repo)
@@ -205,7 +205,7 @@ def test_absolute_path_string_is_not_a_requirement():
     assert "qplib-nonconvex" not in out
 
 
-def test_crate_relative_literal_is_detected():
+def test_crate_relative_cblib_is_required():
     """`.join("../data/cblib_socp")` (crate-relative, cbf_cblib_integration.rs
     style) must be resolved — the old regex missed it because of the `../`."""
     src = (
@@ -216,9 +216,8 @@ def test_crate_relative_literal_is_detected():
     with tempfile.TemporaryDirectory() as td:
         repo = _build_repo(Path(td), src)
         code, out = _run(repo)
-    # cblib_socp is graceful-skip → warn, but it MUST be seen (not silently dropped).
     assert "data/cblib_socp" in out, f"crate-relative ref not detected:\n{out}"
-    assert code == 0, f"cblib_socp is skip-tolerant, expected exit 0:\n{out}"
+    assert code == 1, f"cblib_socp is required, expected exit 1:\n{out}"
 
 
 def test_const_join_helper_is_detected():
@@ -262,9 +261,9 @@ if __name__ == "__main__":
         test_format_helper_named_file_absent_fails_even_if_dir_nonempty,
         test_format_helper_positional_and_inline_placeholder_both_detected,
         test_format_helper_for_loop_array_is_detected,
-        test_graceful_skip_dataset_warns_only,
+        test_unsupported_qplib_warns_only,
         test_absolute_path_string_is_not_a_requirement,
-        test_crate_relative_literal_is_detected,
+        test_crate_relative_cblib_is_required,
         test_const_join_helper_is_detected,
         test_metadata_substring_is_not_a_requirement,
     ]

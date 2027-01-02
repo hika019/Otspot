@@ -14,7 +14,7 @@
 #   bash scripts/download_all_bench_data.sh --lp                 # LP のみ取得
 #   bash scripts/download_all_bench_data.sh --qp                 # QP のみ取得
 #   bash scripts/download_all_bench_data.sh --miplib-ext         # MIPLIB 2017 benchmark のみ取得
-#   bash scripts/download_all_bench_data.sh --ci-subset          # CI subset (12 dataset, ~1.2 GiB) のみ取得
+#   bash scripts/download_all_bench_data.sh --ci-subset          # CI subset (13 dataset, ~1.2 GiB) のみ取得
 #   bash scripts/download_all_bench_data.sh --check              # 全 suite 検査 (既存厳格性を維持)
 #   bash scripts/download_all_bench_data.sh --check <suite>      # 対象 suite / group のみ検査
 #   bash scripts/download_all_bench_data.sh --ci-subset --check  # CI subset の確認のみ (--check ci-subset と同等)
@@ -81,6 +81,7 @@ CI_SUBSET_SUITES=(
   qplib_nonconvex
   qplib_nonconvex_official
   qp_dense_a
+  cblib_socp
 )
 
 VALID_SUITES=(
@@ -451,7 +452,7 @@ if [[ "$MODE" == "check" ]]; then
 
   case "$CHECK_TARGET" in
     all)
-      TARGET_SUITES=("${ALL_LP_SUITES[@]}" "${ALL_QP_SUITES[@]}")
+      TARGET_SUITES=("${ALL_LP_SUITES[@]}" "${ALL_QP_SUITES[@]}" cblib_socp)
       OPTIONAL_SMOKE_SUITES=(miplib_small miplib_2017)
       ;;
     lp)
@@ -621,6 +622,10 @@ if [[ "$MODE" == "ci-subset" ]]; then
   run_or_skip data/qplib                41   "bash scripts/qplib_download.sh"
   run_or_skip data/qplib_nonconvex_official 4 "bash scripts/qplib_nonconvex_download.sh"
   run_or_skip data/miplib_small         20   "bash scripts/miplib_small_download.sh"
+fi
+
+if [[ "$MODE" == "all" || "$MODE" == "ci-subset" ]]; then
+  bash scripts/cblib_download.sh
 fi
 
 echo ""

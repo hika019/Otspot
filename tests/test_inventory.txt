@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4011 testcases, 45 ignored
+# totals: 4012 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2977,6 +2977,7 @@ otspot-io::bug_repro	test_ipm_hs21_cmp_full_solver	active
 otspot-io::bug_repro	test_scsd6_equality_constraints	active
 otspot-io::bug_repro	test_ubh1_q_psd_diagnose	active
 otspot-io::cbf_cblib_integration	cblib_extended_cones_match_clarabel	active
+otspot-io::cbf_cblib_integration	cblib_integer_exp_matches_minlplib_and_fixed_trusses_match_clarabel	active
 otspot-io::cbf_cblib_integration	cblib_socp_files_parse_and_validate	active
 otspot-io::israel_objective_mismatch	parse_fidelity_matches_raw_qps	active
 otspot-io::israel_objective_mismatch	presolve_objective_invariance	active

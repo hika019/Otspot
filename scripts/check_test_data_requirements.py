@@ -59,15 +59,12 @@ from pathlib import Path
 #       consumer asserts existence or unwraps a parse of a missing file.
 #
 # Deliberately excluded even though some of their consumers skip gracefully:
-#   - maros_meszaros, lp_problems, lp_problems_infeas, qplib, miplib_small:
+#   - maros_meszaros, lp_problems, lp_problems_infeas, qplib, miplib_small, cblib_socp:
 #     CI-provided AND have panic-on-missing consumers. Listing them would
 #     downgrade a genuine "CI stopped providing this" regression to a warning.
 # Enumeration of graceful-skip tests was cross-checked against the CI subset;
-# the only not-provided, all-skip datasets are the three below.
+# the only not-provided, all-skip datasets are the two below.
 GRACEFUL_SKIP_DATASETS: dict[str, str] = {
-    # tests/cbf_feasibility.rs + otspot-io/tests/cbf_cblib_integration.rs:
-    # both `if !path/dir.exists() { eprintln!(skip); return; }`.
-    "cblib_socp": "cbf_feasibility / cbf_cblib_integration skip when absent",
     # otspot-io/src/qplib/mod.rs unit tests: `if !path.exists() { return; }`
     "qplib_unsupported": "otspot-io qplib unit tests skip when absent",
     # diag_greenbea_dfeas.rs / diag_etamacro_dfeas.rs list the canary dir as
