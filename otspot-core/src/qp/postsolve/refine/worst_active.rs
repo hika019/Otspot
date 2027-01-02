@@ -3,9 +3,8 @@
 
 use crate::qp::kkt_resid;
 use crate::qp::postsolve::dual_recovery::{
-    compute_dual_recovery_row_activity, compute_dual_recovery_row_bounds,
-    row_is_active_for_dual_recovery, select_dual_recovery_local_bounds,
-    DUAL_RECOVERY_ACTIVE_TOL_REL,
+    compute_dual_recovery_row_activity, row_is_active_for_dual_recovery,
+    select_dual_recovery_local_bounds, DUAL_RECOVERY_ACTIVE_TOL_REL,
 };
 use crate::qp::problem::QpProblem;
 use crate::qp::FX_TOL;
@@ -24,7 +23,22 @@ fn worst_active_dense_dim_allowed(dim: usize) -> bool {
     dim <= WORST_ACTIVE_MAX_DENSE_DIM
 }
 
+#[cfg(test)]
 pub(crate) fn refine_dual_worst_active_block(
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    eliminated_cols: &[bool],
+    opts: &crate::SolverOptions,
+) {
+    if result.solution.len() != problem.num_vars {
+        return;
+    }
+    let qx = crate::qp::postsolve::FixedQx::new(problem, &result.solution);
+    refine_dual_worst_active_block_at(&qx, problem, result, eliminated_cols, opts)
+}
+
+pub(crate) fn refine_dual_worst_active_block_at(
+    fixed: &crate::qp::postsolve::FixedQx,
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
@@ -39,10 +53,7 @@ pub(crate) fn refine_dual_worst_active_block(
         return;
     }
 
-    let qx = problem.q.mat_vec_mul(&result.solution).expect(
-        "q.ncols() == solution.len() == num_vars: QpProblem::new() enforces \
-         q.ncols() == num_vars, and solution.len() == n is checked above",
-    );
+    let qx = &fixed.native;
     // Aᵀy は元の CSC の列内積で直接計算する (評価ごとの転置構築を省く)。
     // a.nrows() == 0 でも全列が空内積となり aty はゼロで埋まる。
     let mut aty = vec![0.0_f64; n];
@@ -103,6 +114,7 @@ pub(crate) fn refine_dual_worst_active_block(
         row_pos[row] = pos;
     }
 
+    let mut cols = Vec::new();
     let mut row_only_gram = vec![0.0_f64; rlen * rlen];
     let mut row_only_rhs = vec![0.0_f64; rlen];
     let mut current_local_residual = vec![0.0_f64; n];
@@ -122,6 +134,7 @@ pub(crate) fn refine_dual_worst_active_block(
         if !touches {
             continue;
         }
+        cols.push(col);
         for i in 0..rlen {
             row_only_rhs[i] -= col_vec[i] * residual;
             for j in i..rlen {
@@ -129,40 +142,8 @@ pub(crate) fn refine_dual_worst_active_block(
             }
         }
     }
-    let row_only_sol = {
-        let row_diag_max = (0..rlen)
-            .map(|i| row_only_gram[i * rlen + i].abs())
-            .fold(0.0_f64, f64::max);
-        let row_reg = f64::EPSILON * (1.0 + row_diag_max);
-        let mut row_col_ptr = vec![0usize; rlen + 1];
-        let mut row_ind = Vec::new();
-        let mut row_values = Vec::new();
-        for j in 0..rlen {
-            for i in 0..=j {
-                let mut v = row_only_gram[i * rlen + j];
-                if i == j {
-                    v += row_reg;
-                }
-                if v != 0.0 {
-                    row_ind.push(i);
-                    row_values.push(v);
-                }
-            }
-            row_col_ptr[j + 1] = row_ind.len();
-        }
-        let row_csc = CscMatrix::from_raw_parts(rlen, rlen, row_col_ptr, row_ind, row_values);
-        if opts.external_stop_requested() {
-            return;
-        }
-        crate::qp::postsolve::lsq_factor(row_csc, opts)
-            .and_then(|mut factor| {
-                let mut sol = vec![0.0_f64; rlen];
-                factor.solve(&row_only_rhs, &mut sol).ok()?;
-                Some(sol)
-            })
-            .filter(|sol| sol.iter().all(|v| v.is_finite()))
-    };
-    let mut provisional_residual = current_local_residual.clone();
+    let row_only_sol = solve_gram(&row_only_gram, &row_only_rhs, opts);
+    let mut provisional_residual = current_local_residual;
     if let Some(ref delta_row) = row_only_sol {
         for col in 0..n {
             let mut delta = 0.0_f64;
@@ -177,19 +158,6 @@ pub(crate) fn refine_dual_worst_active_block(
         }
     }
 
-    let mut cols = Vec::new();
-    for col in 0..n {
-        let mut touches = false;
-        for k in problem.a.col_ptr()[col]..problem.a.col_ptr()[col + 1] {
-            if row_pos[problem.a.row_ind()[k]] != usize::MAX {
-                touches = true;
-                break;
-            }
-        }
-        if touches {
-            cols.push(col);
-        }
-    }
     if cols.is_empty() {
         return;
     }
@@ -214,25 +182,6 @@ pub(crate) fn refine_dual_worst_active_block(
     }
     let mut gram = vec![0.0_f64; ulen * ulen];
     let mut rhs = vec![0.0_f64; ulen];
-    let mut local_aty = vec![0.0_f64; cols.len()];
-    let mut local_bound_contrib = vec![0.0_f64; cols.len()];
-    for (ci, &col) in cols.iter().enumerate() {
-        for k in problem.a.col_ptr()[col]..problem.a.col_ptr()[col + 1] {
-            let row = problem.a.row_ind()[k];
-            let pos = row_pos[row];
-            if pos != usize::MAX {
-                local_aty[ci] += problem.a.values()[k] * result.dual_solution[row];
-            }
-        }
-        let bpos = bound_pos_of_var[col];
-        if bpos != usize::MAX {
-            let bound = local_bounds[bpos];
-            if let Some(&z) = result.bound_duals.get(bound.slot()) {
-                local_bound_contrib[ci] += bound.coeff() * z;
-            }
-        }
-    }
-
     for &col in &cols {
         let residual = qx[col] + problem.c[col] + aty[col] + bound_contrib[col];
         let mut col_vec = vec![0.0_f64; ulen];
@@ -255,38 +204,37 @@ pub(crate) fn refine_dual_worst_active_block(
         }
     }
 
-    let diag_max = (0..ulen)
-        .map(|i| gram[i * ulen + i].abs())
-        .fold(0.0_f64, f64::max);
-    let reg = f64::EPSILON * (1.0 + diag_max);
-    let mut col_ptr = vec![0usize; ulen + 1];
-    let mut row_ind = Vec::new();
-    let mut values = Vec::new();
-    for j in 0..ulen {
-        for i in 0..=j {
-            let mut v = gram[i * ulen + j];
-            if i == j {
-                v += reg;
-            }
-            if v != 0.0 {
-                row_ind.push(i);
-                values.push(v);
-            }
-        }
-        col_ptr[j + 1] = row_ind.len();
-    }
-    let gram_csc = CscMatrix::from_raw_parts(ulen, ulen, col_ptr, row_ind, values);
-    if opts.external_stop_requested() {
-        return;
-    }
-    let Some(mut factor) = crate::qp::postsolve::lsq_factor(gram_csc, opts) else {
+    let Some(block_sol) = solve_gram(&gram, &rhs, opts) else {
         return;
     };
-    let mut block_sol = vec![0.0_f64; ulen];
-    if factor.solve(&rhs, &mut block_sol).is_err() || any_nonfinite(&block_sol) {
-        return;
-    }
+    apply_block(
+        fixed,
+        problem,
+        result,
+        eliminated_cols,
+        opts,
+        &rows,
+        &row_pos,
+        &local_bounds,
+        &bound_pos_of_var,
+        &block_sol,
+    );
+}
 
+fn apply_block(
+    fixed: &crate::qp::postsolve::FixedQx,
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    eliminated_cols: &[bool],
+    opts: &crate::SolverOptions,
+    rows: &[usize],
+    row_pos: &[usize],
+    local_bounds: &[crate::qp::postsolve::dual_recovery::DualRecoveryBoundVar],
+    bound_pos_of_var: &[usize],
+    block_sol: &[f64],
+) {
+    let n = problem.num_vars;
+    let rlen = rows.len();
     let view = crate::qp::ipm_solver::outcome::ProblemView {
         q: &problem.q,
         a: &problem.a,
@@ -296,24 +244,35 @@ pub(crate) fn refine_dual_worst_active_block(
         constraint_types: &problem.constraint_types,
         eliminated_cols,
     };
-    let pre = crate::qp::ipm_solver::kkt::kkt_residual_rel(
-        &view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
-    );
-    let Some((row_lower, row_upper)) = compute_dual_recovery_row_bounds(problem, &result.solution)
-    else {
-        return;
-    };
-    let mut best = result.clone();
-    let mut best_kkt = pre;
+    use crate::qp::ipm_solver::kkt::stationarity_given_qx;
+    let pre = stationarity_given_qx(&view, &fixed.dd, &result.dual_solution, &result.bound_duals);
+    let (row_lower, row_upper) = fixed.row_bounds(problem, &result.solution);
+    let mut trial_y = result.dual_solution.clone();
+    let mut trial_z = result.bound_duals.clone();
+    // Projections are non-expansive. Once the entire possible change
+    // in Aᵀy + z rounds away relative to the score, backtracking is done.
+    let mut slope = 0.0_f64;
+    for j in 0..n {
+        let (ri, a) = problem.a.column(j);
+        let mut value = 0.;
+        for (&i, &v) in ri.iter().zip(a) {
+            let pos = row_pos[i];
+            if pos != usize::MAX {
+                value += v.abs() * block_sol[pos].abs();
+            }
+        }
+        let pos = bound_pos_of_var[j];
+        if pos != usize::MAX {
+            value += block_sol[rlen + pos].abs();
+        }
+        slope = slope.max(value);
+    }
     let mut step = 1.0_f64;
     while step > 0.0 {
         if opts.external_stop_requested() {
             return;
         }
-        let mut tmp = result.clone();
+        let mut changed = false;
         for (pos, &row) in rows.iter().enumerate() {
             let mut v = result.dual_solution[row] + step * block_sol[pos];
             let lo = row_lower[row];
@@ -321,25 +280,28 @@ pub(crate) fn refine_dual_worst_active_block(
             if lo <= hi {
                 v = v.clamp(lo, hi);
             }
-            tmp.dual_solution[row] = v;
+            changed |= result.dual_solution[row] != v;
+            trial_y[row] = v;
         }
         for (pos, &bound) in local_bounds.iter().enumerate() {
             let slot = bound.slot();
-            if slot >= tmp.bound_duals.len() {
+            if slot >= trial_z.len() {
                 continue;
             }
             let z = result.bound_duals[slot] + step * block_sol[rlen + pos];
-            tmp.bound_duals[slot] = z.max(0.0);
+            changed |= result.bound_duals[slot] != z.max(0.0);
+            trial_z[slot] = z.max(0.0);
         }
-        let post = crate::qp::ipm_solver::kkt::kkt_residual_rel(
-            &view,
-            &tmp.solution,
-            &tmp.dual_solution,
-            &tmp.bound_duals,
-        );
-        if post < best_kkt {
-            best = tmp;
-            best_kkt = post;
+        if !changed {
+            break;
+        }
+        let post = stationarity_given_qx(&view, &fixed.dd, &trial_y, &trial_z);
+        if post < pre {
+            result.dual_solution = trial_y;
+            result.bound_duals = trial_z;
+            return;
+        }
+        if step * slope <= f64::EPSILON * pre {
             break;
         }
         let next_step = step * 0.5;
@@ -348,10 +310,35 @@ pub(crate) fn refine_dual_worst_active_block(
         }
         step = next_step;
     }
-    if best_kkt < pre {
-        result.dual_solution = best.dual_solution;
-        result.bound_duals = best.bound_duals;
+}
+
+fn solve_gram(gram: &[f64], rhs: &[f64], opts: &crate::SolverOptions) -> Option<Vec<f64>> {
+    if opts.external_stop_requested() {
+        return None;
     }
+    let n = rhs.len();
+    let diag_max = (0..n)
+        .map(|i| gram[i * n + i].abs())
+        .fold(0.0_f64, f64::max);
+    let reg = f64::EPSILON * (1. + diag_max);
+    let mut ptr = vec![0];
+    let mut rows = Vec::new();
+    let mut vals = Vec::new();
+    for j in 0..n {
+        for i in 0..=j {
+            let value = gram[i * n + j] + if i == j { reg } else { 0. };
+            if value != 0. {
+                rows.push(i);
+                vals.push(value);
+            }
+        }
+        ptr.push(rows.len());
+    }
+    let mat = CscMatrix::from_raw_parts(n, n, ptr, rows, vals);
+    let mut factor = crate::qp::postsolve::lsq_factor(mat, opts)?;
+    let mut out = vec![0.; n];
+    factor.solve(rhs, &mut out).ok()?;
+    (!any_nonfinite(&out)).then_some(out)
 }
 
 #[cfg(test)]

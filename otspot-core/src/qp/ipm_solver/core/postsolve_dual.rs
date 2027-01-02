@@ -6,7 +6,6 @@ use crate::options::SolverOptions;
 use crate::presolve::qp_transforms::QpPostsolveStep;
 use crate::presolve::{recover_y_for_singleton_row_with_bound, QpPresolveResult};
 use crate::problem::SolverResult;
-use crate::qp::ipm_solver::kkt::kkt_residual_rel;
 use crate::qp::ipm_solver::outcome::ProblemView;
 use crate::qp::kkt_resid::bound_contrib;
 use crate::qp::problem::QpProblem;
@@ -44,37 +43,35 @@ pub(super) fn refine_postsolve_dual_lsq(
         constraint_types: &orig_problem.constraint_types,
         eliminated_cols,
     };
-    let mut prev = kkt_residual_rel(
-        &view0,
-        &final_sol.solution,
-        &final_sol.dual_solution,
-        &final_sol.bound_duals,
-    );
+    let fixed = crate::qp::postsolve::FixedQx::new(orig_problem, &final_sol.solution);
+    let mut prev = fixed.stationarity(&view0, final_sol);
     let mut best_sol = final_sol.clone();
     loop {
         if opts.external_stop_requested() {
             *final_sol = best_sol;
             return;
         }
-        crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
-        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, opts);
+        crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, opts.ipm_eps());
+        crate::qp::refine_dual_lsq_at(&fixed, orig_problem, final_sol, eliminated_cols, opts);
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
-        crate::qp::project_duals_from_singleton_columns(orig_problem, final_sol);
-        crate::qp::refine_dual_projected_gradient(
+        crate::qp::project_duals_at(&fixed, orig_problem, final_sol);
+        crate::qp::refine_dual_projected_gradient_at(
+            &fixed,
             orig_problem,
             final_sol,
             eliminated_cols,
             opts.deadline,
             opts.effective_threads(),
         );
-        crate::qp::refine_dual_worst_active_block(orig_problem, final_sol, eliminated_cols, opts);
-        crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
-        let cur = kkt_residual_rel(
-            &view0,
-            &final_sol.solution,
-            &final_sol.dual_solution,
-            &final_sol.bound_duals,
+        crate::qp::refine_dual_worst_active_block_at(
+            &fixed,
+            orig_problem,
+            final_sol,
+            eliminated_cols,
+            opts,
         );
+        crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, opts.ipm_eps());
+        let cur = fixed.stationarity(&view0, final_sol);
         if recovery_progress_stalled(prev, cur) {
             *final_sol = best_sol;
             return;
@@ -107,19 +104,23 @@ pub(super) fn refine_postsolve_recovery(
         constraint_types: &orig_problem.constraint_types,
         eliminated_cols,
     };
-    let mut prev_kkt = kkt_residual_rel(
-        &view0,
-        &final_sol.solution,
-        &final_sol.dual_solution,
-        &final_sol.bound_duals,
-    );
+    if !presolve_result
+        .postsolve_stack
+        .steps
+        .iter()
+        .any(|s| matches!(s, QpPostsolveStep::SingletonRow { .. }))
+    {
+        return;
+    }
+    let fixed = crate::qp::postsolve::FixedQx::new(orig_problem, &final_sol.solution);
+    let mut prev_kkt = fixed.stationarity(&view0, final_sol);
     let mut best_sol = final_sol.clone();
     loop {
         if opts.external_stop_requested() {
             *final_sol = best_sol;
             return;
         }
-        crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
+        crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, opts.ipm_eps());
         // y[row] を逆順で SingletonRow から復元 (後退代入)
         let bc_vec = bound_contrib(&orig_problem.bounds, &final_sol.bound_duals);
         for step in presolve_result.postsolve_stack.steps.iter().rev() {
@@ -140,22 +141,24 @@ pub(super) fn refine_postsolve_recovery(
             recover_y_for_singleton_row_with_bound(row, col, orig_problem, final_sol, bc);
         }
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
-        crate::qp::project_duals_from_singleton_columns(orig_problem, final_sol);
-        crate::qp::refine_dual_projected_gradient(
+        crate::qp::project_duals_at(&fixed, orig_problem, final_sol);
+        crate::qp::refine_dual_projected_gradient_at(
+            &fixed,
             orig_problem,
             final_sol,
             eliminated_cols,
             opts.deadline,
             opts.effective_threads(),
         );
-        crate::qp::refine_dual_worst_active_block(orig_problem, final_sol, eliminated_cols, opts);
-        crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, opts.ipm_eps());
-        let cur_kkt = kkt_residual_rel(
-            &view0,
-            &final_sol.solution,
-            &final_sol.dual_solution,
-            &final_sol.bound_duals,
+        crate::qp::refine_dual_worst_active_block_at(
+            &fixed,
+            orig_problem,
+            final_sol,
+            eliminated_cols,
+            opts,
         );
+        crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, opts.ipm_eps());
+        let cur_kkt = fixed.stationarity(&view0, final_sol);
         if recovery_progress_stalled(prev_kkt, cur_kkt) {
             *final_sol = best_sol;
             return;

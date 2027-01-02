@@ -19,18 +19,26 @@ pub use global::{solve_qp_global, solve_qp_global_with_stats, GlobalStats};
 /// Returns `true` when an LP of size `(n, m)` will be routed via IPM-first
 /// in `solve_as_lp` (used by diagnostic tests for routing assertions).
 pub(crate) use lp_dispatch::solve_as_lp;
+#[cfg(test)]
+pub(crate) use postsolve::bound_dual::project_duals_from_singleton_columns;
 pub(crate) use postsolve::bound_dual::{
-    project_duals_from_singleton_columns, remap_bound_duals_to_orig, zero_inactive_inequality_duals,
+    project_duals_at, remap_bound_duals_to_orig, zero_inactive_inequality_duals,
 };
 #[cfg(test)]
 pub(crate) use postsolve::postprocess::compute_lsq_dual_y;
 pub(crate) use postsolve::refine::kkt_iterative::{
-    refine_kkt_extended_precision, refine_kkt_iterative, refit_bound_duals_kkt,
+    refine_extended, refine_standard, refit_bound_duals_kkt, refit_bound_duals_kkt_at, SaddleSystem,
 };
-pub(crate) use postsolve::refine::lsq::{refine_dual_lsq, refine_dual_lsq_irls};
+pub(crate) use postsolve::refine::lsq::{
+    refine_dual_lsq, refine_dual_lsq_at, refine_dual_lsq_irls_at,
+};
 pub(crate) use postsolve::refine::primal_lsq::refine_primal_lsq;
+#[cfg(test)]
 pub(crate) use postsolve::refine::projected_gradient::refine_dual_projected_gradient;
+pub(crate) use postsolve::refine::projected_gradient::refine_dual_projected_gradient_at;
+#[cfg(test)]
 pub(crate) use postsolve::refine::worst_active::refine_dual_worst_active_block;
+pub(crate) use postsolve::refine::worst_active::refine_dual_worst_active_block_at;
 pub use problem::{QcqpMatrix, QpProblem, QpProblemError, QpWarmStart};
 
 use crate::options::SolverOptions;

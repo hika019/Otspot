@@ -26,6 +26,26 @@ pub(in crate::qp::ipm_solver) fn gap_from_view(
     y: &[f64],
     z: &[f64],
 ) -> f64 {
+    gap_with_product(problem, x, y, z, None)
+}
+
+pub(super) fn gap_at(problem: &ProblemView, result: &SolverResult, qx: &[f64]) -> f64 {
+    gap_with_product(
+        problem,
+        &result.solution,
+        &result.dual_solution,
+        &result.bound_duals,
+        Some(qx),
+    )
+}
+
+fn gap_with_product(
+    problem: &ProblemView,
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    cached: Option<&[f64]>,
+) -> f64 {
     if x.len() != problem.bounds.len()
         || x.len() != problem.c.len()
         || x.len() != problem.q.nrows()
@@ -35,8 +55,15 @@ pub(in crate::qp::ipm_solver) fn gap_from_view(
     {
         return f64::INFINITY;
     }
-    let Ok(qx) = problem.q.mat_vec_mul(x) else {
-        return f64::INFINITY;
+    let product;
+    let qx = if let Some(qx) = cached {
+        qx
+    } else {
+        let Ok(v) = problem.q.mat_vec_mul(x) else {
+            return f64::INFINITY;
+        };
+        product = v;
+        &product
     };
     let xqx: f64 = qx.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
     let cx: f64 = problem.c.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
@@ -67,12 +94,8 @@ pub(in crate::qp::ipm_solver) fn gap_from_view(
             let aty: f64 = rows.iter().zip(values).map(|(&i, &a)| a * y[i]).sum();
             let stat_no_bnd = qx[j] + problem.c[j] + aty;
             bnd_term += lb * stat_no_bnd;
-            if lb_finite {
-                lb_idx += 1;
-            }
-            if ub_finite {
-                ub_idx += 1;
-            }
+            lb_idx += 1;
+            ub_idx += 1;
         } else {
             if lb_finite {
                 if lb_idx >= z.len() {

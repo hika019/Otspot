@@ -99,20 +99,22 @@ pub(crate) fn compute_dual_recovery_row_activity(
 
 /// singleton 列 j を持つ行 i の y_i に対する feasible interval [lower, upper] を計算。
 /// Le / Ge 行の sign 制約 + 明確 slack 行の 0 化 + one-sided bound 列由来の片側制約を合成する。
+#[cfg(test)]
 pub(crate) fn compute_dual_recovery_row_bounds(
     problem: &QpProblem,
     solution: &[f64],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
+    let qx = problem.q.mat_vec_mul(solution).ok()?;
+    Some(row_bounds(problem, solution, &qx))
+}
+
+pub(super) fn row_bounds(
+    problem: &QpProblem,
+    solution: &[f64],
+    qx: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
     let n = problem.num_vars;
     let m = problem.num_constraints;
-    if solution.len() != n {
-        return None;
-    }
-
-    let qx = problem
-        .q
-        .mat_vec_mul(solution)
-        .expect("dim validated upstream");
     let (ax, row_abs_activity) = compute_dual_recovery_row_activity(problem, solution);
 
     let mut lower = vec![f64::NEG_INFINITY; m];
@@ -186,7 +188,7 @@ pub(crate) fn compute_dual_recovery_row_bounds(
         }
     }
 
-    Some((lower, upper))
+    (lower, upper)
 }
 
 /// worst 候補列から start し、cluster に隣接する active 行を BFS で集める。
