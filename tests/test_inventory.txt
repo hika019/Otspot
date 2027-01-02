@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4017 testcases, 45 ignored
+# totals: 4018 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -2139,6 +2139,7 @@ otspot-core	simplex::dual_advanced::core::tests::dual_simplex_core_advanced_reje
 otspot-core	simplex::dual_advanced::core::tests::eta_reject_guard_restores_nested_state	active
 otspot-core	simplex::dual_advanced::core::tests::internal_eta_error_fails_fast_through_production_handler	active
 otspot-core	simplex::dual_advanced::core::tests::n_enter_excludes_high_index_columns_from_entering	active
+otspot-core	simplex::dual_advanced::core::tests::one_pivot_polls_by_block_and_collects_only_for_trace	active
 otspot-core	simplex::dual_advanced::core::tests::parent_cancellation_stops_before_eta_without_a_deadline	active
 otspot-core	simplex::dual_advanced::core::tests::recompute_gamma_after_refactor_not_called	active
 otspot-core	simplex::dual_advanced::core::tests::rejected_eta_leaves_advanced_dual_state_atomic	active

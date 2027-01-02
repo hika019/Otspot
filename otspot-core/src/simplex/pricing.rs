@@ -173,7 +173,6 @@ impl PricingStrategy for SteepestEdgePricing {
             // leaving weight gets higher entering weight → lower selection score
             // → implicit anti-cycling for recently-left columns (old formula
             // property retained). Columns not recently leaving start at 1.0.
-            let eta_norm_sq: f64 = eta.iter().map(|&x| x * x).sum();
             let gamma_leaving = self.weights[leaving];
             let new_entering_w = if eta_norm_sq > GAMMA_FLOOR {
                 (gamma_leaving / eta_norm_sq).max(1.0)

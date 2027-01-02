@@ -9,10 +9,10 @@ otspot-core/src/qp/postsolve/refine/projected_gradient.rs	refine_dual_projected_
 otspot-core/src/qp/postsolve/refine/worst_active.rs	refine_dual_worst_active_block	27	329
 otspot-core/src/simplex/dual_advanced/bounded_core/primal.rs	phase2_primal_bounded	124	294
 otspot-core/src/simplex/dual_advanced/bounded_core/primal.rs	primal_simplex_aug	520	290
-otspot-core/src/simplex/dual_advanced/core.rs	dual_simplex_core_advanced	303	556
+otspot-core/src/simplex/dual_advanced/core.rs	dual_simplex_core_advanced	316	522
 otspot-core/src/simplex/dual_advanced/phase1.rs	big_m_cold_start	637	412
 otspot-core/src/simplex/entry.rs	solve_with	79	257
-otspot-core/src/simplex/primal/core.rs	revised_simplex_core	154	621
+otspot-core/src/simplex/primal/core.rs	revised_simplex_core	154	590
 otspot-core/src/simplex/primal/crossover.rs	crossover_dual_from_primal	133	400
 otspot-core/src/simplex/primal/reconcile.rs	pivot_out_degenerate_artificials	253	286
 otspot-dev/src/bin/bench_qplib.rs	main	94	635
