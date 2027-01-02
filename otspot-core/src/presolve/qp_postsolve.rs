@@ -242,17 +242,9 @@ pub fn postsolve_qp_with_dual_recovery(
     // remap_bound_duals_to_orig, supplying the correct bound_contrib per variable.
     for step in presolve_result.postsolve_stack.steps.iter().rev() {
         match step {
-            QpPostsolveStep::SingletonRow { row, col, .. } => {
+            QpPostsolveStep::SingletonRow { row, col, .. }
+            | QpPostsolveStep::SingletonIneqToBound { row, col } => {
                 recover_y_for_singleton_row_with_bound(*row, *col, orig_problem, &mut sol, 0.0);
-            }
-            QpPostsolveStep::SingletonIneqToBound { row, col, ct, .. } => {
-                recover_y_for_singleton_row_with_bound(*row, *col, orig_problem, &mut sol, 0.0);
-                let y = sol.dual_solution[*row];
-                sol.dual_solution[*row] = match ct {
-                    crate::problem::ConstraintType::Le => y.max(0.0),
-                    crate::problem::ConstraintType::Ge => y.min(0.0),
-                    _ => y,
-                };
             }
             _ => {}
         }
@@ -298,30 +290,21 @@ pub(crate) fn recover_y_for_singleton_row_with_bound(
     if sol.dual_solution.len() != orig.num_constraints {
         return;
     }
-    // A[row, col] を取得 (CSC: col を走査して row を探す)
+    use twofloat::TwoFloat;
+    let (rows, values) = orig.a.column(col);
     let mut a_row_col = 0.0_f64;
-    let (a_rows, a_values) = orig.a.column(col);
-    for (&candidate_row, &value) in a_rows.iter().zip(a_values) {
-        if candidate_row == row {
+    let mut aty_others_dd = TwoFloat::from(0.0);
+    for (&r, &value) in rows.iter().zip(values) {
+        if r == row {
             a_row_col = value;
-            break;
+        } else {
+            aty_others_dd += TwoFloat::new_mul(value, sol.dual_solution[r]);
         }
     }
     if a_row_col.abs() < SINGULARITY_TOL {
         return;
     }
-
-    // Q[col,:]·x と (A^T y)[col] を DD で積算 (ill-conditioned 系で f64 cancellation
-    // が recover_y を狂わせる)。a_row_col × y[row] 部分は target から差し引く。
-    use twofloat::TwoFloat;
     let qx_col = compute_qx_at(&orig.q, &sol.solution, col);
-    let mut aty_others_dd = TwoFloat::from(0.0);
-    for (&r, &value) in a_rows.iter().zip(a_values) {
-        if r == row {
-            continue;
-        }
-        aty_others_dd += TwoFloat::new_mul(value, sol.dual_solution[r]);
-    }
     let aty_col_others = f64::from(aty_others_dd);
 
     // KKT 停留性: Q[col,:]·x + c[col] + (A^T y)[col] + bound_contrib[col] = 0

@@ -1,8 +1,9 @@
 //! Wilkinson 流 KKT iterative refinement。
 
-use super::bound_refit::refit_bound_duals_kkt;
+use super::bound_refit::refit_bound_duals_kkt_at;
 use crate::qp::postsolve::dual_recovery::dual_recovery_progress_tol;
-use crate::qp::postsolve::postprocess::{run_dual_recovery_postprocess, try_dual_only_ir};
+use crate::qp::postsolve::postprocess::{run_dual_recovery_postprocess_at, try_dual_only_ir_at};
+use crate::qp::postsolve::FixedQx;
 use crate::qp::problem::QpProblem;
 use crate::tolerances::any_nonfinite;
 
@@ -21,7 +22,8 @@ fn krylov_score_made_progress(score_cur: f64, score_new: f64, target_pf: f64) ->
     score_new + progress_tol < score_cur
 }
 
-pub(crate) fn refine_kkt_iterative(
+#[cfg(test)]
+fn refine_kkt_iterative(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
@@ -30,9 +32,28 @@ pub(crate) fn refine_kkt_iterative(
     opts: &crate::SolverOptions,
     threads: usize,
 ) -> usize {
-    use crate::problem::ConstraintType;
-    use crate::qp::ipm_solver::kkt::kkt_residual_rel;
+    refine_standard(
+        problem,
+        result,
+        eliminated_cols,
+        max_iters,
+        target_pf,
+        opts,
+        threads,
+        &mut super::SaddleSystem::new(problem),
+    )
+}
 
+pub(crate) fn refine_standard(
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    eliminated_cols: &[bool],
+    max_iters: usize,
+    target_pf: f64,
+    opts: &crate::SolverOptions,
+    threads: usize,
+    system: &mut super::SaddleSystem<'_>,
+) -> usize {
     if opts.external_stop_requested() {
         return 0;
     }
@@ -66,47 +87,15 @@ pub(crate) fn refine_kkt_iterative(
         constraint_types: &problem.constraint_types,
         eliminated_cols,
     };
-    let mut prev_kkt = kkt_residual_rel(
-        &view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
-    );
+    let fixed = crate::qp::postsolve::FixedQx::new(problem, &result.solution);
+    let mut prev_kkt = fixed.stationarity(&view, result);
     let mut best_kkt = prev_kkt;
     let mut best_result = result.clone();
     for _outer in 0..max_iters.max(1) {
-        let mut outer_made_progress = false;
-        let n_dual = try_dual_only_ir(problem, result, eliminated_cols, target_pf, opts);
-        if n_dual > 0 {
-            n_dual_total += n_dual;
-            outer_made_progress = true;
-            // side-effect refit only; KKT score is reused in the else branch via pre/post diff.
-            let _: f64 =
-                run_dual_recovery_postprocess(problem, &view, result, opts, target_pf, threads);
-        } else {
-            let pre_cleanup_kkt = kkt_residual_rel(
-                &view,
-                &result.solution,
-                &result.dual_solution,
-                &result.bound_duals,
-            );
-            let post_cleanup_kkt =
-                run_dual_recovery_postprocess(problem, &view, result, opts, target_pf, threads);
-            if post_cleanup_kkt
-                + dual_recovery_progress_tol(pre_cleanup_kkt, post_cleanup_kkt, target_pf)
-                < pre_cleanup_kkt
-            {
-                outer_made_progress = true;
-            }
-        }
-        if !outer_made_progress {
-            break;
-        }
-        let cur_kkt = kkt_residual_rel(
-            &view,
-            &result.solution,
-            &result.dual_solution,
-            &result.bound_duals,
+        let n_dual = try_dual_only_ir_at(&fixed, problem, result, eliminated_cols, target_pf, opts);
+        n_dual_total += n_dual;
+        let cur_kkt = run_dual_recovery_postprocess_at(
+            &fixed, problem, &view, result, opts, target_pf, threads,
         );
         if cur_kkt < best_kkt {
             best_kkt = cur_kkt;
@@ -115,7 +104,8 @@ pub(crate) fn refine_kkt_iterative(
         if cur_kkt < target_pf {
             break;
         }
-        let progress_tol = dual_recovery_progress_tol(prev_kkt, cur_kkt, target_pf);
+        let progress_tol = dual_recovery_progress_tol(prev_kkt, cur_kkt, target_pf)
+            .max(KRYLOV_REL_STALL * prev_kkt.abs());
         if cur_kkt + progress_tol >= prev_kkt {
             break;
         }
@@ -124,128 +114,14 @@ pub(crate) fn refine_kkt_iterative(
             break;
         }
     }
-    if n_dual_total > 0 {
-        *result = best_result;
-        if best_kkt < target_pf || opts.external_stop_requested() {
-            return n_dual_total;
-        }
+    *result = best_result;
+    if opts.external_stop_requested()
+        || (best_kkt < target_pf
+            && crate::qp::ipm_solver::kkt::primal_residual_rel(&view, &result.solution) < target_pf)
+    {
+        return n_dual_total;
     }
     // dual-only で改善できない / 不十分なら saddle-point IR に fall-through。
-
-    // K = [Q+δp·I, A^T; A, -δd·I] の対角正則化。十分小さく IR で eps·‖K‖ まで refine 可。
-    const DELTA_P_DEFAULT: f64 = 1e-10;
-    const DELTA_D_DEFAULT: f64 = 1e-10;
-
-    let sigma_zero = vec![0.0_f64; m];
-    let mut k_mat = crate::qp::ipm_core::kkt::build_augmented_system(
-        &problem.q,
-        &problem.a,
-        &sigma_zero,
-        DELTA_P_DEFAULT,
-        DELTA_D_DEFAULT,
-    );
-
-    // bound-active 変数の dx を K 対角 penalty で抑制 (近似 active set fix)。
-    const ACTIVE_TOL: f64 = 1e-8;
-    const ACTIVE_PENALTY_RATIO: f64 = 1e8;
-    {
-        let mut k_diag_max = 0.0_f64;
-        for j in 0..(n + m) {
-            let cs = k_mat.col_ptr()[j];
-            let ce = k_mat.col_ptr()[j + 1];
-            for k in cs..ce {
-                if k_mat.row_ind()[k] == j {
-                    k_diag_max = k_diag_max.max(k_mat.values()[k].abs());
-                    break;
-                }
-            }
-        }
-        let active_penalty = (k_diag_max * ACTIVE_PENALTY_RATIO).max(ACTIVE_PENALTY_RATIO);
-        for j in 0..n {
-            let x = result.solution[j];
-            let (lb, ub) = problem.bounds[j];
-            let is_active = (lb.is_finite() && (x - lb).abs() < ACTIVE_TOL)
-                || (ub.is_finite() && (ub - x).abs() < ACTIVE_TOL);
-            if !is_active {
-                continue;
-            }
-            let col_start = k_mat.col_ptr()[j];
-            let col_end = k_mat.col_ptr()[j + 1];
-            for k in col_start..col_end {
-                if k_mat.row_ind()[k] == j {
-                    k_mat.values_mut()[k] += active_penalty;
-                    break;
-                }
-            }
-        }
-    }
-
-    // On SingularOrIndefinite, grow δ by FACTOR_RETRY_GROWTH and retry until
-    // factorization succeeds; the first success is the smallest δ that works
-    // (deltas grow monotonically). Deadline guards against large-K stalls.
-    const FACTOR_RETRY_GROWTH: f64 = 10.0;
-    const FACTOR_RETRY_MAX: usize = 6;
-    let factor = {
-        let mut current_delta_p = DELTA_P_DEFAULT;
-        let mut current_delta_d = DELTA_D_DEFAULT;
-        let mut current_k = k_mat.clone();
-        let mut retry_count = 0usize;
-        loop {
-            if opts.external_stop_requested() {
-                return 0;
-            }
-            match crate::qp::postsolve::factor_kkt(&current_k, opts) {
-                Ok(f) => break f,
-                Err(otspot_num::linalg::kkt_solver::KktError::SingularOrIndefinite) => {
-                    if retry_count >= FACTOR_RETRY_MAX {
-                        return 0;
-                    }
-                    retry_count += 1;
-                    current_delta_p *= FACTOR_RETRY_GROWTH;
-                    current_delta_d *= FACTOR_RETRY_GROWTH;
-                    current_k = crate::qp::ipm_core::kkt::build_augmented_system(
-                        &problem.q,
-                        &problem.a,
-                        &sigma_zero,
-                        current_delta_p,
-                        current_delta_d,
-                    );
-                    let mut k_diag_max_retry = 0.0_f64;
-                    for j in 0..(n + m) {
-                        let cs = current_k.col_ptr()[j];
-                        let ce = current_k.col_ptr()[j + 1];
-                        for k in cs..ce {
-                            if current_k.row_ind()[k] == j {
-                                k_diag_max_retry =
-                                    k_diag_max_retry.max(current_k.values()[k].abs());
-                                break;
-                            }
-                        }
-                    }
-                    let active_penalty_retry =
-                        (k_diag_max_retry * ACTIVE_PENALTY_RATIO).max(ACTIVE_PENALTY_RATIO);
-                    for j in 0..n {
-                        let x = result.solution[j];
-                        let (lb, ub) = problem.bounds[j];
-                        let is_active = (lb.is_finite() && (x - lb).abs() < ACTIVE_TOL)
-                            || (ub.is_finite() && (ub - x).abs() < ACTIVE_TOL);
-                        if !is_active {
-                            continue;
-                        }
-                        let cs = current_k.col_ptr()[j];
-                        let ce = current_k.col_ptr()[j + 1];
-                        for k in cs..ce {
-                            if current_k.row_ind()[k] == j {
-                                current_k.values_mut()[k] += active_penalty_retry;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(_) => return 0,
-            }
-        }
-    };
 
     // Exclude FX vars (lb≈ub) and presolve-eliminated columns from stationarity.
     use crate::tolerances::FX_TOL;
@@ -266,112 +142,17 @@ pub(crate) fn refine_kkt_iterative(
     // Wilkinson IR の "double the working precision": Qx, A^T y, Ax を TwoFloat (DD) で積算し
     // residual を f64 limit 以下に精密化。LDL solve は f64 のまま。
     // 戻り値: (r_d, r_p, pf_rel, df_rel)、pf_rel/df_rel は OSQP-style componentwise。
-    let compute_residuals = |x: &[f64], y: &[f64], z: &[f64]| -> (Vec<f64>, Vec<f64>, f64, f64) {
-        use twofloat::TwoFloat;
-        let zero_dd = TwoFloat::from(0.0);
-        // Q は全要素格納 (上下三角両方)、symmetric duplication せず CSC 全走査。
-        let mut qx_dd: Vec<TwoFloat> = vec![zero_dd; n];
-        for j in 0..n {
-            let xv = x[j];
-            let cs = problem.q.col_ptr()[j];
-            let ce = problem.q.col_ptr()[j + 1];
-            for k in cs..ce {
-                let row = problem.q.row_ind()[k];
-                let v = problem.q.values()[k];
-                qx_dd[row] += TwoFloat::new_mul(v, xv);
-            }
-        }
-        let mut aty_dd: Vec<TwoFloat> = vec![zero_dd; n];
-        for col in 0..n {
-            let cs = problem.a.col_ptr()[col];
-            let ce = problem.a.col_ptr()[col + 1];
-            for k in cs..ce {
-                let row = problem.a.row_ind()[k];
-                let v = problem.a.values()[k];
-                aty_dd[col] += TwoFloat::new_mul(v, y[row]);
-            }
-        }
-        let bc_vec = crate::qp::kkt_resid::bound_contrib(&problem.bounds, z);
-        let mut r_d = vec![0.0_f64; n];
-        for j in 0..n {
-            if exclude_var[j] {
-                continue;
-            }
-            let bc = bc_vec[j];
-            let r = qx_dd[j] + TwoFloat::from(problem.c[j]) + aty_dd[j] + TwoFloat::from(bc);
-            r_d[j] = f64::from(r);
-        }
-        let mut ax_dd: Vec<TwoFloat> = vec![zero_dd; m];
-        for col in 0..n {
-            let cs = problem.a.col_ptr()[col];
-            let ce = problem.a.col_ptr()[col + 1];
-            for k in cs..ce {
-                let row = problem.a.row_ind()[k];
-                let v = problem.a.values()[k];
-                ax_dd[row] += TwoFloat::new_mul(v, x[col]);
-            }
-        }
-        let mut r_p = vec![0.0_f64; m];
-        let mut pf_rel_componentwise = 0.0_f64;
-        for i in 0..m {
-            let raw_dd = ax_dd[i] - TwoFloat::from(problem.b[i]);
-            let raw = f64::from(raw_dd);
-            let v = match problem.constraint_types[i] {
-                ConstraintType::Eq => raw,
-                ConstraintType::Ge => {
-                    if raw < 0.0 {
-                        raw
-                    } else {
-                        0.0
-                    }
-                }
-                ConstraintType::Le => {
-                    if raw > 0.0 {
-                        raw
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            r_p[i] = v;
-            let ax_i_abs = f64::from(ax_dd[i]).abs();
-            let scale_i = 1.0 + ax_i_abs + problem.b[i].abs();
-            let rel_i = v.abs() / scale_i;
-            if rel_i > pf_rel_componentwise {
-                pf_rel_componentwise = rel_i;
-            }
-        }
-        // componentwise が必須 (全体相対化は ill-scaled で 1 成分外れを見逃す)。
-        let mut df_rel_componentwise = 0.0_f64;
-        for j in 0..n {
-            if exclude_var[j] {
-                continue;
-            }
-            let qx_j = f64::from(qx_dd[j]).abs();
-            let aty_j = f64::from(aty_dd[j]).abs();
-            let bc = bc_vec[j];
-            let scale_j = 1.0 + qx_j + problem.c[j].abs() + aty_j + bc.abs();
-            let rel_j = r_d[j].abs() / scale_j;
-            if rel_j > df_rel_componentwise {
-                df_rel_componentwise = rel_j;
-            }
-        }
-        (r_d, r_p, pf_rel_componentwise, df_rel_componentwise)
-    };
-
-    let pre_z = result.bound_duals.clone();
-    let (_, _, pre_pf_rel, pre_df_rel) =
-        compute_residuals(&result.solution, &result.dual_solution, &pre_z);
+    let mut residuals = saddle_residuals(problem, &exclude_var, &fixed, result);
+    drop(fixed);
+    let (_, _, pre_pf_rel, pre_df_rel) = residuals;
     if pre_pf_rel < target_pf && pre_df_rel < target_pf {
-        return 0;
+        return n_dual_total;
     }
 
+    let Some(factor) = system.factor(&result.solution, opts) else {
+        return n_dual_total;
+    };
     let mut accepted = n_dual_total;
-    // best 選別は採用指標と同じ max(pf, df) で行う。stationarity のみでは
-    // pf 改善 + stationarity 微増の採用ステップを「最良点」と誤判定し、
-    // 採用済み進捗を巻き戻す failure mode を生む。
-    let mut best_score = pre_pf_rel.max(pre_df_rel);
-    let mut best_saddle_result = result.clone();
     // 残差悪化許容: max(pre_rel × 2, target_pf × 100) を超えたら revert。
     const RESID_TOLERANCE_FACTOR: f64 = 2.0;
     const RESID_FLOOR_RATIO: f64 = 100.0;
@@ -383,8 +164,7 @@ pub(crate) fn refine_kkt_iterative(
         if opts.external_stop_requested() {
             break;
         }
-        let (r_d, r_p, pf_cur, df_cur) =
-            compute_residuals(&result.solution, &result.dual_solution, &result.bound_duals);
+        let (r_d, r_p, pf_cur, df_cur) = residuals;
         if pf_cur < target_pf && df_cur < target_pf {
             break;
         }
@@ -426,13 +206,17 @@ pub(crate) fn refine_kkt_iterative(
             y_new[i] += sol[n + i];
         }
 
-        let mut tmp = result.clone();
-        tmp.solution = x_new;
-        tmp.dual_solution = y_new;
-        refit_bound_duals_kkt(problem, &mut tmp, target_pf);
+        let mut tmp = crate::problem::SolverResult {
+            solution: x_new,
+            dual_solution: y_new,
+            bound_duals: result.bound_duals.clone(),
+            ..Default::default()
+        };
+        let next = FixedQx::new(problem, &tmp.solution);
+        refit_bound_duals_kkt_at(&next, problem, &mut tmp, target_pf);
 
-        let (_, _, pf_new, df_new) =
-            compute_residuals(&tmp.solution, &tmp.dual_solution, &tmp.bound_duals);
+        residuals = saddle_residuals(problem, &exclude_var, &next, &tmp);
+        let (_, _, pf_new, df_new) = residuals;
 
         // 採用: max(pf_rel, df_rel) の意味ある減少 + 両者 guardrail 内。
         let score_cur = pf_cur.max(df_cur);
@@ -441,19 +225,91 @@ pub(crate) fn refine_kkt_iterative(
         let pf_safe = pf_new < pf_limit;
         let df_safe = df_new < df_limit;
         if progress && pf_safe && df_safe {
-            *result = tmp;
+            result.solution = tmp.solution;
+            result.dual_solution = tmp.dual_solution;
+            result.bound_duals = tmp.bound_duals;
             accepted += 1;
-            if score_new < best_score {
-                best_score = score_new;
-                best_saddle_result = result.clone();
-            }
         } else {
             break;
         }
     }
 
-    *result = best_saddle_result;
     accepted
+}
+
+fn saddle_residuals(
+    problem: &QpProblem,
+    exclude_var: &[bool],
+    fixed: &FixedQx,
+    result: &crate::problem::SolverResult,
+) -> (Vec<f64>, Vec<f64>, f64, f64) {
+    let x = &result.solution;
+    let y = &result.dual_solution;
+    let z = &result.bound_duals;
+    use crate::problem::ConstraintType;
+    let n = problem.num_vars;
+    let m = problem.num_constraints;
+    use crate::qp::kkt_resid::dd_impl;
+    use twofloat::TwoFloat;
+    let qx_dd = &fixed.dd;
+    let aty_dd = dd_impl::aty(&problem.a, y, n);
+    let bc_vec = crate::qp::kkt_resid::bound_contrib(&problem.bounds, z);
+    let mut r_d = vec![0.0_f64; n];
+    for j in 0..n {
+        if exclude_var[j] {
+            continue;
+        }
+        let bc = bc_vec[j];
+        let r = qx_dd[j] + TwoFloat::from(problem.c[j]) + aty_dd[j] + TwoFloat::from(bc);
+        r_d[j] = f64::from(r);
+    }
+    let ax_dd = dd_impl::ax(&problem.a, x);
+    let mut r_p = vec![0.0_f64; m];
+    let mut pf_rel_componentwise = 0.0_f64;
+    for i in 0..m {
+        let raw_dd = ax_dd[i] - TwoFloat::from(problem.b[i]);
+        let raw = f64::from(raw_dd);
+        let v = match problem.constraint_types[i] {
+            ConstraintType::Eq => raw,
+            ConstraintType::Ge => {
+                if raw < 0.0 {
+                    raw
+                } else {
+                    0.0
+                }
+            }
+            ConstraintType::Le => {
+                if raw > 0.0 {
+                    raw
+                } else {
+                    0.0
+                }
+            }
+        };
+        r_p[i] = v;
+        let ax_i_abs = f64::from(ax_dd[i]).abs();
+        let scale_i = 1.0 + ax_i_abs + problem.b[i].abs();
+        let rel_i = v.abs() / scale_i;
+        if rel_i > pf_rel_componentwise {
+            pf_rel_componentwise = rel_i;
+        }
+    }
+    // componentwise が必須 (全体相対化は ill-scaled で 1 成分外れを見逃す)。
+    let mut df_rel_componentwise = 0.0_f64;
+    for j in 0..n {
+        if exclude_var[j] {
+            continue;
+        }
+        let qx_j = f64::from(qx_dd[j]).abs();
+        let aty_j = f64::from(aty_dd[j]).abs();
+        let bc = bc_vec[j];
+        let scale_j = 1.0 + qx_j + problem.c[j].abs() + aty_j + bc.abs();
+        let rel_j = r_d[j].abs() / scale_j;
+        if rel_j > df_rel_componentwise {
+            df_rel_componentwise = rel_j;
+        }
+    }
+    (r_d, r_p, pf_rel_componentwise, df_rel_componentwise)
 }
 
 #[cfg(test)]

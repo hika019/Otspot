@@ -6,6 +6,7 @@ mod eps_tighten;
 mod post_processing;
 mod postsolve_dual;
 mod warm_start;
+mod working_set;
 
 use super::kkt::{
     bound_violation, complementarity_componentwise_rel, complementarity_residual_rel,
@@ -219,13 +220,12 @@ fn run_ipm_with(
         constraint_types: &orig_problem.constraint_types,
         eliminated_cols: &eliminated_cols,
     };
-    let kkt_final = kkt_residual_rel(
+    let kkt_out = kkt_residual_rel(
         &view,
         &final_sol.solution,
         &final_sol.dual_solution,
         &final_sol.bound_duals,
     );
-    let kkt_out = kkt_final;
 
     let pres = primal_residual_rel(&view, &final_sol.solution);
     let bv = bound_violation(orig_problem.bounds.as_slice(), &final_sol.solution);
@@ -335,13 +335,26 @@ fn refine_postsolve_solution(
         .map(|c| c.is_none())
         .collect();
 
+    // Preserve an existing full certificate before any dual-only projection.
+    let t_joint = std::time::Instant::now();
+    let can_polish = !lp_crossover_will_certify
+        && result.iterations > 0
+        && matches!(result.status, SolveStatus::Optimal | SolveStatus::Stalled)
+        && orig_problem.num_constraints > 0
+        && orig_problem.q.nnz() > 0
+        && allow_primal_projection(orig_problem)
+        && !opts.external_stop_requested()
+        && working_set::variable_face(orig_problem);
+    let recover_duals = !lp_crossover_will_certify
+        && presolve_result.was_reduced
+        && !presolve_result.postsolve_stack.steps.is_empty();
+    let preserve =
+        recover_duals && can_polish && working_set::certified(orig_problem, final_sol, user_eps);
+    let mut joint_us = t_joint.elapsed().as_micros() as u64;
     // Reduced-space LSQ は元空間残差を悪化させるため、元空間へ戻してから dual を refine。
     let t_lsq = std::time::Instant::now();
     let mut postsolve_recovery_us = 0u64;
-    if !lp_crossover_will_certify
-        && presolve_result.was_reduced
-        && !presolve_result.postsolve_stack.steps.is_empty()
-    {
+    if recover_duals && !preserve {
         refine_postsolve_dual_lsq(orig_problem, final_sol, &eliminated_cols, opts);
         let t_recovery = std::time::Instant::now();
         if result.iterations > 0 {
@@ -359,6 +372,24 @@ fn refine_postsolve_solution(
     sink_postsolve(PostsolveStage::Lsq, postsolve_lsq_us);
     sink_postsolve(PostsolveStage::Recovery, postsolve_recovery_us);
 
+    // Multipliers of eliminated rows determine which bounds are active.
+    // Finish recovering them before solving a sequence of face systems.
+    if can_polish {
+        let start = std::time::Instant::now();
+        let certified = preserve || working_set::polish(orig_problem, final_sol, opts, user_eps);
+        joint_us += start.elapsed().as_micros() as u64;
+        if certified {
+            sink_postsolve(PostsolveStage::Refine, joint_us);
+            return PostsolveRefinement {
+                eliminated_cols,
+                postsolve_lsq_us,
+                postsolve_recovery_us,
+                postsolve_refine_us: joint_us,
+                postsolve_krylov_ir_us: 0,
+                krylov_ir_skipped: true,
+            };
+        }
+    }
     // Cancel/timeout 前に iterate していない場合、postsolve が独自解を作らない。
     let ipm_made_progress = result.iterations > 0;
     let allow_primal = allow_primal_projection(orig_problem);
@@ -375,33 +406,41 @@ fn refine_postsolve_solution(
 
     // Stage 1+2 は許容誤差を満たさない解に限って実行し、残差は後で再計算する。
     let t_refine = std::time::Instant::now();
-    if !final_sol.solution.is_empty()
+    let kkt_after = if !final_sol.solution.is_empty()
         && orig_problem.num_constraints > 0
         && ipm_made_progress
         && !lp_crossover_will_certify
         && !kkt_already_pass
     {
-        refine_post_processing(
+        Some(refine_post_processing(
             orig_problem,
             final_sol,
             &eliminated_cols,
             opts,
             allow_primal,
-        );
-    }
-    let postsolve_refine_us = t_refine.elapsed().as_micros() as u64;
+        ))
+    } else {
+        None
+    };
+    let postsolve_refine_us = joint_us + t_refine.elapsed().as_micros() as u64;
     sink_postsolve(PostsolveStage::Refine, postsolve_refine_us);
 
     let t_gate2 = std::time::Instant::now();
-    let kkt_pass_after_refine = !lp_crossover_will_certify
-        && (kkt_already_pass
-            || kkt_already_passes(
-                orig_problem,
-                final_sol,
-                &eliminated_cols,
-                result.status == SolveStatus::Optimal,
-                user_eps,
-            ));
+    let kkt_pass_after_refine = kkt_already_pass
+        || (result.status == SolveStatus::Optimal
+            && kkt_after.is_some_and(|kkt| {
+                let view = ProblemView {
+                    eliminated_cols: &eliminated_cols,
+                    ..ProblemView::from_problem(orig_problem)
+                };
+                post_processing::passes_at_stationarity(
+                    orig_problem,
+                    final_sol,
+                    &view,
+                    user_eps,
+                    kkt,
+                )
+            }));
     sink_verify(t_gate2.elapsed().as_micros() as u64);
 
     // 既に許容誤差を満たす解では高コストな saddle-point Krylov IR を省略する。

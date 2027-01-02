@@ -363,7 +363,21 @@ fn free_matrix(
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn compute_lsq_dual_y(
+    problem: &QpProblem,
+    result: &crate::problem::SolverResult,
+    opts: &crate::SolverOptions,
+) -> Option<Vec<f64>> {
+    if result.solution.len() != problem.num_vars {
+        return None;
+    }
+    let qx = crate::qp::postsolve::FixedQx::new(problem, &result.solution);
+    compute_lsq_dual_y_at(&qx, problem, result, opts)
+}
+
+pub(crate) fn compute_lsq_dual_y_at(
+    fixed: &crate::qp::postsolve::FixedQx,
     problem: &QpProblem,
     result: &crate::problem::SolverResult,
     opts: &crate::SolverOptions,
@@ -385,17 +399,7 @@ pub(crate) fn compute_lsq_dual_y(
     let mut workspace = scope.try_reserve_memory(base).ok()?;
     let x = &result.solution;
 
-    let zero_dd = TwoFloat::from(0.0);
-    let mut qx_dd: Vec<TwoFloat> = vec![zero_dd; n];
-    for col in 0..n {
-        let xv = x[col];
-        let cs = problem.q.col_ptr()[col];
-        let ce = problem.q.col_ptr()[col + 1];
-        for k in cs..ce {
-            let row = problem.q.row_ind()[k];
-            qx_dd[row] += TwoFloat::new_mul(problem.q.values()[k], xv);
-        }
-    }
+    let qx_dd = &fixed.dd;
     let bound_contrib = kkt_resid::bound_contrib(&problem.bounds, &result.bound_duals);
     let target_dd: Vec<TwoFloat> = (0..n)
         .map(|j| -(qx_dd[j] + TwoFloat::from(problem.c[j]) + TwoFloat::from(bound_contrib[j])))

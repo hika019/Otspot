@@ -6,7 +6,7 @@
 
 use crate::qp::aat::factor_aat;
 use crate::qp::kkt_resid;
-use crate::qp::postsolve::postprocess::compute_lsq_dual_y;
+use crate::qp::postsolve::postprocess::compute_lsq_dual_y_at;
 use crate::qp::problem::QpProblem;
 use crate::qp::FX_TOL;
 use crate::tolerances::any_nonfinite;
@@ -17,11 +17,25 @@ pub(crate) fn refine_dual_lsq(
     eliminated_cols: &[bool],
     opts: &crate::SolverOptions,
 ) {
+    if result.solution.len() != problem.num_vars {
+        return;
+    }
+    let qx = crate::qp::postsolve::FixedQx::new(problem, &result.solution);
+    refine_dual_lsq_at(&qx, problem, result, eliminated_cols, opts)
+}
+
+pub(crate) fn refine_dual_lsq_at(
+    fixed: &crate::qp::postsolve::FixedQx,
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    eliminated_cols: &[bool],
+    opts: &crate::SolverOptions,
+) {
     use twofloat::TwoFloat;
     if opts.external_stop_requested() {
         return;
     }
-    let Some(y_new) = compute_lsq_dual_y(problem, result, opts) else {
+    let Some(y_new) = compute_lsq_dual_y_at(fixed, problem, result, opts) else {
         return;
     };
     let n = problem.num_vars;
@@ -29,16 +43,7 @@ pub(crate) fn refine_dual_lsq(
     // ill-conditioned (cond~1e12) では f64 mat_vec の cancellation noise が真残差を
     // 上回り IPM の正しい y が LSQ y に置換される。DD で比較する。
     let zero_dd = TwoFloat::from(0.0);
-    let mut qx_dd: Vec<TwoFloat> = vec![zero_dd; n];
-    for col in 0..n {
-        let xv = result.solution[col];
-        let cs = problem.q.col_ptr()[col];
-        let ce = problem.q.col_ptr()[col + 1];
-        for k in cs..ce {
-            let row = problem.q.row_ind()[k];
-            qx_dd[row] += TwoFloat::new_mul(problem.q.values()[k], xv);
-        }
-    }
+    let qx_dd = &fixed.dd;
     let aty_dd = |y: &[f64]| -> Vec<TwoFloat> {
         let mut acc: Vec<TwoFloat> = vec![zero_dd; n];
         for col in 0..n {
@@ -105,7 +110,8 @@ pub(crate) fn refine_dual_lsq(
     }
 }
 
-pub(crate) fn refine_dual_lsq_irls(
+pub(crate) fn refine_dual_lsq_irls_at(
+    fixed: &crate::qp::postsolve::FixedQx,
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
@@ -131,14 +137,7 @@ pub(crate) fn refine_dual_lsq_irls(
 
     let zero_dd = TwoFloat::from(0.0);
 
-    let mut qx_dd: Vec<TwoFloat> = vec![zero_dd; n];
-    for col in 0..n {
-        let xv = result.solution[col];
-        for k in problem.q.col_ptr()[col]..problem.q.col_ptr()[col + 1] {
-            qx_dd[problem.q.row_ind()[k]] += TwoFloat::new_mul(problem.q.values()[k], xv);
-        }
-    }
-    let qx: Vec<f64> = qx_dd.iter().map(|&v| f64::from(v)).collect();
+    let qx = &fixed.rounded;
     let bound_contrib = kkt_resid::bound_contrib(&problem.bounds, &result.bound_duals);
     let target: Vec<f64> = (0..n)
         .map(|j| -(qx[j] + problem.c[j] + bound_contrib[j]))
@@ -184,14 +183,13 @@ pub(crate) fn refine_dual_lsq_irls(
         max_rel
     };
 
-    let mut y_curr = result.dual_solution.clone();
-    let initial_aty = compute_aty(&y_curr);
-    let initial_max_rel = max_rel_with_aty(&initial_aty);
+    let mut aty_v = compute_aty(&result.dual_solution);
+    let initial_max_rel = max_rel_with_aty(&aty_v);
     if initial_max_rel < eps_target {
         return;
     }
 
-    let mut best_y = y_curr.clone();
+    let mut best_y = result.dual_solution.clone();
     let mut best_max_rel = initial_max_rel;
     let mut prev_max_rel = initial_max_rel;
 
@@ -207,7 +205,6 @@ pub(crate) fn refine_dual_lsq_irls(
         }
 
         // weight = (rel/eps)² ( LSQ 内部の √w 倍に対し二乗で componentwise 効果を得る )。
-        let aty_v = compute_aty(&y_curr);
         let mut weights: Vec<f64> = vec![1.0; n];
         for j in 0..n {
             if exclude[j] {
@@ -265,7 +262,7 @@ pub(crate) fn refine_dual_lsq_irls(
             break;
         }
         prev_max_rel = new_max_rel;
-        y_curr = y_new;
+        aty_v = aty_new;
     }
 
     if best_max_rel < initial_max_rel {

@@ -1112,14 +1112,15 @@ fn solve_ipm_with_runner(
     // トップレベル final_verification bucket。early な deadline return 経路とは
     // 別経路なのでここで別途計上する。
     let t_final = Instant::now();
-    // Ruiz 歪みで偽陽性した LocallyOptimal を、元問題 Q の Gershgorin PSD 判定で打ち消す。
-    if outcome.is_locally_optimal {
+    // A stalled IPM has no curvature status. KKT recovery can certify a
+    // stationary point, so check the original Hessian before promotion.
+    if outcome.is_locally_optimal
+        || (outcome.termination != IpmTermination::Converged && outcome.satisfies_eps(user_eps))
+    {
         opts.deadline = total_deadline;
-        if crate::qp::ipm_core::kkt::compute_inertia_correction_with_stop(&problem.q, &opts)
-            == Some(0.0)
-        {
-            outcome.is_locally_optimal = false;
-        }
+        outcome.is_locally_optimal =
+            crate::qp::ipm_core::kkt::compute_inertia_correction_with_stop(&problem.q, &opts)
+                != Some(0.);
     }
 
     let cancelled = options.cancel_requested() || options.projected_stop_requested();

@@ -16,6 +16,59 @@ use otspot_num::linalg::kkt_solver::{
 use otspot_num::linalg::ldl::ScopedLdl;
 use otspot_num::sparse::CscMatrix;
 
+/// Products shared by dual-only corrections at the same original x.
+pub(crate) struct FixedQx {
+    dd: Vec<twofloat::TwoFloat>,
+    rounded: Vec<f64>,
+    native: Vec<f64>,
+    bounds: std::sync::OnceLock<(Vec<f64>, Vec<f64>)>,
+}
+
+impl FixedQx {
+    pub(crate) fn new(p: &crate::qp::QpProblem, x: &[f64]) -> Self {
+        use twofloat::TwoFloat;
+        let mut dd = vec![TwoFloat::from(0.); p.num_vars];
+        let mut native = vec![0.; p.num_vars];
+        for (j, &v) in x.iter().enumerate() {
+            let (rows, a) = p.q.column(j);
+            for (&i, &value) in rows.iter().zip(a) {
+                dd[i] += TwoFloat::new_mul(value, v);
+                // Keep the original local LS weights and cluster ordering.
+                native[i] += value * v;
+            }
+        }
+        let rounded = dd.iter().copied().map(f64::from).collect();
+        Self {
+            dd,
+            rounded,
+            native,
+            bounds: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn row_bounds(&self, p: &crate::qp::QpProblem, x: &[f64]) -> &(Vec<f64>, Vec<f64>) {
+        self.bounds
+            .get_or_init(|| dual_recovery::row_bounds(p, x, &self.native))
+    }
+
+    pub(crate) fn native(&self) -> &[f64] {
+        &self.native
+    }
+
+    pub(crate) fn stationarity(
+        &self,
+        view: &crate::qp::ipm_solver::outcome::ProblemView,
+        r: &crate::problem::SolverResult,
+    ) -> f64 {
+        crate::qp::ipm_solver::kkt::stationarity_given_qx(
+            view,
+            &self.dd,
+            &r.dual_solution,
+            &r.bound_duals,
+        )
+    }
+}
+
 pub(super) fn factor_settings(
     opts: &crate::SolverOptions,
 ) -> (usize, Option<std::time::Instant>, otspot_num::SolveContext) {
@@ -32,26 +85,15 @@ fn lsq_factor(mat: CscMatrix, opts: &crate::SolverOptions) -> Option<ScopedLdl> 
     ScopedLdl::factorize(&mat, cap, deadline, &ctx).ok()?
 }
 
-fn factor_kkt(mat: &CscMatrix, opts: &crate::SolverOptions) -> Result<KktFactor, KktError> {
+fn factor_kkt(
+    mat: &CscMatrix,
+    perm: &[usize],
+    opts: &crate::SolverOptions,
+    dd_ldl: bool,
+) -> Result<KktFactor, KktError> {
     let (max_l_nnz, deadline, ctx) = factor_settings(opts);
-    let perm = otspot_num::linalg::amd::amd_with_deadline(
-        mat.nrows(),
-        mat.col_ptr(),
-        mat.row_ind(),
-        deadline,
-    );
-    let cfg = KktConfig {
-        dd_ldl: false,
-        max_l_nnz,
-    };
-    factorize_kkt_with_cached_perm_par_with_context(
-        mat,
-        &perm,
-        deadline,
-        &cfg,
-        faer::Par::Seq,
-        &ctx,
-    )
+    let cfg = KktConfig { dd_ldl, max_l_nnz };
+    factorize_kkt_with_cached_perm_par_with_context(mat, perm, deadline, &cfg, faer::Par::Seq, &ctx)
 }
 
 #[cfg(test)]
