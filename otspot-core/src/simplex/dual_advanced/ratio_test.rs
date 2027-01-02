@@ -20,8 +20,6 @@ pub(crate) trait RatioTestStrategy {
 /// Pass 2（安定性優先）: 候補集合C内で |trow[j]| が最大の列を選択
 ///   数値安定性が最も高いピボットを優先する
 ///
-/// Bland則フォールバック: Pass 1の候補集合が空の場合、最小インデックスを選択
-///
 /// # パラメータ
 /// - `harris_tol`: α_H（典型値: 1e-7〜1e-5。dual_tol相当）
 /// - `pivot_tol`: ピボット候補の最小閾値
@@ -81,41 +79,16 @@ impl RatioTestStrategy for HarrisRatioTest {
             }
             if trow[j] > pivot_tol {
                 let ratio = reduced_costs[j] / trow[j];
-                if ratio <= theta_max {
-                    let pivot_abs = trow[j].abs();
-                    if pivot_abs > best_pivot {
-                        best_pivot = pivot_abs;
-                        best_j = Some(j);
-                        best_theta = ratio;
-                    }
+                if ratio <= theta_max && trow[j] > best_pivot {
+                    best_pivot = trow[j];
+                    best_j = Some(j);
+                    best_theta = ratio;
                 }
             }
         }
 
-        if let Some(j) = best_j {
-            return Some((j, best_theta));
-        }
-
-        // Bland則フォールバック: 候補集合が空の場合、最小インデックスを選択
-        let mut fallback_j: Option<usize> = None;
-        let mut fallback_theta = f64::INFINITY;
-        for j in 0..n_price {
-            if is_basic[j] {
-                continue;
-            }
-            if trow[j] > pivot_tol {
-                let ratio = reduced_costs[j] / trow[j];
-                if fallback_j.is_none()
-                    || ratio < fallback_theta
-                    || (ratio == fallback_theta && j < fallback_j.unwrap())
-                {
-                    fallback_j = Some(j);
-                    fallback_theta = ratio;
-                }
-            }
-        }
-
-        fallback_j.map(|j| (j, fallback_theta))
+        // With nonnegative tolerance the relaxed minimizer is itself eligible.
+        best_j.map(|j| (j, best_theta))
     }
 }
 

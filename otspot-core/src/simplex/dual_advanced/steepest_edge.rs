@@ -111,8 +111,10 @@ fn clamp_gamma(v: f64, needs_reset: &mut bool) -> f64 {
 /// is identical to `MostInfeasibleLeaving`, so the sentinel's "DSE faster"
 /// assertion *must* fail when this flag is set (memory:
 /// feedback_sentinel_must_fail_under_noop).
+#[cfg(any(test, feature = "dse-test-hook"))]
 const DSE_DISABLE_ENV: &str = "DSE_DISABLE_GAMMA_UPDATE";
 
+#[cfg(any(test, feature = "dse-test-hook"))]
 fn gamma_update_disabled() -> bool {
     std::env::var(DSE_DISABLE_ENV)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -126,12 +128,16 @@ fn gamma_update_disabled() -> bool {
 /// `after_pivot` / `after_refactor` to no-ops; DSE wires both.
 pub(crate) struct DualSteepestEdgeLeaving {
     weights: DseWeights,
+    #[cfg(any(test, feature = "dse-test-hook"))]
+    frozen: bool,
 }
 
 impl DualSteepestEdgeLeaving {
     pub(crate) fn new(m: usize) -> Self {
         Self {
             weights: DseWeights::new(m),
+            #[cfg(any(test, feature = "dse-test-hook"))]
+            frozen: gamma_update_disabled(),
         }
     }
 }
@@ -157,7 +163,8 @@ impl DualLeavingStrategy for DualSteepestEdgeLeaving {
     }
 
     fn after_pivot(&mut self, leaving_row: usize, alpha: &[f64], sigma: &[f64], pivot: f64) {
-        if gamma_update_disabled() {
+        #[cfg(any(test, feature = "dse-test-hook"))]
+        if self.frozen {
             return;
         }
         self.weights
@@ -176,7 +183,8 @@ impl DualLeavingStrategy for DualSteepestEdgeLeaving {
     }
 
     fn set_initial_gamma(&mut self, gamma_truth: &[f64]) {
-        if gamma_update_disabled() {
+        #[cfg(any(test, feature = "dse-test-hook"))]
+        if self.frozen {
             // No-op proof: γ stays at identity so score = x_B[i]² and DSE
             // collapses to MostInfeasible (same row choice). The proof would
             // leak if we accepted the BTRAN-derived truth here.

@@ -1,7 +1,7 @@
 //! Revised simplex core iteration loop.
 
 use super::super::dual_common::{
-    basic_obj, compute_reduced_costs_into, made_progress_with_floor,
+    basic_obj, compute_reduced_costs_into, ftran_column_into, made_progress_with_floor,
     reduced_cost_dual_infeasibility, NO_PROGRESS_MIN,
 };
 use super::super::pricing::PricingStrategy;
@@ -215,7 +215,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
     // from iteration 1.  f64::INFINITY would make progress_eps = ∞ and the
     // improvement condition `current + ∞ < ∞` always false, causing the
     // obj-progress counter to increment even on genuinely improving iterations.
-    let mut best_obj: f64 = basic_obj(c, basis, x_b);
+    let mut best_obj = enable_phase1_cycling_bail.then(|| basic_obj(c, basis, x_b));
     let mut iters_since_obj_progress: usize = 0;
     let mut iters_since_step_progress: usize = 0;
     // Crossover cleanup has no Bland switch in the primal core. Treat K as
@@ -224,13 +224,16 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
     // cycle and bail to the caller's best-vertex handoff. The global deadline
     // remains the hard backstop.
     let cleanup_stall_trigger = m.max(NO_PROGRESS_MIN);
-    let cleanup_trace_detail = cleanup_trace_enabled();
-    let cleanup_trace_every = cleanup_trace_every();
+    let trace_interval =
+        (enable_cleanup_stall_bail && cleanup_trace_enabled()).then(cleanup_trace_every);
     let mut cleanup_best_df: Option<f64> = None;
-    let mut cleanup_best_basis: Vec<usize> = basis.to_vec();
-    let mut cleanup_best_x_b: Vec<f64> = x_b.to_vec();
-    let mut cleanup_best_artificials =
-        art_threshold.map(|t| basis.iter().copied().filter(|&col| col >= t).count());
+    let mut cleanup_snapshot = enable_cleanup_stall_bail.then(|| {
+        (
+            basis.to_vec(),
+            x_b.to_vec(),
+            art_threshold.map(|t| basis.iter().copied().filter(|&col| col >= t).count()),
+        )
+    });
     let mut cleanup_iters_since_progress: usize = 0;
     // Cycle detection: when a basis repeats, block the entering variable that
     // contributed to the cycle for m/2 iterations. This forces a different
@@ -269,9 +272,11 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             &mut rc_vec,
             options.effective_threads(),
         );
-        if enable_cleanup_stall_bail {
+        if let Some((cleanup_best_basis, cleanup_best_x_b, cleanup_best_artificials)) =
+            &mut cleanup_snapshot
+        {
             let current_df = reduced_cost_dual_infeasibility(&rc_vec, &is_basic, n_price);
-            if cleanup_trace_detail && (*iter_count_out).is_multiple_of(cleanup_trace_every) {
+            if trace_interval.is_some_and(|n| (*iter_count_out).is_multiple_of(n)) {
                 let top = top_reduced_cost_violation(&rc_vec, &is_basic, n_price);
                 #[allow(clippy::print_stderr)]
                 {
@@ -319,8 +324,8 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             };
 
             if cleanup_target_df.is_some_and(|target| current_df <= target) {
-                basis.copy_from_slice(&cleanup_best_basis);
-                x_b.copy_from_slice(&cleanup_best_x_b);
+                basis.copy_from_slice(cleanup_best_basis);
+                x_b.copy_from_slice(cleanup_best_x_b);
                 let obj = basic_obj(c, basis, x_b);
                 return SimplexOutcome::Timeout(obj);
             }
@@ -330,7 +335,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             } else {
                 cleanup_iters_since_progress = cleanup_iters_since_progress.saturating_add(1);
                 if cleanup_iters_since_progress >= cleanup_stall_trigger {
-                    if cleanup_trace_detail {
+                    if trace_interval.is_some() {
                         let fresh_df = match LuBasis::new_with_options(a, basis, options) {
                             Ok(mut fresh_mgr) => {
                                 let mut y_fresh = vec![0.0f64; m];
@@ -362,8 +367,8 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                             );
                         }
                     }
-                    basis.copy_from_slice(&cleanup_best_basis);
-                    x_b.copy_from_slice(&cleanup_best_x_b);
+                    basis.copy_from_slice(cleanup_best_basis);
+                    x_b.copy_from_slice(cleanup_best_x_b);
                     for v in is_basic.iter_mut() {
                         *v = false;
                     }
@@ -456,9 +461,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             .iter()
             .cloned()
             .fold(0.0f64, |acc, v| acc.max(v.abs()));
-        let mut d_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), m);
-        basis_mgr.ftran(&mut d_sv);
-        d_sv.to_dense_into(&mut d_dense);
+        ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut d_dense);
 
         // Refactor on FTRAN corruption: |d|_∞ > 1e12 · |a_q|_∞ or inf/NaN
         // signals eta-accumulated blow-up; reset and recompute d.
@@ -511,22 +514,12 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                         return SimplexOutcome::Timeout(obj);
                     }
                 }
-                let (cr2, cv2) = a.column(entering_col);
-                d_sv = SparseVec::from_raw_parts(cr2.to_vec(), cv2.to_vec(), m);
-                basis_mgr.ftran(&mut d_sv);
-                d_sv.to_dense_into(&mut d_dense);
+                ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut d_dense);
                 basis_snapshot.copy_from_slice(basis);
             }
         }
         let d = &d_dense;
 
-        // Harris 2-pass ratio test (feasibility-preserving, see
-        // `select_leaving_feasibility_preserving`). Pass 1 below derives the
-        // pivot eligibility floor (`effective_floor`) and detects an unbounded
-        // direction; the leaving row is then chosen by the bound-tolerance
-        // helper so the step cannot push any pivot-eligible basic value below
-        // −primal_tol (the solve's primal feasibility tolerance).
-        //
         // When `stable_mode` is on, eligibility uses a column-relative pivot
         // floor (~1% of |d|_∞) instead of the absolute PIVOT_TOL — necessary
         // after a singular-basis revert, since the absolute floor admits pivots
@@ -539,61 +532,33 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             PIVOT_TOL
         };
 
-        let mut min_ratio = f64::INFINITY;
-        for i in 0..m {
-            if d[i] > stable_floor {
-                let ratio = x_b[i] / d[i];
-                if ratio < min_ratio {
-                    min_ratio = ratio;
+        // Harris pass one already detects the absence of a finite step.
+        let select = |floor| {
+            select_leaving_feasibility_preserving(
+                x_b,
+                d,
+                basis,
+                m,
+                floor,
+                options.primal_tol,
+                art_threshold,
+            )
+        };
+        let Some(leaving_row) = select(stable_floor)
+            .or_else(|| {
+                if stable_floor > PIVOT_TOL {
+                    select(PIVOT_TOL)
+                } else {
+                    None
                 }
-            }
-        }
-
-        let mut effective_floor = stable_floor;
-        if !min_ratio.is_finite() && stable_mode {
-            for i in 0..m {
-                if d[i] > PIVOT_TOL {
-                    let ratio = x_b[i] / d[i];
-                    if ratio < min_ratio {
-                        min_ratio = ratio;
-                    }
-                }
-            }
-            effective_floor = PIVOT_TOL;
-        }
-        if !min_ratio.is_finite() {
-            // Last-chance fallback before declaring Unbounded: allow pivots above
-            // machine-noise scale. With heavily scaled models, true candidates can
-            // sit below PIVOT_TOL; rejecting them here causes false Unbounded.
-            let tiny_floor = f64::EPSILON * max_d_abs.max(1.0);
-            for i in 0..m {
-                if d[i] > tiny_floor {
-                    let ratio = x_b[i] / d[i];
-                    if ratio < min_ratio {
-                        min_ratio = ratio;
-                    }
-                }
-            }
-            effective_floor = tiny_floor;
-        }
-
-        if !min_ratio.is_finite() {
+            })
+            .or_else(|| {
+                // Last chance for tiny pivots on heavily scaled models.
+                let tiny_floor = f64::EPSILON * max_d_abs.max(1.0);
+                select(tiny_floor)
+            })
+        else {
             return SimplexOutcome::Unbounded;
-        }
-
-        // Feasibility-preserving ratio test (δ = primal_tol): the leaving step
-        // keeps x_b ≥ −primal_tol, preventing the absolute-window cascade.
-        let leaving_row = match select_leaving_feasibility_preserving(
-            x_b,
-            d,
-            basis,
-            m,
-            effective_floor,
-            options.primal_tol,
-            art_threshold,
-        ) {
-            None => return SimplexOutcome::Unbounded,
-            Some(i) => i,
         };
 
         // Validate and commit the eta before mutating any of the primal state.
@@ -601,6 +566,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
         let pivot_unstable = d[leaving_row].abs() < PIVOT_STABILITY_THRESHOLD * max_d_abs
             && basis_mgr.eta_count() > 0;
         if !pivot_unstable {
+            let mut d_sv = SparseVec::from_dense(d);
             if eta_update_disabled() {
                 d_sv.clear();
             }
@@ -743,9 +709,12 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             }
         }
 
+        let Some(best_obj) = best_obj.as_mut() else {
+            continue;
+        };
         let current_obj: f64 = basic_obj(c, basis, x_b);
-        if made_progress_with_floor(best_obj, current_obj, 1.0) {
-            best_obj = current_obj;
+        if made_progress_with_floor(*best_obj, current_obj, 1.0) {
+            *best_obj = current_obj;
             iters_since_obj_progress = 0;
             #[cfg(test)]
             super::OBJ_PROGRESS_RESET_COUNT.fetch_add(1, Ordering::Relaxed);

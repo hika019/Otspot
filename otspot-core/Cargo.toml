@@ -12,6 +12,8 @@ default = []
 # `parallel` enables opt-in concurrent tests (rayon is a hard dep; enabling this
 # feature does not change runtime behavior, only test coverage).
 parallel = []
+# Enables the gamma freeze switch in the facade's integration tests.
+dse-test-hook = []
 
 [dependencies]
 faer = "0.24.0"

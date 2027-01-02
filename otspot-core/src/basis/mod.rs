@@ -353,7 +353,11 @@ impl BasisManager for LuBasis {
                 got: pivot_col.values().len(),
             });
         }
-        if let Some(&index) = pivot_col.indices().iter().find(|&&i| i >= pivot_col.dim()) {
+        if let Some(&index) = pivot_col
+            .indices()
+            .last()
+            .filter(|&&i| i >= pivot_col.dim())
+        {
             return Err(SolverError::IndexOutOfBounds {
                 context: "pivot_col_row",
                 index,

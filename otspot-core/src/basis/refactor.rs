@@ -19,9 +19,7 @@ pub(super) fn refactor_timed(
         },
         flags.iter().cloned(),
     );
-    let stopped = || {
-        deadline.is_some_and(|d| Instant::now() >= d) || ctx.check_cancel_and_deadline().is_err()
-    };
+    let stopped = || ctx.check_cancel_and_deadline().is_err();
     if stopped() {
         return Err(SolverError::DeadlineExceeded);
     }

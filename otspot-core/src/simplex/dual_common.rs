@@ -61,6 +61,39 @@ pub(crate) fn rc_parallel_dispatch_count() -> u64 {
     RC_PARALLEL_DISPATCH_COUNT.load(Ordering::Relaxed)
 }
 
+/// Preserve SparseVec's structural-zero convention for in-place solves.
+pub(super) fn drop_small_entries(values: &mut [f64]) {
+    for v in values {
+        *v = if v.abs() > otspot_num::ZERO_TOL {
+            *v
+        } else {
+            0.0
+        };
+    }
+}
+
+/// A unit RHS is completely specified by its one nonzero index.
+pub(super) fn btran_unit_into(basis: &mut LuBasis, row: usize, out: &mut [f64]) {
+    out.fill(0.0);
+    out[row] = 1.0;
+    basis.btran_dense(out);
+    drop_small_entries(out);
+}
+
+pub(super) fn ftran_column_into(
+    basis: &mut LuBasis,
+    rows: &[usize],
+    values: &[f64],
+    out: &mut [f64],
+) {
+    out.fill(0.0);
+    for (&row, &value) in rows.iter().zip(values) {
+        out[row] = value;
+    }
+    basis.ftran_dense(out);
+    drop_small_entries(out);
+}
+
 /// y = B^{-T} c_B written into the caller's buffer. `y_out.len()` is the basis
 /// dimension m; the caller owns the allocation so a hot loop can reuse it.
 pub(super) fn compute_dual_vars_into(

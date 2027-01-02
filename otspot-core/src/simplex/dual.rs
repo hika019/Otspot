@@ -3,7 +3,8 @@
 //! changes (e.g. SQP).
 
 use super::dual_common::{
-    basic_obj, compute_reduced_costs, lp_unbounded_ray_witness, outcome_to_result,
+    basic_obj, btran_unit_into, compute_reduced_costs, ftran_column_into, lp_unbounded_ray_witness,
+    outcome_to_result,
 };
 use super::pricing::{DualLeavingStrategy, MostInfeasibleLeaving, SteepestEdgePricing};
 use super::trace::IterTrace;
@@ -319,11 +320,7 @@ pub(super) fn dual_simplex_core(
         };
 
         // BTRAN: ρ = B^{-T} e_p
-        let mut e_p = vec![0.0f64; m];
-        e_p[leaving_row] = 1.0;
-        let mut rho_sv = SparseVec::from_dense(&e_p);
-        basis_mgr.btran(&mut rho_sv);
-        rho_sv.to_dense_into(&mut rho_dense);
+        btran_unit_into(&mut basis_mgr, leaving_row, &mut rho_dense);
 
         // PRICE: trow[j] = ρ^T a_j  (non-basic columns)
         for j in 0..n_price {
@@ -347,9 +344,7 @@ pub(super) fn dual_simplex_core(
 
         // FTRAN: α = B^{-1} a_q
         let (col_rows, col_vals) = a.column(entering_col);
-        let mut alpha_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), m);
-        basis_mgr.ftran(&mut alpha_sv);
-        alpha_sv.to_dense_into(&mut alpha_dense);
+        ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut alpha_dense);
 
         let pivot_element = alpha_dense[leaving_row];
         if pivot_element.abs() < PIVOT_TOL {
@@ -384,6 +379,7 @@ pub(super) fn dual_simplex_core(
             is_basic.clone(),
             basis.to_vec(),
         );
+        let mut alpha_sv = SparseVec::from_dense(&alpha_dense);
         reject_eta_for_test(&mut alpha_sv);
         match basis_mgr.update(entering_col, leaving_row, &alpha_sv) {
             Ok(()) => {}

@@ -10,8 +10,9 @@
 //!   を計算し `leaving.after_pivot(...)` で γ を rank-1 更新
 
 use super::super::dual_common::{
-    basic_obj, compute_dual_vars, made_progress_with_floor, mint_optimal_after_fresh_reverify,
-    recompute_gamma_truth, NO_PROGRESS_MIN, NO_PROGRESS_TRIGGER_FACTOR,
+    basic_obj, btran_unit_into, compute_dual_vars, drop_small_entries, ftran_column_into,
+    made_progress_with_floor, mint_optimal_after_fresh_reverify, recompute_gamma_truth,
+    NO_PROGRESS_MIN, NO_PROGRESS_TRIGGER_FACTOR,
 };
 use super::super::pricing::DualLeavingStrategy;
 use super::super::trace::IterTrace;
@@ -26,6 +27,8 @@ use std::collections::HashSet;
 
 #[cfg(test)]
 thread_local! {
+    static PRICE_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRACE_COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ETA_UPDATE_DISABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ETA_UPDATE_INTERNAL_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ETA_REJECT_ATOMIC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -130,6 +133,8 @@ fn collect_bland_ratio_candidates(
     n_price: usize,
     pivot_tol: f64,
 ) -> (Vec<usize>, Vec<f64>) {
+    #[cfg(test)]
+    TRACE_COLLECTIONS.set(TRACE_COLLECTIONS.get() + 1);
     let mut candidates = Vec::new();
     let mut ratios = Vec::new();
     for j in 0..n_price {
@@ -166,6 +171,8 @@ fn collect_harris_ratio_candidates(
     if !theta_max.is_finite() {
         return (Vec::new(), Vec::new());
     }
+    #[cfg(test)]
+    TRACE_COLLECTIONS.set(TRACE_COLLECTIONS.get() + 1);
     let mut candidates = Vec::new();
     let mut ratios = Vec::new();
     for j in 0..n_price {
@@ -282,6 +289,12 @@ fn compute_reduced_costs_timed(
     Some(reduced_costs)
 }
 
+struct RejectedPivots {
+    basis: Vec<usize>,
+    row: usize,
+    excluded: Vec<bool>,
+}
+
 /// Dual simplex core loop (advanced variant).
 ///
 /// - `leaving`: leaving-variable selection strategy (`&mut` to allow DSE weight updates).
@@ -392,9 +405,7 @@ pub(crate) fn dual_simplex_core_advanced(
     let mut bland_mode = false;
     let mut cycle_detector = BasisCycleDetector::default();
     let mut no_candidate_refreshed_basis: Option<Vec<usize>> = None;
-    let mut rejected_pivot_basis: Option<Vec<usize>> = None;
-    let mut rejected_pivot_row: Option<usize> = None;
-    let mut rejected_entering = vec![false; n_price];
+    let mut rejected: Option<RejectedPivots> = None;
     let mut trace = IterTrace::new("dual-advanced");
 
     // Step 3: 反復ループ
@@ -440,50 +451,39 @@ pub(crate) fn dual_simplex_core_advanced(
             }
             Some(p) => p,
         };
-        // rejected_entering は (basis, leaving_row) ペアにスコープされる。
-        // 違うペアに移行したらリセット。
-        if rejected_pivot_basis.as_deref() != Some(&*basis)
-            || rejected_pivot_row != Some(leaving_row)
+        if rejected
+            .as_ref()
+            .is_some_and(|r| r.row != leaving_row || r.basis.as_slice() != &*basis)
         {
-            rejected_pivot_basis = None;
-            rejected_pivot_row = None;
-            rejected_entering.fill(false);
+            rejected = None;
         }
-        let mut masked_is_basic: Vec<bool>;
-        let price_excluded: &[bool] = if rejected_entering.iter().any(|&v| v) {
-            masked_is_basic = is_basic.clone();
-            for (j, blocked) in rejected_entering.iter().enumerate().take(n_enter) {
-                if *blocked {
-                    masked_is_basic[j] = true;
-                }
-            }
-            &masked_is_basic
-        } else {
-            &is_basic
-        };
+        let price_excluded = rejected
+            .as_ref()
+            .map_or(is_basic.as_slice(), |r| &r.excluded);
         // 3c: BTRAN: ρ = B^{-T} e_p
-        let mut e_p = vec![0.0f64; m];
-        e_p[leaving_row] = 1.0;
-        let mut rho_sv = SparseVec::from_dense(&e_p);
-        basis_mgr.btran(&mut rho_sv);
-        rho_sv.to_dense_into(&mut rho_dense);
+        btran_unit_into(&mut basis_mgr, leaving_row, &mut rho_dense);
 
         // 3d: PRICE: trow[j] = ρ^T a_j（非基底列のみ）
-        for j in 0..n_price {
+        for start in (0..n_price).step_by(CORE_RC_DEADLINE_CHECK_INTERVAL) {
+            #[cfg(test)]
+            PRICE_POLLS.set(PRICE_POLLS.get() + 1);
             if options.external_stop_requested() {
                 let obj: f64 = basic_obj(c, basis, x_b);
                 return SimplexOutcome::Timeout(obj);
             }
-            if is_basic[j] {
-                trow[j] = 0.0;
-                continue;
+            let end = (start + CORE_RC_DEADLINE_CHECK_INTERVAL).min(n_price);
+            for j in start..end {
+                if is_basic[j] {
+                    trow[j] = 0.0;
+                    continue;
+                }
+                let (rows, vals) = a.column(j);
+                let mut dot = 0.0;
+                for (k, &row) in rows.iter().enumerate() {
+                    dot += rho_dense[row] * vals[k];
+                }
+                trow[j] = dot;
             }
-            let (rows, vals) = a.column(j);
-            let mut dot = 0.0;
-            for (k, &row) in rows.iter().enumerate() {
-                dot += rho_dense[row] * vals[k];
-            }
-            trow[j] = dot;
         }
 
         // 3d': lb-violation direction correction.
@@ -509,28 +509,14 @@ pub(crate) fn dual_simplex_core_advanced(
 
         // 3e: ratio test → entering_col, theta
         // bland_mode では pure Bland (min ratio + smallest idx tiebreak)。
-        let (mut candidate_indices, mut candidate_ratios, mut ratio_pick) = if bland_mode {
-            let (indices, ratios) = collect_bland_ratio_candidates(
-                &trow,
-                &reduced_costs,
-                price_excluded,
-                n_enter,
-                PIVOT_TOL,
-            );
-            let pick = bland_ratio_test(&trow, &reduced_costs, price_excluded, n_enter, PIVOT_TOL);
-            (indices, ratios, pick)
-        } else {
-            let (indices, ratios) = collect_harris_ratio_candidates(
-                &trow,
-                &reduced_costs,
-                price_excluded,
-                n_enter,
-                ratio_tester.harris_tol,
-                ratio_tester.pivot_tol,
-            );
-            let pick = ratio_tester.select_entering(&trow, &reduced_costs, price_excluded, n_enter);
-            (indices, ratios, pick)
+        let select = |row: &[f64]| {
+            if bland_mode {
+                bland_ratio_test(row, &reduced_costs, price_excluded, n_enter, PIVOT_TOL)
+            } else {
+                ratio_tester.select_entering(row, &reduced_costs, price_excluded, n_enter)
+            }
         };
+        let mut ratio_pick = select(&trow);
         if ratio_pick.is_none() && artificial_lb_violation {
             // 人工変数の lb-repair 方向で候補なし→ 標準方向で再試行。
             // 人工の負値は lb-repair 側で駆出できないケース (maros/pilot 等) があり、
@@ -539,32 +525,27 @@ pub(crate) fn dual_simplex_core_advanced(
                 *t = -*t;
             }
             lb_violation = true;
-            (candidate_indices, candidate_ratios, ratio_pick) = if bland_mode {
-                let (indices, ratios) = collect_bland_ratio_candidates(
+            ratio_pick = select(&trow);
+        }
+        if let Some(t) = trace.as_mut() {
+            let (candidate_indices, candidate_ratios) = if bland_mode {
+                collect_bland_ratio_candidates(
                     &trow,
                     &reduced_costs,
                     price_excluded,
                     n_enter,
                     PIVOT_TOL,
-                );
-                let pick =
-                    bland_ratio_test(&trow, &reduced_costs, price_excluded, n_enter, PIVOT_TOL);
-                (indices, ratios, pick)
+                )
             } else {
-                let (indices, ratios) = collect_harris_ratio_candidates(
+                collect_harris_ratio_candidates(
                     &trow,
                     &reduced_costs,
                     price_excluded,
                     n_enter,
                     ratio_tester.harris_tol,
                     ratio_tester.pivot_tol,
-                );
-                let pick =
-                    ratio_tester.select_entering(&trow, &reduced_costs, price_excluded, n_enter);
-                (indices, ratios, pick)
+                )
             };
-        }
-        if let Some(t) = trace.as_mut() {
             t.log_ratio_test(
                 &candidate_indices,
                 &candidate_ratios,
@@ -575,10 +556,10 @@ pub(crate) fn dual_simplex_core_advanced(
 
         let (entering_col, theta) = match ratio_pick {
             None => {
-                // rejected_entering が active → 全候補を除外した状態; fallback なし。
+                // rejected が active → 全候補を除外した状態; fallback なし。
                 // deadline とは無関係の内部 dead-end なので Stalled (budget 残で
                 // Timeout を自称しない)。
-                if rejected_entering.iter().any(|&v| v) {
+                if rejected.is_some() {
                     let obj: f64 = basic_obj(c, basis, x_b);
                     return SimplexOutcome::Stalled(obj);
                 }
@@ -630,9 +611,7 @@ pub(crate) fn dual_simplex_core_advanced(
 
         // 3f: FTRAN: α = B^{-1} a_q
         let (col_rows, col_vals) = a.column(entering_col);
-        let mut alpha_sv = SparseVec::from_raw_parts(col_rows.to_vec(), col_vals.to_vec(), m);
-        basis_mgr.ftran(&mut alpha_sv);
-        alpha_sv.to_dense_into(&mut alpha_dense);
+        ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut alpha_dense);
 
         // 3g: ピボット要素安定性チェック（|α[p]| < pivot_tolerance → refactorまたはskip）
         let pivot_element = alpha_dense[leaving_row];
@@ -640,11 +619,12 @@ pub(crate) fn dual_simplex_core_advanced(
             // 数値的に不安定。refactor/recompute だけでは同じ候補を再選択して
             // period=1 停滞になるため、この (basis, leaving_row) の間だけ
             // この entering_col を候補から除外する。
-            rejected_pivot_basis = Some(basis.to_vec());
-            rejected_pivot_row = Some(leaving_row);
-            if entering_col < rejected_entering.len() {
-                rejected_entering[entering_col] = true;
-            }
+            let mask = rejected.get_or_insert_with(|| RejectedPivots {
+                basis: basis.to_vec(),
+                row: leaving_row,
+                excluded: is_basic.clone(),
+            });
+            mask.excluded[entering_col] = true;
             if let Err(reason) = basis_mgr.force_refactor_timed(a, basis, options.deadline) {
                 if reason.is_singular_or_numerical() {
                     return SimplexOutcome::SingularBasis;
@@ -682,9 +662,9 @@ pub(crate) fn dual_simplex_core_advanced(
         // 3f': DSE-only — σ = B^{-1} ρ_p (extra FTRAN for the γ rank-1 update).
         // Computed *before* the basis update so it refers to the old B^{-1}.
         if needs_sigma {
-            let mut sigma_sv = SparseVec::from_dense(&rho_dense);
-            basis_mgr.ftran(&mut sigma_sv);
-            sigma_sv.to_dense_into(&mut sigma_dense);
+            sigma_dense.copy_from_slice(&rho_dense);
+            basis_mgr.ftran_dense(&mut sigma_dense);
+            drop_small_entries(&mut sigma_dense);
         }
 
         // Deadline exits are allowed only while the old basis and all derived
@@ -717,6 +697,7 @@ pub(crate) fn dual_simplex_core_advanced(
             is_basic.clone(),
             basis.to_vec(),
         );
+        let mut alpha_sv = SparseVec::from_dense(&alpha_dense);
         reject_eta_for_test(&mut alpha_sv);
         match update_eta(&mut basis_mgr, entering_col, leaving_row, &alpha_sv) {
             Ok(()) => {}
@@ -776,9 +757,7 @@ pub(crate) fn dual_simplex_core_advanced(
         // 3k: LuBasis eta was committed above, before state mutation.
         basis[leaving_row] = entering_col;
         no_candidate_refreshed_basis = None;
-        rejected_pivot_basis = None;
-        rejected_pivot_row = None;
-        rejected_entering.fill(false);
+        rejected = None;
 
         // 3l: refactor判定（LuBasis::needs_refactor）+ 必要なら refactor + 被縮小費用再計算
         // needs_refactor()でeta蓄積数ベースに判定（50反復固定廃止）
@@ -863,6 +842,39 @@ mod tests {
     use super::*;
     use crate::options::SolverOptions;
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn one_pivot_polls_by_block_and_collects_only_for_trace() {
+        let n = 2 * CORE_RC_DEADLINE_CHECK_INTERVAL + 1;
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, n - 1], &[1.0, -1.0], 1, n).unwrap();
+        let mut x = [-1.0];
+        let mut basis = [0];
+        let mut iters = 0;
+        PRICE_POLLS.set(0);
+        TRACE_COLLECTIONS.set(0);
+        let outcome = dual_simplex_core_advanced(
+            &a,
+            &mut x,
+            &vec![0.; n],
+            &[-1.0],
+            &mut basis,
+            1,
+            n,
+            n,
+            false,
+            &SolverOptions::default(),
+            &mut MostInfeasibleLeaving,
+            &mut iters,
+        );
+        assert!(matches!(outcome, SimplexOutcome::Optimal(..)));
+        assert_eq!(basis, [n - 1]);
+        assert_eq!(x, [1.0]);
+        let trace = IterTrace::new("probe").is_some();
+        assert_eq!(
+            (PRICE_POLLS.get(), TRACE_COLLECTIONS.get()),
+            (3, usize::from(trace))
+        );
+    }
 
     struct EtaRejectGuard(bool);
 
