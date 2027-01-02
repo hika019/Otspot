@@ -8,6 +8,7 @@
 mod deadline_tests;
 mod fill;
 mod panels;
+use panels::psd_plan;
 mod scoped;
 pub use scoped::ScopedLdl;
 mod solve;
@@ -401,41 +402,6 @@ pub(crate) fn is_q_psd_by_cholesky_probe(
     zeropivot_conservative: bool,
 ) -> bool {
     is_q_psd_by_cholesky_impl(q, shift_factor, zeropivot_conservative, &|| false).unwrap()
-}
-
-/// A symmetric permutation preserves inertia. Try AMD only when supernodal
-/// storage exceeds even the two triangles of Q, and keep the smaller plan.
-fn psd_plan(
-    q: CscMatrix,
-    stop: &impl Fn() -> bool,
-) -> Result<(CscMatrix, SymbolicCholesky<usize>), LdlError> {
-    if stop() {
-        return Err(LdlError::DeadlineExceeded);
-    }
-    let natural = build_symbolic_hl(csc_upper_to_faer_upper(&q))?;
-    if matches!(natural.raw(), SymbolicCholeskyRaw::Supernodal(_))
-        && natural.len_val() > q.values.len().saturating_mul(2)
-    {
-        if stop() {
-            return Err(LdlError::DeadlineExceeded);
-        }
-        let n = q.ncols;
-        let perm = amd_with_deadline(n, &q.col_ptr, &q.row_ind, None);
-        if stop() {
-            return Err(LdlError::DeadlineExceeded);
-        }
-        let (cols, rows, values) = permute_sym_upper(n, &q.col_ptr, &q.row_ind, &q.values, &perm);
-        let ordered = CscMatrix::from_raw_parts(n, n, cols, rows, values);
-        if stop() {
-            return Err(LdlError::DeadlineExceeded);
-        }
-        if let Ok(trial) = build_symbolic_hl(csc_upper_to_faer_upper(&ordered)) {
-            if trial.len_val() < natural.len_val() {
-                return Ok((ordered, trial));
-            }
-        }
-    }
-    Ok((q, natural))
 }
 
 /// `is_q_psd_by_cholesky` の実装本体。production と test probe で共有する。

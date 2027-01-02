@@ -9,6 +9,41 @@ use supernodal::SymbolicSupernodalCholesky as Plan;
 /// Match faer's dense LDL panel size. A single update costs at most 2·128³ flops.
 const BLOCK: usize = 128;
 
+/// A symmetric permutation preserves inertia. Try AMD only when supernodal
+/// storage exceeds even the two triangles of Q, and keep the smaller plan.
+pub(super) fn psd_plan(
+    q: CscMatrix,
+    stop: &impl Fn() -> bool,
+) -> Result<(CscMatrix, SymbolicCholesky<usize>), LdlError> {
+    if stop() {
+        return Err(LdlError::DeadlineExceeded);
+    }
+    let natural = build_symbolic_hl(csc_upper_to_faer_upper(&q))?;
+    if matches!(natural.raw(), SymbolicCholeskyRaw::Supernodal(_))
+        && natural.len_val() > q.values.len().saturating_mul(2)
+    {
+        if stop() {
+            return Err(LdlError::DeadlineExceeded);
+        }
+        let n = q.ncols;
+        let perm = amd_with_deadline(n, &q.col_ptr, &q.row_ind, None);
+        if stop() {
+            return Err(LdlError::DeadlineExceeded);
+        }
+        let (cols, rows, values) = permute_sym_upper(n, &q.col_ptr, &q.row_ind, &q.values, &perm);
+        let ordered = CscMatrix::from_raw_parts(n, n, cols, rows, values);
+        if stop() {
+            return Err(LdlError::DeadlineExceeded);
+        }
+        if let Ok(trial) = build_symbolic_hl(csc_upper_to_faer_upper(&ordered)) {
+            if trial.len_val() < natural.len_val() {
+                return Ok((ordered, trial));
+            }
+        }
+    }
+    Ok((q, natural))
+}
+
 pub(super) fn scratch(n: usize) -> StackReq {
     let size = n.min(BLOCK);
     StackReq::any_of(&[
