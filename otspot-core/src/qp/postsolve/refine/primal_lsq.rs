@@ -33,22 +33,6 @@ pub(crate) fn refine_primal_lsq(
     }
     let ax: Vec<f64> = ax_dd.iter().map(|&v| f64::from(v)).collect();
     const PRIMAL_VIOLATION_TOL: f64 = 1e-12;
-    let mut v = vec![0.0_f64; m];
-    let mut max_v_pre = 0.0_f64;
-    for i in 0..m {
-        let raw = match problem.constraint_types[i] {
-            ConstraintType::Eq => ax[i] - problem.b[i],
-            ConstraintType::Ge => -(ax[i] - problem.b[i]),
-            ConstraintType::Le => ax[i] - problem.b[i],
-        };
-        if raw > PRIMAL_VIOLATION_TOL {
-            v[i] = raw;
-            max_v_pre = max_v_pre.max(raw);
-        }
-    }
-    if max_v_pre <= PRIMAL_VIOLATION_TOL {
-        return;
-    }
     // target = ax − b で A δ = target を解く (Le/Ge/Eq とも一貫した符号)。
     let target: Vec<f64> = (0..m)
         .map(|i| match problem.constraint_types[i] {
@@ -98,9 +82,7 @@ pub(crate) fn refine_primal_lsq(
         for j in 0..n {
             for k in problem.a.col_ptr()[j]..problem.a.col_ptr()[j + 1] {
                 let i = problem.a.row_ind()[k];
-                if i < m {
-                    atl_dd[j] += TwoFloat::new_mul(problem.a.values()[k], lambda[i]);
-                }
+                atl_dd[j] += TwoFloat::new_mul(problem.a.values()[k], lambda[i]);
             }
         }
         let mut r_dd: Vec<TwoFloat> = (0..m).map(|i| TwoFloat::from(target[i])).collect();
@@ -109,11 +91,9 @@ pub(crate) fn refine_primal_lsq(
             let atl_j_lo = atl_dd[j] - TwoFloat::from(atl_j_f64);
             for k in problem.a.col_ptr()[j]..problem.a.col_ptr()[j + 1] {
                 let i = problem.a.row_ind()[k];
-                if i < m {
-                    r_dd[i] = r_dd[i]
-                        - TwoFloat::new_mul(problem.a.values()[k], atl_j_f64)
-                        - TwoFloat::new_mul(problem.a.values()[k], f64::from(atl_j_lo));
-                }
+                r_dd[i] = r_dd[i]
+                    - TwoFloat::new_mul(problem.a.values()[k], atl_j_f64)
+                    - TwoFloat::new_mul(problem.a.values()[k], f64::from(atl_j_lo));
             }
         }
         let r_f64: Vec<f64> = r_dd.iter().map(|&v| f64::from(v)).collect();
@@ -146,9 +126,7 @@ pub(crate) fn refine_primal_lsq(
         let e = problem.a.col_ptr()[j + 1];
         for k in s..e {
             let i = problem.a.row_ind()[k];
-            if i < m {
-                delta_dd[j] += TwoFloat::new_mul(problem.a.values()[k], lambda[i]);
-            }
+            delta_dd[j] += TwoFloat::new_mul(problem.a.values()[k], lambda[i]);
         }
     }
     let delta: Vec<f64> = delta_dd.iter().map(|&v| f64::from(v)).collect();
@@ -210,5 +188,31 @@ pub(crate) fn refine_primal_lsq(
     }
     if max_rel_post < max_rel_pre {
         *x = x_new;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::{ConstraintType, SolverResult};
+    use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn project_equality_from_below() {
+        let unit = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let p = QpProblem::new(
+            unit.clone(),
+            vec![0.],
+            unit,
+            vec![2.],
+            vec![(0., 3.)],
+            vec![ConstraintType::Eq],
+        )
+        .unwrap();
+        let mut r = SolverResult {
+            solution: vec![1.],
+            ..Default::default()
+        };
+        refine_primal_lsq(&p, &mut r, &crate::qp::test_options());
+        assert!((r.solution[0] - 2.).abs() < 1e-10);
     }
 }

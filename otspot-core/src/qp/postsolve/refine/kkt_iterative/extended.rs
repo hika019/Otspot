@@ -9,8 +9,11 @@
 //! is reused as-is; only the solution accumulation and residual computation
 //! benefit from extended precision.
 
-use super::bound_refit::refit_bound_duals_kkt;
+use super::bound_refit::refit_bound_duals_kkt_at;
+use crate::qp::ipm_solver::kkt::primal_residual_rel;
+use crate::qp::ipm_solver::outcome::ProblemView;
 use crate::qp::kkt_resid;
+use crate::qp::postsolve::FixedQx;
 use crate::qp::problem::QpProblem;
 use crate::tolerances::{any_nonfinite, FX_TOL};
 use twofloat::TwoFloat;
@@ -29,54 +32,57 @@ fn ext_score_made_progress(score_cur: f64, score_new: f64) -> bool {
     score_new + threshold < score_cur
 }
 
+#[cfg(test)]
 fn optimality_worst_residual(
     problem: &QpProblem,
     result: &crate::problem::SolverResult,
     eliminated_cols: &[bool],
 ) -> f64 {
-    let view = crate::qp::ipm_solver::outcome::ProblemView {
-        q: &problem.q,
-        a: &problem.a,
-        c: &problem.c,
-        b: &problem.b,
-        bounds: &problem.bounds,
-        constraint_types: &problem.constraint_types,
+    let view = ProblemView {
         eliminated_cols,
+        ..ProblemView::from_problem(problem)
     };
-    crate::qp::ipm_solver::kkt::kkt_residual_rel(
+    let fixed = FixedQx::new(problem, &result.solution);
+    worst_at(
         &view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
+        result,
+        fixed.stationarity(&view, result),
+        primal_residual_rel(&view, &result.solution),
     )
-    .max(crate::qp::ipm_solver::kkt::primal_residual_rel(
-        &view,
-        &result.solution,
-    ))
-    .max(crate::qp::ipm_solver::kkt::bound_violation(
-        problem.bounds.as_slice(),
-        &result.solution,
-    ))
-    .max(crate::qp::ipm_solver::kkt::complementarity_residual_rel(
-        &view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
-    ))
-    .max(
-        crate::qp::ipm_solver::kkt::complementarity_componentwise_rel(
-            &view,
+}
+
+fn worst_at(
+    view: &ProblemView,
+    result: &crate::problem::SolverResult,
+    stationarity: f64,
+    primal: f64,
+) -> f64 {
+    stationarity
+        .max(primal)
+        .max(crate::qp::ipm_solver::kkt::bound_violation(
+            view.bounds,
+            &result.solution,
+        ))
+        .max(crate::qp::ipm_solver::kkt::complementarity_residual_rel(
+            view,
             &result.solution,
             &result.dual_solution,
             &result.bound_duals,
-        ),
-    )
-    .max(kkt_resid::dual_sign_violation(
-        &problem.constraint_types,
-        &result.dual_solution,
-        &problem.bounds,
-        &result.bound_duals,
-    ))
+        ))
+        .max(
+            crate::qp::ipm_solver::kkt::complementarity_componentwise_rel(
+                view,
+                &result.solution,
+                &result.dual_solution,
+                &result.bound_duals,
+            ),
+        )
+        .max(kkt_resid::dual_sign_violation(
+            view.constraint_types,
+            &result.dual_solution,
+            view.bounds,
+            &result.bound_duals,
+        ))
 }
 
 /// Q * x_ext: CSC SpMV with TwoFloat solution vector.
@@ -123,6 +129,25 @@ fn ax_ext(a: &otspot_num::sparse::CscMatrix, x_ext: &[TwoFloat]) -> Vec<TwoFloat
     out
 }
 
+#[cfg(test)]
+fn refine_kkt_extended_precision(
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    eliminated_cols: &[bool],
+    target_pf: f64,
+    opts: &crate::SolverOptions,
+) -> usize {
+    refine_extended(
+        problem,
+        result,
+        eliminated_cols,
+        target_pf,
+        opts,
+        &mut super::SaddleSystem::new(problem),
+        None,
+    )
+}
+
 /// Extended-precision iterative refinement.
 ///
 /// Maintains (x, y) as TwoFloat vectors and accumulates f64 LDL corrections
@@ -132,12 +157,14 @@ fn ax_ext(a: &otspot_num::sparse::CscMatrix, x_ext: &[TwoFloat]) -> Vec<TwoFloat
 /// improve the optimality-classification score
 /// `max(stationarity, primal feasibility, bound violation, complementarity, dual sign)`,
 /// where complementarity is the max of problem-level and componentwise metrics.
-pub(crate) fn refine_kkt_extended_precision(
+pub(crate) fn refine_extended(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
     eliminated_cols: &[bool],
     target_pf: f64,
     opts: &crate::SolverOptions,
+    system: &mut super::SaddleSystem<'_>,
+    initial: Option<(FixedQx, f64, f64)>,
 ) -> usize {
     use crate::problem::ConstraintType;
 
@@ -153,116 +180,6 @@ pub(crate) fn refine_kkt_extended_precision(
     if n + m > crate::tolerances::LARGE_PROBLEM_THRESHOLD {
         return 0;
     }
-
-    // Build and factorize the augmented system K = [Q+δI, A^T; A, -δI].
-    const DELTA_P: f64 = 1e-10;
-    const DELTA_D: f64 = 1e-10;
-    const ACTIVE_TOL: f64 = 1e-8;
-    const ACTIVE_PENALTY_RATIO: f64 = 1e8;
-    const FACTOR_RETRY_GROWTH: f64 = 10.0;
-    const FACTOR_RETRY_MAX: usize = 6;
-
-    let sigma_zero = vec![0.0_f64; m];
-    let mut k_mat = crate::qp::ipm_core::kkt::build_augmented_system(
-        &problem.q,
-        &problem.a,
-        &sigma_zero,
-        DELTA_P,
-        DELTA_D,
-    );
-
-    // Apply active-set penalty on bound-active variables.
-    {
-        let mut k_diag_max = 0.0_f64;
-        for j in 0..(n + m) {
-            let cs = k_mat.col_ptr()[j];
-            let ce = k_mat.col_ptr()[j + 1];
-            for k in cs..ce {
-                if k_mat.row_ind()[k] == j {
-                    k_diag_max = k_diag_max.max(k_mat.values()[k].abs());
-                    break;
-                }
-            }
-        }
-        let active_penalty = (k_diag_max * ACTIVE_PENALTY_RATIO).max(ACTIVE_PENALTY_RATIO);
-        for j in 0..n {
-            let x = result.solution[j];
-            let (lb, ub) = problem.bounds[j];
-            let is_active = (lb.is_finite() && (x - lb).abs() < ACTIVE_TOL)
-                || (ub.is_finite() && (ub - x).abs() < ACTIVE_TOL);
-            if !is_active {
-                continue;
-            }
-            let col_start = k_mat.col_ptr()[j];
-            let col_end = k_mat.col_ptr()[j + 1];
-            for k in col_start..col_end {
-                if k_mat.row_ind()[k] == j {
-                    k_mat.values_mut()[k] += active_penalty;
-                    break;
-                }
-            }
-        }
-    }
-
-    let factor = {
-        let mut dp = DELTA_P;
-        let mut dd = DELTA_D;
-        let mut cur_k = k_mat; // clone だと K (nnzQ+2nnzA+n+m, 24 B/nnz) が IR 中二重常駐
-        let mut retries = 0usize;
-        loop {
-            if opts.external_stop_requested() {
-                return 0;
-            }
-            match crate::qp::postsolve::factor_kkt(&cur_k, opts) {
-                Ok(f) => break f,
-                Err(otspot_num::linalg::kkt_solver::KktError::SingularOrIndefinite) => {
-                    if retries >= FACTOR_RETRY_MAX {
-                        return 0;
-                    }
-                    retries += 1;
-                    dp *= FACTOR_RETRY_GROWTH;
-                    dd *= FACTOR_RETRY_GROWTH;
-                    cur_k = crate::qp::ipm_core::kkt::build_augmented_system(
-                        &problem.q,
-                        &problem.a,
-                        &sigma_zero,
-                        dp,
-                        dd,
-                    );
-                    let mut diag_max = 0.0_f64;
-                    for j in 0..(n + m) {
-                        let cs = cur_k.col_ptr()[j];
-                        let ce = cur_k.col_ptr()[j + 1];
-                        for k in cs..ce {
-                            if cur_k.row_ind()[k] == j {
-                                diag_max = diag_max.max(cur_k.values()[k].abs());
-                                break;
-                            }
-                        }
-                    }
-                    let ap = (diag_max * ACTIVE_PENALTY_RATIO).max(ACTIVE_PENALTY_RATIO);
-                    for j in 0..n {
-                        let x = result.solution[j];
-                        let (lb, ub) = problem.bounds[j];
-                        let is_active = (lb.is_finite() && (x - lb).abs() < ACTIVE_TOL)
-                            || (ub.is_finite() && (ub - x).abs() < ACTIVE_TOL);
-                        if !is_active {
-                            continue;
-                        }
-                        let cs = cur_k.col_ptr()[j];
-                        let ce = cur_k.col_ptr()[j + 1];
-                        for k in cs..ce {
-                            if cur_k.row_ind()[k] == j {
-                                cur_k.values_mut()[k] += ap;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(_) => return 0,
-            }
-        }
-    };
 
     // Exclude FX / eliminated columns from stationarity evaluation.
     let use_elim_mask = eliminated_cols.len() == n;
@@ -321,48 +238,40 @@ pub(crate) fn refine_kkt_extended_precision(
             (r_d, r_p)
         };
 
-    let original_result = result.clone();
-    let mut best_score = optimality_worst_residual(problem, result, eliminated_cols);
-    if best_score < target_pf {
+    let view = ProblemView {
+        eliminated_cols,
+        ..ProblemView::from_problem(problem)
+    };
+    let (fixed, stationarity, primal) = initial.unwrap_or_else(|| {
+        let fixed = FixedQx::new(problem, &result.solution);
+        let stat = fixed.stationarity(&view, result);
+        (fixed, stat, primal_residual_rel(&view, &result.solution))
+    });
+    let original_score = worst_at(&view, result, stationarity, primal);
+    if original_score < target_pf {
         return 0;
     }
-
-    let mut best_result = result.clone();
-    let mut accepted = 0usize;
-
+    let mut current = result.clone();
+    refit_bound_duals_kkt_at(&fixed, problem, &mut current, target_pf);
+    let mut score_cur = if current.bound_duals == result.bound_duals {
+        original_score
+    } else {
+        worst_at(&view, &current, fixed.stationarity(&view, &current), primal)
+    };
+    drop(fixed);
+    if score_cur < target_pf {
+        result.bound_duals = current.bound_duals;
+        return 1;
+    }
+    let Some(factor) = system.factor(&result.solution, opts) else {
+        return 0;
+    };
+    let mut accepted = 0;
     for _iter in 0..MAX_EXTENDED_ITERS {
         if opts.external_stop_requested() {
             break;
         }
-
-        // Round to f64 for bound-dual refit (bound duals are f64).
-        let x_f64: Vec<f64> = x_ext.iter().map(|&v| f64::from(v)).collect();
-        let y_f64: Vec<f64> = y_ext.iter().map(|&v| f64::from(v)).collect();
-
-        // Compute residuals with current extended-precision solution.
-        let mut tmp_result = crate::problem::SolverResult {
-            solution: x_f64,
-            dual_solution: y_f64,
-            bound_duals: result.bound_duals.clone(),
-            ..Default::default()
-        };
-        refit_bound_duals_kkt(problem, &mut tmp_result, target_pf);
-
-        let (r_d, r_p) = compute_residuals_ext(&x_ext, &y_ext, &tmp_result.bound_duals);
-
-        let score_cur = optimality_worst_residual(problem, &tmp_result, eliminated_cols);
-        if score_cur < target_pf {
-            // Already below target after bound refit.
-            result.solution = tmp_result.solution;
-            result.dual_solution = tmp_result.dual_solution;
-            result.bound_duals = tmp_result.bound_duals;
-            if score_cur < best_score {
-                best_result = result.clone();
-            }
-            accepted += 1;
-            break;
-        }
-
+        let (r_d, r_p) = compute_residuals_ext(&x_ext, &y_ext, &current.bound_duals);
         // Build RHS for correction system: [−r_d; −r_p].
         let mut rhs = vec![0.0_f64; n + m];
         for j in 0..n {
@@ -409,49 +318,41 @@ pub(crate) fn refine_kkt_extended_precision(
         let mut new_result = crate::problem::SolverResult {
             solution: x_new_f64,
             dual_solution: y_new_f64,
-            bound_duals: tmp_result.bound_duals.clone(),
+            bound_duals: current.bound_duals.clone(),
             ..Default::default()
         };
-        refit_bound_duals_kkt(problem, &mut new_result, target_pf);
+        let next = FixedQx::new(problem, &new_result.solution);
+        refit_bound_duals_kkt_at(&next, problem, &mut new_result, target_pf);
 
-        let score_new = optimality_worst_residual(problem, &new_result, eliminated_cols);
+        let score_new = worst_at(
+            &view,
+            &new_result,
+            next.stationarity(&view, &new_result),
+            primal_residual_rel(&view, &new_result.solution),
+        );
 
-        if ext_score_made_progress(score_cur, score_new) {
-            x_ext = x_new;
-            y_ext = y_new;
-            result.bound_duals = new_result.bound_duals;
-            accepted += 1;
-
-            if score_new < best_score {
-                best_score = score_new;
-                best_result = crate::problem::SolverResult {
-                    solution: x_ext.iter().map(|&v| f64::from(v)).collect(),
-                    dual_solution: y_ext.iter().map(|&v| f64::from(v)).collect(),
-                    bound_duals: result.bound_duals.clone(),
-                    ..Default::default()
-                };
-            }
-        } else {
+        if !ext_score_made_progress(score_cur, score_new) {
+            break;
+        }
+        x_ext = x_new;
+        y_ext = y_new;
+        current = new_result;
+        accepted += 1;
+        score_cur = score_new;
+        if score_cur < target_pf {
             break;
         }
     }
 
-    // Restore best result if it improved over the original on the same
-    // composite score used by optimality classification.
-    let orig_worst = optimality_worst_residual(problem, &original_result, eliminated_cols);
-    let best_worst = optimality_worst_residual(problem, &best_result, eliminated_cols);
-
-    if best_worst < orig_worst {
-        result.solution = best_result.solution;
-        result.dual_solution = best_result.dual_solution;
-        result.bound_duals = best_result.bound_duals;
+    // Every accepted correction strictly lowers the same composite score.
+    if accepted > 0 && score_cur < original_score {
+        result.solution = current.solution;
+        result.dual_solution = current.dual_solution;
+        result.bound_duals = current.bound_duals;
+        accepted
     } else {
-        // Extended IR didn't help; restore original.
-        *result = original_result;
-        return 0;
+        0
     }
-
-    accepted
 }
 
 #[cfg(test)]

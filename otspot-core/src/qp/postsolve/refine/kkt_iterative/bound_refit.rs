@@ -19,6 +19,19 @@ pub(crate) fn refit_bound_duals_kkt(
     result: &mut crate::problem::SolverResult,
     comp_tol: f64,
 ) {
+    if result.solution.len() != problem.num_vars {
+        return;
+    }
+    let qx = crate::qp::postsolve::FixedQx::new(problem, &result.solution);
+    refit_bound_duals_kkt_at(&qx, problem, result, comp_tol)
+}
+
+pub(crate) fn refit_bound_duals_kkt_at(
+    fixed: &crate::qp::postsolve::FixedQx,
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    comp_tol: f64,
+) {
     let n = problem.num_vars;
     if result.solution.len() != n {
         return;
@@ -27,14 +40,7 @@ pub(crate) fn refit_bound_duals_kkt(
     let x = &result.solution;
     // Q*x と A^T*y は DD で積算 (f64 cancellation 防止)。
     let zero_dd = TwoFloat::from(0.0);
-    let mut qx_dd: Vec<TwoFloat> = vec![zero_dd; n];
-    for col in 0..n {
-        let xv = x[col];
-        for k in problem.q.col_ptr()[col]..problem.q.col_ptr()[col + 1] {
-            qx_dd[problem.q.row_ind()[k]] += TwoFloat::new_mul(problem.q.values()[k], xv);
-        }
-    }
-    let qx: Vec<f64> = qx_dd.iter().map(|&v| f64::from(v)).collect();
+    let qx = &fixed.rounded;
     let aty: Vec<f64> = if problem.a.nrows() > 0 && !result.dual_solution.is_empty() {
         let mut acc: Vec<TwoFloat> = vec![zero_dd; n];
         for col in 0..n {

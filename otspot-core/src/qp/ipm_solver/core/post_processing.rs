@@ -9,6 +9,7 @@ use crate::qp::ipm_solver::kkt::{
 };
 use crate::qp::ipm_solver::outcome::ProblemView;
 use crate::qp::kkt_resid::dual_sign_violation;
+use crate::qp::postsolve::FixedQx;
 use crate::qp::problem::QpProblem;
 
 /// primal projection の LDL 因子化に対する時間予算ガード。memory budget は factorize
@@ -29,7 +30,7 @@ const REFIT_PROGRESS_EPS: f64 = 1e-12;
 /// 早期 break しない。1e-8 は noise floor (~1e-10) の 100x 上、収束 drop の桁下。
 const REFIT_REL_STALL: f64 = 1e-8;
 const IRLS_INNER_MAX_ITERS: usize = 30;
-const KRYLOV_MAX_ITERS: usize = 400;
+pub(super) const KRYLOV_MAX_ITERS: usize = 400;
 const KKT_SKIP_MARGIN: f64 = 100.0;
 
 /// refit/IRLS の進捗 stall 判定。`prev_kkt`/`current_kkt` は revert guard により
@@ -60,7 +61,6 @@ pub(super) fn kkt_already_passes(
     if final_sol.solution.is_empty() || orig_problem.num_constraints == 0 || !ipm_status_optimal {
         return false;
     }
-    let skip_tol = user_eps / KKT_SKIP_MARGIN;
     let view = build_view(orig_problem, eliminated_cols);
     let kkt0 = kkt_residual_rel(
         &view,
@@ -68,10 +68,21 @@ pub(super) fn kkt_already_passes(
         &final_sol.dual_solution,
         &final_sol.bound_duals,
     );
-    if kkt0 >= skip_tol {
+    passes_at_stationarity(orig_problem, final_sol, &view, user_eps, kkt0)
+}
+
+pub(super) fn passes_at_stationarity(
+    orig_problem: &QpProblem,
+    final_sol: &SolverResult,
+    view: &ProblemView,
+    user_eps: f64,
+    kkt0: f64,
+) -> bool {
+    let skip_tol = user_eps / KKT_SKIP_MARGIN;
+    if !kkt0.is_finite() || kkt0 >= skip_tol {
         return false;
     }
-    let pres0 = primal_residual_rel(&view, &final_sol.solution);
+    let pres0 = primal_residual_rel(view, &final_sol.solution);
     if pres0 >= skip_tol {
         return false;
     }
@@ -82,13 +93,13 @@ pub(super) fn kkt_already_passes(
         return false;
     }
     let comp = complementarity_residual_rel(
-        &view,
+        view,
         &final_sol.solution,
         &final_sol.dual_solution,
         &final_sol.bound_duals,
     )
     .max(complementarity_componentwise_rel(
-        &view,
+        view,
         &final_sol.solution,
         &final_sol.dual_solution,
         &final_sol.bound_duals,
@@ -138,13 +149,9 @@ pub(super) fn refine_post_processing(
     }
 
     // (2) y/z 交互 refit。
+    let fixed = crate::qp::postsolve::FixedQx::new(orig_problem, &final_sol.solution);
     let diag = DiagPostsolve::new();
-    let mut current_kkt = kkt_residual_rel(
-        &view,
-        &final_sol.solution,
-        &final_sol.dual_solution,
-        &final_sol.bound_duals,
-    );
+    let mut current_kkt = fixed.stationarity(&view, final_sol);
     let mut refit_iters = 0usize;
     loop {
         if opts.external_stop_requested() {
@@ -155,14 +162,15 @@ pub(super) fn refine_post_processing(
 
         let pre_dual_step = final_sol.clone();
         let t = diag.tic();
-        crate::qp::refine_dual_lsq(orig_problem, final_sol, eliminated_cols, opts);
+        crate::qp::refine_dual_lsq_at(&fixed, orig_problem, final_sol, eliminated_cols, opts);
         diag.acc("refit.dual_lsq", t);
         let t = diag.tic();
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
-        crate::qp::project_duals_from_singleton_columns(orig_problem, final_sol);
+        crate::qp::project_duals_at(&fixed, orig_problem, final_sol);
         diag.acc("refit.zero+project", t);
         let t = diag.tic();
-        crate::qp::refine_dual_projected_gradient(
+        crate::qp::refine_dual_projected_gradient_at(
+            &fixed,
             orig_problem,
             final_sol,
             eliminated_cols,
@@ -171,14 +179,15 @@ pub(super) fn refine_post_processing(
         );
         diag.acc("refit.proj_grad", t);
         let t = diag.tic();
-        crate::qp::refine_dual_worst_active_block(orig_problem, final_sol, eliminated_cols, opts);
-        diag.acc("refit.worst_active", t);
-        let post_kkt = kkt_residual_rel(
-            &view,
-            &final_sol.solution,
-            &final_sol.dual_solution,
-            &final_sol.bound_duals,
+        crate::qp::refine_dual_worst_active_block_at(
+            &fixed,
+            orig_problem,
+            final_sol,
+            eliminated_cols,
+            opts,
         );
+        diag.acc("refit.worst_active", t);
+        let post_kkt = fixed.stationarity(&view, final_sol);
         if post_kkt <= current_kkt {
             current_kkt = post_kkt;
         } else {
@@ -187,14 +196,9 @@ pub(super) fn refine_post_processing(
 
         let pre_z = final_sol.bound_duals.clone();
         let t = diag.tic();
-        crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, user_eps);
+        crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, user_eps);
         diag.acc("refit.refit_z", t);
-        let post_kkt = kkt_residual_rel(
-            &view,
-            &final_sol.solution,
-            &final_sol.dual_solution,
-            &final_sol.bound_duals,
-        );
+        let post_kkt = fixed.stationarity(&view, final_sol);
         if post_kkt <= current_kkt {
             current_kkt = post_kkt;
         } else {
@@ -230,7 +234,8 @@ pub(super) fn refine_post_processing(
 
         let pre_dual_step = final_sol.clone();
         let t = diag.tic();
-        crate::qp::refine_dual_lsq_irls(
+        crate::qp::refine_dual_lsq_irls_at(
+            &fixed,
             orig_problem,
             final_sol,
             eliminated_cols,
@@ -241,32 +246,29 @@ pub(super) fn refine_post_processing(
         diag.acc("irls.dual_lsq_irls", t);
         let t = diag.tic();
         crate::qp::zero_inactive_inequality_duals(orig_problem, final_sol);
-        crate::qp::project_duals_from_singleton_columns(orig_problem, final_sol);
-        crate::qp::refine_dual_projected_gradient(
+        crate::qp::project_duals_at(&fixed, orig_problem, final_sol);
+        crate::qp::refine_dual_projected_gradient_at(
+            &fixed,
             orig_problem,
             final_sol,
             eliminated_cols,
             opts.deadline,
             opts.effective_threads(),
         );
-        crate::qp::refine_dual_worst_active_block(orig_problem, final_sol, eliminated_cols, opts);
-        diag.acc("irls.proj+worst", t);
-        let post_kkt_irls = kkt_residual_rel(
-            &view,
-            &final_sol.solution,
-            &final_sol.dual_solution,
-            &final_sol.bound_duals,
+        crate::qp::refine_dual_worst_active_block_at(
+            &fixed,
+            orig_problem,
+            final_sol,
+            eliminated_cols,
+            opts,
         );
+        diag.acc("irls.proj+worst", t);
+        let post_kkt_irls = fixed.stationarity(&view, final_sol);
         if post_kkt_irls < current_kkt {
             current_kkt = post_kkt_irls;
             let pre_z = final_sol.bound_duals.clone();
-            crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, user_eps);
-            let post_kkt_z = kkt_residual_rel(
-                &view,
-                &final_sol.solution,
-                &final_sol.dual_solution,
-                &final_sol.bound_duals,
-            );
+            crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, user_eps);
+            let post_kkt_z = fixed.stationarity(&view, final_sol);
             if post_kkt_z <= current_kkt {
                 current_kkt = post_kkt_z;
             } else {
@@ -365,47 +367,55 @@ pub(super) fn cleanup_inactive_dual_complementarity(
         return;
     }
     let view = build_view(orig_problem, eliminated_cols);
-    let before = dual_certificate_residual_max(orig_problem, &view, final_sol);
-    let gap_before = super::compute_duality_gap_rel(orig_problem, final_sol);
+    let fixed = FixedQx::new(orig_problem, &final_sol.solution);
+    let before = dual_certificate_residual_at(orig_problem, &view, final_sol, &fixed);
+    let gap_before = super::duality_gap::gap_at(&view, final_sol, fixed.native());
     let mut candidate = final_sol.clone();
     crate::qp::zero_inactive_inequality_duals(orig_problem, &mut candidate);
-    crate::qp::refit_bound_duals_kkt(orig_problem, &mut candidate, user_eps);
-    let after = dual_certificate_residual_max(orig_problem, &view, &candidate);
-    let gap_after = super::compute_duality_gap_rel(orig_problem, &candidate);
+    crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, &mut candidate, user_eps);
+    let after = dual_certificate_residual_at(orig_problem, &view, &candidate, &fixed);
+    let gap_after = super::duality_gap::gap_at(&view, &candidate, fixed.native());
     if after.is_finite() && after <= before && gap_after.is_finite() && gap_after <= gap_before {
         *final_sol = candidate;
     }
 }
 
+#[cfg(test)]
 fn dual_certificate_residual_max(
     orig_problem: &QpProblem,
     view: &ProblemView<'_>,
     result: &SolverResult,
 ) -> f64 {
-    kkt_residual_rel(
-        view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
-    )
-    .max(complementarity_residual_rel(
-        view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
-    ))
-    .max(complementarity_componentwise_rel(
-        view,
-        &result.solution,
-        &result.dual_solution,
-        &result.bound_duals,
-    ))
-    .max(dual_sign_violation(
-        &orig_problem.constraint_types,
-        &result.dual_solution,
-        orig_problem.bounds.as_slice(),
-        &result.bound_duals,
-    ))
+    let fixed = FixedQx::new(orig_problem, &result.solution);
+    dual_certificate_residual_at(orig_problem, view, result, &fixed)
+}
+
+fn dual_certificate_residual_at(
+    orig_problem: &QpProblem,
+    view: &ProblemView<'_>,
+    result: &SolverResult,
+    fixed: &FixedQx,
+) -> f64 {
+    fixed
+        .stationarity(view, result)
+        .max(complementarity_residual_rel(
+            view,
+            &result.solution,
+            &result.dual_solution,
+            &result.bound_duals,
+        ))
+        .max(complementarity_componentwise_rel(
+            view,
+            &result.solution,
+            &result.dual_solution,
+            &result.bound_duals,
+        ))
+        .max(dual_sign_violation(
+            &orig_problem.constraint_types,
+            &result.dual_solution,
+            orig_problem.bounds.as_slice(),
+            &result.bound_duals,
+        ))
 }
 
 /// Post-processing stage 3: saddle-point Krylov IR (K [dx;dy] = -[r_d;r_p]) +
@@ -424,7 +434,8 @@ pub(super) fn refine_krylov_and_projection(
     let user_eps = opts.ipm_eps();
     let target_pf = user_eps;
     // 診断: Krylov IR の消費反復数は返り値 (count 側。時間 bucket と別枠)。
-    let ir_iters = crate::qp::refine_kkt_iterative(
+    let mut system = crate::qp::SaddleSystem::new(orig_problem);
+    let ir_iters = crate::qp::refine_standard(
         orig_problem,
         final_sol,
         eliminated_cols,
@@ -432,6 +443,7 @@ pub(super) fn refine_krylov_and_projection(
         target_pf,
         opts,
         opts.effective_threads(),
+        &mut system,
     );
     crate::qp::diagnostics::with_ippmm_sink(|s| {
         s.counts.postsolve_ir_iterations += ir_iters as u64;
@@ -439,26 +451,28 @@ pub(super) fn refine_krylov_and_projection(
 
     // Stage 3a: extended-precision IR with TwoFloat accumulation.
     // Runs only when standard Krylov IR stalled above eps and the option is enabled.
+    let mut checked = None;
     if opts.ipm.extended_ir {
-        let kkt_post_std = kkt_residual_rel(
-            &view,
-            &final_sol.solution,
-            &final_sol.dual_solution,
-            &final_sol.bound_duals,
-        );
+        let fixed = FixedQx::new(orig_problem, &final_sol.solution);
+        let kkt_post_std = fixed.stationarity(&view, final_sol);
         let pres_post_std = primal_residual_rel(&view, &final_sol.solution);
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         let needs_refine = !(kkt_post_std <= user_eps) || !(pres_post_std <= user_eps);
-        if needs_refine {
-            crate::qp::refine_kkt_extended_precision(
+        if !needs_refine
+            || crate::qp::refine_extended(
                 orig_problem,
                 final_sol,
                 eliminated_cols,
                 target_pf,
                 opts,
-            );
+                &mut system,
+                Some((fixed, kkt_post_std, pres_post_std)),
+            ) == 0
+        {
+            checked = Some((pres_post_std, kkt_post_std));
         }
     }
+    drop(system);
 
     // (3b) KKT IR 後に pres > eps なら primal projection を 1 回追加。
     // 採用条件: pres 改善 AND kkt <= user_eps を厳守 (df 退行防止)。
@@ -468,25 +482,25 @@ pub(super) fn refine_krylov_and_projection(
     if opts.external_stop_requested() {
         return;
     }
-    let pres_post_ir = primal_residual_rel(&view, &final_sol.solution);
-    let kkt_post_ir = kkt_residual_rel(
-        &view,
-        &final_sol.solution,
-        &final_sol.dual_solution,
-        &final_sol.bound_duals,
-    );
+    let (pres_post_ir, kkt_post_ir) = checked.unwrap_or_else(|| {
+        (
+            primal_residual_rel(&view, &final_sol.solution),
+            kkt_residual_rel(
+                &view,
+                &final_sol.solution,
+                &final_sol.dual_solution,
+                &final_sol.bound_duals,
+            ),
+        )
+    });
     if pres_post_ir > user_eps && kkt_post_ir <= user_eps {
         let pre_sol2 = final_sol.clone();
         crate::qp::refine_primal_lsq(orig_problem, final_sol, opts);
         let post_pres2 = primal_residual_rel(&view, &final_sol.solution);
         if post_pres2 < pres_post_ir {
-            crate::qp::refit_bound_duals_kkt(orig_problem, final_sol, user_eps);
-            let kkt_after2 = kkt_residual_rel(
-                &view,
-                &final_sol.solution,
-                &final_sol.dual_solution,
-                &final_sol.bound_duals,
-            );
+            let fixed = FixedQx::new(orig_problem, &final_sol.solution);
+            crate::qp::refit_bound_duals_kkt_at(&fixed, orig_problem, final_sol, user_eps);
+            let kkt_after2 = fixed.stationarity(&view, final_sol);
             #[allow(clippy::neg_cmp_op_on_partial_ord)]
             let reject = !(kkt_after2 <= user_eps);
             if reject {

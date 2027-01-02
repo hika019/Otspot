@@ -594,6 +594,7 @@ fn main() {
     let mut n_max_iter = 0usize;
     let mut n_stalled = 0usize;
     let mut n_nonconvex = 0usize;
+    let mut n_nonconvex_local = 0usize;
     let mut n_suboptimal = 0usize;
     // solve_qp_with が out-of-scope と正しく declined したケース (n_fail とは別 bucket)。
     let mut n_not_supported = 0usize;
@@ -992,6 +993,16 @@ fn main() {
                     format!("[{}]", method_label),
                 )
             }
+            SolveStatus::LocallyOptimal => {
+                n_nonconvex_local += 1;
+                (
+                    "NONCONVEX_LOCAL".to_string(),
+                    format!(
+                        "[{method_label}] iters={} obj={:.12e}",
+                        result.iterations, result.objective
+                    ),
+                )
+            }
             SolveStatus::NonConvex(_) => {
                 n_nonconvex += 1;
                 (
@@ -1050,6 +1061,7 @@ fn main() {
     println!("  STALLED:           {}", n_stalled);
     println!("  TIMEOUT:           {}", n_timeout);
     println!("  NONCONVEX:         {}", n_nonconvex);
+    println!("  NONCONVEX_LOCAL:   {}", n_nonconvex_local);
     println!("  NOT_SUPPORTED:     {}", n_not_supported);
     println!("  FAIL:              {}", n_fail);
     println!("  ERROR:             {}", n_error);
@@ -1068,6 +1080,7 @@ fn main() {
             + n_suboptimal
             + n_timeout
             + n_nonconvex
+            + n_nonconvex_local
             + n_not_supported
             + n_error
     );
