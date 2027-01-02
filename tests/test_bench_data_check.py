@@ -107,7 +107,7 @@ def _populate_maros_with_real_manifest(repo: Path) -> None:
 
 
 def _build_full_fixture_repo(tmp: Path) -> Path:
-    """Build a self-contained copy of scripts/ + full fake data/ for all LP & QP suites."""
+    """Build a self-contained copy of scripts/ + full fake data/ for all LP, QP and conic suites."""
     scripts_dst = tmp / "scripts"
     (scripts_dst / "lib").mkdir(parents=True)
     for rel in (
@@ -155,6 +155,10 @@ def _build_full_fixture_repo(tmp: Path) -> Path:
     _populate_suite(tmp, "qplib_nonconvex", 45, ".qplib", VALID_QPLIB, prefix="QPN", csv_rel="data/baseline_objectives/qplib_nonconvex_synthetic.csv")
     _populate_suite(tmp, "qplib_nonconvex_official", 4, ".qplib", VALID_QPLIB, prefix="QPNO", csv_rel="data/baseline_objectives/qplib_nonconvex_official.csv")
     _populate_suite(tmp, "qplib_unsupported", 6, ".qplib", VALID_QPLIB, prefix="QPUU")
+    _populate_suite(
+        tmp, "cblib_socp", 22, ".cbf", "# CBF fixture\nVER\n2\n",
+        prefix="CBF", csv_rel="data/baseline_objectives/cblib_socp.csv",
+    )
     return tmp
 
 
@@ -162,8 +166,17 @@ def _build_full_fixture_repo(tmp: Path) -> Path:
 # Scoped --check <suite> CLI contract tests
 # ---------------------------------------------------------------------------
 
+def test_cblib_header_smoke_checks_every_instance():
+    with tempfile.TemporaryDirectory() as td:
+        repo = _build_full_fixture_repo(Path(td))
+        path = repo / "data/cblib_socp/CBF_022.cbf"
+        path.write_text("<html>404 Not Found</html>\n", encoding="utf-8")
+        code, out = _run_sh(repo, "--check", "cblib_socp")
+        assert code == 1, out
+
+
 def test_63_full_check_all_present_ok():
-    """Full --check passes (exit 0) when all LP + QP suites are populated (even with SS_* opt-gap)."""
+    """Full --check passes (exit 0) when all LP, QP and conic suites are populated (even with SS_* opt-gap)."""
     with tempfile.TemporaryDirectory() as td:
         repo = _build_full_fixture_repo(Path(td))
         res = subprocess.run(
@@ -425,6 +438,7 @@ def test_qplib_header_record_ignores_plain_trailing_annotations():
 if __name__ == "__main__":
     tests = [
         test_63_full_check_all_present_ok,
+        test_cblib_header_smoke_checks_every_instance,
         test_63_full_check_fails_when_any_suite_missing,
         test_63_scoped_check_passes_on_partial_repo_while_full_fails,
         test_63_scoped_check_target_missing_or_empty_fails,
