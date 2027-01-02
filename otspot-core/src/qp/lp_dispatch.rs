@@ -74,14 +74,7 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
         }
     };
 
-    // 独立連結成分分割をルート選択より前に試みる (LP 直入口は solve_lp_with の
-    // 内側で実施済み)。成分は solve_as_lp へ再帰し、成分ごとの presolve / LP-IPM
-    // ルート選択を再判定させる。この順序が本質: wide 条件で lp-ipm へ直通した
-    // 問題は分割に到達せず、実測 fome13 (8 成分) は全体 lp-ipm のまま
-    // 900s TIMEOUT になった。分割後は成分単位で幅比が落ち、ルート選択が
-    // 小さい問題でやり直される。不发火は None を返し、以下の従来経路が
-    // そのまま走る (lp_split::solve_as_lp_via_split の doc 参照)。
-    //
+    // Decide between simplex and LP-IPM on each connected component.
     // テスト専用フック (INJECT_REDUCED_TIMEOUT_QP) は reduced 経路内部の
     // iters 伝播を検証する device で、分割ラッパより内側を通らなければ
     // 意味をなさない。フック点灯時は分割を迂回する (本番挙動には無関係)。
@@ -91,21 +84,27 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
     let split_enabled = true;
     if split_enabled {
         if let Some(result) =
-            crate::lp_split::solve_as_lp_via_split(problem, options, &lp, solve_as_lp)
+            crate::lp_split::solve_as_lp_via_split(problem, options, &lp, |sub, opts| {
+                solve_lp_pipeline(sub, 0.0, opts)
+            })
         {
             return result;
         }
     }
 
-    if options.presolve && should_try_lp_ipm(&lp, options) {
+    solve_lp_pipeline(&lp, problem.obj_offset, options)
+}
+
+fn solve_lp_pipeline(lp: &LpProblem, offset: f64, options: &SolverOptions) -> SolverResult {
+    if options.presolve && should_try_lp_ipm(lp, options) {
         let mut no_presolve_opts = options.clone();
         no_presolve_opts.presolve = false;
-        return solve_unpresolved_lp_from_qp(&lp, problem, &no_presolve_opts);
+        return solve_unpresolved_lp_from_qp(lp, offset, &no_presolve_opts, true);
     }
 
     if options.presolve {
         let t_presolve = Instant::now();
-        match presolve::run_presolve_for_options(&lp, options, presolve::PresolveFlags::default()) {
+        match presolve::run_presolve_for_options(lp, options, presolve::PresolveFlags::default()) {
             Err(presolve::PresolveStatus::Infeasible) => {
                 let mut result = SolverResult::infeasible();
                 result.timing_breakdown = Some(crate::problem::TimingBreakdown {
@@ -130,13 +129,7 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
             }
             Ok(presolve_result) if presolve_result.was_reduced => {
                 let presolve_us = t_presolve.elapsed().as_micros() as u64;
-                return solve_reduced_lp_from_qp(
-                    &lp,
-                    problem.obj_offset,
-                    presolve_result,
-                    options,
-                    presolve_us,
-                );
+                return solve_reduced_lp_from_qp(lp, offset, presolve_result, options, presolve_us);
             }
             Ok(_) => {
                 let presolve_us = t_presolve.elapsed().as_micros() as u64;
@@ -153,7 +146,7 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
                 let t_solve = Instant::now();
                 let mut no_presolve_opts = options.clone();
                 no_presolve_opts.presolve = false;
-                let mut result = solve_unpresolved_lp_from_qp(&lp, problem, &no_presolve_opts);
+                let mut result = solve_unpresolved_lp_from_qp(lp, offset, &no_presolve_opts, true);
                 match result.timing_breakdown.as_mut() {
                     Some(timing) => {
                         timing.presolve_us += presolve_us;
@@ -176,19 +169,19 @@ pub(crate) fn solve_as_lp(problem: &QpProblem, options: &SolverOptions) -> Solve
         return timeout_result_lp_dispatch(options);
     }
 
-    solve_unpresolved_lp_from_qp(&lp, problem, options)
+    solve_unpresolved_lp_from_qp(lp, offset, options, false)
 }
 
 fn solve_unpresolved_lp_from_qp(
     lp: &LpProblem,
-    problem: &QpProblem,
+    offset: f64,
     options: &SolverOptions,
+    split_checked: bool,
 ) -> SolverResult {
     // QpProblem → LpProblem 変換時に lp.obj_offset=0.0 になるため、
     // QpProblem.obj_offset を別経路で加算する。
-    let mut result = solve_lp_backend_no_presolve(lp, options);
-    add_qp_obj_offset(&mut result, problem.obj_offset);
-    fill_lp_reduced_costs_from_dual(&mut result, lp);
+    let mut result = solve_lp_backend_no_presolve_with_gate(lp, lp, options, split_checked);
+    add_qp_obj_offset(&mut result, offset);
     result
 }
 
@@ -200,10 +193,12 @@ fn solve_reduced_lp_from_qp(
     presolve_us: u64,
 ) -> SolverResult {
     let reduced_lp = &presolve_result.reduced_problem;
-    let reduced_opts = crate::lp::pipeline::reduced_options(options);
+    let mut reduced_opts = crate::lp::pipeline::reduced_options(options);
+    // This path re-enters the public driver. Simplex calls solve_without_presolve directly.
+    reduced_opts.presolve = false;
 
     let t_solve = Instant::now();
-    let raw = solve_lp_backend_no_presolve_with_gate(reduced_lp, original_lp, &reduced_opts);
+    let raw = solve_lp_backend_no_presolve_with_gate(reduced_lp, original_lp, &reduced_opts, false);
     let solve_us = t_solve.elapsed().as_micros() as u64;
     let raw_timing = raw.timing_breakdown.unwrap_or_default();
     // Test hook: override raw with Timeout carrying a reduced-space solution.
@@ -224,7 +219,10 @@ fn solve_reduced_lp_from_qp(
     };
     let retry = |postsolve_us| {
         let start = Instant::now();
-        let mut fallback = solve_original_lp_direct_retry(original_lp, &reduced_opts);
+        // Presolve clears warm starts, which prevented the original split check.
+        let split_checked = options.warm_start.is_none() && options.warm_start_lp.is_none();
+        let mut fallback =
+            solve_original_lp_direct_retry(original_lp, &reduced_opts, split_checked);
         fill_lp_reduced_costs_from_dual(&mut fallback, original_lp);
         add_qp_obj_offset(&mut fallback, qp_obj_offset);
         fallback.timing_breakdown = Some(crate::problem::TimingBreakdown {
@@ -275,14 +273,11 @@ fn solve_reduced_lp_from_qp(
     lifted
 }
 
-fn solve_lp_backend_no_presolve(lp: &LpProblem, options: &SolverOptions) -> SolverResult {
-    solve_lp_backend_no_presolve_with_gate(lp, lp, options)
-}
-
 fn solve_lp_backend_no_presolve_with_gate(
     lp: &LpProblem,
     gate_lp: &LpProblem,
     options: &SolverOptions,
+    split_checked: bool,
 ) -> SolverResult {
     let mut result = if should_try_lp_ipm(gate_lp, options) {
         let ipm = solve_lp_with_ipm_backend(lp, options);
@@ -302,10 +297,10 @@ fn solve_lp_backend_no_presolve_with_gate(
         {
             ipm
         } else {
-            crate::lp::solve_lp_forwarded_from_qp(lp, options)
+            crate::lp::solve_lp_forwarded_from_qp(lp, options, split_checked)
         }
     } else {
-        crate::lp::solve_lp_forwarded_from_qp(lp, options)
+        crate::lp::solve_lp_forwarded_from_qp(lp, options, split_checked)
     };
     fill_lp_reduced_costs_from_dual(&mut result, lp);
     result
@@ -511,11 +506,14 @@ pub(crate) fn lp_ipm_mint_accepts(lp: &LpProblem, candidate: &SolverResult) -> b
     }
 }
 
-fn solve_original_lp_direct_retry(lp: &LpProblem, options: &SolverOptions) -> SolverResult {
+fn solve_original_lp_direct_retry(
+    lp: &LpProblem,
+    options: &SolverOptions,
+    split_checked: bool,
+) -> SolverResult {
     let mut retry_opts = options.clone();
-    retry_opts.presolve = false;
     retry_opts.simplex_method = crate::options::SimplexMethod::Auto;
-    crate::lp::solve_lp_forwarded_from_qp(lp, &retry_opts)
+    crate::lp::solve_lp_forwarded_from_qp(lp, &retry_opts, split_checked)
 }
 
 pub(crate) fn add_qp_obj_offset(result: &mut SolverResult, qp_obj_offset: f64) {

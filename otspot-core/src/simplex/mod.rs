@@ -6,6 +6,7 @@ pub mod dual_advanced;
 mod dual_common;
 mod entry;
 pub mod mint_work;
+mod phase_basis;
 pub mod pricing;
 pub(crate) mod primal;
 mod standard_form;

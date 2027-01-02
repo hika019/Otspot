@@ -104,6 +104,11 @@ pub(crate) struct LuBasis {
     fixed_bytes: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INITIAL_FACTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl LuBasis {
     #[cfg(test)]
     pub fn new(a: &CscMatrix, basis: &[usize], max_etas: usize) -> Result<Self, SolverError> {
@@ -129,6 +134,8 @@ impl LuBasis {
         basis: &[usize],
         options: &crate::SolverOptions,
     ) -> Result<Self, SolverError> {
+        #[cfg(test)]
+        INITIAL_FACTORS.set(INITIAL_FACTORS.get() + 1);
         let scope = options
             .solve_context
             .clone()
@@ -231,6 +238,11 @@ impl LuBasis {
             && self.eta_file.etas.is_empty()
             && self.factor_generation == self.basis_generation
             && self.basis_indices.as_slice() == basis
+    }
+
+    /// Crossover may temporarily narrow the parent deadline for a cleanup pass.
+    pub(crate) fn reusable_for_phase(&self, basis: &[usize], deadline: Option<Instant>) -> bool {
+        self.deadline == deadline && self.is_fresh_factor_for(basis)
     }
 
     /// eta ファイルをクリアして強制的に基底行列を再因子分解する。

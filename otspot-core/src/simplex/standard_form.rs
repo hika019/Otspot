@@ -262,6 +262,95 @@ fn shift_and_split_variables(
     Some((orig_var_info, n_shifted, obj_offset, new_c))
 }
 
+/// Shifted columns are numbered in input order, including both halves of
+/// a free variable. Upper-bound rows follow the original (sorted) rows.
+fn standard_matrix(
+    original: &CscMatrix,
+    variables: &[OrigVarInfo],
+    negated: &[bool],
+    upper_rows: &[(usize, f64)],
+    slacks: &[f64],
+    n_total: usize,
+    deadline: Option<std::time::Instant>,
+) -> Option<CscMatrix> {
+    let mut ptr = Vec::with_capacity(n_total + 1);
+    let mut rows = Vec::with_capacity(original.nnz() + upper_rows.len() + slacks.len());
+    let mut values = Vec::with_capacity(rows.capacity());
+    let mut upper = 0;
+    ptr.push(0);
+    for (j, info) in variables.iter().enumerate() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        let (r, v) = original.column(j);
+        for &(column, coeff) in &info.new_vars {
+            debug_assert_eq!(column + 1, ptr.len());
+            for (&i, &value) in r.iter().zip(v) {
+                let signed = if negated[i] { -value } else { value };
+                let transformed = signed * coeff;
+                if transformed.abs() > DROP_TOL {
+                    rows.push(i);
+                    values.push(transformed);
+                }
+            }
+            if upper_rows.get(upper).is_some_and(|&(col, _)| col == column) {
+                rows.push(original.nrows() + upper);
+                values.push(1.);
+                upper += 1;
+            }
+            ptr.push(rows.len());
+        }
+    }
+    debug_assert_eq!(upper, upper_rows.len());
+    for (i, &coeff) in slacks.iter().enumerate() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        if coeff != 0. {
+            rows.push(i);
+            values.push(coeff);
+            ptr.push(rows.len());
+        }
+    }
+    Some(CscMatrix::from_raw_parts(
+        slacks.len(),
+        n_total,
+        ptr,
+        rows,
+        values,
+    ))
+}
+
+/// Append artificial unit columns in row order, applying the same sparse
+/// cutoff to scaled structural entries as the standard-form constructor.
+pub(super) fn append_artificials(
+    a: &CscMatrix,
+    n_art: usize,
+    artificial_rows: impl Iterator<Item = usize>,
+) -> CscMatrix {
+    let mut ptr = Vec::with_capacity(a.ncols() + n_art + 1);
+    let mut rows = Vec::with_capacity(a.nnz() + n_art);
+    let mut values = Vec::with_capacity(a.nnz() + n_art);
+    ptr.push(0);
+    for j in 0..a.ncols() {
+        let (r, v) = a.column(j);
+        for (&i, &value) in r.iter().zip(v) {
+            if value.abs() > DROP_TOL {
+                rows.push(i);
+                values.push(value);
+            }
+        }
+        ptr.push(rows.len());
+    }
+    for row in artificial_rows {
+        rows.push(row);
+        values.push(1.);
+        ptr.push(rows.len());
+    }
+    debug_assert_eq!(ptr.len(), a.ncols() + n_art + 1);
+    CscMatrix::from_raw_parts(a.nrows(), ptr.len() - 1, ptr, rows, values)
+}
+
 pub(crate) fn build_standard_form_with_deadline(
     problem: &LpProblem,
     deadline: Option<std::time::Instant>,
@@ -408,52 +497,15 @@ pub(crate) fn build_standard_form_with_deadline_and_tol(
         }
     }
 
-    let mut trip_rows = Vec::new();
-    let mut trip_cols = Vec::new();
-    let mut trip_vals = Vec::new();
-
-    for (j, info) in orig_var_info.iter().enumerate().take(n_orig) {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return None;
-        }
-        let (a_rows, a_vals) = problem.a.column(j);
-        for (k, &row) in a_rows.iter().enumerate() {
-            let val = a_vals[k];
-            let sign = if row_negated[row] { -1.0 } else { 1.0 };
-            for &(new_col, coeff) in &info.new_vars {
-                let actual_val = sign * val * coeff;
-                if actual_val.abs() > DROP_TOL {
-                    trip_rows.push(row);
-                    trip_cols.push(new_col);
-                    trip_vals.push(actual_val);
-                }
-            }
-        }
-    }
-
-    for (ub_idx, &(new_var_idx, _)) in ub_constraints.iter().enumerate() {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return None;
-        }
-        let row = m_orig + ub_idx;
-        trip_rows.push(row);
-        trip_cols.push(new_var_idx);
-        trip_vals.push(1.0);
-    }
-
-    for i in 0..m_ext {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return None;
-        }
-        if let Some(s_idx) = slack_col_idx[i] {
-            let col = n_shifted + s_idx;
-            trip_rows.push(i);
-            trip_cols.push(col);
-            trip_vals.push(slack_coeff[i]);
-        }
-    }
-
-    let a = CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m_ext, n_total).unwrap();
+    let a = standard_matrix(
+        &problem.a,
+        &orig_var_info,
+        &row_negated,
+        &ub_constraints,
+        &slack_coeff,
+        n_total,
+        deadline,
+    )?;
 
     let mut c_ext = vec![0.0; n_total];
     c_ext[..n_shifted].copy_from_slice(&new_c[..n_shifted]);
@@ -667,42 +719,15 @@ pub(crate) fn build_bounded_standard_form_with_deadline_and_tol(
         }
     }
 
-    let mut trip_rows = Vec::new();
-    let mut trip_cols = Vec::new();
-    let mut trip_vals = Vec::new();
-
-    for (j, info) in orig_var_info.iter().enumerate().take(n_orig) {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return None;
-        }
-        let (a_rows, a_vals) = problem.a.column(j);
-        for (k, &row) in a_rows.iter().enumerate() {
-            let val = a_vals[k];
-            let sign = if row_negated[row] { -1.0 } else { 1.0 };
-            for &(new_col, coeff) in &info.new_vars {
-                let actual_val = sign * val * coeff;
-                if actual_val.abs() > DROP_TOL {
-                    trip_rows.push(row);
-                    trip_cols.push(new_col);
-                    trip_vals.push(actual_val);
-                }
-            }
-        }
-    }
-
-    for i in 0..m_orig {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return None;
-        }
-        if let Some(s_idx) = slack_col_idx[i] {
-            let col = n_shifted + s_idx;
-            trip_rows.push(i);
-            trip_cols.push(col);
-            trip_vals.push(slack_coeff[i]);
-        }
-    }
-
-    let a = CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m_orig, n_total).unwrap();
+    let a = standard_matrix(
+        &problem.a,
+        &orig_var_info,
+        &row_negated,
+        &[],
+        &slack_coeff,
+        n_total,
+        deadline,
+    )?;
 
     let mut c_ext = vec![0.0; n_total];
     c_ext[..n_shifted].copy_from_slice(&new_c[..n_shifted]);
@@ -917,13 +942,42 @@ pub(crate) fn extract_dual_info(
     for (j, rc_j) in reduced_costs.iter_mut().enumerate().take(n_orig) {
         let (rows, vals) = problem.a.column(j);
         for (k, &row) in rows.iter().enumerate() {
-            if row < m_orig {
-                *rc_j -= dual_solution[row] * vals[k];
-            }
+            *rc_j -= dual_solution[row] * vals[k];
         }
     }
 
     (dual_solution, reduced_costs, slack)
+}
+
+#[test]
+fn direct_csc_preserves_free_split_signs_and_appends_bounds_in_order() {
+    let a = CscMatrix::from_raw_parts(
+        2,
+        2,
+        vec![0, 2, 4],
+        vec![0, 1, 0, 1],
+        vec![2., 3., DROP_TOL, 4.],
+    );
+    let p = LpProblem::new_general(
+        vec![0.; 2],
+        a,
+        vec![-1., 5.],
+        vec![ConstraintType::Le, ConstraintType::Eq],
+        vec![(f64::NEG_INFINITY, f64::INFINITY), (0., 7.)],
+        None,
+    )
+    .unwrap();
+    let sf = build_standard_form(&p);
+    // -2(x+ - x-) - s0 = 1, 3(x+ - x-) + 4z = 5, z + s1 = 7.
+    assert_eq!(sf.a.col_ptr(), &[0, 2, 4, 6, 7, 8]);
+    assert_eq!(sf.a.row_ind(), &[0, 1, 0, 1, 1, 2, 0, 2]);
+    assert_eq!(sf.a.values(), &[-2., 3., 2., -3., 4., 1., -1., 1.]);
+    let aug = append_artificials(&sf.a, 2, [0, 1].into_iter());
+    assert_eq!(aug.col_ptr(), &[0, 2, 4, 6, 7, 8, 9, 10]);
+    assert_eq!(aug.row_ind(), &[0, 1, 0, 1, 1, 2, 0, 2, 0, 1]);
+    let bounded = build_bounded_standard_form(&p);
+    assert_eq!(bounded.a.col_ptr(), &[0, 2, 4, 5, 6]);
+    assert_eq!(bounded.a.values(), &[-2., 3., 2., -3., 4., -1.]);
 }
 
 #[test]

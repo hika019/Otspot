@@ -9,7 +9,6 @@ use crate::qp::kkt_resid::f64_impl::primal_residual_rel;
 /// A basis in original coordinates cannot be reused after presolve renumbering.
 pub(crate) fn reduced_options(options: &SolverOptions) -> SolverOptions {
     SolverOptions {
-        presolve: false,
         warm_start: None,
         warm_start_lp: None,
         ..options.clone()
