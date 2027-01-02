@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4018 testcases, 45 ignored
+# totals: 4028 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -370,13 +370,23 @@ otspot-core	lp_split::tests::join_table_rules	active
 otspot-core	lp_split::tests::plan_none_for_single_component	active
 otspot-core	lp_split::tests::plan_skips_empty_support_rows_and_warm_start	active
 otspot-core	lp_split::tests::plan_two_components_and_row_assignment	active
-otspot-core	mip::branch::integer_cover::integer_cover_excludes_singleton_and_unrepresentable_cuts	active
-otspot-core	mip::branch::integer_cover::integer_cover_matches_enumerated_points	active
+otspot-core	mip::branch::integer_cover::indexed_integer_cover_excludes_singleton_and_unrepresentable_cuts	active
+otspot-core	mip::branch::integer_cover::indexed_integer_cover_matches_enumerated_points	active
 otspot-core	mip::branch::tests::branch_bounds_can_produce_empty_box_for_pruning	active
 otspot-core	mip::branch::tests::branch_bounds_floor_and_ceil	active
 otspot-core	mip::branch::tests::default_branching_is_reliability	active
+otspot-core	mip::branch::tests::fractional_prefix_preserves_equal_scores_after_insertion	active
 otspot-core	mip::branch::tests::fractionality_measures_distance_to_nearest_integer	active
-otspot-core	mip::branch::tests::integer_feasible_ignores_continuous_components	active
+otspot-core	mip::branch::tests::indexed_integer_feasible_ignores_continuous_components	active
+otspot-core	mip::branch::tests::indexed_select_picks_most_fractional_then_lowest_index	active
+otspot-core	mip::branch::tests::indexed_select_reliability_picks_best_score	active
+otspot-core	mip::branch::tests::indexed_select_reliability_returns_none_when_all_integral	active
+otspot-core	mip::branch::tests::indexed_select_returns_none_when_all_integral	active
+otspot-core	mip::branch::tests::indexed_select_skips_continuous_and_integral_vars	active
+otspot-core	mip::branch::tests::indexed_strong_branch_candidates_limits_to_max_and_skips_reliable	active
+otspot-core	mip::branch::tests::indexed_strong_branch_candidates_skips_reliable_vars	active
+otspot-core	mip::branch::tests::indexed_widest_splittable_integer_picks_widest_nonsingleton	active
+otspot-core	mip::branch::tests::indexed_widest_splittable_integer_skips_continuous_and_singletons	active
 otspot-core	mip::branch::tests::is_integer_respects_tolerance	active
 otspot-core	mip::branch::tests::pseudocost_is_not_reliable_with_fewer_observations	active
 otspot-core	mip::branch::tests::pseudocost_is_reliable_after_threshold_observations	active
@@ -386,18 +396,9 @@ otspot-core	mip::branch::tests::pseudocost_record_per_unit_normalizes_observatio
 otspot-core	mip::branch::tests::pseudocost_score_formula	active
 otspot-core	mip::branch::tests::pseudocost_score_prefers_balanced_branches	active
 otspot-core	mip::branch::tests::pseudocost_state_new_is_zero	active
-otspot-core	mip::branch::tests::select_picks_most_fractional_then_lowest_index	active
-otspot-core	mip::branch::tests::select_reliability_picks_best_score	active
-otspot-core	mip::branch::tests::select_reliability_returns_none_when_all_integral	active
-otspot-core	mip::branch::tests::select_returns_none_when_all_integral	active
-otspot-core	mip::branch::tests::select_skips_continuous_and_integral_vars	active
 otspot-core	mip::branch::tests::split_integer_box_binary_splits_to_singletons	active
 otspot-core	mip::branch::tests::split_integer_box_yields_two_nonempty_ranges	active
-otspot-core	mip::branch::tests::strong_branch_candidates_limits_to_max_and_skips_reliable	active
-otspot-core	mip::branch::tests::strong_branch_candidates_skips_reliable_vars	active
 otspot-core	mip::branch::tests::strong_branch_score_uses_raw_gains_not_double_normalized	active
-otspot-core	mip::branch::tests::widest_splittable_integer_picks_widest_nonsingleton	active
-otspot-core	mip::branch::tests::widest_splittable_integer_skips_continuous_and_singletons	active
 otspot-core	mip::conflict::tests::empty_clause_does_not_prune_nodes	active
 otspot-core	mip::conflict::tests::is_conflicted_does_not_prune_relaxed_node	active
 otspot-core	mip::conflict::tests::is_conflicted_empty_store_returns_false	active
@@ -414,9 +415,11 @@ otspot-core	mip::context_tests::last_iteration_on_a_worker_distinguishes_proof_f
 otspot-core	mip::context_tests::mip_parent_cancel_at_finalization_precedes_worker_resource_error	active
 otspot-core	mip::context_tests::mip_parent_cancel_at_finalization_records_external_stop	active
 otspot-core	mip::context_tests::projected_threads_cannot_reopen_worker_slots	active
+otspot-core	mip::context_tests::pump_relaxation_is_discarded_after_domain_propagation	active
+otspot-core	mip::context_tests::pump_relaxation_is_reused_once_in_serial_and_parallel_search	active
 otspot-core	mip::context_tests::root_infeasibility_cannot_hide_expired_projected_clock	active
 otspot-core	mip::context_tests::spent_work_prevents_scaled_retry	active
-otspot-core	mip::context_tests::sub_mip_iteration_cap_only_tightens_the_remaining_parent_budget	active
+otspot-core	mip::context_tests::uncached_node_iteration_cap_only_tightens_the_remaining_parent_budget	active
 otspot-core	mip::cut_pool::tests::aging_evicts_unused_cut	active
 otspot-core	mip::cut_pool::tests::ge_violation_sign	active
 otspot-core	mip::cut_pool::tests::le_violation_sign	active
@@ -512,15 +515,17 @@ otspot-core	mip::heuristics::capped_sub_mip_max_lp_iters_tests::share_at_exactly
 otspot-core	mip::heuristics::capped_sub_mip_max_lp_iters_tests::share_below_min_lp_iters_skips_the_call	active
 otspot-core	mip::heuristics::capped_sub_mip_max_lp_iters_tests::share_between_min_and_max_caps_at_the_share	active
 otspot-core	mip::heuristics::capped_sub_mip_max_lp_iters_tests::zero_remaining_share_skips_the_call	active
-otspot-core	mip::heuristics::feasibility_pump::tests::fp_converges_binary_knapsack_one_iter	active
-otspot-core	mip::heuristics::feasibility_pump::tests::fp_incumbent_uses_rounded_objective_valid_bounds	active
-otspot-core	mip::heuristics::feasibility_pump::tests::fp_rejects_rounded_incumbent_violating_bounds	active
+otspot-core	mip::heuristics::feasibility_pump::tests::fixed_integer_shortcut_rejects_invalid_or_cancelled_points	active
 otspot-core	mip::heuristics::feasibility_pump::tests::fp_repairs_continuous_objective_variable_before_adoption	active
-otspot-core	mip::heuristics::feasibility_pump::tests::fp_returns_integral_lp_root_immediately	active
-otspot-core	mip::heuristics::feasibility_pump::tests::fp_skips_empty_integer_vars	active
-otspot-core	mip::heuristics::feasibility_pump::tests::fp_stall_perturbation_does_not_panic	active
-otspot-core	mip::heuristics::feasibility_pump::tests::perturb_flips_most_fractional_variable	active
-otspot-core	mip::heuristics::feasibility_pump::tests::test_milp_feasibility_pump_includes_obj_offset	active
+otspot-core	mip::heuristics::feasibility_pump::tests::indexed_perturb_flips_most_fractional_variable	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_converges_binary_knapsack_one_iter	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_incumbent_uses_rounded_objective_valid_bounds	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_rejects_rounded_incumbent_violating_bounds	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_returns_integral_lp_root_immediately	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_skips_empty_integer_vars	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_stall_perturbation_does_not_panic	active
+otspot-core	mip::heuristics::feasibility_pump::tests::seeded_test_milp_feasibility_pump_includes_obj_offset	active
+otspot-core	mip::heuristics::feasibility_pump::tests::unchanged_projections_reuse_the_optimum_until_perturbation	active
 otspot-core	mip::heuristics::local_branching::tests::cut_row_encodes_hamming_distance	active
 otspot-core	mip::heuristics::local_branching::tests::local_branching_k_zero_returns_incumbent	active
 otspot-core	mip::heuristics::local_branching::tests::local_branching_radius_restricts_neighborhood	active
@@ -539,6 +544,7 @@ otspot-core	mip::heuristics::local_branching::tests::local_branching_strictly_im
 otspot-core	mip::heuristics::local_branching::tests::local_branching_sub_mip_deadline_is_min_of_parent_and_fixed_cap	active
 otspot-core	mip::heuristics::local_branching::tests::local_branching_sub_mip_max_lp_iters_is_capped_by_remaining_share_budget	active
 otspot-core	mip::heuristics::local_branching::tests::local_branching_sub_mip_sets_deterministic_lp_iters_cap	active
+otspot-core	mip::heuristics::local_branching::tests::sparse_hamming_row_matches_enumeration_and_preserves_empty_columns	active
 otspot-core	mip::heuristics::rens::tests::rens_neighborhood_is_floor_ceil_only	active
 otspot-core	mip::heuristics::rens::tests::rens_reports_sub_mip_iters_processed	active
 otspot-core	mip::heuristics::rens::tests::rens_reports_sub_mip_nodes_processed	active
@@ -554,7 +560,7 @@ otspot-core	mip::heuristics::rens::tests::rens_skips_when_remaining_share_budget
 otspot-core	mip::heuristics::rens::tests::rens_sub_mip_deadline_is_min_of_parent_and_fixed_cap	active
 otspot-core	mip::heuristics::rens::tests::rens_sub_mip_max_lp_iters_is_capped_by_remaining_share_budget	active
 otspot-core	mip::heuristics::rens::tests::rens_sub_mip_sets_deterministic_lp_iters_cap	active
-otspot-core	mip::heuristics::rens::tests::rens_yields_incumbent_root_lp_lacks	active
+otspot-core	mip::heuristics::rens::tests::rens_yields_incumbent_for_fractional_integer_columns	active
 otspot-core	mip::heuristics::rins::tests::remaining_budget_no_deadline_is_infinity	active
 otspot-core	mip::heuristics::rins::tests::remaining_budget_past_deadline_is_zero	active
 otspot-core	mip::heuristics::rins::tests::rins_disabled_cfg_does_not_break_solve	active
@@ -594,7 +600,6 @@ otspot-core	mip::node::one_sided_tests::one_sided_strong_branch_skips_empty_tria
 otspot-core	mip::node::one_sided_tests::one_sided_trusted_split_omits_empty_sibling	active
 otspot-core	mip::node::tests::child_increments_depth	active
 otspot-core	mip::node::tests::root_has_depth_zero	active
-otspot-core	mip::parallel::tests::a_stopped_worker_returns_every_node_it_still_holds	active
 otspot-core	mip::parallel::tests::all_idle_workers_terminate_together	active
 otspot-core	mip::parallel::tests::blocked_worker_wakes_on_push	active
 otspot-core	mip::parallel::tests::concurrent_consider_is_race_free	active
@@ -606,6 +611,7 @@ otspot-core	mip::parallel::tests::pool_pops_best_bound_first	active
 otspot-core	mip::parallel::tests::pseudocost_delta_merge_is_order_independent	active
 otspot-core	mip::parallel::tests::shared_incumbent_keeps_only_strict_improvements	active
 otspot-core	mip::parallel::tests::stop_releases_waiting_workers	active
+otspot-core	mip::parallel::tests::stopped_most_fractional_worker_returns_every_remaining_node	active
 otspot-core	mip::parallel::tests::stopped_pool_keeps_pushed_nodes_for_the_bound	active
 otspot-core	mip::parallel::tests::take_better_than_skips_a_current_local_view	active
 otspot-core	mip::presolve::tests::at_node_cancel_mid_row_pass_interrupts_at_work_bound	active
@@ -739,6 +745,8 @@ otspot-core	mip::tests::fully_resolved_search_still_proves_optimal_without_open_
 otspot-core	mip::tests::heuristic_iter_share_is_enforced	active
 otspot-core	mip::tests::heuristic_shares_are_independent_per_heuristic	active
 otspot-core	mip::tests::hybrid_node_selection_correctness_3var_knapsack	active
+otspot-core	mip::tests::indexed_feasibility_requires_a_full_relaxation_point	active
+otspot-core	mip::tests::indexed_strong_branch_iter_share_is_enforced	active
 otspot-core	mip::tests::infinite_objective_incumbent_never_certified_optimal	active
 otspot-core	mip::tests::integer_infeasible_between_consecutive_integers	active
 otspot-core	mip::tests::integer_mask_marks_only_integer_vars	active
@@ -772,6 +780,7 @@ otspot-core	mip::tests::miqp_nonconvex_q_rejected	active
 otspot-core	mip::tests::miqp_propagation_data_exposed_only_for_linear_rows	active
 otspot-core	mip::tests::miqp_propagation_on_off_certify_same_optimum	active
 otspot-core	mip::tests::miqp_trivial_integer_root	active
+otspot-core	mip::tests::neighborhood_search_does_not_repeat_root_probe_or_pump	active
 otspot-core	mip::tests::no_incumbent_budget_exhausted_is_maxiterations_not_infeasible	active
 otspot-core	mip::tests::no_incumbent_deadline_is_timeout_not_infeasible	active
 otspot-core	mip::tests::no_incumbent_fully_resolved_is_infeasible	active
@@ -827,13 +836,13 @@ otspot-core	mip::tests::solve_milp_rejects_out_of_range_integer_var	active
 otspot-core	mip::tests::solve_miqp_rejects_indefinite_n1001	active
 otspot-core	mip::tests::solve_miqp_rejects_out_of_range_integer_var	active
 otspot-core	mip::tests::solve_node_relaxation_passes_remaining_budget_as_per_lp_iter_cap	active
+otspot-core	mip::tests::sparse_integer_columns_preserve_the_enumerated_optimum	active
 otspot-core	mip::tests::stats_bounds_bytes_scales_with_num_vars	active
 otspot-core	mip::tests::stats_timing_infeasible_ms_from_lp	active
 otspot-core	mip::tests::stats_timing_populated_for_milp_bt_then_branch	active
 otspot-core	mip::tests::stats_timing_populated_for_miqp_with_branching	active
 otspot-core	mip::tests::stats_timing_root_only_for_trivial_integer_root	active
 otspot-core	mip::tests::strong_branch_drops_warm_start_on_layout_change	active
-otspot-core	mip::tests::strong_branch_iter_share_is_enforced	active
 otspot-core	mip::tests::symmetry_breaking_reduces_nodes_and_preserves_optimum	active
 otspot-core	mip::tests::trivial_integer_root_is_optimal_without_branching	active
 otspot-core	mip::tests::try_heuristics_pass_their_own_remaining_share_budget_to_run	active
@@ -2046,6 +2055,7 @@ otspot-core	qp::tests::w2_aty_parallel::w2_pg_threads2_duals_bitwise_equal_to_th
 otspot-core	sensitivity::tests::bounded_lp_all_interior_ub_slacks_basic	active
 otspot-core	sensitivity::tests::bounded_lp_var_basic_at_ub_has_sensitivity	active
 otspot-core	sensitivity::tests::bounded_lp_with_var_at_ub_has_sensitivity	active
+otspot-core	sensitivity::tests::expand_boxed_basis_after_free_and_upper_only_columns	active
 otspot-core	sensitivity::tests::fixed_variable_obj_ranging_is_unbounded	active
 otspot-core	sensitivity::tests::sensitivity_rejects_malformed_solution_or_reduced_costs	active
 otspot-core	sensitivity::tests::test_2x2_obj_ranging	active

@@ -245,7 +245,7 @@ fn last_iteration_on_a_worker_distinguishes_proof_from_unresolved_node() {
 }
 
 #[test]
-fn sub_mip_iteration_cap_only_tightens_the_remaining_parent_budget() {
+fn uncached_node_iteration_cap_only_tightens_the_remaining_parent_budget() {
     let ctx = SolveContext::root(ScopeBudget::new().with_work_limit(3));
     let opts = SolverOptions::default().with_context(&ctx).unwrap();
     ctx.charge_work(1).unwrap();
@@ -257,7 +257,15 @@ fn sub_mip_iteration_cap_only_tightens_the_remaining_parent_budget() {
         let mut stats = MipStats::default();
         let p = Leaf::default();
         let node = MipNode::root(p.root_bounds().to_vec(), f64::NEG_INFINITY);
-        let (_, used) = solve_node_relaxation(&p, &opts, &cfg, p.root_bounds(), &node, &mut stats);
+        let (_, used) = solve_node_relaxation(
+            &p,
+            &opts,
+            &cfg,
+            p.root_bounds(),
+            &node,
+            &mut stats,
+            &Mutex::new(None),
+        );
         assert_eq!(used.max_iters, Some(expected));
     }
     assert_eq!(ctx.work_used(), 1);
@@ -368,4 +376,43 @@ fn mip_parent_cancel_at_finalization_precedes_worker_resource_error() {
         assert_eq!(r.status, SolveStatus::Timeout);
         assert!(r.stats.deadline_triggered);
     }
+}
+
+#[test]
+fn pump_relaxation_is_reused_once_in_serial_and_parallel_search() {
+    for threads in [1, 2] {
+        let p = Leaf::default();
+        let opts = SolverOptions {
+            threads,
+            ..Default::default()
+        };
+        let seed = SearchSeed {
+            incumbent: None,
+            root: Some(incumbent()),
+        };
+        let (result, stats) =
+            solve_mip_dispatch(&p, &opts, &MipConfig::default(), vec![true], seed);
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert_eq!(result.solution, vec![1.]);
+        assert_eq!(stats.nodes_processed, 1);
+        assert_eq!(p.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn pump_relaxation_is_discarded_after_domain_propagation() {
+    let p = Leaf::default();
+    let tightened = [(1., 1.)];
+    let node = MipNode::root(tightened.to_vec(), f64::NEG_INFINITY);
+    let (result, _) = solve_node_relaxation(
+        &p,
+        &SolverOptions::default(),
+        &MipConfig::default(),
+        &tightened,
+        &node,
+        &mut MipStats::default(),
+        &Mutex::new(Some(incumbent())),
+    );
+    assert_eq!(result.solution, vec![1.]);
+    assert_eq!(p.0.load(Ordering::SeqCst), 1);
 }

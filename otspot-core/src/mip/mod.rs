@@ -31,22 +31,24 @@ pub use problem::{MilpProblem, MipProblemError, MiqpProblem};
 use rc_fixing::reduced_cost_fixing;
 pub use stats::MipStats;
 
-use crate::options::{MipBranching, MipConfig, SolverOptions, WarmStartBasis};
+use crate::options::{MipBranching, MipConfig, SolverOptions};
 use crate::problem::certificate::BoundGapCertificate;
 use crate::problem::{ConstraintType, SolveStatus, SolverResult, TimingBreakdown};
 use crate::qp::global::pruning::{should_prune, within_gap};
 use otspot_num::sparse::CscMatrix;
 use otspot_num::SolveControl;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Instant;
 
+#[cfg(test)]
+use branch::measure_strong_branch_scores;
 use branch::{
-    branch_bounds, is_integer_feasible, select_branching_variable,
-    select_branching_variable_reliability, split_integer_box, strong_branch_candidates,
+    branch_bounds, is_integer_feasible, pick_branch_var, split_integer_box,
     widest_splittable_integer, PseudocostState,
 };
 use control::{check_stop_conditions, stop_reason};
-use node::{layout_changes, MipNode};
+use node::MipNode;
 use queue::{NodeQueue, DIVE_FREQUENCY, DIVE_FREQUENCY_NO_INCUMBENT, MAX_DIVE_DEPTH};
 
 /// A continuous relaxation the MIP branch-and-bound driver can solve over
@@ -301,7 +303,7 @@ pub fn solve_milp_with_stats(
                 },
             );
         }
-        let problem_bt: MilpProblem = match presolve_ok {
+        let mut problem_bt: MilpProblem = match presolve_ok {
             None => {
                 // Infeasibility detected at presolve. Report the presolve time as
                 // relaxation_time_infeasible_ms so callers see a nonzero infeasibility cost,
@@ -327,6 +329,15 @@ pub fn solve_milp_with_stats(
             }
             Some(_) => problem.clone(),
         };
+        // Public fields can bypass MilpProblem::new. Normalize once before sharing neighborhoods.
+        if !problem_bt
+            .integer_vars
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        {
+            problem_bt.integer_vars.sort_unstable();
+            problem_bt.integer_vars.dedup();
+        }
         // Root-only structural presolve (SCIP-style B&B integration): one
         // row/column reduction pass here, after bound propagation/probing and
         // before symmetry/FP/cuts/B&B. Everything below — symmetry rows, FP,
@@ -369,7 +380,7 @@ pub fn solve_milp_with_stats(
         // so that the LP pump LPs and the final validation both use the original
         // bounds and Le/Ge rows, not the GMI cut rows added below.
         let fp_t0 = Instant::now();
-        let fp_inc = heuristics::feasibility_pump::run_feasibility_pump(
+        let mut seed = heuristics::feasibility_pump::run_feasibility_pump(
             &problem_bt.lp,
             &problem_bt.integer_vars,
             cfg.integer_feas_tol,
@@ -379,6 +390,7 @@ pub fn solve_milp_with_stats(
         // Root GMI cuts tighten the LP relaxation without removing any
         // integer-feasible point, so the optimum is unchanged while the tree
         // shrinks. The added rows leave `num_vars` (hence `mask`) untouched.
+        let original_rows = problem_bt.lp.num_constraints;
         let cut_t0 = Instant::now();
         let effective = if cfg.cuts && control::stopped(&opts_with_dl).is_none() {
             cuts::add_root_cuts(&problem_bt, &opts_with_dl, cfg)
@@ -386,7 +398,11 @@ pub fn solve_milp_with_stats(
             problem_bt
         };
         let root_cut_us = cut_t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        let (res, mut stats) = solve_mip_dispatch(&effective, &opts_with_dl, cfg, mask, fp_inc);
+        // An LP solved before adding cuts does not certify the tighter model.
+        if effective.lp.num_constraints != original_rows || cfg.max_lp_iters.is_some() {
+            seed.root = None;
+        }
+        let (res, mut stats) = solve_mip_dispatch(&effective, &opts_with_dl, cfg, mask, seed);
         stats.fp_us = fp_us;
         stats.root_cut_us = root_cut_us;
         stats.root_probing_us = presolve_us;
@@ -513,133 +529,6 @@ fn solve_mip_with_stats<R: Relaxation>(
     solve_mip_core(problem, options, cfg, mask, None)
 }
 
-/// Solve candidate LPs for strong branching and return per-variable scores.
-///
-/// For each candidate variable `j`, solves down and up child LPs, records the
-/// objective improvements as pseudocost observations, and returns the combined
-/// branching score keyed by `j`.  Candidates that fail to solve to Optimal are
-/// skipped (no pseudocost update, no score entry).
-#[allow(clippy::too_many_arguments)]
-fn measure_strong_branch_scores<R: Relaxation>(
-    problem: &R,
-    parent_bounds: &[(f64, f64)],
-    parent_sol: &[f64],
-    parent_obj: f64,
-    candidates: &[usize],
-    j_to_k: &HashMap<usize, usize>,
-    shared: &SolverOptions,
-    parent_warm_start: Option<&WarmStartBasis>,
-    pc: &mut PseudocostState,
-    stats: &mut MipStats,
-) -> HashMap<usize, f64> {
-    let mut scores = HashMap::new();
-    stats.strong_branch_calls += 1;
-    stats.strong_branch_candidates += candidates.len();
-    let mut sb_opts = shared.clone();
-    sb_opts.warm_start = parent_warm_start.cloned();
-    if problem.can_skip_repeated_lp_scaling() {
-        sb_opts.use_ruiz_scaling = false;
-    }
-    let mut sb_retry_opts = sb_opts.clone();
-    sb_retry_opts.use_ruiz_scaling = true;
-    // Cold variants for children that change the standard-form column layout
-    // (infinite→finite bound): the parent basis indices no longer match those
-    // columns, so the warm start must be dropped — same guard the real-children
-    // path applies. Without this, strong-branch scores for one-sided integer
-    // variables are computed from a layout-mismatched warm start.
-    let mut sb_opts_cold = sb_opts.clone();
-    sb_opts_cold.warm_start = None;
-    let mut sb_retry_opts_cold = sb_retry_opts.clone();
-    sb_retry_opts_cold.warm_start = None;
-
-    let mut trial = Vec::new();
-    if trial.try_reserve_exact(parent_bounds.len()).is_err() {
-        return scores;
-    }
-    trial.extend_from_slice(parent_bounds);
-    for &j in candidates {
-        if control::stopped(shared).is_some() {
-            break;
-        }
-        let v = parent_sol[j];
-        let (down_bounds, up_bounds) = branch::branch_bounds(parent_bounds, j, v);
-        if !branch::contains_integer(down_bounds[j]) || !branch::contains_integer(up_bounds[j]) {
-            continue;
-        }
-        let (down_o, down_ro) = if layout_changes(parent_bounds[j], down_bounds[j]) {
-            (&sb_opts_cold, &sb_retry_opts_cold)
-        } else {
-            (&sb_opts, &sb_retry_opts)
-        };
-        let (up_o, up_ro) = if layout_changes(parent_bounds[j], up_bounds[j]) {
-            (&sb_opts_cold, &sb_retry_opts_cold)
-        } else {
-            (&sb_opts, &sb_retry_opts)
-        };
-
-        let t0 = Instant::now();
-        trial[j] = down_bounds[j];
-        let r_down = solve_relaxation_with_scaling_retry(problem, &trial, down_o, down_ro);
-        trial[j] = up_bounds[j];
-        let r_up = if let Some(status) = control::stopped(shared) {
-            control::stopped_result(status)
-        } else {
-            stats.strong_branch_lp_solves += 1;
-            solve_relaxation_with_scaling_retry(problem, &trial, up_o, up_ro)
-        };
-        trial[j] = parent_bounds[j];
-        stats.strong_branch_lp_solves += 1;
-        stats.strong_branch_us = stats
-            .strong_branch_us
-            .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
-        stats.strong_branch_iters = stats
-            .strong_branch_iters
-            .saturating_add(r_down.iterations as u64)
-            .saturating_add(r_up.iterations as u64);
-
-        let down_ok = matches!(
-            r_down.status,
-            SolveStatus::Optimal | SolveStatus::Infeasible
-        );
-        let up_ok = matches!(r_up.status, SolveStatus::Optimal | SolveStatus::Infeasible);
-
-        if !down_ok || !up_ok {
-            continue;
-        }
-
-        let d_down = if r_down.status == SolveStatus::Infeasible {
-            f64::INFINITY
-        } else {
-            (r_down.objective - parent_obj).max(0.0)
-        };
-        let d_up = if r_up.status == SolveStatus::Infeasible {
-            f64::INFINITY
-        } else {
-            (r_up.objective - parent_obj).max(0.0)
-        };
-
-        // `j` is drawn from `candidates`, which `strong_branch_candidates` builds
-        // by iterating the same `integer_vars` slice that `j_to_k` was built
-        // from (`j_to_k = integer_vars.iter().enumerate().map(|(k, &j)| (j, k))`),
-        // so `j` is always a key of `j_to_k`.
-        let &k = j_to_k
-            .get(&j)
-            .expect("j is drawn from integer_vars, which built j_to_k");
-        let f_down = v - v.floor();
-        let f_up = v.ceil() - v;
-        if d_down.is_finite() && f_down > 1e-12 {
-            pc.record_down(k, d_down / f_down);
-        }
-        if d_up.is_finite() && f_up > 1e-12 {
-            pc.record_up(k, d_up / f_up);
-        }
-
-        let score = branch::pseudocost_score(d_down, d_up);
-        scores.insert(j, score);
-    }
-    scores
-}
-
 fn solve_relaxation_with_scaling_retry<R: Relaxation>(
     problem: &R,
     bounds: &[(f64, f64)],
@@ -668,20 +557,16 @@ fn solve_relaxation_with_scaling_retry<R: Relaxation>(
     // once nothing remains — an unscaled attempt that stalled at exactly the
     // node's remaining budget gains nothing from a differently-scaled retry
     // that would immediately hit the same (now zero) cap.
-    let mut capped_retry_opts;
-    let retry_opts = match fast_opts.max_iters {
-        Some(cap) => {
-            let remaining = cap.saturating_sub(res.iterations as u64);
-            if remaining == 0 {
-                return res;
-            }
-            capped_retry_opts = retry_opts.clone();
-            capped_retry_opts.max_iters = control::limit(retry_opts, Some(remaining));
-            &capped_retry_opts
-        }
-        None => retry_opts,
-    };
-    let mut retry = problem.solve(bounds, retry_opts);
+    let remaining = fast_opts
+        .max_iters
+        .map(|cap| cap.saturating_sub(res.iterations as u64));
+    if remaining == Some(0) {
+        return res;
+    }
+    let mut scaled = retry_opts.clone();
+    scaled.use_ruiz_scaling = true;
+    scaled.max_iters = control::limit(retry_opts, remaining);
+    let mut retry = problem.solve(bounds, &scaled);
     retry.timing_breakdown = combine_timing(res.timing_breakdown, retry.timing_breakdown);
     // P3-F: the first (unscaled) attempt's simplex iterations would otherwise
     // be silently dropped — `effort::total_simplex_iters` and friends rely on
@@ -728,13 +613,6 @@ fn combine_timing(
     }
 }
 
-/// Core B&B driver that accepts a precomputed `integer_mask` to avoid
-/// recomputing it when the caller (e.g. `solve_milp_with_stats`) already has it.
-///
-/// `initial_incumbent` is an optional integer-feasible solution found by a
-/// pre-B&B heuristic (e.g., feasibility pump). When provided it is adopted as
-/// the starting incumbent so B&B can immediately prune nodes whose relaxation
-/// bound is already within the gap tolerance.
 /// [`prepare_mip_search`]'s early-return variant: the plain-LP/QP solve
 /// result for a problem with no integer variables. Boxed (`clippy::result_
 /// large_err`): `(SolverResult, MipStats)` is large enough to otherwise
@@ -830,9 +708,7 @@ fn maybe_apply_tree_cut_separation<R: Relaxation>(
     res
 }
 
-/// Read-only search context shared by every node-loop iteration: the problem
-/// configuration, the per-node `SolverOptions` template and the derived index
-/// tables. Fixed for the whole solve, so a parallel worker can borrow it.
+/// Search context shared by all workers. Only the root worker consumes the cached LP.
 pub(crate) struct SearchCtx<'a> {
     cfg: &'a MipConfig,
     /// Per-node `SolverOptions` template built by [`prepare_mip_search`].
@@ -842,6 +718,7 @@ pub(crate) struct SearchCtx<'a> {
     j_to_k: &'a HashMap<usize, usize>,
     deadline: Option<Instant>,
     root_bounds: &'a [(f64, f64)],
+    root_lp: Mutex<Option<SolverResult>>,
     use_reliability: bool,
     /// Row lists for per-node bound propagation, built once per solve by
     /// [`prepare_search_inputs`] and borrowed by every node (`None` when the
@@ -850,6 +727,16 @@ pub(crate) struct SearchCtx<'a> {
     /// across all nodes and workers because the relaxation matrix is
     /// immutable for the whole search — see `LinearRows`' doc.
     prop_rows: Option<&'a presolve::LinearRows>,
+}
+
+impl SearchCtx<'_> {
+    fn pseudocost_count(&self) -> usize {
+        if self.use_reliability {
+            self.integer_vars.len()
+        } else {
+            0
+        }
+    }
 }
 
 /// Mutable search state advanced by [`run_node`]. The serial driver owns one;
@@ -931,7 +818,8 @@ fn apply_node_outcome<R: Relaxation>(
     iter_t0: Instant,
     iter_before: MipStats,
 ) {
-    let trusted = matches!(res.status, SolveStatus::Optimal) && !res.solution.is_empty();
+    let trusted =
+        matches!(res.status, SolveStatus::Optimal) && res.solution.len() == problem.num_vars();
     let action = process_node_outcome(problem, &mut node, res, trusted, ctx, s, is_root);
     apply_action(action, &node, s, iter_t0, iter_before);
 }
@@ -1109,6 +997,7 @@ fn solve_node_relaxation<R: Relaxation>(
     solve_bounds: &[(f64, f64)],
     node: &MipNode,
     stats: &mut MipStats,
+    root_lp: &Mutex<Option<SolverResult>>,
 ) -> (SolverResult, SolverOptions) {
     let is_root = node.depth == 0;
     let scale_before = crate::presolve::scaling::lp_scale_profile_snapshot();
@@ -1126,12 +1015,17 @@ fn solve_node_relaxation<R: Relaxation>(
         cfg.max_lp_iters
             .map(|limit| limit.saturating_sub(stats.lp_iters_total)),
     );
-    let res = if node_options.use_ruiz_scaling {
-        problem.solve(solve_bounds, &node_options)
+    let root = if is_root {
+        root_lp.lock().expect("exclusive root relaxation").take()
     } else {
-        let mut retry_options = node_options.clone();
-        retry_options.use_ruiz_scaling = true;
-        solve_relaxation_with_scaling_retry(problem, solve_bounds, &node_options, &retry_options)
+        None
+    };
+    let res = if let Some(mut cached) = root.filter(|_| solve_bounds == problem.root_bounds()) {
+        // Elapsed solve time is already charged to the pump.
+        cached.timing_breakdown = None;
+        cached
+    } else {
+        solve_relaxation_with_scaling_retry(problem, solve_bounds, &node_options, &node_options)
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let scale_delta = crate::presolve::scaling::lp_scale_profile_delta(
@@ -1334,6 +1228,7 @@ fn run_node<R: Relaxation>(
         solve_bounds,
         &node,
         &mut s.stats,
+        &ctx.root_lp,
     );
     // Must run unconditionally for every processed node (Codex review,
     // P2): `nodes_processed` was already incremented above regardless of
@@ -1434,7 +1329,6 @@ fn run_node<R: Relaxation>(
 /// propagation row lists and the seed statistics.
 type PreparedSearch = (
     SolverOptions,
-    Vec<usize>,
     HashMap<usize, usize>,
     Vec<(f64, f64)>,
     Option<presolve::LinearRows>,
@@ -1445,14 +1339,19 @@ type PreparedSearch = (
 fn prepare_search_inputs<R: Relaxation>(
     problem: &R,
     options: &SolverOptions,
+    cfg: &MipConfig,
 ) -> Result<PreparedSearch, MipSearchEarlyReturn> {
     let (shared, _deadline, stats) = prepare_mip_search(problem, options)?;
-    let integer_vars = problem.integer_vars().to_vec();
-    let j_to_k: HashMap<usize, usize> = integer_vars
-        .iter()
-        .enumerate()
-        .map(|(k, &j)| (j, k))
-        .collect();
+    let integer_vars = problem.integer_vars();
+    let j_to_k = if cfg.branching == MipBranching::Reliability {
+        integer_vars
+            .iter()
+            .enumerate()
+            .map(|(k, &j)| (j, k))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let root_bounds = problem.root_bounds().to_vec();
     // The one and only row-list construction of this solve (issue 130): the
     // CSC incidence for node propagation depends solely on the relaxation
@@ -1461,7 +1360,23 @@ fn prepare_search_inputs<R: Relaxation>(
     let prop_rows = problem
         .propagation_data()
         .map(|(a, b, _ct)| presolve::LinearRows::build(problem.num_vars(), a, b.len()));
-    Ok((shared, integer_vars, j_to_k, root_bounds, prop_rows, stats))
+    Ok((shared, j_to_k, root_bounds, prop_rows, stats))
+}
+
+/// The integer incumbent is an upper bound. Only an unchanged relaxation certifies the root.
+#[derive(Default)]
+pub(crate) struct SearchSeed {
+    incumbent: Option<SolverResult>,
+    root: Option<SolverResult>,
+}
+
+impl From<Option<SolverResult>> for SearchSeed {
+    fn from(incumbent: Option<SolverResult>) -> Self {
+        Self {
+            incumbent,
+            root: None,
+        }
+    }
 }
 
 /// Route a branch-and-bound search to the serial or the parallel driver.
@@ -1484,20 +1399,13 @@ pub(crate) fn solve_mip_dispatch<R: Relaxation + Sync>(
     options: &SolverOptions,
     cfg: &MipConfig,
     mask: Vec<bool>,
-    initial_incumbent: Option<SolverResult>,
+    seed: impl Into<SearchSeed>,
 ) -> (SolverResult, MipStats) {
     let threads = options.effective_threads();
     if threads >= 2 && cfg.max_lp_iters.is_none() && control::stopped(options).is_none() {
-        return parallel::solve_mip_parallel(
-            problem,
-            options,
-            cfg,
-            mask,
-            initial_incumbent,
-            threads,
-        );
+        return parallel::solve_mip_parallel(problem, options, cfg, mask, seed, threads);
     }
-    solve_mip_core(problem, options, cfg, mask, initial_incumbent)
+    solve_mip_core(problem, options, cfg, mask, seed)
 }
 
 fn solve_mip_core<R: Relaxation>(
@@ -1505,19 +1413,13 @@ fn solve_mip_core<R: Relaxation>(
     options: &SolverOptions,
     cfg: &MipConfig,
     mask: Vec<bool>,
-    initial_incumbent: Option<SolverResult>,
+    seed: impl Into<SearchSeed>,
 ) -> (SolverResult, MipStats) {
-    let inputs = match prepare_search_inputs(problem, options) {
+    let inputs = match prepare_search_inputs(problem, options, cfg) {
         Ok(inputs) => inputs,
         Err(early_return) => return *early_return,
     };
-    run_search(
-        session::Session::new(problem),
-        inputs,
-        cfg,
-        mask,
-        initial_incumbent,
-    )
+    run_search(session::Session::new(problem), inputs, cfg, mask, seed)
 }
 
 fn run_search<R: Relaxation>(
@@ -1525,29 +1427,31 @@ fn run_search<R: Relaxation>(
     inputs: PreparedSearch,
     cfg: &MipConfig,
     mask: Vec<bool>,
-    initial_incumbent: Option<SolverResult>,
+    seed: impl Into<SearchSeed>,
 ) -> (SolverResult, MipStats) {
+    let seed = seed.into();
     let problem = worker.source;
-    let (shared, integer_vars, j_to_k, root_bounds, prop_rows, stats) = inputs;
+    let (shared, j_to_k, root_bounds, prop_rows, stats) = inputs;
     let ctx = SearchCtx {
         cfg,
         shared: &shared,
         mask: &mask,
-        integer_vars: &integer_vars,
+        integer_vars: problem.integer_vars(),
         j_to_k: &j_to_k,
         deadline: shared.deadline,
         root_bounds: problem.root_bounds(),
+        root_lp: Mutex::new(seed.root),
         use_reliability: cfg.branching == MipBranching::Reliability,
         prop_rows: prop_rows.as_ref(),
     };
 
     let mut s = SearchState::new(
         stats,
-        integer_vars.len(),
+        ctx.pseudocost_count(),
         MipState::new(),
         conflict::ConflictStore::new(),
     );
-    if let Some(inc) = initial_incumbent {
+    if let Some(inc) = seed.incumbent {
         if s.state.consider(&inc) {
             s.stats.incumbent_updates += 1;
             s.stats.fp_incumbent_found = true;
@@ -1889,68 +1793,6 @@ fn maybe_reset_separation_dry_streak(stats: &mut MipStats) {
     }
 }
 
-/// Select the variable to branch on for an Optimal relaxation solution.
-///
-/// With `use_reliability`, runs strong-branching trials for candidates with
-/// insufficient pseudocost observations, then falls back to reliability
-/// pseudocost selection. Without it, delegates to the configured heuristic
-/// (most-infeasible, least-infeasible, etc.).
-#[allow(clippy::too_many_arguments)]
-fn pick_branch_var<R: Relaxation>(
-    problem: &R,
-    node_bounds: &[(f64, f64)],
-    sol: &[f64],
-    obj: f64,
-    mask: &[bool],
-    integer_vars: &[usize],
-    j_to_k: &HashMap<usize, usize>,
-    shared: &SolverOptions,
-    cfg: &MipConfig,
-    parent_warm_start: Option<&WarmStartBasis>,
-    pc: &mut PseudocostState,
-    stats: &mut MipStats,
-    use_reliability: bool,
-) -> usize {
-    if use_reliability {
-        let sb_cands = strong_branch_candidates(sol, mask, integer_vars, cfg.integer_feas_tol, pc);
-        let strong_scores = if !sb_cands.is_empty()
-            && !shared.external_stop_requested()
-            && effort::may_run_strong_branch(stats)
-        {
-            measure_strong_branch_scores(
-                problem,
-                node_bounds,
-                sol,
-                obj,
-                &sb_cands,
-                j_to_k,
-                shared,
-                parent_warm_start,
-                pc,
-                stats,
-            )
-        } else {
-            HashMap::new()
-        };
-        // An empty `strong_scores` behaves identically to `None` in
-        // `select_branching_variable_reliability` (every lookup misses,
-        // falling back to `pc.score`), so branching on emptiness here was
-        // dead code — always passing `Some` is equivalent and simpler.
-        select_branching_variable_reliability(
-            sol,
-            mask,
-            integer_vars,
-            cfg.integer_feas_tol,
-            pc,
-            Some(&strong_scores),
-        )
-        .expect("non-integer-feasible Optimal relaxation has a fractional integer var")
-    } else {
-        select_branching_variable(sol, mask, cfg.integer_feas_tol, cfg.branching)
-            .expect("non-integer-feasible Optimal relaxation has a fractional integer var")
-    }
-}
-
 /// Attempt a RINS heuristic call and update stats/incumbent when it improves.
 fn try_rins<R: Relaxation>(
     problem: &R,
@@ -2125,7 +1967,6 @@ fn process_node_outcome<R: Relaxation>(
     let SearchCtx {
         cfg,
         shared,
-        mask,
         integer_vars,
         j_to_k,
         deadline,
@@ -2140,12 +1981,6 @@ fn process_node_outcome<R: Relaxation>(
         // that score() can correctly predict gains at different fractionalities.
         if use_reliability {
             if let Some(jb) = node.branch_var {
-                // `node.branch_var` is only ever set (via `child_branched`) to the
-                // `jb` returned by `pick_branch_var`, which always returns a `j`
-                // that is a key of `j_to_k` (either from `integer_vars` directly,
-                // via `select_branching_variable_reliability`, or via the
-                // `mask`-gated `select_branching_variable`, where `mask` and
-                // `j_to_k` are built from the same `integer_vars`).
                 let &k = j_to_k
                     .get(&jb)
                     .expect("node.branch_var is always a key of j_to_k");
@@ -2178,7 +2013,7 @@ fn process_node_outcome<R: Relaxation>(
         }
 
         // Integer-feasible leaf.
-        if is_integer_feasible(&res.solution, mask, cfg.integer_feas_tol) {
+        if is_integer_feasible(&res.solution, integer_vars, cfg.integer_feas_tol) {
             // Codex review (P2, follow-up to `within_gap`'s false-Optimal fix):
             // a `res` that reaches here claims a trusted (`Optimal`)
             // integer-feasible leaf, but if its objective/solution is
@@ -2250,7 +2085,6 @@ fn process_node_outcome<R: Relaxation>(
             &node.var_bounds,
             &res.solution,
             res.objective,
-            mask,
             integer_vars,
             j_to_k,
             shared,
@@ -2287,7 +2121,7 @@ fn process_node_outcome<R: Relaxation>(
     } else {
         // Non-Optimal relaxation: bisect on the widest integer interval.
         let node_lb = node.lower_bound;
-        match widest_splittable_integer(&node.var_bounds, mask) {
+        match widest_splittable_integer(&node.var_bounds, integer_vars) {
             Some(_) if node.depth + 1 > cfg.max_depth => NodeAction::OpenLb {
                 node_lb,
                 uncertain: true,

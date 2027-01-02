@@ -3,7 +3,7 @@ pub(crate) mod local_branching;
 pub(crate) mod rens;
 pub(crate) mod rins;
 
-use crate::mip::{branch::is_integer_feasible, integer_mask, MilpProblem, MipConfig, MipStats};
+use crate::mip::{branch::is_integer_feasible, MilpProblem, MipConfig, MipStats};
 use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, SolveStatus, SolverResult};
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ pub(crate) const SUB_MIP_MAX_LP_ITERS: u64 = 480_000;
 /// cumulative usage climbs toward that static ceiling, the *remaining*
 /// allowance shrinks monotonically, call by call, down through every value
 /// to 1. Each call pays the same fixed per-call cost (sub-MIP setup,
-/// feasibility pump, probing) regardless of its granted `max_lp_iters`. On
+/// root LP and propagation) regardless of its granted `max_lp_iters`. On
 /// `markshare_4_0` this fragmented 71 calls of ~61.7k iterations each into
 /// 3,007+ calls averaging ~1.2k iterations, whose fixed overhead regressed
 /// the instance from an 841s `Optimal` to a 1000s `Timeout`.
@@ -128,11 +128,14 @@ pub(crate) fn usable_sub_mip_result_for_original(
 }
 
 fn is_original_mip_feasible(problem: &MilpProblem, x: &[f64], tol: f64) -> bool {
-    if x.len() != problem.lp.num_vars || !x.iter().all(|value| value.is_finite()) {
+    if x.len() != problem.lp.num_vars {
+        return false;
+    }
+    if !is_integer_feasible(x, &problem.integer_vars, tol) {
         return false;
     }
     for (&value, &(lb, ub)) in x.iter().zip(&problem.lp.bounds) {
-        if value < lb - tol || value > ub + tol {
+        if !value.is_finite() || value < lb - tol || value > ub + tol {
             return false;
         }
     }
@@ -152,8 +155,7 @@ fn is_original_mip_feasible(problem: &MilpProblem, x: &[f64], tol: f64) -> bool 
             _ => {}
         }
     }
-    let mask = integer_mask(problem.lp.num_vars, &problem.integer_vars);
-    is_integer_feasible(x, &mask, tol)
+    true
 }
 
 fn original_mip_objective(problem: &MilpProblem, x: &[f64]) -> Option<f64> {
@@ -168,13 +170,39 @@ fn original_mip_objective(problem: &MilpProblem, x: &[f64]) -> Option<f64> {
     objective.is_finite().then_some(objective)
 }
 
-#[cfg(not(test))]
-pub(crate) fn solve_sub_milp(
-    problem: &MilpProblem,
-    options: &SolverOptions,
-    cfg: &MipConfig,
-) -> (SolverResult, MipStats) {
-    crate::mip::solve_milp_with_stats(problem, options, cfg)
+fn neighborhood_config(cfg: &MipConfig, max_nodes: usize, max_lp_iters: u64) -> MipConfig {
+    MipConfig {
+        max_nodes,
+        max_lp_iters: Some(max_lp_iters),
+        rins_enabled: false,
+        rens_enabled: false,
+        local_branching_enabled: false,
+        tree_cuts: false,
+        symmetry: false,
+        cuts: false,
+        root_presolve: false,
+        ..cfg.clone()
+    }
+}
+
+fn neighborhood_options(
+    parent: &SolverOptions,
+    deadline: &Option<Instant>,
+    timeout: f64,
+) -> SolverOptions {
+    SolverOptions {
+        deadline: Some(sub_mip_deadline(deadline, timeout)),
+        timeout_secs: None,
+        warm_start: None,
+        warm_start_qp: None,
+        warm_start_lp: None,
+        known_optimal_obj: None,
+        presolve: true,
+        use_lp_crash_basis: true,
+        recover_warm_start_basis: false,
+        threads: 1,
+        ..parent.clone()
+    }
 }
 
 #[cfg(test)]
@@ -187,18 +215,25 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+/// Neighborhoods inherit a validated model and a bounded search budget.
+/// Node propagation remains active, but root probing and the pump belong to the parent.
 pub(crate) fn solve_sub_milp(
     problem: &MilpProblem,
     options: &SolverOptions,
     cfg: &MipConfig,
 ) -> (SolverResult, MipStats) {
-    SUB_MIP_CONFIGS.with(|configs| configs.borrow_mut().push(cfg.clone()));
-    SUB_MIP_DEADLINES.with(|deadlines| deadlines.borrow_mut().push(options.deadline));
-    if let Some(result) = NEXT_SUB_MIP_RESULT.with(|result| result.borrow_mut().take()) {
-        return (result, MipStats::default());
+    #[cfg(test)]
+    {
+        SUB_MIP_CONFIGS.with(|configs| configs.borrow_mut().push(cfg.clone()));
+        SUB_MIP_DEADLINES.with(|deadlines| deadlines.borrow_mut().push(options.deadline));
+        if let Some(result) = NEXT_SUB_MIP_RESULT.with(|result| result.borrow_mut().take()) {
+            return (result, MipStats::default());
+        }
     }
-    crate::mip::solve_milp_with_stats(problem, options, cfg)
+    if let Some(status) = super::control::stopped(options) {
+        return (super::control::stopped_result(status), MipStats::default());
+    }
+    super::solve_mip_with_stats(problem, options, cfg)
 }
 
 #[cfg(test)]
