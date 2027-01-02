@@ -165,29 +165,14 @@ fn solve_ippmm_inner_confined(
     };
     let (mut x, mut s, mut y, warm_mu) = (init.x, init.s, init.y, init.warm_mu);
 
-    let (rho_init, delta_init) = match warm_mu {
-        // warm start: μ 規模に揃えた rho/delta で出発し proximal pull を最小化。
-        // floor は REG_LIMIT_MIN (adaptive reg_limit が最終的に到達する下限) —
-        // 固定 delta_min=1e-8 は tight eps でこの初期値自体が過大な床になる
-        // (bug-frontier 実測: LISWET7 系, `matrix_reg_floor_for_lp` の doc 参照)。
-        Some(mu) => {
-            let v = mu.max(REG_LIMIT_MIN);
-            (v, v)
-        }
-        None => (RHO_INIT, DELTA_INIT),
-    };
-
-    let mut pmm = PmmState {
-        x_ref: x.clone(),
-        y_ref: y.clone(),
-        rho: rho_init,
-        delta: delta_init,
-        prev_nr_p: f64::INFINITY,
-        prev_nr_d: f64::INFINITY,
-    };
+    let mut pmm = initial_pmm_state(&x, &y, warm_mu);
 
     // Gershgorin 由来の Q + δ_ic·I PSD 化量。凸 QP では 0。indefinite 判定 (返却 status 用) のみに使う。
-    let inertia_correction = crate::qp::ipm_core::kkt::compute_inertia_correction(&problem.q);
+    let Some(inertia_correction) =
+        crate::qp::ipm_core::kkt::compute_inertia_correction_with_stop(&problem.q, options)
+    else {
+        return SolverResult::timeout();
+    };
     let q_is_indefinite = inertia_correction > 0.0;
 
     let is_lp = problem.q.values().iter().all(|&v| v == 0.0);
@@ -743,6 +728,29 @@ fn solve_ippmm_inner_confined(
         total_reg_retries,
         certified,
     )
+}
+
+fn initial_pmm_state(x: &[f64], y: &[f64], warm_mu: Option<f64>) -> PmmState {
+    let (rho_init, delta_init) = match warm_mu {
+        // warm start: μ 規模に揃えた rho/delta で出発し proximal pull を最小化。
+        // floor は REG_LIMIT_MIN (adaptive reg_limit が最終的に到達する下限) —
+        // 固定 delta_min=1e-8 は tight eps でこの初期値自体が過大な床になる
+        // (bug-frontier 実測: LISWET7 系, `matrix_reg_floor_for_lp` の doc 参照)。
+        Some(mu) => {
+            let v = mu.max(REG_LIMIT_MIN);
+            (v, v)
+        }
+        None => (RHO_INIT, DELTA_INIT),
+    };
+
+    PmmState {
+        x_ref: x.to_vec(),
+        y_ref: y.to_vec(),
+        rho: rho_init,
+        delta: delta_init,
+        prev_nr_p: f64::INFINITY,
+        prev_nr_d: f64::INFINITY,
+    }
 }
 
 fn stopped_result(iterations: usize) -> SolverResult {

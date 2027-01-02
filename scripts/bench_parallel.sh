@@ -366,6 +366,8 @@ TOTAL_NOT_SUPPORTED=0
 
 # 問題別詳細行の収集（PARSE/SOLVE/=>行を除く、問題名+STATUS行のみ）
 PROBLEM_DETAIL_FILE="$TMPDIR_BASE/problem_details.txt"
+WORKER_OUTPUT="$TMPDIR_BASE/workers.txt"
+: > "$WORKER_OUTPUT"
 : > "$PROBLEM_DETAIL_FILE"
 
 for g in $(seq 1 "$TOTAL_GROUPS"); do
@@ -387,7 +389,7 @@ for g in $(seq 1 "$TOTAL_GROUPS"); do
     for prob_file in "$TMPDIR_BASE/$group_name"/*; do
       [[ -e "$prob_file" ]] || continue
       prob_name=$(basename "$prob_file")
-      echo "  $prob_name  ERROR worker_exit=${failed_exit_code}" >> "$PROBLEM_DETAIL_FILE"
+      echo "  $prob_name  ERROR worker_exit=${failed_exit_code}" >> "$WORKER_OUTPUT"
       group_file_count=$(( group_file_count + 1 ))
     done
     TOTAL_ERROR=$(( TOTAL_ERROR + group_file_count ))
@@ -448,18 +450,59 @@ for g in $(seq 1 "$TOTAL_GROUPS"); do
   TOTAL_FEASIBLE_POINT=$(( TOTAL_FEASIBLE_POINT + ${feasible_point:-0} ))
   TOTAL_NOT_SUPPORTED=$(( TOTAL_NOT_SUPPORTED + ${not_supported:-0} ))
 
-  # 問題別詳細行抽出:
-  # - bench binary 出力: `NAME ROWS COLS STATUS TIME ...` (NAME が非空白先頭)
-  # - 外部 timeout fallback (worker_func 内 fallback 行): `  NAME  EXTERNAL_TIMEOUT (...)` (NF=2+)
-  # - 除外: PARSE_/SOLVE_ progress lines、Summary block (`^\s+STATUS:\s+NUMBER\s*$`)
-  awk '
-    /^(PARSE_|SOLVE_)/ { next }
-    # Summary block lines: 2 field, field1 ends with ":", field2 is integer
-    NF == 2 && $1 ~ /:$/ && $2 ~ /^-?[0-9]+$/ { next }
-    # Detail rows: contain a known STATUS token
-    /(^|[[:space:]])(PASS(:Infeasible|:Unbounded)?|CHECKED\[no_ref\]|TIMEOUT|EXTERNAL_TIMEOUT|MAXITER|ERROR|SKIP|PARSE_ERR|NONCONVEX_LOCAL|NONCONVEX_GLOBAL|NONCONVEX|SUBOPTIMAL|STALLED|FEASIBLE_POINT|NOT_SUPPORTED|KKT_FAIL|OBJ_MISMATCH|PFEAS_FAIL|DFEAS_FAIL|FAIL(:[A-Za-z]+)?)([[:space:]]|$)/ { print }
-  ' "$LOG" >> "$PROBLEM_DETAIL_FILE"
+  cat "$LOG" >> "$WORKER_OUTPUT"
 done
+
+# 同じ判定で詳細とカテゴリを生成する。自由記述欄に現れた状態名は数えない。
+CATEGORY_FILE="$TMPDIR_BASE/categories.tsv"
+awk -v details="$PROBLEM_DETAIL_FILE" '
+  function is_status(s) {
+    return s == "PASS" || s ~ /^CHECKED\[no_ref\](:Infeasible|:Unbounded)?$/ \
+        || s == "PASS:Infeasible" || s == "PASS:Unbounded" \
+        || s == "TIMEOUT" || s == "TIMEOUT_OVERRUN" || s == "EXTERNAL_TIMEOUT" \
+        || s == "MAXITER" || s == "ERROR" || s ~ /^SKIP(:integer|:qcqp|:other)?$/ \
+        || s == "PARSE_ERR" || s == "NONCONVEX" || s == "SUBOPTIMAL" \
+        || s == "STALLED" || s == "FEASIBLE_POINT" \
+        || s == "NONCONVEX_LOCAL" || s == "NONCONVEX_GLOBAL" \
+        || s == "NOT_SUPPORTED" \
+        || s == "KKT_FAIL" || s == "OBJ_MISMATCH" \
+        || s == "PFEAS_FAIL" || s == "DFEAS_FAIL" \
+        || s ~ /^FAIL(:[A-Za-z]+)?$/
+  }
+  function is_pass(s) {
+    return s ~ /^PASS(:Infeasible|:Unbounded)?$/
+  }
+  /^(PARSE_|SOLVE_)/ { next }
+  {
+    name = $1
+    status = ""
+    note_start = 0
+    if (NF >= 4 && is_status($4)) {
+      status = $4
+      note_start = 6
+    } else if (NF >= 2 && is_status($2)) {
+      status = $2
+      note_start = 3
+    } else {
+      next
+    }
+    note = ""
+    if (!is_pass(status) && note_start > 0 && NF >= note_start) {
+      note = $note_start
+      for (j = note_start + 1; j <= NF; j++) note = note " " $j
+    }
+    print $0 > details
+    print status "\t" name "\t" note
+  }
+' "$WORKER_OUTPUT" > "$CATEGORY_FILE"
+
+# qps_benchmark の TIMEOUT 合計から期限超過後の Optimal を切り分ける。
+TOTAL_OVERRUN=$(awk '$1 == "TIMEOUT_OVERRUN" {n++} END {print n+0}' "$CATEGORY_FILE")
+TOTAL_TIMEOUT=$(( TOTAL_TIMEOUT - TOTAL_OVERRUN ))
+DETAIL_COUNT=$(wc -l < "$PROBLEM_DETAIL_FILE")
+if (( DETAIL_COUNT != TOTAL_PROBLEMS )); then
+  echo "警告: 問題別詳細($DETAIL_COUNT) ≠ TOTAL($TOTAL_PROBLEMS)" >&2
+fi
 
 # 結果を出力ファイルとstdoutに書き込み
 {
@@ -482,6 +525,7 @@ done
   printf "  PASS:Infeasible:   %d\n" "$TOTAL_PASS_INFEASIBLE"
   printf "  PASS:Unbounded:    %d\n" "$TOTAL_PASS_UNBOUNDED"
   printf "  TIMEOUT:           %d\n" "$TOTAL_TIMEOUT"
+  printf "  TIMEOUT_OVERRUN:   %d\n" "$TOTAL_OVERRUN"
   printf "  EXTERNAL_TIMEOUT:  %d\n" "$TOTAL_EXTERNAL_TIMEOUT"
   printf "  FAIL:              %d\n" "$TOTAL_FAIL"
   printf "  DFEAS_FAIL:        %d\n" "$TOTAL_DFEAS_FAIL"
@@ -509,51 +553,7 @@ done
   echo ""
   echo "=== カテゴリ別 問題名一覧 ==="
   if [[ -s "$PROBLEM_DETAIL_FILE" ]]; then
-    # 各 detail 行から (STATUS, NAME, NOTE) を抽出してカテゴリ毎に列挙。
-    # bench binary 行: $1=NAME $2=ROWS $3=COLS $4=STATUS $5=TIME $6..=NOTE
-    # 外部 timeout fallback 行: $1=NAME $2=EXTERNAL_TIMEOUT $3..=NOTE
-    # STATUS 判定は keyword set で行う (token を fuzzy 一致させると "solver" 等を
-    # 誤って status と認識する事故が起きるため)。
-    # NOTE は PASS 系では冗長 (ipm metrics は 詳細 block 側で見れば良い) なので省略。
-    awk '
-      function is_status(s) {
-        return s == "PASS" || s == "CHECKED[no_ref]" \
-            || s == "PASS:Infeasible" || s == "PASS:Unbounded" \
-            || s == "TIMEOUT" || s == "EXTERNAL_TIMEOUT" \
-            || s == "MAXITER" || s == "ERROR" || s == "SKIP" \
-            || s == "PARSE_ERR" || s == "NONCONVEX" || s == "SUBOPTIMAL" \
-            || s == "STALLED" || s == "FEASIBLE_POINT" \
-            || s == "NONCONVEX_LOCAL" || s == "NONCONVEX_GLOBAL" \
-            || s == "NOT_SUPPORTED" \
-            || s == "KKT_FAIL" || s == "OBJ_MISMATCH" \
-            || s == "PFEAS_FAIL" || s == "DFEAS_FAIL" \
-            || s ~ /^FAIL(:[A-Za-z]+)?$/
-      }
-      function is_pass(s) {
-        return s ~ /^PASS(:Infeasible|:Unbounded)?$/
-      }
-      {
-        name = $1
-        status = ""
-        note_start = 0
-        if (NF >= 4 && is_status($4)) {
-          status = $4
-          note_start = 6
-        } else if (NF >= 2 && is_status($2)) {
-          status = $2
-          note_start = 3
-        } else {
-          next
-        }
-        note = ""
-        if (!is_pass(status) && note_start > 0 && NF >= note_start) {
-          note = $note_start
-          for (j = note_start + 1; j <= NF; j++) note = note " " $j
-        }
-        print status "\t" name "\t" note
-      }
-    ' "$PROBLEM_DETAIL_FILE" \
-    | sort -t $'\t' -k1,1 -k2,2 \
+    sort -t $'\t' -k1,1 -k2,2 "$CATEGORY_FILE" \
     | awk -F'\t' '
       # sort 済 stream → 連続する同 status を group としてまとめる
       # (BSD awk の asorti 非依存)
@@ -582,7 +582,7 @@ done
 
 # TOTAL整合性チェック
 CATEGORY_SUM=$(( TOTAL_PASS + TOTAL_CHECKED_NO_REF + TOTAL_PASS_INFEASIBLE + TOTAL_PASS_UNBOUNDED + \
-  TOTAL_TIMEOUT + TOTAL_EXTERNAL_TIMEOUT + TOTAL_FAIL + \
+  TOTAL_TIMEOUT + TOTAL_OVERRUN + TOTAL_EXTERNAL_TIMEOUT + TOTAL_FAIL + \
   TOTAL_DFEAS_FAIL + TOTAL_PFEAS_FAIL + TOTAL_OBJ_MISMATCH + TOTAL_KKT_FAIL + TOTAL_NONCONVEX + \
   TOTAL_NONCONVEX_LOCAL + TOTAL_NONCONVEX_GLOBAL + \
   TOTAL_SUBOPTIMAL + TOTAL_STALLED + TOTAL_FEASIBLE_POINT + TOTAL_NOT_SUPPORTED + TOTAL_MAXITER + TOTAL_ERROR + TOTAL_SKIP ))

@@ -388,6 +388,43 @@ else
 fi
 
 # ---------------------------------------------------------------
+echo "=== Test 5: 遅延 Optimal と通常 timeout の内訳 ==="
+cat > "$FAKE_SOLVER_ROOT/scripts/solver_bench.sh" <<'SOL'
+prob=$(basename "$2"/*.qps .qps)
+status=TIMEOUT_OVERRUN
+[[ "$prob" == p1 ]] && status=TIMEOUT
+echo "$prob 3 4 $status 3.456 [ipm] reason=limit"
+echo "    TIMEOUT: 1"
+echo "    TOTAL: 1"
+SOL
+OUT="$TMP_ROOT/t5.out"
+SOLVER_DIR="$FAKE_SOLVER_ROOT" bash "$FAKE_BENCH" --data-dir "$DATA_DIR" \
+  --timeout 1 --jobs 3 --output "$OUT" >"$TMP_ROOT/t5.log" 2>&1
+assert_eq "$?" 0 "timeout は外部停止と区別"
+assert_eq "$(awk '$1=="TIMEOUT:" {print $2}' "$OUT")" 1 "通常 timeout の件数"
+assert_eq "$(awk '$1=="TIMEOUT_OVERRUN:" {print $2}' "$OUT")" 2 "超過の件数"
+assert_eq "$(awk '$1=="TOTAL:" {print $2}' "$OUT")" 3 "超過を二重計上しない"
+assert_eq "$(awk '$4=="TIMEOUT_OVERRUN" {print $1}' "$OUT")" $'p2\np3' "詳細行の超過問題名"
+assert_contains "$(cat "$OUT")" 'TIMEOUT_OVERRUN (2):' "カテゴリ内訳"
+assert_eq "$(awk '/TIMEOUT_OVERRUN \(2\):/{f=1;next} f&&NF{print $1}' "$OUT")" $'p2\np3' "カテゴリの超過問題名"
+PYTHONPATH="$SCRIPT_DIR" python3 - "$OUT" <<'PY'
+from pathlib import Path
+import sys
+from gen_miss_manifest import classify, parse_log
+from compare_solvers.compare import parse_bench_parallel_txt
+_, rows = parse_log(Path(sys.argv[1]))
+expected = ["TIMEOUT", "TIMEOUT_OVERRUN", "TIMEOUT_OVERRUN"]
+assert [r["status"] for r in rows] == expected
+assert all(classify(s) == "timeout" for s in expected)
+assert [r["status"] for r in parse_bench_parallel_txt(sys.argv[1]).values()] == expected
+PY
+assert_eq "$?" 0 "miss manifest・他ソルバ比較も全行を保持"
+
+echo 'echo "    PASS: 1"; echo "    TOTAL: 1"' > "$FAKE_SOLVER_ROOT/scripts/solver_bench.sh"
+SOLVER_DIR="$FAKE_SOLVER_ROOT" bash "$FAKE_BENCH" --data-dir "$DATA_DIR" \
+  --timeout 1 --jobs 3 --output "$OUT" >"$TMP_ROOT/missing.log" 2>&1
+assert_contains "$(cat "$TMP_ROOT/missing.log")" '問題別詳細(0) ≠ TOTAL(3)' "欠落を検出"
+
 echo ""
 echo "=== Result: PASS=$PASS FAIL=$FAIL ==="
 [[ $FAIL -eq 0 ]] || exit 1

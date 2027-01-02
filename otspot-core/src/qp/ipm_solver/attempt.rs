@@ -1114,8 +1114,10 @@ fn solve_ipm_with_runner(
     let t_final = Instant::now();
     // Ruiz 歪みで偽陽性した LocallyOptimal を、元問題 Q の Gershgorin PSD 判定で打ち消す。
     if outcome.is_locally_optimal {
-        let ic = crate::qp::ipm_core::kkt::compute_inertia_correction(&problem.q);
-        if ic == 0.0 {
+        opts.deadline = total_deadline;
+        if crate::qp::ipm_core::kkt::compute_inertia_correction_with_stop(&problem.q, &opts)
+            == Some(0.0)
+        {
             outcome.is_locally_optimal = false;
         }
     }
