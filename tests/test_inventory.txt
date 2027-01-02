@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4018 testcases, 45 ignored
+# totals: 4027 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -1715,6 +1715,9 @@ otspot-core	qp::ipm_solver::core::postsolve_dual::recovery_stall_gate_tests::rea
 otspot-core	qp::ipm_solver::core::postsolve_krylov_gate_tests::krylov_gate_uses_post_refine_pass_state	active
 otspot-core	qp::ipm_solver::core::recompute_objective_tests::recompute_objective_panics_on_dimension_mismatch	active
 otspot-core	qp::ipm_solver::core::structural_verification_tests::opposite_proof_bits_cannot_certify_a_structural_claim_or_forward_a_ray	active
+otspot-core	qp::ipm_solver::core::working_set::tests::homogeneous_chain_rerounds_without_moving_earlier_pivots	active
+otspot-core	qp::ipm_solver::core::working_set::tests::original_ge_sign_and_transactional_failure	active
+otspot-core	qp::ipm_solver::core::working_set::tests::releases_lower_bound_then_stops_at_upper	active
 otspot-core	qp::ipm_solver::kkt::tests::bound_violation_nan_x_returns_infinity	active
 otspot-core	qp::ipm_solver::kkt::tests::complementarity_componentwise_rel_maps_fixed_omitted_bound_duals	active
 otspot-core	qp::ipm_solver::kkt::tests::complementarity_residual_rel_panics_on_dimension_mismatch	active
@@ -1843,6 +1846,7 @@ otspot-core	qp::postsolve::refine::lsq::tests::refine_dual_lsq_does_not_skip_emp
 otspot-core	qp::postsolve::refine::lsq::tests::refine_dual_lsq_improves_on_multi_pattern_well_conditioned	active
 otspot-core	qp::postsolve::refine::lsq::tests::refine_dual_lsq_keeps_y_when_already_optimal	active
 otspot-core	qp::postsolve::refine::lsq::tests::refine_dual_lsq_skips_when_marked_eliminated	active
+otspot-core	qp::postsolve::refine::primal_lsq::tests::project_equality_from_below	active
 otspot-core	qp::postsolve::refine::worst_active::tests::dense_cluster_cap_rejects_nonlocal_worst_active_blocks	active
 otspot-core	qp::postsolve::tests::projected_qp_postsolve_skips_unaffordable_correction_without_leaking	active
 otspot-core	qp::problem::tests::csc_accessor_returns_correct_data	active
@@ -3996,6 +4000,11 @@ otspot::qp_minimal_scaling	scl3_nearly_zero_q_above_threshold	active
 otspot::qp_minimal_scaling	scl4_large_q_with_equality	active
 otspot::qp_minimal_scaling	scl5_q_offdiagonal_full_storage	active
 otspot::qp_minimal_scaling	scl6_q_upper_only_violates_input_contract	active
+otspot::qp_postsolve_polish	active_lower_bound_aug2dcqp	active
+otspot::qp_postsolve_polish	cancellation_in_active_rows_stadat1	active
+otspot::qp_postsolve_polish	indefinite_values_remains_local	active
+otspot::qp_postsolve_polish	large_row_duals_qpcboei2	active
+otspot::qp_postsolve_polish	preserve_mapped_certificate_qshell	active
 otspot::qp_qforplan_unbounded_verification	qforplan_eps_1e_6_stays_optimal	active
 otspot::qp_qforplan_unbounded_verification	qforplan_eps_1e_8_must_not_report_false_unbounded	active
 otspot::qp_ray_certificate_payload	certified_infeasible_carries_no_ray_payload	active

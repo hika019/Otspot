@@ -4,6 +4,73 @@ use crate::qp::kkt_resid;
 use crate::qp::problem::QpProblem;
 use crate::qp::FX_TOL;
 
+fn projection_bounds(problem: &QpProblem, qx: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = problem.num_vars;
+    let m = problem.num_constraints;
+    let mut proj_lower = vec![f64::NEG_INFINITY; m];
+    let mut proj_upper = vec![f64::INFINITY; m];
+    for (i, ct) in problem.constraint_types.iter().enumerate() {
+        match ct {
+            crate::problem::ConstraintType::Le => proj_lower[i] = 0.0,
+            crate::problem::ConstraintType::Ge => proj_upper[i] = 0.0,
+            crate::problem::ConstraintType::Eq => {}
+        }
+    }
+    for j in 0..n {
+        let cs = problem.a.col_ptr()[j];
+        let ce = problem.a.col_ptr()[j + 1];
+        if ce - cs != 1 {
+            continue;
+        }
+        let row = problem.a.row_ind()[cs];
+        let aij = problem.a.values()[cs];
+        if !aij.is_finite() || aij == 0.0 {
+            continue;
+        }
+        let (lb, ub) = problem.bounds[j];
+        let lb_finite = lb.is_finite();
+        let ub_finite = ub.is_finite();
+        if lb_finite && ub_finite && (lb - ub).abs() < FX_TOL {
+            continue;
+        }
+        let rhs = -(qx[j] + problem.c[j]) / aij;
+        if !rhs.is_finite() {
+            continue;
+        }
+        match (lb_finite, ub_finite) {
+            (true, false) => {
+                if aij > 0.0 {
+                    proj_lower[row] = proj_lower[row].max(rhs);
+                } else {
+                    proj_upper[row] = proj_upper[row].min(rhs);
+                }
+            }
+            (false, true) => {
+                if aij > 0.0 {
+                    proj_upper[row] = proj_upper[row].min(rhs);
+                } else {
+                    proj_lower[row] = proj_lower[row].max(rhs);
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..m {
+        if proj_lower[i] > proj_upper[i] {
+            let (lo, hi) = match problem.constraint_types[i] {
+                crate::problem::ConstraintType::Le => (0.0, f64::INFINITY),
+                crate::problem::ConstraintType::Ge => (f64::NEG_INFINITY, 0.0),
+                crate::problem::ConstraintType::Eq => (f64::NEG_INFINITY, f64::INFINITY),
+            };
+            proj_lower[i] = lo;
+            proj_upper[i] = hi;
+        }
+    }
+
+    (proj_lower, proj_upper)
+}
+
+#[cfg(test)]
 pub(crate) fn refine_dual_projected_gradient(
     problem: &QpProblem,
     result: &mut crate::problem::SolverResult,
@@ -11,7 +78,21 @@ pub(crate) fn refine_dual_projected_gradient(
     deadline: Option<std::time::Instant>,
     threads: usize,
 ) {
-    use twofloat::TwoFloat;
+    if result.solution.len() != problem.num_vars {
+        return;
+    }
+    let qx = crate::qp::postsolve::FixedQx::new(problem, &result.solution);
+    refine_dual_projected_gradient_at(&qx, problem, result, eliminated_cols, deadline, threads)
+}
+
+pub(crate) fn refine_dual_projected_gradient_at(
+    fixed: &crate::qp::postsolve::FixedQx,
+    problem: &QpProblem,
+    result: &mut crate::problem::SolverResult,
+    eliminated_cols: &[bool],
+    deadline: Option<std::time::Instant>,
+    threads: usize,
+) {
     // 診断: PG 修正の呼び出し回数 (1 呼出 = Cauchy step 1 走査)。
     crate::qp::diagnostics::record_postsolve_iteration(|c| &mut c.postsolve_pg_iterations);
     let n = problem.num_vars;
@@ -38,15 +119,7 @@ pub(crate) fn refine_dual_projected_gradient(
     // ゲート不発 (threads<=1 / nnz 閾値未満) は本体を直接呼ぶ — rayon を
     // 経由しない逐次経路は完全に不変。
     let mut body = || {
-        let zero_dd = TwoFloat::from(0.0);
-        let mut qx_dd: Vec<TwoFloat> = vec![zero_dd; n];
-        for col in 0..n {
-            let xv = result.solution[col];
-            for k in problem.q.col_ptr()[col]..problem.q.col_ptr()[col + 1] {
-                qx_dd[problem.q.row_ind()[k]] += TwoFloat::new_mul(problem.q.values()[k], xv);
-            }
-        }
-        let qx: Vec<f64> = qx_dd.iter().map(|&v| f64::from(v)).collect();
+        let qx = &fixed.rounded;
         let bound_contrib = kkt_resid::bound_contrib(&problem.bounds, &result.bound_duals);
         let target: Vec<f64> = (0..n)
             .map(|j| -(qx[j] + problem.c[j] + bound_contrib[j]))
@@ -78,74 +151,8 @@ pub(crate) fn refine_dual_projected_gradient(
             obj
         };
 
-        let mut proj_lower = vec![f64::NEG_INFINITY; m];
-        let mut proj_upper = vec![f64::INFINITY; m];
-        for (i, ct) in problem.constraint_types.iter().enumerate() {
-            match ct {
-                crate::problem::ConstraintType::Le => proj_lower[i] = 0.0,
-                crate::problem::ConstraintType::Ge => proj_upper[i] = 0.0,
-                crate::problem::ConstraintType::Eq => {}
-            }
-        }
-        for j in 0..n {
-            let cs = problem.a.col_ptr()[j];
-            let ce = problem.a.col_ptr()[j + 1];
-            if ce - cs != 1 {
-                continue;
-            }
-            let row = problem.a.row_ind()[cs];
-            let aij = problem.a.values()[cs];
-            if !aij.is_finite() || aij == 0.0 {
-                continue;
-            }
-            let (lb, ub) = problem.bounds[j];
-            let lb_finite = lb.is_finite();
-            let ub_finite = ub.is_finite();
-            if lb_finite && ub_finite && (lb - ub).abs() < FX_TOL {
-                continue;
-            }
-            let rhs = -(qx[j] + problem.c[j]) / aij;
-            if !rhs.is_finite() {
-                continue;
-            }
-            match (lb_finite, ub_finite) {
-                (true, false) => {
-                    if aij > 0.0 {
-                        proj_lower[row] = proj_lower[row].max(rhs);
-                    } else {
-                        proj_upper[row] = proj_upper[row].min(rhs);
-                    }
-                }
-                (false, true) => {
-                    if aij > 0.0 {
-                        proj_upper[row] = proj_upper[row].min(rhs);
-                    } else {
-                        proj_lower[row] = proj_lower[row].max(rhs);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for i in 0..m {
-            if proj_lower[i] > proj_upper[i] {
-                let (lo, hi) = match problem.constraint_types[i] {
-                    crate::problem::ConstraintType::Le => (0.0, f64::INFINITY),
-                    crate::problem::ConstraintType::Ge => (f64::NEG_INFINITY, 0.0),
-                    crate::problem::ConstraintType::Eq => (f64::NEG_INFINITY, f64::INFINITY),
-                };
-                proj_lower[i] = lo;
-                proj_upper[i] = hi;
-            }
-        }
-
+        let (proj_lower, proj_upper) = projection_bounds(problem, qx);
         let project_feasible = |y: &mut [f64]| {
-            for (i, ct) in problem.constraint_types.iter().enumerate() {
-                match ct {
-                    crate::problem::ConstraintType::Le => y[i] = y[i].max(0.0),
-                    crate::problem::ConstraintType::Ge => y[i] = y[i].min(0.0),
-                    crate::problem::ConstraintType::Eq => {}
-                }
-            }
             for i in 0..m {
                 y[i] = y[i].clamp(proj_lower[i], proj_upper[i]);
             }
@@ -216,19 +223,10 @@ pub(crate) fn refine_dual_projected_gradient(
                     &grad,
                     &mut ws_aty_grad,
                     plan,
-                )
-                .expect(
-                    "a.nrows() == grad.len() and a.ncols() == ws_aty_grad.len(): grad is \
-                 always the output of a.mat_vec_mul(..), whose length is unconditionally \
-                 a.nrows(), and ws_aty_grad is sized n == a.ncols() by construction",
                 ),
-                None => otspot_num::sparse::mat_t_vec_mul_into(&problem.a, &grad, &mut ws_aty_grad)
-                    .expect(
-                        "a.nrows() == grad.len() and a.ncols() == ws_aty_grad.len(): grad is \
-                     always the output of a.mat_vec_mul(..), whose length is unconditionally \
-                     a.nrows(), and ws_aty_grad is sized n == a.ncols() by construction",
-                    ),
+                None => otspot_num::sparse::mat_t_vec_mul_into(&problem.a, &grad, &mut ws_aty_grad),
             }
+            .expect("gradient and workspace match A");
             let curvature = ws_aty_grad.iter().map(|v| v * v).sum::<f64>();
             if !curvature.is_finite() || curvature < PG_CURV_FLOOR {
                 break;
@@ -276,8 +274,6 @@ pub(crate) fn refine_dual_projected_gradient(
             prev_obj = obj_curr;
         }
 
-        let mut tmp = result.clone();
-        tmp.dual_solution = y_best;
         let view = crate::qp::ipm_solver::outcome::ProblemView {
             q: &problem.q,
             a: &problem.a,
@@ -287,20 +283,12 @@ pub(crate) fn refine_dual_projected_gradient(
             constraint_types: &problem.constraint_types,
             eliminated_cols,
         };
-        let pre = crate::qp::ipm_solver::kkt::kkt_residual_rel(
-            &view,
-            &result.solution,
-            &result.dual_solution,
-            &result.bound_duals,
-        );
-        let post = crate::qp::ipm_solver::kkt::kkt_residual_rel(
-            &view,
-            &tmp.solution,
-            &tmp.dual_solution,
-            &tmp.bound_duals,
-        );
+        use crate::qp::ipm_solver::kkt::stationarity_given_qx;
+        let pre =
+            stationarity_given_qx(&view, &fixed.dd, &result.dual_solution, &result.bound_duals);
+        let post = stationarity_given_qx(&view, &fixed.dd, &y_best, &result.bound_duals);
         if post < pre {
-            result.dual_solution = tmp.dual_solution;
+            result.dual_solution = y_best;
         }
     };
     match &aty_plan {

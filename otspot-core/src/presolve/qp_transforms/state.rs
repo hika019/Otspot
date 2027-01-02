@@ -24,11 +24,9 @@ pub(crate) enum QpPostsolveStep {
         val: f64,
     },
     /// Singleton Le/Ge row `A[i,j]·x[j] ≤/≥ b[i]` absorbed into variable bounds.
-    /// `ct` is Le or Ge for dual sign recovery.
     SingletonIneqToBound {
         row: usize,
         col: usize,
-        ct: crate::problem::ConstraintType,
     },
     EmptyCol {
         idx: usize,

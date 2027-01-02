@@ -1,13 +1,12 @@
 //! bound dual (z) の postsolve 系操作。
 //!
 //! - reduced → orig 空間への展開 (`remap_bound_duals_to_orig`)
-//! - singleton 列の停留性から導出される y 区間への射影 (`project_duals_from_singleton_columns`)
+//! - singleton 列の停留性から導出される y 区間への射影 (`project_duals_at`)
 //! - 明確 slack ある不等式行の dual を 0 にする (`zero_inactive_inequality_duals`)
 
 use crate::problem::SolverResult;
 use crate::qp::postsolve::dual_recovery::{
-    compute_dual_recovery_row_activity, compute_dual_recovery_row_bounds,
-    dual_recovery_row_slack_tol,
+    compute_dual_recovery_row_activity, dual_recovery_row_slack_tol,
 };
 use crate::qp::problem::QpProblem;
 use crate::tolerances::SLACK_TOL_REL;
@@ -94,10 +93,21 @@ pub(crate) fn remap_bound_duals_to_orig(
 
 /// singleton column の停留性から row dual の feasible interval を作り、現在 y を射影する。
 /// unconstrained LSQ refine では one-sided bound 列で「非負 z で補正不能な y」が出るのを補正。
+#[cfg(test)]
 pub(crate) fn project_duals_from_singleton_columns(problem: &QpProblem, result: &mut SolverResult) {
-    let Some((lower, upper)) = compute_dual_recovery_row_bounds(problem, &result.solution) else {
+    if result.solution.len() != problem.num_vars {
         return;
-    };
+    }
+    let fixed = super::FixedQx::new(problem, &result.solution);
+    project_duals_at(&fixed, problem, result);
+}
+
+pub(crate) fn project_duals_at(
+    fixed: &super::FixedQx,
+    problem: &QpProblem,
+    result: &mut SolverResult,
+) {
+    let (lower, upper) = fixed.row_bounds(problem, &result.solution);
     if result.dual_solution.len() != problem.num_constraints {
         return;
     }

@@ -8,6 +8,12 @@ mod compute_lsq;
 mod dual_ir;
 mod loop_;
 
+#[cfg(test)]
 pub(crate) use compute_lsq::compute_lsq_dual_y;
+pub(crate) use compute_lsq::compute_lsq_dual_y_at;
+#[cfg(test)]
 pub(crate) use dual_ir::try_dual_only_ir;
+pub(crate) use dual_ir::try_dual_only_ir_at;
+#[cfg(test)]
 pub(crate) use loop_::run_dual_recovery_postprocess;
+pub(crate) use loop_::run_dual_recovery_postprocess_at;

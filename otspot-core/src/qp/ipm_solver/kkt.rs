@@ -14,15 +14,25 @@ use crate::tolerances::{any_nonfinite, FX_TOL};
 /// - linear-only var (A 空 / Q 非空 / c≠0) は skip されず stationarity 露出維持。
 /// - LP-style 完全孤立 var (A 空 / Q 空) のみ skip し cancellation noise 抑制。
 pub fn kkt_residual_rel(prob: &ProblemView, x: &[f64], y: &[f64], z: &[f64]) -> f64 {
-    use twofloat::TwoFloat;
     let n = prob.bounds.len();
     if x.len() != n {
         return f64::INFINITY;
     }
+    let qx_dd = dd_impl::qx(prob.q, x);
+    stationarity_given_qx(prob, &qx_dd, y, z)
+}
+
+pub(crate) fn stationarity_given_qx(
+    prob: &ProblemView,
+    qx_dd: &[twofloat::TwoFloat],
+    y: &[f64],
+    z: &[f64],
+) -> f64 {
+    use twofloat::TwoFloat;
+    let n = prob.bounds.len();
     if !kkt_resid::bound_duals_valid_for_residual(prob.bounds, z) {
         return f64::INFINITY;
     }
-    let qx_dd = dd_impl::qx(prob.q, x);
     let aty_dd = dd_impl::aty(prob.a, y, n);
     let bound_contrib = kkt_resid::bound_contrib(prob.bounds, z);
     let use_elim_mask = prob.eliminated_cols.len() == n;
