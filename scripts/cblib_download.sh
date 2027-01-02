@@ -54,7 +54,7 @@ skip=0
 fail=0
 fail_ids=()
 
-BASE_URL="http://cblib.zib.de/download/all"
+BASE_URL="https://cblib.zib.de/download/all"
 
 for instance in "${ALL_INSTANCES[@]}"; do
   # Extract base name without .gz extension
@@ -67,7 +67,7 @@ for instance in "${ALL_INSTANCES[@]}"; do
   fi
 
   tmp_gz=$(mktemp --suffix=.gz)
-  if curl -fsSL "$BASE_URL/$instance" -o "$tmp_gz"; then
+  if curl -fsSL --retry 3 "$BASE_URL/$instance" -o "$tmp_gz"; then
     # Extract .gz to target location
     if gunzip -c "$tmp_gz" > "$out" 2>/dev/null; then
       ok=$((ok + 1))

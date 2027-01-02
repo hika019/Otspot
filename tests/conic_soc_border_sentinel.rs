@@ -39,7 +39,7 @@ fn assert_cone_feasible(problem: &ConicProblem, x: &[f64]) {
     }
     let gx = problem.g.mat_vec_mul(x).expect("G x");
     let s: Vec<f64> = problem.h.iter().zip(&gx).map(|(h, g)| h - g).collect();
-    let ConeSpec { l, soc } = &problem.cone;
+    let ConeSpec { l, soc, .. } = &problem.cone;
     for (i, &si) in s[..*l].iter().enumerate() {
         assert!(si >= -FEAS_SLACK, "orthant row {i}: {si}");
     }

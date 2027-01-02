@@ -1,5 +1,5 @@
-//! Jordan-algebra operations and Nesterov--Todd scaling for the cone
-//! `K = R_+^l x Q_{m_1} x ... x Q_{m_k}`.
+//! Scaling and membership for the product cone. Orthant and SOC blocks
+//! use Jordan products. EXP and PSD blocks use dense local metrics.
 
 use super::ConeSpec;
 
@@ -14,6 +14,7 @@ pub(super) struct Blocks {
     pub l: usize,
     pub soc: Vec<usize>,
     offs: Vec<usize>,
+    pub extra: Vec<(std::ops::Range<usize>, super::ConeBlock)>,
 }
 
 impl Blocks {
@@ -24,10 +25,52 @@ impl Blocks {
             offs.push(o);
             o += d;
         }
+        let extra = cone
+            .extra
+            .iter()
+            .map(|&kind| {
+                let start = o;
+                o += kind.dim().expect("validated order");
+                (start..o, kind)
+            })
+            .collect();
         Blocks {
+            extra,
             l: cone.l,
             soc: cone.soc.clone(),
             offs,
+        }
+    }
+
+    /// Dense upper triangle storage in the KKT assembly.
+    pub(super) fn reserve_dense(
+        &self,
+        ctx: &otspot_num::SolveContext,
+    ) -> Result<Option<otspot_num::MemoryLease>, crate::problem::SolveStatus> {
+        use crate::problem::SolveStatus;
+        let bytes = self
+            .extra
+            .iter()
+            .try_fold(0usize, |sum, (r, _)| {
+                let entries = r.len().checked_mul(r.len().checked_add(1)?)? / 2;
+                sum.checked_add(entries.checked_mul(std::mem::size_of::<(
+                    usize,
+                    f64,
+                    Option<usize>,
+                )>())?)
+            })
+            .ok_or(SolveStatus::ResourceExhausted)?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        ctx.try_reserve_memory(bytes)
+            .map(Some)
+            .map_err(SolveStatus::from_stop_reason)
+    }
+
+    pub(super) fn start_dense(&self, s: &mut [f64], z: &mut [f64]) {
+        for (range, k) in &self.extra {
+            k.start(&mut s[range.clone()], &mut z[range.clone()]);
         }
     }
 
@@ -37,7 +80,9 @@ impl Blocks {
     }
 
     pub fn dim(&self) -> usize {
-        self.l + self.soc.iter().sum::<usize>()
+        self.extra
+            .last()
+            .map_or_else(|| self.l + self.soc.iter().sum::<usize>(), |x| x.0.end)
     }
 
     /// Number of border auxiliary pairs (one `aux_u` + one `aux_v` per
@@ -47,14 +92,12 @@ impl Blocks {
     }
 }
 
-/// Approximate membership `v ∈ K` (self-dual, so also `v ∈ K*`): orthant
-/// components `>= -tol` and each SOC block `v0 >= ||v_rest|| - tol`.
-///
-/// NaN-safe by construction: every comparison is written as witness of
-/// membership (`!(v >= t)`), so NaN/overflowed slack rejects instead of
-/// passing (`misocp.rs::conic_feasible` / `equil` / `ipm` certificates all
-/// route through here).
+/// Approximate primal cone membership, including non-self-dual EXP blocks.
 pub(super) fn in_cone(blk: &Blocks, v: &[f64], tol: f64) -> bool {
+    check_cone(blk, v, tol, false)
+}
+
+pub(super) fn check_cone(blk: &Blocks, v: &[f64], tol: f64, dual: bool) -> bool {
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if v[..blk.l].iter().any(|&vi| !(vi >= -tol)) {
         return false;
@@ -69,10 +112,12 @@ pub(super) fn in_cone(blk: &Blocks, v: &[f64], tol: f64) -> bool {
         }
         off += d;
     }
-    true
+    blk.extra
+        .iter()
+        .all(|(range, k)| k.contains(&v[range.clone()], dual, tol))
 }
 
-/// Cone identity `e` (ones on the orthant, `(1,0,...,0)` per SOC).
+/// Jordan identity for the orthant and SOC rows. Dense rows start separately.
 pub(super) fn identity(blk: &Blocks) -> Vec<f64> {
     let mut e = vec![0.0; blk.dim()];
     for v in e.iter_mut().take(blk.l) {
@@ -184,6 +229,14 @@ pub(super) fn max_step(blk: &Blocks, w: &[f64], dw: &[f64], cap: f64) -> f64 {
         }
     }
     alpha.max(0.0)
+}
+
+pub(super) fn fraction_step(blk: &Blocks, v: &[f64], dv: &[f64], dual: bool, cap: f64) -> f64 {
+    let mut step = max_step(blk, v, dv, cap);
+    for (range, k) in &blk.extra {
+        step = k.step(&v[range.clone()], &dv[range.clone()], dual, step);
+    }
+    step
 }
 
 /// First-exit step of one SOC block: the smallest `t >= 0` with
@@ -349,6 +402,7 @@ fn first_exit_step(a: f64, b: f64, c: f64) -> Option<f64> {
 /// `n+2` per quadratic term) stays `O(d)`, independent of the KKT
 /// system's own sparsity (see `kkt`).
 pub(super) struct Scaling {
+    pub extra: Vec<super::dense_cone::Scale>,
     l_w: Vec<f64>,
     l_winv: Vec<f64>,
     soc: Vec<SocScale>,
@@ -363,6 +417,17 @@ struct SocScale {
 }
 
 impl Scaling {
+    pub(super) fn scale_dense(&mut self, blk: &Blocks, s: &[f64], z: &[f64]) -> bool {
+        for (r, k) in &blk.extra {
+            let Some(scale) = super::dense_cone::Scale::new(*k, &s[r.clone()], &z[r.clone()])
+            else {
+                return false;
+            };
+            self.extra.push(scale);
+        }
+        true
+    }
+
     pub(super) fn apply_w(&self, blk: &Blocks, v: &[f64]) -> Vec<f64> {
         self.apply(blk, v, false)
     }
@@ -375,6 +440,10 @@ impl Scaling {
     /// SOC mat-vec per block.
     fn apply(&self, blk: &Blocks, v: &[f64], inverse: bool) -> Vec<f64> {
         let mut out = vec![0.0; blk.dim()];
+        // Dense blocks already supply their complementarity RHS in unscaled coordinates.
+        for (range, _) in &blk.extra {
+            out[range.clone()].copy_from_slice(&v[range.clone()]);
+        }
         let l_diag = if inverse { &self.l_winv } else { &self.l_w };
         for i in 0..blk.l {
             out[i] = l_diag[i] * v[i];
@@ -502,7 +571,12 @@ pub(super) fn nt_scaling(blk: &Blocks, s: &[f64], z: &[f64]) -> Scaling {
         }
         soc.push(SocScale { eta, wbar });
     }
-    Scaling { l_w, l_winv, soc }
+    Scaling {
+        l_w,
+        l_winv,
+        soc,
+        extra: vec![],
+    }
 }
 
 /// Jordan determinant `w0^2 - ||w1||^2`, evaluated with the compensated
@@ -662,6 +736,9 @@ impl Scaling {
                 emit((eta * sc.wbar[k]) * SQRT_2);
             }
             emit(eta * SQRT_2);
+        }
+        for scale in &self.extra {
+            scale.emit(&mut emit);
         }
     }
 

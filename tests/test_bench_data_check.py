@@ -158,37 +158,69 @@ def _build_full_fixture_repo(tmp: Path) -> Path:
     return tmp
 
 
+def _build_lp_qp_cblib_fixture_repo(tmp: Path) -> Path:
+    _build_full_fixture_repo(tmp)
+    _populate_suite(
+        tmp, "cblib_socp", 22, ".cbf", "# CBF fixture\r\n\r\nVER\r\n2\r\n",
+        prefix="CBF", csv_rel="data/baseline_objectives/cblib_socp.csv",
+    )
+    return tmp
+
+
 # ---------------------------------------------------------------------------
 # Scoped --check <suite> CLI contract tests
 # ---------------------------------------------------------------------------
 
-def test_63_full_check_all_present_ok():
-    """Full --check passes (exit 0) when all LP + QP suites are populated (even with SS_* opt-gap)."""
+def _run_fixture_check(repo: Path, *args: str) -> tuple[int, str]:
+    # Run next to the fixture's Maros manifest, which the script locates via SCRIPT_DIR.
+    res = subprocess.run(
+        ["bash", str(repo / "scripts" / "download_all_bench_data.sh"), "--check", *args],
+        capture_output=True, text=True,
+    )
+    return res.returncode, res.stdout + res.stderr
+
+
+def test_lp_and_qp_groups_pass_without_cblib_but_full_check_requires_it():
     with tempfile.TemporaryDirectory() as td:
         repo = _build_full_fixture_repo(Path(td))
-        res = subprocess.run(
-            ["bash", str(repo / "scripts" / "download_all_bench_data.sh"), "--check"],
-            capture_output=True, text=True,
-        )
-    out = res.stdout + res.stderr
-    assert res.returncode == 0, f"expected exit 0, got {res.returncode}.\n{out}"
+        for group in ("lp", "qp"):
+            code, out = _run_fixture_check(repo, group)
+            assert code == 0, out
+            assert f"[check:{group}] all ok" in out
+        code, out = _run_fixture_check(repo)
+        assert code == 1, out
+        assert "[missing] data/cblib_socp" in out
+
+
+def test_scoped_cblib_check_catches_corrupted_last_header():
+    with tempfile.TemporaryDirectory() as td:
+        repo = _build_lp_qp_cblib_fixture_repo(Path(td))
+        path = repo / "data/cblib_socp/CBF_022.cbf"
+        path.write_text("<html>404 Not Found</html>\n", encoding="utf-8")
+        code, out = _run_fixture_check(repo, "cblib_socp")
+        assert code == 1, out
+        assert "[smoke-fail]" in out and path.name in out, out
+
+
+def test_full_check_accepts_lp_qp_and_cblib_with_optional_osqp_gap():
+    """Full --check passes (exit 0) when all LP, QP and conic suites are populated (even with SS_* opt-gap)."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = _build_lp_qp_cblib_fixture_repo(Path(td))
+        code, out = _run_fixture_check(repo)
+    assert code == 0, f"expected exit 0, got {code}.\n{out}"
     assert "[check:all] all ok" in out
     assert "opt-gap:32" in out
 
 
-def test_63_full_check_fails_when_any_suite_missing():
+def test_full_check_with_lp_qp_and_cblib_rejects_missing_qp_unbounded():
     """Full --check preserves strictness: missing one suite -> exit 1."""
     with tempfile.TemporaryDirectory() as td:
-        repo = _build_full_fixture_repo(Path(td))
+        repo = _build_lp_qp_cblib_fixture_repo(Path(td))
         for f in (repo / "data" / "qp_unbounded").iterdir():
             f.unlink()
         (repo / "data" / "qp_unbounded").rmdir()
-        res = subprocess.run(
-            ["bash", str(repo / "scripts" / "download_all_bench_data.sh"), "--check"],
-            capture_output=True, text=True,
-        )
-    out = res.stdout + res.stderr
-    assert res.returncode == 1, f"expected exit 1, got {res.returncode}.\n{out}"
+        code, out = _run_fixture_check(repo)
+    assert code == 1, f"expected exit 1, got {code}.\n{out}"
     assert "[missing] data/qp_unbounded" in out
 
 
@@ -424,8 +456,10 @@ def test_qplib_header_record_ignores_plain_trailing_annotations():
 
 if __name__ == "__main__":
     tests = [
-        test_63_full_check_all_present_ok,
-        test_63_full_check_fails_when_any_suite_missing,
+        test_full_check_accepts_lp_qp_and_cblib_with_optional_osqp_gap,
+        test_lp_and_qp_groups_pass_without_cblib_but_full_check_requires_it,
+        test_scoped_cblib_check_catches_corrupted_last_header,
+        test_full_check_with_lp_qp_and_cblib_rejects_missing_qp_unbounded,
         test_63_scoped_check_passes_on_partial_repo_while_full_fails,
         test_63_scoped_check_target_missing_or_empty_fails,
         test_63_unknown_suite_and_invalid_args_exit_2,

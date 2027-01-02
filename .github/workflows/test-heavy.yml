@@ -28,7 +28,7 @@ jobs:
         # (data-requiring な #[ignore] テストは data 欠落で panic する設計)。
         # このゲートはテスト源泉が参照する data/ パスを全数チェックし、欠落を
         # nextest 実行前に読みやすく fail させる。graceful-skip 系
-        # (cblib_socp 等) は warning として可視化される。
+        # (qplib_unsupported 等) は warning として可視化される。
         run: python3 scripts/check_test_data_requirements.py
 
       # この実行で検証・再生成したデータを、全シャードへ同じ内容で渡す。

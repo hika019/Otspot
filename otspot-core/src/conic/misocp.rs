@@ -330,6 +330,7 @@ fn build_relaxation(
         cone: ConeSpec {
             l: new_l,
             soc: base.cone.soc.clone(),
+            extra: base.cone.extra.clone(),
         },
     }
 }
@@ -853,7 +854,11 @@ mod tests {
                 b: vec![],
                 g: csc(&[vec![0., -1.], vec![11., -1.]], 2, 2),
                 h: vec![0., 11. / 8.],
-                cone: ConeSpec { l: 2, soc: vec![] },
+                cone: ConeSpec {
+                    l: 2,
+                    soc: vec![],
+                    extra: vec![],
+                },
             },
             integers: vec![0],
             int_lb: vec![0.],
@@ -882,7 +887,11 @@ mod tests {
                 b: vec![],
                 g: CscMatrix::identity(1),
                 h: vec![1.],
-                cone: ConeSpec { l: 1, soc: vec![] },
+                cone: ConeSpec {
+                    l: 1,
+                    soc: vec![],
+                    extra: vec![],
+                },
             },
             integers: vec![0],
             int_lb: vec![0.],
@@ -908,7 +917,11 @@ mod tests {
                 b: vec![],
                 g: CscMatrix::identity(1),
                 h: vec![2.],
-                cone: ConeSpec { l: 1, soc: vec![] },
+                cone: ConeSpec {
+                    l: 1,
+                    soc: vec![],
+                    extra: vec![],
+                },
             },
             integers: vec![0],
             int_lb: vec![5e-7],
@@ -945,7 +958,11 @@ mod tests {
             b: vec![],
             g: CscMatrix::new(2, 1),
             h: vec![1e6, 1e6 + 0.5],
-            cone: ConeSpec { l: 0, soc: vec![2] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![2],
+                extra: vec![],
+            },
         };
         assert!(conic_feasible(&base, &[0.], 1e-6));
         assert!(!conic_feasible(&base, &[0.], 1e-7));
@@ -960,7 +977,11 @@ mod tests {
             b: vec![3.],
             g: CscMatrix::from_raw_parts(3, 2, vec![0, 2, 3], vec![0, 2, 1], vec![tiny, -tiny, 1.]),
             h: vec![4., 5., 6.],
-            cone: ConeSpec { l: 1, soc: vec![2] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![2],
+                extra: vec![],
+            },
         };
         // Fix x1 = 2 and insert -1 <= x0 <= 4 between the orthant and SOC.
         let node = build_relaxation(&base, &[2., -1.], &[2., 4.], &[1, 0]);
@@ -994,7 +1015,11 @@ mod tests {
             b: vec![0.0],
             g: CscMatrix::from_triplets(&[], &[], &[], 0, 2).unwrap(),
             h: vec![],
-            cone: ConeSpec { l: 0, soc: vec![] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         assert!(
             !conic_feasible(&prob, &[2.0, 2.0], 1e-9),
@@ -1185,6 +1210,7 @@ mod tests {
             cone: ConeSpec {
                 l: new_l,
                 soc: base.cone.soc.clone(),
+                extra: base.cone.extra.clone(),
             },
         }
     }
@@ -1249,7 +1275,11 @@ mod tests {
                     b: vec![2.0],
                     g: csc(&[vec![0.0, 0.0], vec![-1.0, 0.0], vec![0.0, -1.0]], 3, 2),
                     h: vec![1.0, 0.0, 0.0],
-                    cone: ConeSpec { l: 0, soc: vec![3] },
+                    cone: ConeSpec {
+                        l: 0,
+                        soc: vec![3],
+                        extra: vec![],
+                    },
                 },
                 lb: vec![],
                 ub: vec![],
@@ -1263,7 +1293,11 @@ mod tests {
                     b: vec![],
                     g: csc(&[vec![0.0, 0.0], vec![-1.0, 0.0], vec![0.0, -1.0]], 3, 2),
                     h: vec![2.0, 0.0, 0.0],
-                    cone: ConeSpec { l: 0, soc: vec![3] },
+                    cone: ConeSpec {
+                        l: 0,
+                        soc: vec![3],
+                        extra: vec![],
+                    },
                 },
                 lb: vec![0.0, 0.0],
                 ub: vec![2.0, 2.0],
@@ -1286,7 +1320,11 @@ mod tests {
                         3,
                     ),
                     h: vec![5.0, 1.0, 0.0, 0.0],
-                    cone: ConeSpec { l: 1, soc: vec![3] },
+                    cone: ConeSpec {
+                        l: 1,
+                        soc: vec![3],
+                        extra: vec![],
+                    },
                 },
                 lb: vec![0.0, -1.0],
                 ub: vec![4.0, 4.0],
@@ -1300,7 +1338,11 @@ mod tests {
                     b: vec![],
                     g: csc(&[vec![1.0]], 1, 1),
                     h: vec![2.0e10],
-                    cone: ConeSpec { l: 1, soc: vec![] },
+                    cone: ConeSpec {
+                        l: 1,
+                        soc: vec![],
+                        extra: vec![],
+                    },
                 },
                 lb: vec![1.0e10],
                 ub: vec![1.0e10],
@@ -1324,7 +1366,11 @@ mod tests {
                         4,
                     ),
                     h: vec![10.0, 0.0, 0.0, 0.0, 0.0],
-                    cone: ConeSpec { l: 1, soc: vec![4] },
+                    cone: ConeSpec {
+                        l: 1,
+                        soc: vec![4],
+                        extra: vec![],
+                    },
                 },
                 lb: vec![0.0, 3.0, -5.0],
                 ub: vec![7.0, 3.0, 5.0],

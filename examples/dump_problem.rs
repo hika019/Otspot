@@ -187,6 +187,10 @@ fn dump_conic(
     int_lb: &[f64],
     int_ub: &[f64],
 ) {
+    if !problem.cone.extra.is_empty() {
+        eprintln!("the SCIP comparison dump only represents orthant and second-order cones");
+        std::process::exit(1);
+    }
     writeln!(w, "CONIC").unwrap();
     writeln!(w, "{}", problem.n()).unwrap();
     writeln!(w, "{} {} {}", problem.p(), problem.m(), problem.cone.l).unwrap();

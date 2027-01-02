@@ -14,7 +14,7 @@
 #   bash scripts/download_all_bench_data.sh --lp                 # LP のみ取得
 #   bash scripts/download_all_bench_data.sh --qp                 # QP のみ取得
 #   bash scripts/download_all_bench_data.sh --miplib-ext         # MIPLIB 2017 benchmark のみ取得
-#   bash scripts/download_all_bench_data.sh --ci-subset          # CI subset (12 dataset, ~1.2 GiB) のみ取得
+#   bash scripts/download_all_bench_data.sh --ci-subset          # CI subset (13 dataset, ~1.2 GiB) のみ取得
 #   bash scripts/download_all_bench_data.sh --check              # 全 suite 検査 (既存厳格性を維持)
 #   bash scripts/download_all_bench_data.sh --check <suite>      # 対象 suite / group のみ検査
 #   bash scripts/download_all_bench_data.sh --ci-subset --check  # CI subset の確認のみ (--check ci-subset と同等)
@@ -25,7 +25,7 @@
 #           lp_problems_canary, lp_problems_unbounded, maros_meszaros, mpc_qp,
 #           osqp_bench, osqp_bench_extra, osqp_bench_illscaled, qp_dense_a,
 #           qp_infeasible, qp_unbounded, qplib, qplib_nonconvex,
-#           qplib_nonconvex_official, qplib_unsupported, miplib_small, miplib_2017
+#           qplib_nonconvex_official, qplib_unsupported, miplib_small, miplib_2017, cblib_socp
 #
 # 終了コード (--check 系):
 #   0 = 対象 suite の dir 件数 / manifest / header smoke / coverage がすべて正常
@@ -81,6 +81,7 @@ CI_SUBSET_SUITES=(
   qplib_nonconvex
   qplib_nonconvex_official
   qp_dense_a
+  cblib_socp
 )
 
 VALID_SUITES=(
@@ -89,6 +90,7 @@ VALID_SUITES=(
   "${ALL_QP_SUITES[@]}"
   miplib_small
   miplib_2017
+  cblib_socp
 )
 
 usage() {
@@ -389,6 +391,7 @@ check_one_suite_dir() {
     qplib_nonconvex_official) check_dir data/qplib_nonconvex_official 4 4 .qplib ;;
     qplib_unsupported)        check_dir data/qplib_unsupported 6 6 .qplib ;;
     miplib_small)             check_dir data/miplib_small 20 20 .mps ;;
+    cblib_socp)               check_dir data/cblib_socp 22 22 .cbf ;;
     miplib_2017)              check_dir data/miplib_2017 1 1 .mps ;;
     *)
       echo "[error] internal: unhandled suite '$suite'" >&2
@@ -413,6 +416,9 @@ smoke_one_suite() {
       ;;
     qp_dense_a|qp_infeasible|qp_unbounded|qplib|qplib_nonconvex|qplib_nonconvex_official|qplib_unsupported)
       smoke_qplib "data/$suite"
+      ;;
+    cblib_socp)
+      python3 "$SCRIPT_DIR/lib/bench_header_smoke.py" --format cbf --dir "data/$suite"
       ;;
     miplib_small|miplib_2017)
       smoke_mps "data/$suite"
@@ -443,7 +449,7 @@ if [[ "$MODE" == "check" ]]; then
 
   case "$CHECK_TARGET" in
     all)
-      TARGET_SUITES=("${ALL_LP_SUITES[@]}" "${ALL_QP_SUITES[@]}")
+      TARGET_SUITES=("${ALL_LP_SUITES[@]}" "${ALL_QP_SUITES[@]}" cblib_socp)
       OPTIONAL_SMOKE_SUITES=(miplib_small miplib_2017)
       ;;
     lp)
@@ -613,6 +619,10 @@ if [[ "$MODE" == "ci-subset" ]]; then
   run_or_skip data/qplib                41   "bash scripts/qplib_download.sh"
   run_or_skip data/qplib_nonconvex_official 4 "bash scripts/qplib_nonconvex_download.sh"
   run_or_skip data/miplib_small         20   "bash scripts/miplib_small_download.sh"
+fi
+
+if [[ "$MODE" == "all" || "$MODE" == "ci-subset" ]]; then
+  bash scripts/cblib_download.sh
 fi
 
 echo ""

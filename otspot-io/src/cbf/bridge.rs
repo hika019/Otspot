@@ -132,18 +132,20 @@ fn rotate_soc_block(rows: Vec<RawRow>) -> Vec<RawRow> {
     out
 }
 
-/// Builder accumulating the equality system, orthant rows, and SOC blocks
+/// Builder accumulating the equality system, orthant rows, and nonlinear cone blocks
 /// that eventually become a [`ConicProblem`]'s `A`/`G`/`cone`.
 #[derive(Default)]
 struct ConicBuilder {
     eq_rows: Vec<RawRow>,
     orthant_rows: Vec<RawRow>,
     soc_blocks: Vec<Vec<RawRow>>,
+    dense_blocks: Vec<Vec<RawRow>>,
+    extra: Vec<otspot_core::conic::ConeBlock>,
 }
 
 impl ConicBuilder {
     /// Routes one affine expression `A_row x + b_row` (given as `row`) into
-    /// the equality system, orthant block, or a fresh SOC block, per `kind`.
+    /// the equality system, orthant block, or a fresh cone block, per `kind`.
     /// `Free` rows are dropped (they impose no restriction). Returns the
     /// *stored* solver row `(entries, rhs)` (empty for `Free`) so the caller
     /// can record the file-layout dump map (see [`super::dump`]).
@@ -177,11 +179,13 @@ impl ConicBuilder {
                 self.orthant_rows.push(r);
                 out
             }
-            ConeKind::Soc | ConeKind::SocRotated => unreachable!("push_block handles cone rows"),
+            ConeKind::Soc | ConeKind::SocRotated | ConeKind::Exp | ConeKind::Psd(_) => {
+                unreachable!("push_block handles cone rows")
+            }
         }
     }
 
-    /// Routes a whole `Q`/`QR` block (`kind` in `{Soc, SocRotated}`) of rows,
+    /// Routes a nonlinear cone block of rows,
     /// each given as an affine expression `A_row x + b_row`. Returns the
     /// final stored rows (negated, and for `QR` rotated into standard-SOC
     /// coordinates) in block order, for the dump map.
@@ -194,15 +198,26 @@ impl ConicBuilder {
             })
             .collect();
         let final_rows = match kind {
-            ConeKind::Soc => negated,
+            ConeKind::Soc | ConeKind::Exp | ConeKind::Psd(_) => negated,
             ConeKind::SocRotated => rotate_soc_block(negated),
-            _ => unreachable!("push_block only handles Soc/SocRotated"),
+            _ => unreachable!("push_block requires a nonlinear cone"),
         };
         let out = final_rows
             .iter()
             .map(|r| (r.entries.clone(), r.rhs))
             .collect();
-        self.soc_blocks.push(final_rows);
+        use otspot_core::conic::ConeBlock;
+        let block = match kind {
+            ConeKind::Exp => Some(ConeBlock::Exponential),
+            ConeKind::Psd(n) => Some(ConeBlock::Psd(n)),
+            _ => None,
+        };
+        if let Some(k) = block {
+            self.dense_blocks.push(final_rows);
+            self.extra.push(k);
+        } else {
+            self.soc_blocks.push(final_rows);
+        }
         out
     }
 
@@ -238,8 +253,8 @@ impl ConicBuilder {
             h.push(row.rhs);
         }
         let l = h.len();
-        let mut soc = Vec::with_capacity(self.soc_blocks.len());
-        for block in &self.soc_blocks {
+        let soc = self.soc_blocks.iter().map(Vec::len).collect();
+        for block in self.soc_blocks.iter().chain(&self.dense_blocks) {
             for row in block {
                 let r = h.len();
                 for &(c, v) in &row.entries {
@@ -249,7 +264,6 @@ impl ConicBuilder {
                 }
                 h.push(row.rhs);
             }
-            soc.push(block.len());
         }
         let g = CscMatrix::from_triplets(&g_rows, &g_cols, &g_vals, h.len(), n)
             .map_err(|e| CbfError::ParseError(format!("conic matrix: {e}")))?;
@@ -260,7 +274,11 @@ impl ConicBuilder {
             b: b_eq,
             g,
             h,
-            cone: ConeSpec { l, soc },
+            cone: ConeSpec {
+                l,
+                soc,
+                extra: self.extra,
+            },
         })
     }
 }
@@ -290,7 +308,11 @@ fn variable_domain_bounds(n: usize, var_blocks: &[ConeBlock]) -> Result<Vec<(f64
             ConeKind::Lpos => (0.0, f64::INFINITY),
             ConeKind::Lneg => (f64::NEG_INFINITY, 0.0),
             ConeKind::Lzero => (0.0, 0.0),
-            ConeKind::Free | ConeKind::Soc | ConeKind::SocRotated => continue,
+            ConeKind::Free
+            | ConeKind::Soc
+            | ConeKind::SocRotated
+            | ConeKind::Exp
+            | ConeKind::Psd(_) => continue,
         };
         for b in &mut bounds[start..end] {
             *b = bound;
@@ -328,7 +350,11 @@ fn tighten_single_variable_bounds(
                 ConeKind::Lpos => (f64::NEG_INFINITY, boundary),
                 ConeKind::Lneg if val > 0.0 => (f64::NEG_INFINITY, boundary),
                 ConeKind::Lneg => (boundary, f64::INFINITY),
-                ConeKind::Free | ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
+                ConeKind::Free
+                | ConeKind::Soc
+                | ConeKind::SocRotated
+                | ConeKind::Exp
+                | ConeKind::Psd(_) => unreachable!(),
             };
             let (lb, ub) = bounds[col];
             bounds[col] = (lb.max(row_lb), ub.min(row_ub));
@@ -343,7 +369,7 @@ fn try_vec_with<T: Clone>(len: usize, value: T, context: &str) -> Result<Vec<T>,
 
 /// Dump slot for a pushed SOC/QR block row. CON and VAR sections share the
 /// Soc-indexed `s`/`z` convention; `build` documents the layout contract.
-fn soc_dump_slot(
+fn cone_dump_slot(
     kind: ConeKind,
     soc_i: usize,
     g_row: Vec<(usize, f64)>,
@@ -351,10 +377,12 @@ fn soc_dump_slot(
 ) -> crate::cbf::dump::DumpSlot {
     use crate::cbf::dump::{DumpSlot, SlotKind, SlotValue};
     DumpSlot {
-        kind: if kind == ConeKind::Soc {
-            SlotKind::Q
-        } else {
-            SlotKind::Qr
+        kind: match kind {
+            ConeKind::Soc => SlotKind::Q,
+            ConeKind::SocRotated => SlotKind::Qr,
+            ConeKind::Exp => SlotKind::Exp,
+            ConeKind::Psd(_) => SlotKind::Psd,
+            _ => unreachable!(),
         },
         s: SlotValue::Soc(soc_i),
         z: SlotValue::Soc(soc_i),
@@ -405,7 +433,7 @@ fn con_orth_slot(
             h,
             check_primal: false,
         },
-        ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
+        ConeKind::Soc | ConeKind::SocRotated | ConeKind::Exp | ConeKind::Psd(_) => unreachable!(),
     }
 }
 
@@ -453,7 +481,7 @@ fn var_orth_slot(
             h,
             check_primal: false,
         },
-        ConeKind::Soc | ConeKind::SocRotated => unreachable!(),
+        ConeKind::Soc | ConeKind::SocRotated | ConeKind::Exp | ConeKind::Psd(_) => unreachable!(),
     }
 }
 
@@ -490,9 +518,16 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
     let mut var_slots: Vec<crate::cbf::dump::DumpSlot> = Vec::new();
     let (mut eq_i, mut orth_i, mut soc_i) = (0usize, 0usize, 0usize);
 
+    let mut dense_i: usize = raw
+        .con_blocks
+        .iter()
+        .chain(&raw.var_blocks)
+        .filter(|b| matches!(b.kind, ConeKind::Soc | ConeKind::SocRotated))
+        .map(|b| b.size)
+        .sum();
     for &(kind, start, end) in &expand_blocks(&raw.con_blocks)? {
         match kind {
-            ConeKind::Soc | ConeKind::SocRotated => {
+            ConeKind::Soc | ConeKind::SocRotated | ConeKind::Exp | ConeKind::Psd(_) => {
                 let rows = (start..end)
                     .map(|r| RawRow {
                         entries: a_by_row[r].clone(),
@@ -500,9 +535,14 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
                     })
                     .collect();
                 let stored = builder.push_block(kind, rows);
+                let idx = if matches!(kind, ConeKind::Exp | ConeKind::Psd(_)) {
+                    &mut dense_i
+                } else {
+                    &mut soc_i
+                };
                 for (g_row, h) in stored {
-                    con_slots.push(soc_dump_slot(kind, soc_i, g_row, h));
-                    soc_i += 1;
+                    con_slots.push(cone_dump_slot(kind, *idx, g_row, h));
+                    *idx += 1;
                 }
             }
             _ => {
@@ -527,7 +567,7 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
 
     for &(kind, start, end) in &expand_blocks(&raw.var_blocks)? {
         match kind {
-            ConeKind::Soc | ConeKind::SocRotated => {
+            ConeKind::Soc | ConeKind::SocRotated | ConeKind::Exp | ConeKind::Psd(_) => {
                 let rows = (start..end)
                     .map(|v| RawRow {
                         entries: vec![(v, 1.0)],
@@ -535,9 +575,14 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
                     })
                     .collect();
                 let stored = builder.push_block(kind, rows);
+                let idx = if matches!(kind, ConeKind::Exp | ConeKind::Psd(_)) {
+                    &mut dense_i
+                } else {
+                    &mut soc_i
+                };
                 for (g_row, h) in stored {
-                    var_slots.push(soc_dump_slot(kind, soc_i, g_row, h));
-                    soc_i += 1;
+                    var_slots.push(cone_dump_slot(kind, *idx, g_row, h));
+                    *idx += 1;
                 }
             }
             _ => {
@@ -568,7 +613,11 @@ pub(super) fn build(raw: RawCbf) -> Result<CbfProblem, CbfError> {
     // The recorded counters must agree with the assembled problem, or the
     // dump map would silently describe a different layout.
     let soc_rows: usize = problem.cone.soc.iter().sum();
-    if problem.a.nrows() != eq_i || problem.cone.l != orth_i || soc_rows != soc_i {
+    if problem.a.nrows() != eq_i
+        || problem.cone.l != orth_i
+        || soc_rows != soc_i
+        || dense_i + orth_i != problem.m()
+    {
         return Err(CbfError::ParseError(format!(
             "internal layout map mismatch: eq {} vs {eq_i}, orthant {} vs {orth_i}, soc {soc_rows} vs {soc_i}",
             problem.a.nrows(),

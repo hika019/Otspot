@@ -214,7 +214,7 @@ All 18 rows below are this run's own measurement, taken 2026-11-30 at `4cd60022`
 | firL2Linfalph | 122M | timeout (>1000s) | 27 | f | 25 |
 | **solved** | | **4/18** | 18/18 | 11/18 | 18/18 |
 
-Otspot solves the three `chainsing-50000` instances (rotated cones, ~1M nonzeros) in 5–7s, where ECOS fails all three; the large dense-Jacobian `fir`/`db`/`beam30`/`dsNRL` instances (6–122M nonzeros) time out at the 1000s limit. Supported cone types are `F`/`L±`/`L=`/`Q`/`QR` plus MISOCP via branch-and-bound; `EXP` and PSD cones are rejected as unsupported.
+Otspot solves the three `chainsing-50000` instances (rotated cones, ~1M nonzeros) in 5–7s, where ECOS fails all three; the large dense-Jacobian `fir`/`db`/`beam30`/`dsNRL` instances (6–122M nonzeros) time out at the 1000s limit. The CBF reader and conic solver support `F`/`L±`/`L=`/`Q`/`QR`, exponential cones (`EXP`) and positive semidefinite matrices (`PSDVAR`, `PSDCON`), including integer variables via branch-and-bound. Use `Model::add_exp_cone(x, y, t)` for `y exp(x/y) ≤ t` and `Model::add_psd(n, lower)` for lower-triangular entries in row order. Low-level `ConeSpec` literals now require `extra` (use `..Default::default()` for an SOCP).
 
 SOCP has no `bench_parallel.sh` harness yet (that script is `.mps`/`.qps`/`.qplib` only); run the `solve_cbf` example directly with an external timeout, one result file per problem. **Run strictly sequentially (jobs=1)** per the memory requirement above. Capture `timeout`'s real exit code directly (do **not** pipe `solve_cbf` through `grep` before reading `$?` — a pipeline's `$?` is grep's status, which masks the 124 timeout code):
 

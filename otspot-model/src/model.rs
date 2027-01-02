@@ -21,6 +21,7 @@ use crate::variable::{VarKind, Variable};
 
 use crate::variable::VariableDefinition;
 
+use otspot_core::conic::ConeBlock;
 use otspot_core::options::Tolerance;
 use otspot_core::problem::{ConstraintType, LpProblem, SolveRoute, SolveStats, SolveStatus};
 use otspot_core::sparse::CscMatrix;
@@ -55,6 +56,7 @@ pub struct Model {
     quadratic_constraints: Vec<(QuadExpr, f64)>,
     /// Second-order cone constraints: (vector affine parts, scalar affine t) meaning ||terms||_2 <= t.
     soc_constraints: Vec<(Vec<Expression>, Expression)>,
+    dense_constraints: Vec<(ConeBlock, Vec<Expression>)>,
     objective: Option<Expression>,
     sense: OptimizationSense,
     /// Quadratic objective Q matrix for QP problems (None = LP mode).
@@ -102,6 +104,7 @@ impl Model {
             constraints: Vec::new(),
             quadratic_constraints: Vec::new(),
             soc_constraints: Vec::new(),
+            dense_constraints: Vec::new(),
             objective: None,
             sense: OptimizationSense::Minimize,
             quadratic_objective: None,
@@ -376,6 +379,26 @@ impl Model {
         self
     }
 
+    /// Add the closed exponential cone constraint `y exp(x/y) <= t`.
+    /// The boundary at `y = 0` requires `x <= 0` and `t >= 0`.
+    pub fn add_exp_cone(&mut self, x: Expression, y: Expression, t: Expression) -> &mut Self {
+        self.dense_constraints
+            .push((ConeBlock::Exponential, vec![t, y, x]));
+        self
+    }
+
+    /// Require a symmetric matrix of affine expressions to be PSD.
+    /// Supply unscaled lower-triangular entries in row order, e.g. `[a,b,c]`
+    /// for `[[a,b],[b,c]]`. The solver checks the length against `order`.
+    pub fn add_psd(&mut self, order: usize, lower: Vec<Expression>) -> &mut Self {
+        self.dense_constraints.push((ConeBlock::Psd(order), lower));
+        self
+    }
+
+    fn has_cone_constraints(&self) -> bool {
+        !self.soc_constraints.is_empty() || !self.dense_constraints.is_empty()
+    }
+
     /// Set the objective to minimize the given expression.
     ///
     /// Accepts any linear [`Expression`] or quadratic [`QuadExpr`] (e.g. `x * x`,
@@ -624,7 +647,7 @@ impl Model {
             .filter(|(_, v)| v.kind != VarKind::Continuous)
             .map(|(i, _)| i)
             .collect();
-        if !self.quadratic_constraints.is_empty() || !self.soc_constraints.is_empty() {
+        if !self.quadratic_constraints.is_empty() || self.has_cone_constraints() {
             return self.solve_qcqp_internal(
                 c,
                 a,
@@ -1262,7 +1285,7 @@ impl Model {
                 ub,
             })
         };
-        let (status, raw_obj, solution, route) = if self.soc_constraints.is_empty() {
+        let (status, raw_obj, solution, route) = if !self.has_cone_constraints() {
             if integer_vars.is_empty() {
                 // The convex bridge and spatial retry share one search budget.
                 match otspot_core::conic::try_convex_qcqp(&qp, &opts, &parent) {
@@ -1327,7 +1350,7 @@ impl Model {
                         .to_string(),
                 ));
             }
-            self.append_soc(&mut conic, nvar, n)?;
+            self.append_cones(&mut conic, nvar)?;
             if integer_vars.is_empty() {
                 let r = otspot_core::conic::solve_socp_with_context(&conic, &opts, &parent);
                 let (sol, raw) = socp_candidate(&qp, &r)?;
@@ -1531,6 +1554,16 @@ impl Model {
                 }
             }
         }
+        for (idx, (block, terms)) in self.dense_constraints.iter().enumerate() {
+            if block.dim() != Some(terms.len()) {
+                return Err(ModelError::InvalidInput(format!(
+                    "invalid cone dimensions at {idx}"
+                )));
+            }
+            for e in terms {
+                check_affine(e, &format!("cone {idx}"))?;
+            }
+        }
         for (idx, (terms, t)) in self.soc_constraints.iter().enumerate() {
             check_affine(t, &format!("SOC constraint {idx} bound"))?;
             for (ti, term) in terms.iter().enumerate() {
@@ -1540,62 +1573,58 @@ impl Model {
         Ok(())
     }
 
-    fn append_soc(
+    fn append_cones(
         &self,
         conic: &mut otspot_core::conic::ConicProblem,
         nvar: usize,
-        n: usize,
     ) -> Result<(), ModelError> {
-        if self.soc_constraints.is_empty() {
-            return Ok(());
-        }
-        let check = |var: &Variable| -> Result<(), ModelError> {
-            if var.model_id != self.model_id || var.index >= n {
-                return Err(ModelError::InvalidInput(
-                    "SOC constraint references a variable from another model".to_string(),
-                ));
-            }
-            Ok(())
-        };
-        // New SOC rows only: each row's nonzeros come straight from a
-        // constraint term's (already-sparse) coefficient map, so no `nvar`-
-        // wide dense row is ever built here.
-        let mut r = Vec::new();
-        let mut c = Vec::new();
-        let mut v = Vec::new();
-        let mut new_h = Vec::new();
-        let mut soc = conic.cone.soc.clone();
-        for (terms, t) in &self.soc_constraints {
-            let dim = terms.len() + 1;
-            // s0 = t (scalar bound): s = h - G x  =>  G row = -coeffs(t), h = const(t).
-            let row = new_h.len();
-            for (&var, &coef) in &t.coefficients {
-                check(&var)?;
-                r.push(row);
+        let (mut r, mut c, mut v, mut new_h) = (vec![], vec![], vec![], vec![]);
+        let mut push = |term: &Expression, scale: f64| {
+            for (&var, &coef) in &term.coefficients {
+                r.push(new_h.len());
                 c.push(var.index);
-                v.push(-coef);
+                v.push(-scale * coef);
             }
-            new_h.push(t.constant);
+            new_h.push(scale * term.constant);
+        };
+        for (terms, t) in &self.soc_constraints {
+            conic.cone.soc.push(terms.len() + 1);
+            push(t, 1.);
             for term in terms {
-                let row = new_h.len();
-                for (&var, &coef) in &term.coefficients {
-                    check(&var)?;
-                    r.push(row);
-                    c.push(var.index);
-                    v.push(-coef);
-                }
-                new_h.push(term.constant);
+                push(term, 1.);
             }
-            soc.push(dim);
+        }
+        for &(kind, ref terms) in &self.dense_constraints {
+            conic.cone.extra.push(kind);
+            match kind {
+                ConeBlock::Exponential => {
+                    for term in terms {
+                        push(term, 1.);
+                    }
+                }
+                ConeBlock::Psd(n) => {
+                    let mut k = 0;
+                    for i in 0..n {
+                        for j in 0..=i {
+                            push(
+                                &terms[k],
+                                if i == j { 1. } else { std::f64::consts::SQRT_2 },
+                            );
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if !v.iter().chain(&new_h).all(|x| x.is_finite()) {
+            return Err(ModelError::InvalidInput(
+                "cone coefficient overflow".to_owned(),
+            ));
         }
         let new_rows = CscMatrix::from_triplets(&r, &c, &v, new_h.len(), nvar)
             .map_err(map_matrix_build_err)?;
         conic.g = Self::vstack_csc(&conic.g, &new_rows)?;
         conic.h.extend(new_h);
-        conic.cone = otspot_core::conic::ConeSpec {
-            l: conic.cone.l,
-            soc,
-        };
         Ok(())
     }
 
@@ -4435,6 +4464,34 @@ mod mip_model_tests {
 mod conic_dsl_tests {
     use super::*;
     use crate::constraint;
+
+    #[test]
+    fn mixed_cones_use_original_matrix_coefficients() {
+        let mut m = Model::new("product");
+        let x = m.add_var("x", 0., 10.);
+        let t = m.add_var("t", 0., 10.);
+        m.add_exp_cone(1.into(), 1.into(), x.into());
+        m.add_psd(2, vec![t.into(), 2.into(), 1.into()]);
+        m.add_soc_le(vec![1.into()], x.into());
+        m.minimize(x + t);
+        let result = m.solve().unwrap();
+        assert_eq!(result.status, SolveStatus::Optimal);
+        assert!((result.objective_value - std::f64::consts::E - 4.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn invalid_psd_dimensions_and_foreign_terms_fail() {
+        let mut m = Model::new("bad dimension");
+        let t = m.add_var("t", 0., 1.);
+        m.add_psd(2, vec![t.into()]);
+        m.minimize(1. * t);
+        assert!(matches!(m.solve(), Err(ModelError::InvalidInput(_))));
+        let mut other = Model::new("foreign");
+        let x = other.add_var("x", 0., 1.);
+        other.add_exp_cone(t.into(), 1.into(), x.into());
+        other.minimize(1. * x);
+        assert!(matches!(other.solve(), Err(ModelError::InvalidInput(_))));
+    }
 
     #[test]
     fn clamped_model_uses_the_budget_for_spatial_search() {

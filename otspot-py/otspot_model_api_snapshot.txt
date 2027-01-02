@@ -324,7 +324,9 @@ pub struct otspot_model::Model
 impl otspot_model::Model
 pub fn otspot_model::Model::add_binary_var(&mut self, &str) -> otspot_model::variable::Variable
 pub fn otspot_model::Model::add_constraint(&mut self, otspot_model::constraint::Constraint) -> &mut Self
+pub fn otspot_model::Model::add_exp_cone(&mut self, otspot_model::expression::Expression, otspot_model::expression::Expression, otspot_model::expression::Expression) -> &mut Self
 pub fn otspot_model::Model::add_int_var(&mut self, &str, f64, f64) -> otspot_model::variable::Variable
+pub fn otspot_model::Model::add_psd(&mut self, usize, alloc::vec::Vec<otspot_model::expression::Expression>) -> &mut Self
 pub fn otspot_model::Model::add_qc_le(&mut self, impl core::convert::Into<otspot_model::quad_expr::QuadExpr>, f64) -> &mut Self
 pub fn otspot_model::Model::add_soc_le(&mut self, alloc::vec::Vec<otspot_model::expression::Expression>, otspot_model::expression::Expression) -> &mut Self
 pub fn otspot_model::Model::add_var(&mut self, &str, f64, f64) -> otspot_model::variable::Variable
