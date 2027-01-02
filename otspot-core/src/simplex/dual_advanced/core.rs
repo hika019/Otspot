@@ -20,6 +20,7 @@ use super::super::SimplexOutcome;
 use super::ratio_test::{bland_ratio_test, HarrisRatioTest, RatioTestStrategy};
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
+use crate::simplex::phase_basis::PhaseInput;
 use crate::tolerances::PIVOT_TOL;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use std::collections::HashSet;
@@ -313,8 +314,9 @@ struct RejectedPivots {
 ///   callers (warm-start / Le-only cold-start) pass `false`: their leaving rule
 ///   is classical Bland with guaranteed termination (no fallback → yield = Timeout).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dual_simplex_core_advanced(
-    a: &CscMatrix,
+pub(crate) fn dual_simplex_core_advanced<'m>(
+    input: impl PhaseInput<'m>,
+    initial_pricing: Option<(Vec<bool>, Vec<f64>)>,
     x_b: &mut [f64],
     c: &[f64],
     b_rhs: &[f64],
@@ -328,7 +330,10 @@ pub(crate) fn dual_simplex_core_advanced(
     iter_count_out: &mut usize,
 ) -> SimplexOutcome {
     debug_assert!(n_enter <= n_price);
-    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
+    let basis_mgr = match phase.fresh(basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::SingularBasis { .. }) => return SimplexOutcome::SingularBasis,
         Err(_) => {
@@ -338,32 +343,21 @@ pub(crate) fn dual_simplex_core_advanced(
     };
 
     // 基底追跡用フラグ
-    let mut is_basic = vec![false; n_price];
-    for &b in basis.iter() {
-        if b < n_price {
-            is_basic[b] = true;
+    let (mut is_basic, mut reduced_costs) = if let Some(pricing) = initial_pricing {
+        pricing
+    } else {
+        let mut is_basic = vec![false; n_price];
+        for &j in basis.iter().filter(|&&j| j < n_price) {
+            is_basic[j] = true;
         }
-    }
-
-    // Step 2: 初期被縮小費用計算: r_j = c_j - y^T a_j
-    let mut reduced_costs = match compute_reduced_costs_timed(
-        a,
-        c,
-        &mut basis_mgr,
-        &is_basic,
-        n_price,
-        m,
-        basis,
-        options,
-    ) {
-        Some(rc) => rc,
-        None => {
-            let obj: f64 = basic_obj(c, basis, x_b);
-            return SimplexOutcome::Timeout(obj);
-        }
+        let Some(rc) =
+            compute_reduced_costs_timed(a, c, basis_mgr, &is_basic, n_price, m, basis, options)
+        else {
+            return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
+        };
+        (is_basic, rc)
     };
 
-    // Harris ratio test（Phase 2ではデフォルト）
     let ratio_tester = HarrisRatioTest::new(options.dual_tol, PIVOT_TOL);
 
     let mut rho_dense = vec![0.0f64; m];
@@ -385,7 +379,7 @@ pub(crate) fn dual_simplex_core_advanced(
     // to FLOOR within a few pivots (verified on textbook degenerate LP).
     // Cost: O(m²). Acceptable: one-shot per warm-start solve.
     if needs_sigma {
-        match recompute_gamma_truth(&mut basis_mgr, m, options.deadline, Some(options)) {
+        match recompute_gamma_truth(basis_mgr, m, options.deadline, Some(options)) {
             None => {
                 let obj = basic_obj(c, basis, x_b);
                 return SimplexOutcome::Timeout(obj);
@@ -439,14 +433,7 @@ pub(crate) fn dual_simplex_core_advanced(
             // 全て x_B[i] ≥ -ε: 最適宣言前に fresh x_b で再検証する (bug-hunt P1)。
             None => {
                 return mint_optimal_after_fresh_reverify(
-                    a,
-                    x_b,
-                    c,
-                    b_rhs,
-                    basis,
-                    &mut basis_mgr,
-                    m,
-                    options,
+                    a, x_b, c, b_rhs, basis, basis_mgr, m, options,
                 )
             }
             Some(p) => p,
@@ -461,7 +448,7 @@ pub(crate) fn dual_simplex_core_advanced(
             .as_ref()
             .map_or(is_basic.as_slice(), |r| &r.excluded);
         // 3c: BTRAN: ρ = B^{-T} e_p
-        btran_unit_into(&mut basis_mgr, leaving_row, &mut rho_dense);
+        btran_unit_into(basis_mgr, leaving_row, &mut rho_dense);
 
         // 3d: PRICE: trow[j] = ρ^T a_j（非基底列のみ）
         for start in (0..n_price).step_by(CORE_RC_DEADLINE_CHECK_INTERVAL) {
@@ -578,14 +565,7 @@ pub(crate) fn dual_simplex_core_advanced(
                         return SimplexOutcome::Timeout(obj);
                     }
                     reduced_costs = match compute_reduced_costs_timed(
-                        a,
-                        c,
-                        &mut basis_mgr,
-                        &is_basic,
-                        n_price,
-                        m,
-                        basis,
-                        options,
+                        a, c, basis_mgr, &is_basic, n_price, m, basis, options,
                     ) {
                         Some(rc) => rc,
                         None => {
@@ -611,7 +591,7 @@ pub(crate) fn dual_simplex_core_advanced(
 
         // 3f: FTRAN: α = B^{-1} a_q
         let (col_rows, col_vals) = a.column(entering_col);
-        ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut alpha_dense);
+        ftran_column_into(basis_mgr, col_rows, col_vals, &mut alpha_dense);
 
         // 3g: ピボット要素安定性チェック（|α[p]| < pivot_tolerance → refactorまたはskip）
         let pivot_element = alpha_dense[leaving_row];
@@ -633,14 +613,7 @@ pub(crate) fn dual_simplex_core_advanced(
                 return SimplexOutcome::Timeout(obj);
             }
             reduced_costs = match compute_reduced_costs_timed(
-                a,
-                c,
-                &mut basis_mgr,
-                &is_basic,
-                n_price,
-                m,
-                basis,
-                options,
+                a, c, basis_mgr, &is_basic, n_price, m, basis, options,
             ) {
                 Some(rc) => rc,
                 None => {
@@ -699,7 +672,7 @@ pub(crate) fn dual_simplex_core_advanced(
         );
         let mut alpha_sv = SparseVec::from_dense(&alpha_dense);
         reject_eta_for_test(&mut alpha_sv);
-        match update_eta(&mut basis_mgr, entering_col, leaving_row, &alpha_sv) {
+        match update_eta(basis_mgr, entering_col, leaving_row, &alpha_sv) {
             Ok(()) => {}
             Err(otspot_num::SolverError::SingularBasis { .. }) => {
                 #[cfg(test)]
@@ -771,14 +744,7 @@ pub(crate) fn dual_simplex_core_advanced(
             }
             // refactor後は被縮小費用の数値誤差をリセット
             reduced_costs = match compute_reduced_costs_timed(
-                a,
-                c,
-                &mut basis_mgr,
-                &is_basic,
-                n_price,
-                m,
-                basis,
-                options,
+                a, c, basis_mgr, &is_basic, n_price, m, basis, options,
             ) {
                 Some(rc) => rc,
                 None => {
@@ -838,6 +804,38 @@ pub(crate) fn dual_simplex_core_advanced(
 
 #[cfg(test)]
 mod tests {
+    #[allow(clippy::too_many_arguments)]
+    fn dual_simplex_core_advanced<'m>(
+        input: impl PhaseInput<'m>,
+        x_b: &mut [f64],
+        c: &[f64],
+        b_rhs: &[f64],
+        basis: &mut [usize],
+        m: usize,
+        n_price: usize,
+        n_enter: usize,
+        yield_on_stall: bool,
+        options: &SolverOptions,
+        leaving: &mut dyn DualLeavingStrategy,
+        iter_count_out: &mut usize,
+    ) -> SimplexOutcome {
+        super::dual_simplex_core_advanced(
+            input,
+            None,
+            x_b,
+            c,
+            b_rhs,
+            basis,
+            m,
+            n_price,
+            n_enter,
+            yield_on_stall,
+            options,
+            leaving,
+            iter_count_out,
+        )
+    }
+
     use super::super::super::pricing::MostInfeasibleLeaving;
     use super::*;
     use crate::options::SolverOptions;

@@ -14,8 +14,8 @@
 //! QCQP is consumed in G2b, not here.
 
 use crate::problem::{LpProblem, RayCertificate};
-use crate::qp::ipm_core::common::verified_ray_payload;
-use crate::qp::QpProblem;
+use crate::qp::ipm_core::common::verify_ray_payload;
+use crate::qp::ipm_solver::outcome::ProblemView;
 use otspot_num::sparse::CscMatrix;
 
 use super::dual_common::LpRayWitness;
@@ -108,20 +108,10 @@ pub(crate) fn lp_ray_payload(
     // through the IPM's eps-free verifier (Q·dx = 0, zero curvature, so its
     // flatness/curvature conditions hold trivially and only recession,
     // descent and base feasibility can reject).
-    let lp_as_qp = QpProblem {
-        q: CscMatrix::new(problem.num_vars, problem.num_vars),
-        c: problem.c.clone(),
-        a: (*problem.a).clone(),
-        b: problem.b.clone(),
-        bounds: problem.bounds.clone(),
-        num_vars: problem.num_vars,
-        num_constraints: problem.num_constraints,
-        constraint_types: problem.constraint_types.clone(),
-        quadratic_constraints: vec![],
-        obj_offset: 0.0,
-    };
-    verified_ray_payload(
-        &lp_as_qp,
+    let zero_q = CscMatrix::new(problem.num_vars, problem.num_vars);
+    let view = ProblemView::from_lp(problem, &zero_q);
+    verify_ray_payload(
+        &view,
         RayCertificate {
             direction,
             base_point,

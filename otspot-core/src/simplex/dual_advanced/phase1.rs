@@ -27,7 +27,8 @@ use super::core::dual_simplex_core_advanced;
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::{SolverOptions, WarmStartBasis};
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
-use crate::tolerances::{DROP_TOL, PIVOT_TOL};
+use crate::simplex::phase_basis::{PhaseBasis, PhaseInput};
+use crate::tolerances::PIVOT_TOL;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 
 #[cfg(test)]
@@ -49,7 +50,7 @@ thread_local! {
 }
 
 fn fresh_positive_artificial(
-    a_aug: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
     basis_aug: &[usize],
     m: usize,
@@ -67,7 +68,7 @@ fn fresh_positive_artificial(
         }
     }
 
-    let mut bm = LuBasis::new_with_options(a_aug, basis_aug, options)?;
+    let bm = phase.fresh(basis_aug, options)?;
     let mut x_b_fresh = b.to_vec();
     bm.ftran_dense(&mut x_b_fresh);
     Ok((0..m).any(|i| basis_aug[i] >= n_total && x_b_fresh[i] > options.primal_tol))
@@ -147,8 +148,8 @@ fn farkas_direction_certified(
 /// Infeasible — that heuristic produces false-infeasible verdicts on feasible LPs.
 ///
 /// Tolerance scales with `||b||_∞` to stay correct on Ruiz-scaled inputs.
-fn farkas_infeasibility_certified(
-    a_aug: &CscMatrix,
+fn farkas_infeasibility_certified<'a>(
+    input: impl PhaseInput<'a>,
     b: &[f64],
     basis_aug: &[usize],
     m: usize,
@@ -160,7 +161,10 @@ fn farkas_infeasibility_certified(
         return false;
     }
 
-    let mut basis_mgr = match LuBasis::new_with_options(a_aug, basis_aug, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a_aug = phase.matrix;
+    let basis_mgr = match phase.fresh(basis_aug, options) {
         Ok(bm) => bm,
         Err(_) => return false,
     };
@@ -332,64 +336,13 @@ const BIG_M_FLOOR: f64 = 1e6;
 /// Big-M Phase I の初期状態をまとめた構造体。
 /// `try_build_crash_phase1_state` / `build_identity_phase1_state` が返す。
 struct BigMPhase1State {
+    factor: Option<LuBasis>,
     a_aug: CscMatrix,
     basis_aug: Vec<usize>,
     c_aug_p1: Vec<f64>,
     x_b: Vec<f64>,
     artificial_col_of_row: Vec<Option<usize>>,
     n_aug: usize,
-}
-
-/// Helper: A_aug = [A | I_art] for the given `artificial_col_of_row` map.
-///
-/// `CscMatrix::from_triplets` cannot fail here:
-/// - Row/col indices are in-bounds by construction: structural triplets come
-///   from `a.column(j)` for `j < n_total` (row < m, col < n_total <= n_aug
-///   since `a` is a valid `m x n_total` matrix), and artificial triplets use
-///   `row = i < m` with `col = artificial_col_of_row[i] >= n_total` (both
-///   callers assign `n_total + <offset>`).
-/// - No duplicate `(row, col)` pair can occur (this function does NOT rely on
-///   `from_triplets`/`build_compressed_format` rejecting or safely merging
-///   duplicates — merging silently sums colliding entries, which would be
-///   silent corruption, not a safe fallback): structural and artificial
-///   triplets occupy disjoint column ranges (`< n_total` vs `>= n_total`);
-///   within the structural group each column of a valid CSC `a` has at most
-///   one entry per row; within the artificial group `artificial_col_of_row`
-///   assigns at most one column per row, so each row contributes at most one
-///   artificial triplet.
-/// - All values are finite: structural values come from `a.values` (already
-///   finite by construction of `a`), artificial values are the literal `1.0`.
-fn build_a_aug(
-    a: &CscMatrix,
-    artificial_col_of_row: &[Option<usize>],
-    m: usize,
-    n_total: usize,
-    n_aug: usize,
-) -> CscMatrix {
-    let n_art_estimate = n_aug - n_total;
-    let mut trip_rows: Vec<usize> = Vec::with_capacity(a.nnz() + n_art_estimate);
-    let mut trip_cols: Vec<usize> = Vec::with_capacity(a.nnz() + n_art_estimate);
-    let mut trip_vals: Vec<f64> = Vec::with_capacity(a.nnz() + n_art_estimate);
-    for j in 0..n_total {
-        let (rows, vals) = a.column(j);
-        for (k, &row) in rows.iter().enumerate() {
-            let v = vals[k];
-            if v.abs() > DROP_TOL {
-                trip_rows.push(row);
-                trip_cols.push(j);
-                trip_vals.push(v);
-            }
-        }
-    }
-    for (i, col_opt) in artificial_col_of_row.iter().enumerate() {
-        if let Some(col) = col_opt {
-            trip_rows.push(i);
-            trip_cols.push(*col);
-            trip_vals.push(1.0);
-        }
-    }
-    CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m, n_aug)
-        .expect("in-bounds indices, no duplicate (row, col), all-finite values (see fn doc)")
 }
 
 /// Identity-basis Phase I 状態 (B = I_aug, x_b = b, c_aug は閉式 delta)。
@@ -414,7 +367,14 @@ fn build_identity_phase1_state(
     }
     let n_aug = n_total + n_art;
 
-    let a_aug = build_a_aug(a, &artificial_col_of_row, m, n_total, n_aug);
+    let a_aug = super::super::standard_form::append_artificials(
+        a,
+        n_art,
+        artificial_col_of_row
+            .iter()
+            .enumerate()
+            .filter_map(|(i, col)| col.map(|_| i)),
+    );
 
     let mut c_aug_p1 = vec![0.0_f64; n_aug];
     for j in 0..n_total {
@@ -443,6 +403,7 @@ fn build_identity_phase1_state(
     let x_b = b.to_vec();
 
     BigMPhase1State {
+        factor: None,
         a_aug,
         basis_aug,
         c_aug_p1,
@@ -549,7 +510,14 @@ fn try_build_crash_phase1_state(
     debug_assert_eq!(art_idx, n_art);
     let n_aug = n_total + n_art;
 
-    let a_aug = build_a_aug(a, &artificial_col_of_row, m, n_total, n_aug);
+    let a_aug = super::super::standard_form::append_artificials(
+        a,
+        n_art,
+        artificial_col_of_row
+            .iter()
+            .enumerate()
+            .filter_map(|(i, col)| col.map(|_| i)),
+    );
 
     let mut basis_aug = basis_pre;
     for i in 0..m {
@@ -619,6 +587,7 @@ fn try_build_crash_phase1_state(
     #[cfg(test)]
     crash_probe::record(crash_probe::Outcome::Adopted(n_art));
     Some(BigMPhase1State {
+        factor: Some(basis_mgr),
         a_aug,
         basis_aug,
         c_aug_p1,
@@ -658,6 +627,7 @@ pub(crate) fn big_m_cold_start(
     // LU / x_B ≥ 0 / dual feasibility のいずれかで失敗したら identity 経路に倒す。
     let crash_state = try_build_crash_phase1_state(a, b, c, sf, options, big_m, n_total);
     let BigMPhase1State {
+        factor,
         a_aug,
         mut basis_aug,
         c_aug_p1,
@@ -675,6 +645,10 @@ pub(crate) fn big_m_cold_start(
     // 標準 dual simplex ループ (Harris ratio test 装備) で実現する。
     //
     // Phase I は元 deadline を使用 (外側 split との二重 halving 回避)。
+    let mut phase = PhaseBasis {
+        matrix: &a_aug,
+        factor,
+    };
     let mut leaving = ArtificialPriorityLeaving { n_total };
     let mut total_iters: usize = 0;
     // n_enter = n_total: artificials (cols [n_total, n_aug)) may start basic and
@@ -688,7 +662,8 @@ pub(crate) fn big_m_cold_start(
         SimplexOutcome::Unbounded
     } else {
         dual_simplex_core_advanced(
-            &a_aug,
+            &mut phase,
+            None,
             &mut x_b,
             &c_aug_p1,
             b,
@@ -706,7 +681,7 @@ pub(crate) fn big_m_cold_start(
     match phase1_outcome {
         SimplexOutcome::Unbounded => {
             // Farkas 証明書が取れた場合は Infeasible。
-            if farkas_infeasibility_certified(&a_aug, b, &basis_aug, m, n_total, options) {
+            if farkas_infeasibility_certified(&mut phase, b, &basis_aug, m, n_total, options) {
                 let mut r = SolverResult::infeasible();
                 r.iterations = total_iters;
                 return r;
@@ -720,7 +695,7 @@ pub(crate) fn big_m_cold_start(
             // ETA 累積誤差で `x_b` が drift しているので fresh FTRAN で再計算 (B⁻¹ b)。
             // ドリフトと数値悪化の両方を排除して soundness を強化 (reviewer P1)。
             let refresh = classify_unbounded_proof_refresh(fresh_positive_artificial(
-                &a_aug, b, &basis_aug, m, n_total, options,
+                &mut phase, b, &basis_aug, m, n_total, options,
             ));
             match refresh {
                 UnboundedProofRefresh::Infeasible => {
@@ -769,7 +744,7 @@ pub(crate) fn big_m_cold_start(
             let any_artificial_left =
                 (0..m).any(|i| basis_aug[i] >= n_total && x_b[i].abs() > options.primal_tol);
             if any_artificial_left
-                && farkas_infeasibility_certified(&a_aug, b, &basis_aug, m, n_total, options)
+                && farkas_infeasibility_certified(&mut phase, b, &basis_aug, m, n_total, options)
             {
                 let mut r = SolverResult::infeasible();
                 r.iterations = total_iters;
@@ -781,7 +756,8 @@ pub(crate) fn big_m_cold_start(
             if any_artificial_left {
                 let mut leaving2 = ArtificialPriorityLeaving { n_total };
                 let phase1b_outcome = dual_simplex_core_advanced(
-                    &a_aug,
+                    &mut phase,
+                    None,
                     &mut x_b,
                     &c_aug_p1,
                     b,
@@ -797,7 +773,7 @@ pub(crate) fn big_m_cold_start(
                 match phase1b_outcome {
                     SimplexOutcome::Unbounded => {
                         if farkas_infeasibility_certified(
-                            &a_aug, b, &basis_aug, m, n_total, options,
+                            &mut phase, b, &basis_aug, m, n_total, options,
                         ) {
                             let mut r = SolverResult::infeasible();
                             r.iterations = total_iters;
@@ -825,26 +801,7 @@ pub(crate) fn big_m_cold_start(
                         );
                     }
                     SimplexOutcome::SingularBasis => return SolverResult::numerical_error(),
-                    SimplexOutcome::Optimal(_, _) => {
-                        // Phase I 完了: Phase II へ fall-through (下の Optimal 分岐と同一処理)
-                        if let Ok(mut bm) = LuBasis::new_with_options(&a_aug, &basis_aug, options) {
-                            let mut rhs = SparseVec::from_dense(b);
-                            bm.ftran(&mut rhs);
-                            let fresh = rhs.to_dense();
-                            x_b.copy_from_slice(&fresh);
-                        }
-                        let any_art = (0..m).any(|i| basis_aug[i] >= n_total);
-                        if any_art
-                            && farkas_infeasibility_certified(
-                                &a_aug, b, &basis_aug, m, n_total, options,
-                            )
-                        {
-                            let mut r = SolverResult::infeasible();
-                            r.iterations = total_iters;
-                            return r;
-                        }
-                        // Phase II へ継続 (match を抜けて Phase II ブロックへ)
-                    }
+                    SimplexOutcome::Optimal(_, _) => {}
                 }
             } else {
                 return super::super::stop_result_with_incumbent(
@@ -861,30 +818,20 @@ pub(crate) fn big_m_cold_start(
         SimplexOutcome::SingularBasis => {
             return SolverResult::numerical_error();
         }
-        SimplexOutcome::Optimal(_, _) => {
-            // Flush numerical drift accumulated during Phase I cycling by
-            // recomputing x_B = B^{-1} b before Phase II (Maros §6 hygiene).
-            if let Ok(mut bm) = LuBasis::new_with_options(&a_aug, &basis_aug, options) {
-                let mut rhs = SparseVec::from_dense(b);
-                bm.ftran(&mut rhs);
-                let fresh = rhs.to_dense();
-                x_b.copy_from_slice(&fresh);
-            }
+        SimplexOutcome::Optimal(_, _) => {}
+    }
 
-            // Infeasibility is declared ONLY via a verified Farkas certificate
-            // (A^T y ≤ tol ∧ b^T y > tol). A residual artificial in the basis
-            // is NOT a proof on its own: that heuristic flips slow-but-feasible
-            // LPs (pilot/dfl001/ken) to false-Infeasible. When the
-            // certificate fails, fall through to Phase II.
-            let any_artificial_in_basis = (0..m).any(|i| basis_aug[i] >= n_total);
-            if any_artificial_in_basis
-                && farkas_infeasibility_certified(&a_aug, b, &basis_aug, m, n_total, options)
-            {
-                let mut r = SolverResult::infeasible();
-                r.iterations = total_iters;
-                return r;
-            }
-        }
+    // The core has verified optimality with a fresh LU. Keep the sparse
+    // FTRAN convention for the Phase II initial point.
+    if let Ok(bm) = phase.fresh(&basis_aug, options) {
+        let mut rhs = SparseVec::from_dense(b);
+        bm.ftran(&mut rhs);
+        rhs.to_dense_into(&mut x_b);
+    }
+    if farkas_infeasibility_certified(&mut phase, b, &basis_aug, m, n_total, options) {
+        let mut r = SolverResult::infeasible();
+        r.iterations = total_iters;
+        return r;
     }
 
     // === Step 7: Phase II (Primal Simplex, 元コスト + Big-M で 1-phase 仕上げ) ===
@@ -916,7 +863,7 @@ pub(crate) fn big_m_cold_start(
 
     let mut pricing = SteepestEdgePricing::new(n_aug);
     let phase2_outcome = super::super::revised_simplex_core(
-        &a_aug,
+        &mut phase,
         &mut x_b,
         &c_aug_p2,
         b,
@@ -942,7 +889,9 @@ pub(crate) fn big_m_cold_start(
             // original LP; returning Infeasible there is a false verdict risk.
             for i in 0..m {
                 if basis_aug[i] >= n_total && x_b[i].abs() > options.primal_tol {
-                    if farkas_infeasibility_certified(&a_aug, b, &basis_aug, m, n_total, options) {
+                    if farkas_infeasibility_certified(
+                        &mut phase, b, &basis_aug, m, n_total, options,
+                    ) {
                         let mut r = SolverResult::infeasible();
                         r.iterations = total_iters;
                         return r;
@@ -1005,7 +954,7 @@ pub(crate) fn big_m_cold_start(
             // the Big-M basis are noise-scale in the witness and get dropped by
             // the mapping.
             match super::super::dual_common::lp_unbounded_ray_witness(
-                &a_aug, &basis_aug, &c_aug_p2, m, n_aug, n_total, options,
+                &mut phase, &basis_aug, &c_aug_p2, m, n_aug, n_total, options,
             ) {
                 Some(w) => SolverResult {
                     status: SolveStatus::Unbounded,
@@ -1189,6 +1138,43 @@ mod tests {
             expected: 1,
             got: 0,
         }));
+    }
+
+    #[test]
+    fn both_two_phase_pipelines_keep_the_verified_factor() {
+        use crate::basis::INITIAL_FACTORS;
+        let a = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
+        let lp = LpProblem::new_general(
+            vec![1.],
+            a,
+            vec![2.],
+            vec![ConstraintType::Eq],
+            vec![(0., f64::INFINITY)],
+            None,
+        )
+        .unwrap();
+        let mut counts = Vec::new();
+        for crash in [true, false] {
+            for primal in [true, false] {
+                INITIAL_FACTORS.set(0);
+                let result = if primal {
+                    let opts = SolverOptions {
+                        simplex_method: crate::options::SimplexMethod::Primal,
+                        presolve: false,
+                        use_lp_crash_basis: crash,
+                        ..Default::default()
+                    };
+                    crate::simplex::solve_with(&lp, &opts)
+                } else {
+                    invoke_big_m_with_option(&lp, crash).0
+                };
+                assert_eq!(result.status, SolveStatus::Optimal);
+                assert_eq!(result.solution, [2.]);
+                counts.push(INITIAL_FACTORS.get());
+            }
+        }
+        // Pivot verification may still force a refactor in-place.
+        assert_eq!(counts, [1; 4]);
     }
 
     #[test]

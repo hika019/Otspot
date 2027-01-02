@@ -17,8 +17,11 @@ pub(crate) use reconcile::pivot_out_degenerate_artificials as test_pivot_out_deg
 pub(crate) use reconcile::reconcile_final_basis_state;
 pub(crate) use reconcile::{extract_solution, reconcile_with_options};
 
-use self::reconcile::{check_eq_feasibility, pivot_out_degenerate_artificials, try_apply_crash};
+use self::reconcile::{
+    check_eq_feasibility, pivot_out_degenerate_artificials, reconcile_point, try_apply_crash,
+};
 use super::dual_common::{basic_obj, lp_unbounded_ray_witness, LpRayWitness};
+use super::phase_basis::{PhaseBasis, PhaseInput};
 use super::pricing::SteepestEdgePricing;
 use super::unbounded_ray::lp_ray_payload;
 use super::{
@@ -137,7 +140,7 @@ thread_local! {
 #[allow(clippy::too_many_arguments)]
 fn gate_phase2_unbounded(
     outcome: SimplexOutcome,
-    a: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     basis: &[usize],
     c: &[f64],
     x_b: &[f64],
@@ -147,7 +150,7 @@ fn gate_phase2_unbounded(
     options: &SolverOptions,
 ) -> (SimplexOutcome, Option<LpRayWitness>) {
     if matches!(outcome, SimplexOutcome::Unbounded) {
-        match lp_unbounded_ray_witness(a, basis, c, m, n_cols, n_enter, options) {
+        match lp_unbounded_ray_witness(phase, basis, c, m, n_cols, n_enter, options) {
             Some(w) => (SimplexOutcome::Unbounded, Some(w)),
             None => (SimplexOutcome::Stalled(basic_obj(c, basis, x_b)), None),
         }
@@ -203,8 +206,8 @@ fn phase1_infeasibility_verdict(
 /// (`Aᵀy ≤ tol` ∀ non-artificial j, `bᵀy > tol`, `tol = dual_tol·max(1,‖b‖∞)`,
 /// consistent with the Big-M Phase I checker). Empty return = certificate not
 /// verifiable (LU fail / no artificial in basis / numeric fail), NOT feasibility.
-fn extract_farkas_certificate(
-    a_ext: &CscMatrix,
+fn extract_farkas_certificate<'a>(
+    input: impl PhaseInput<'a>,
     b: &[f64],
     basis: &[usize],
     m: usize,
@@ -215,7 +218,10 @@ fn extract_farkas_certificate(
     if art_rows.is_empty() {
         return vec![];
     }
-    let mut basis_mgr = match LuBasis::new_with_options(a_ext, basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a_ext = phase.matrix;
+    let basis_mgr = match phase.fresh(basis, options) {
         Ok(bm) => bm,
         Err(_) => return vec![],
     };
@@ -328,17 +334,15 @@ fn extract_farkas_certificate(
 
 fn extract_timeout_solution_reconciled(
     sf: &StandardForm,
-    a: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
-    c: &[f64],
     basis: &[usize],
     x_b: &[f64],
     col_scale: &[f64],
     options: &SolverOptions,
 ) -> Vec<f64> {
     let mut x_b_reconciled = x_b.to_vec();
-    let mut y = vec![0.0_f64; basis.len()];
-    if reconcile_with_options(a, b, c, basis, &mut x_b_reconciled, &mut y, options).is_ok() {
+    if reconcile_point(phase, b, basis, &mut x_b_reconciled, options).is_ok() {
         extract_solution(sf, basis, &x_b_reconciled, col_scale)
     } else {
         extract_solution(sf, basis, x_b, col_scale)
@@ -358,40 +362,42 @@ fn adjust_xb_for_scaled_diag(a: &CscMatrix, basis: &[usize], x_b: &mut [f64], m:
 }
 
 #[allow(clippy::type_complexity)]
+fn artificial_basis(sf: &StandardForm, a: &CscMatrix) -> (CscMatrix, Vec<usize>) {
+    let mut basis = sf.initial_basis.clone();
+    let rows = sf
+        .needs_artificial
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &flag)| flag.then_some(i));
+    let a_ext = super::standard_form::append_artificials(
+        a,
+        sf.num_artificial,
+        rows.enumerate().map(|(k, i)| {
+            basis[i] = sf.n_total + k;
+            i
+        }),
+    );
+    (a_ext, basis)
+}
+
+struct PhaseOne {
+    a_ext: CscMatrix,
+    basis: Vec<usize>,
+    x_b: Vec<f64>,
+    c_phase1: Vec<f64>,
+    factor: Option<LuBasis>,
+}
+
 fn build_phase1_system(
     sf: &StandardForm,
     a: &CscMatrix,
     b: &[f64],
     m: usize,
     options: &SolverOptions,
-) -> (CscMatrix, Vec<usize>, Vec<f64>, Vec<f64>, usize) {
-    let mut trip_rows: Vec<usize> = Vec::new();
-    let mut trip_cols: Vec<usize> = Vec::new();
-    let mut trip_vals: Vec<f64> = Vec::new();
-    for j in 0..a.ncols() {
-        let (r, v) = a.column(j);
-        for (k, &row) in r.iter().enumerate() {
-            trip_rows.push(row);
-            trip_cols.push(j);
-            trip_vals.push(v[k]);
-        }
-    }
-
-    let mut basis = sf.initial_basis.clone();
+) -> PhaseOne {
+    let (a_ext, mut basis) = artificial_basis(sf, a);
     let mut x_b = b.to_vec();
-    let mut art_col = sf.n_total;
-    for i in 0..m {
-        if !sf.needs_artificial[i] {
-            continue;
-        }
-        trip_rows.push(i);
-        trip_cols.push(art_col);
-        trip_vals.push(1.0);
-        basis[i] = art_col;
-        art_col += 1;
-    }
-    let n_ext = art_col;
-    let a_ext = CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m, n_ext).unwrap();
+    let n_ext = a_ext.ncols();
 
     let mut c_phase1 = vec![0.0; n_ext];
     c_phase1[sf.n_total..].fill(1.0);
@@ -402,14 +408,16 @@ fn build_phase1_system(
         } else {
             None
         };
-    if let Some((crash_basis, crash_x_b)) = crashed {
+    let factor = if let Some((crash_basis, crash_x_b, factor)) = crashed {
         trace_stage("crash basis accepted");
         basis = crash_basis;
         x_b = crash_x_b;
+        factor
     } else {
         trace_stage("cold artificial basis");
         adjust_xb_for_scaled_diag(&a_ext, &basis, &mut x_b, m);
-    }
+        None
+    };
 
     for i in 0..m {
         if basis[i] >= sf.n_total && x_b[i].abs() <= PIVOT_TOL {
@@ -417,13 +425,19 @@ fn build_phase1_system(
         }
     }
 
-    (a_ext, basis, x_b, c_phase1, n_ext)
+    PhaseOne {
+        a_ext,
+        basis,
+        x_b,
+        c_phase1,
+        factor,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_large_err)]
 fn verify_phase1_feasibility(
-    a_ext: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
     c_phase1: &[f64],
     basis: &mut [usize],
@@ -442,17 +456,15 @@ fn verify_phase1_feasibility(
         {
             break;
         }
-        let mut y_dummy = vec![0.0f64; m];
-        let rec_obj =
-            match reconcile_with_options(a_ext, b, c_phase1, basis, x_b, &mut y_dummy, options) {
-                Ok(()) => (0..m)
-                    .map(|i| c_phase1[basis[i]] * x_b[i].max(0.0))
-                    .sum::<f64>(),
-                Err(_) => {
-                    trace_stage("phase1 reconcile failed");
-                    break;
-                }
-            };
+        let rec_obj = match reconcile_point(phase, b, basis, x_b, options) {
+            Ok(_) => (0..m)
+                .map(|i| c_phase1[basis[i]] * x_b[i].max(0.0))
+                .sum::<f64>(),
+            Err(_) => {
+                trace_stage("phase1 reconcile failed");
+                break;
+            }
+        };
         if rec_obj <= PIVOT_TOL {
             return Ok(());
         }
@@ -467,7 +479,7 @@ fn verify_phase1_feasibility(
         }
         let mut pricing_retry = SteepestEdgePricing::new(n_ext);
         match revised_simplex_core(
-            a_ext,
+            &mut *phase,
             x_b,
             c_phase1,
             b,
@@ -486,10 +498,7 @@ fn verify_phase1_feasibility(
             SimplexOutcome::Optimal(_, _) => {}
             SimplexOutcome::Unbounded => break,
             SimplexOutcome::Timeout(_) | SimplexOutcome::Stalled(_) => {
-                let mut y_check = vec![0.0f64; m];
-                if reconcile_with_options(a_ext, b, c_phase1, basis, x_b, &mut y_check, options)
-                    .is_ok()
-                {
+                if reconcile_point(phase, b, basis, x_b, options).is_ok() {
                     let rec_obj_retry: f64 =
                         (0..m).map(|i| c_phase1[basis[i]] * x_b[i].max(0.0)).sum();
                     if rec_obj_retry <= PIVOT_TOL {
@@ -513,7 +522,7 @@ fn verify_phase1_feasibility(
         }
     }
     trace_stage("phase1 not feasible; extracting farkas");
-    let farkas = extract_farkas_certificate(a_ext, b, basis, m, n_total, options);
+    let farkas = extract_farkas_certificate(phase, b, basis, m, n_total, options);
     Err(phase1_infeasibility_verdict(farkas, *total_iters, options))
 }
 
@@ -522,7 +531,7 @@ fn verify_phase1_feasibility(
 fn transition_to_phase2(
     sf: &StandardForm,
     problem: &LpProblem,
-    a_ext: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
     c: &[f64],
     basis: &mut [usize],
@@ -533,7 +542,7 @@ fn transition_to_phase2(
     options: &SolverOptions,
     total_iters: usize,
 ) -> Result<Vec<f64>, SolverResult> {
-    pivot_out_degenerate_artificials(a_ext, basis, x_b, sf, options);
+    let changed = pivot_out_degenerate_artificials(&mut *phase, basis, x_b, sf, options);
     let remaining_art = basis.iter().filter(|&&col| col >= sf.n_total).count();
     trace_stage(format_args!(
         "pivot out degenerate artificials done remaining_art={remaining_art}"
@@ -541,10 +550,10 @@ fn transition_to_phase2(
 
     let mut c_phase2 = vec![0.0; n_ext];
     c_phase2[..sf.n_total].copy_from_slice(&c[..sf.n_total]);
-    {
-        let mut y_transition = vec![0.0f64; m];
-        match reconcile_with_options(a_ext, b, &c_phase2, basis, x_b, &mut y_transition, options) {
-            Ok(()) => {}
+    // Phase I verification already refreshed x_B unless cleanup touched the basis.
+    if changed {
+        match reconcile_point(phase, b, basis, x_b, options) {
+            Ok(_) => {}
             Err(otspot_num::SolverError::DeadlineExceeded) => {
                 trace_stage("phase2 transition reconcile deadline");
                 return Err(super::stop_result_with_incumbent(
@@ -580,7 +589,7 @@ fn transition_to_phase2(
 fn finalize_phase2(
     sf: &StandardForm,
     problem: &LpProblem,
-    a: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
     c: &[f64],
     basis: &mut [usize],
@@ -591,10 +600,10 @@ fn finalize_phase2(
     total_iters: &mut usize,
 ) -> SolverResult {
     let m = sf.m;
-    let n_cols = a.ncols();
+    let n_cols = phase.matrix.ncols();
     let mut pricing = SteepestEdgePricing::new(n_cols);
     let outcome = revised_simplex_core(
-        a,
+        &mut *phase,
         x_b,
         c,
         b,
@@ -610,18 +619,17 @@ fn finalize_phase2(
         false,
         None,
     );
-    let (outcome, ray_witness) =
-        gate_phase2_unbounded(outcome, a, basis, c, x_b, m, n_cols, sf.n_total, options);
+    let (outcome, ray_witness) = gate_phase2_unbounded(
+        outcome, phase, basis, c, x_b, m, n_cols, sf.n_total, options,
+    );
 
     match outcome {
         SimplexOutcome::Optimal(obj, mut y) => {
-            match reconcile_with_options(a, b, c, basis, x_b, &mut y, options) {
+            match reconcile_with_options(phase, b, c, basis, x_b, &mut y, options) {
                 Ok(()) => {}
                 Err(otspot_num::SolverError::DeadlineExceeded) => {
                     trace_stage("phase2 final reconcile deadline");
-                    let solution = extract_timeout_solution_reconciled(
-                        sf, a, b, c, basis, x_b, col_scale, options,
-                    );
+                    let solution = extract_solution(sf, basis, x_b, col_scale);
                     return SolverResult {
                         status: SolveStatus::Timeout,
                         objective: obj + sf.obj_offset,
@@ -668,7 +676,7 @@ fn finalize_phase2(
         },
         SimplexOutcome::Timeout(obj) | SimplexOutcome::Stalled(obj) => {
             let solution =
-                extract_timeout_solution_reconciled(sf, a, b, c, basis, x_b, col_scale, options);
+                extract_timeout_solution_reconciled(sf, phase, b, basis, x_b, col_scale, options);
             // Clock-recheck, not variant trust (see dual_common::outcome_to_result).
             let status = super::stop_status(!solution.is_empty(), options);
             SolverResult {
@@ -722,7 +730,7 @@ pub(crate) fn two_phase_simplex(
         return finalize_phase2(
             sf,
             problem,
-            a,
+            &mut PhaseBasis::new(a),
             b,
             c,
             &mut basis,
@@ -736,13 +744,24 @@ pub(crate) fn two_phase_simplex(
 
     // Phase I + Phase II
     trace_stage("phase1 setup start");
-    let (a_ext, mut basis, mut x_b, c_phase1, n_ext) = build_phase1_system(sf, a, b, m, options);
+    let PhaseOne {
+        a_ext,
+        mut basis,
+        mut x_b,
+        c_phase1,
+        factor,
+    } = build_phase1_system(sf, a, b, m, options);
+    let mut phase = PhaseBasis {
+        matrix: &a_ext,
+        factor,
+    };
+    let n_ext = a_ext.ncols();
     trace_stage(format_args!("phase1 setup done n_ext={n_ext}"));
 
     let mut pricing1 = SteepestEdgePricing::new(n_ext);
     trace_stage("phase1 core start");
     let phase1_outcome = revised_simplex_core(
-        &a_ext,
+        &mut phase,
         &mut x_b,
         &c_phase1,
         b,
@@ -763,7 +782,7 @@ pub(crate) fn two_phase_simplex(
         SimplexOutcome::Optimal(_obj, _) => {
             trace_stage(format_args!("phase1 optimal iters={total_iters}"));
             if let Err(result) = verify_phase1_feasibility(
-                &a_ext,
+                &mut phase,
                 b,
                 &c_phase1,
                 &mut basis,
@@ -780,7 +799,7 @@ pub(crate) fn two_phase_simplex(
             let c_phase2 = match transition_to_phase2(
                 sf,
                 problem,
-                &a_ext,
+                &mut phase,
                 b,
                 c,
                 &mut basis,
@@ -798,7 +817,7 @@ pub(crate) fn two_phase_simplex(
             finalize_phase2(
                 sf,
                 problem,
-                &a_ext,
+                &mut phase,
                 b,
                 &c_phase2,
                 &mut basis,
@@ -811,7 +830,7 @@ pub(crate) fn two_phase_simplex(
         }
         SimplexOutcome::Unbounded => {
             trace_stage(format_args!("phase1 unbounded iters={total_iters}"));
-            let farkas = extract_farkas_certificate(&a_ext, b, &basis, m, sf.n_total, options);
+            let farkas = extract_farkas_certificate(&mut phase, b, &basis, m, sf.n_total, options);
             phase1_infeasibility_verdict(farkas, total_iters, options)
         }
         SimplexOutcome::Timeout(obj1) | SimplexOutcome::Stalled(obj1) => {
@@ -832,17 +851,7 @@ pub(crate) fn two_phase_simplex(
             }
             // Near-feasible at timeout/stall: reconcile and verify.
             {
-                let mut y_dummy = vec![0.0_f64; m];
-                if reconcile_with_options(
-                    &a_ext,
-                    b,
-                    &c_phase1,
-                    &basis,
-                    &mut x_b,
-                    &mut y_dummy,
-                    options,
-                )
-                .is_err()
+                if reconcile_point(&mut phase, b, &basis, &mut x_b, options).is_err()
                     && !reconcile::diagonal_point(&a_ext, &basis, b, &mut x_b)
                 {
                     return SolverResult {
@@ -865,7 +874,7 @@ pub(crate) fn two_phase_simplex(
             let c_phase2 = match transition_to_phase2(
                 sf,
                 problem,
-                &a_ext,
+                &mut phase,
                 b,
                 c,
                 &mut basis,
@@ -882,7 +891,7 @@ pub(crate) fn two_phase_simplex(
             finalize_phase2(
                 sf,
                 problem,
-                &a_ext,
+                &mut phase,
                 b,
                 &c_phase2,
                 &mut basis,

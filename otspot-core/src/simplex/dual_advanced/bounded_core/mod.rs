@@ -49,7 +49,7 @@ pub(crate) use primal::{set_primal_alpha_sv_disabled, set_primal_force_bland};
 
 use super::super::standard_form::{BoundedStandardForm, SimplexOutcome};
 use crate::options::SolverOptions;
-use otspot_num::sparse::CscMatrix;
+use crate::simplex::phase_basis::PhaseInput;
 
 // Re-export items that tests obtain via `use super::*` (previously file-level imports)
 #[cfg(test)]
@@ -130,9 +130,9 @@ impl BoundedDualState {
 
 /// Entry point: drives the bounded dual terminal verification on a Le-only
 /// `BoundedStandardForm` cold start.
-pub(crate) fn solve_bounded_dual(
+pub(crate) fn solve_bounded_dual<'m>(
     bsf: &BoundedStandardForm,
-    a: &CscMatrix,
+    a: impl PhaseInput<'m>,
     b: &[f64],
     c: &[f64],
     options: &SolverOptions,
@@ -172,8 +172,8 @@ pub(super) fn bump_eq_ub_dispatch_count() {}
 
 /// Bounded primal simplex Phase I on augmented matrix.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn bounded_primal_phase1(
-    a_aug: &CscMatrix,
+pub(crate) fn bounded_primal_phase1<'m>(
+    a_aug: impl PhaseInput<'m>,
     c_aug: &[f64],
     ubs_aug: &[f64],
     n_struct: usize,
@@ -194,8 +194,8 @@ pub(crate) fn bounded_primal_phase1(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn bounded_primal_phase2_aug(
-    a_aug: &CscMatrix,
+pub(crate) fn bounded_primal_phase2_aug<'m>(
+    a_aug: impl PhaseInput<'m>,
     c_aug: &[f64],
     ubs_aug: &[f64],
     n_struct: usize,

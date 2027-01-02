@@ -29,6 +29,7 @@ use super::extract::bounded_obj;
 use super::{BoundedDualState, BoundedOutcome};
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
+use crate::simplex::phase_basis::PhaseInput;
 use otspot_num::sparse::CscMatrix;
 
 use super::super::super::dual_common::basic_obj;
@@ -46,10 +47,10 @@ use super::super::super::standard_form::BoundedStandardForm;
 /// `ubs` is the effective per-column upper bound slice used for
 /// bound-violation checks. Pass `&bsf.upper_bounds` when the matrices are
 /// unscaled; pass Ruiz-scaled bounds (`u_j / col_scale[j]`) when scaled.
-pub(crate) fn iterate(
+pub(crate) fn iterate<'m>(
     mut state: BoundedDualState,
     bsf: &BoundedStandardForm,
-    a: &CscMatrix,
+    input: impl PhaseInput<'m>,
     b_rhs: &[f64],
     c: &[f64],
     options: &SolverOptions,
@@ -61,7 +62,10 @@ pub(crate) fn iterate(
     debug_assert_eq!(state.at_upper.len(), bsf.n_total);
     debug_assert_eq!(state.is_basic.len(), bsf.n_total);
 
-    let mut basis_mgr = match LuBasis::new_with_options(a, &state.basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
+    let basis_mgr = match phase.fresh(&state.basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::SingularBasis { .. }) => {
             return (BoundedOutcome::SingularBasis, state);
@@ -107,15 +111,8 @@ pub(crate) fn iterate(
     }
 
     // Dual-feasible candidate: re-verify on a fresh x_b (bug-hunt P1).
-    let outcome = mint_bounded_optimal_after_fresh_reverify(
-        a,
-        b_rhs,
-        c,
-        ubs,
-        &mut state,
-        &mut basis_mgr,
-        options,
-    );
+    let outcome =
+        mint_bounded_optimal_after_fresh_reverify(a, b_rhs, c, ubs, &mut state, basis_mgr, options);
     (outcome, state)
 }
 

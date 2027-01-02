@@ -6,11 +6,12 @@ use super::core::revised_simplex_core;
 use super::reconcile::{
     extract_solution, pivot_out_degenerate_artificials, reconcile_with_options,
 };
-use crate::basis::{BasisManager, LuBasis};
+use crate::basis::BasisManager;
 use crate::options::SolverOptions;
 use crate::problem::LpProblem;
+use crate::simplex::phase_basis::PhaseBasis;
 use crate::tolerances::{COMP_SLACK_REL_TOL, PIVOT_TOL};
-use otspot_num::sparse::{CscMatrix, SparseVec};
+use otspot_num::sparse::SparseVec;
 
 /// Relative tolerance below which a standard-form column value is treated as
 /// at-bound (zero) when seeding the crossover basis from `x_star`.
@@ -203,33 +204,8 @@ pub(crate) fn crossover_dual_from_primal(
     // column. The basis (slacks ± artificials) is a permuted ±identity, hence
     // provably non-singular — unlike a partial LTSF crash, whose covered block
     // can be rank-deficient when columns are assigned with active count > 1.
-    let mut basis = sf.initial_basis.clone();
-    let mut tr: Vec<usize> = Vec::new();
-    let mut tc: Vec<usize> = Vec::new();
-    let mut tv: Vec<f64> = Vec::new();
-    for j in 0..n_total {
-        let (rows, vals) = sf.a.column(j);
-        for (k, &row) in rows.iter().enumerate() {
-            tr.push(row);
-            tc.push(j);
-            tv.push(vals[k]);
-        }
-    }
-    let mut art = n_total;
-    for i in 0..m {
-        if sf.needs_artificial[i] {
-            tr.push(i);
-            tc.push(art);
-            tv.push(1.0);
-            basis[i] = art;
-            art += 1;
-        }
-    }
-    let n_ext = art;
-    // Each triple copies a validated standard-form entry or appends an
-    // artificial unit column. The final artificial index gives n_ext.
-    let a_ext = CscMatrix::from_triplets(&tr, &tc, &tv, m, n_ext)
-        .expect("tr/tc/tv are length-matched, finite, and in-bounds by construction");
+    let (a_ext, mut basis) = super::artificial_basis(&sf, &sf.a);
+    let n_ext = a_ext.ncols();
     trace_crossover(format_args!(
         "a_ext n_ext={} arts={} {:.3}s",
         n_ext,
@@ -242,9 +218,10 @@ pub(crate) fn crossover_dual_from_primal(
     // slacks / artificials. Pivoting on a nonzero (B⁻¹aⱼ)ᵢ keeps B non-singular
     // (a blind index swap does not). A non-binding Ge surplus slack starts
     // nonbasic, so seating slacks too is required or B⁻¹b ≠ x*.
+    let mut phase = PhaseBasis::new(&a_ext);
     {
         let t_seat = std::time::Instant::now();
-        let mut basis_mgr = LuBasis::new_with_options(&a_ext, &basis, &options).ok()?;
+        let basis_mgr = phase.fresh(&basis, &options).ok()?;
         let mut is_basic = vec![false; n_ext];
         for &col in basis.iter() {
             is_basic[col] = true;
@@ -313,7 +290,7 @@ pub(crate) fn crossover_dual_from_primal(
     let mut c_phase1 = vec![0.0_f64; n_ext];
     c_phase1[n_total..].fill(1.0);
     reconcile_with_options(
-        &a_ext, &sf.b, &c_phase1, &basis, &mut x_b, &mut y_tmp, &options,
+        &mut phase, &sf.b, &c_phase1, &basis, &mut x_b, &mut y_tmp, &options,
     )
     .ok()?;
     clamp_negative_basics(&mut x_b);
@@ -336,7 +313,7 @@ pub(crate) fn crossover_dual_from_primal(
         let mut phase1_options = options.clone();
         phase1_options.deadline = cleanup_deadline(deadline, CROSSOVER_PHASE1_CLEANUP_SECS);
         match revised_simplex_core(
-            &a_ext,
+            &mut phase,
             &mut x_b,
             &c_phase1,
             &sf.b,
@@ -370,7 +347,7 @@ pub(crate) fn crossover_dual_from_primal(
         // phase1_obj is identically 0 — basis singularity is caught by
         // reconcile_with_options below.
         let t_pivot_out = std::time::Instant::now();
-        pivot_out_degenerate_artificials(&a_ext, &mut basis, &x_b, &sf, &options);
+        pivot_out_degenerate_artificials(&mut phase, &mut basis, &x_b, &sf, &options);
         trace_crossover(format_args!(
             "pivot_out_arts stage={:.3}s total={:.3}s",
             t_pivot_out.elapsed().as_secs_f64(),
@@ -388,7 +365,10 @@ pub(crate) fn crossover_dual_from_primal(
 
     let mut y = vec![0.0_f64; m];
     let t_dual1 = std::time::Instant::now();
-    if reconcile_with_options(&a_ext, &sf.b, &c_phase2, &basis, &mut x_b, &mut y, &options).is_err()
+    if reconcile_with_options(
+        &mut phase, &sf.b, &c_phase2, &basis, &mut x_b, &mut y, &options,
+    )
+    .is_err()
     {
         return None;
     }
@@ -421,7 +401,7 @@ pub(crate) fn crossover_dual_from_primal(
     let mut phase2_options = options.clone();
     phase2_options.deadline = cleanup_deadline(deadline, CROSSOVER_PHASE2_CLEANUP_SECS);
     let phase2 = revised_simplex_core(
-        &a_ext,
+        &mut phase,
         &mut x_b,
         &c_phase2,
         &sf.b,
@@ -449,7 +429,7 @@ pub(crate) fn crossover_dual_from_primal(
                 t_total.elapsed().as_secs_f64()
             ));
             if reconcile_with_options(
-                &a_ext, &sf.b, &c_phase2, &basis, &mut x_b, &mut y2, &options,
+                &mut phase, &sf.b, &c_phase2, &basis, &mut x_b, &mut y2, &options,
             )
             .is_err()
             {
@@ -479,7 +459,7 @@ pub(crate) fn crossover_dual_from_primal(
         _ => {
             let mut y_partial = vec![0.0_f64; m];
             let partial = if reconcile_with_options(
-                &a_ext,
+                &mut phase,
                 &sf.b,
                 &c_phase2,
                 &basis,

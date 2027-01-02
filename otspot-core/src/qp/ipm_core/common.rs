@@ -2,6 +2,7 @@
 
 use super::kkt::{norm_inf, spmv};
 use crate::problem::{RayCertificate, SolveStatus, SolverResult};
+use crate::qp::ipm_solver::outcome::ProblemView;
 use crate::qp::problem::QpProblem;
 use crate::SolverOptions;
 use otspot_num::linalg::ldl;
@@ -99,10 +100,14 @@ fn col_abs_sums(m: &CscMatrix) -> Vec<f64> {
 
 impl DetectionScales {
     pub(crate) fn compute(problem: &QpProblem, a_ext: &CscMatrix, b_ext: &[f64]) -> Self {
+        Self::for_view(&ProblemView::from_problem(problem), a_ext, b_ext)
+    }
+
+    fn for_view(problem: &ProblemView<'_>, a_ext: &CscMatrix, b_ext: &[f64]) -> Self {
         Self {
-            c1: l1(&problem.c),
+            c1: l1(problem.c),
             b1: l1(b_ext),
-            q_rows: row_max_abs(&problem.q),
+            q_rows: row_max_abs(problem.q),
             a_rows: row_max_abs(a_ext),
             a_cols: col_abs_sums(a_ext),
         }
@@ -273,6 +278,26 @@ pub(crate) fn verify_unbounded_ray(
     is_eq_ext: &[bool],
     scales: &DetectionScales,
 ) -> bool {
+    verify_ray(
+        dx,
+        ds,
+        &ProblemView::from_problem(problem),
+        a_ext,
+        b_ext,
+        is_eq_ext,
+        scales,
+    )
+}
+
+fn verify_ray(
+    dx: &[f64],
+    ds: &[f64],
+    problem: &ProblemView<'_>,
+    a_ext: &CscMatrix,
+    b_ext: &[f64],
+    is_eq_ext: &[bool],
+    scales: &DetectionScales,
+) -> bool {
     const MIN_DIR_NORM: f64 = 1e-3;
     let n = dx.len();
     if norm_inf(dx) < MIN_DIR_NORM {
@@ -289,7 +314,7 @@ pub(crate) fn verify_unbounded_ray(
     }
     // 1. 平坦性: delta_p なしの Q·dx を行ごとに判定。
     let mut qdx = vec![0.0_f64; n];
-    spmv(&problem.q, dx, &mut qdx);
+    spmv(problem.q, dx, &mut qdx);
     if (0..n).any(|i| qdx[i].abs() > dot_tol(scales.q_rows[i], dx1)) {
         return false;
     }
@@ -408,20 +433,27 @@ pub(crate) fn verified_ray_payload(
     problem: &QpProblem,
     ray: RayCertificate,
 ) -> Option<RayCertificate> {
-    if ray.direction.len() != problem.num_vars
-        || ray.base_point.len() != problem.num_vars
+    verify_ray_payload(&ProblemView::from_problem(problem), ray)
+}
+
+pub(crate) fn verify_ray_payload(
+    problem: &ProblemView<'_>,
+    ray: RayCertificate,
+) -> Option<RayCertificate> {
+    if ray.direction.len() != problem.c.len()
+        || ray.base_point.len() != problem.c.len()
         || !l1(&ray.direction).is_finite()
         || !l1(&ray.base_point).is_finite()
     {
         return None;
     }
-    let (a, b, _, _, _, eq) = super::kkt::build_extended_constraints(problem);
-    let scales = DetectionScales::compute(problem, &a, &b);
+    let (a, b, _, _, _, eq) = super::kkt::extended_constraints(problem);
+    let scales = DetectionScales::for_view(problem, &a, &b);
     let mut ds = a.mat_vec_mul(&ray.direction).ok()?;
     for (v, &is_eq) in ds.iter_mut().zip(&eq) {
         *v = if is_eq { 0. } else { -*v };
     }
-    (verify_unbounded_ray(&ray.direction, &ds, problem, &a, &b, &eq, &scales)
+    (verify_ray(&ray.direction, &ds, problem, &a, &b, &eq, &scales)
         && base_point_primal_feasible(&ray.base_point, &a, &b, &eq, &scales))
     .then_some(ray)
 }

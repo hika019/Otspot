@@ -10,9 +10,10 @@ use super::pricing::{DualLeavingStrategy, MostInfeasibleLeaving, SteepestEdgePri
 use super::trace::IterTrace;
 use super::unbounded_ray::lp_ray_payload;
 use super::{stop_result_with_incumbent, SimplexOutcome, StandardForm};
-use crate::basis::{BasisManager, LuBasis};
+use crate::basis::{BasisManager, LuBasis, RefactorFailureReason};
 use crate::options::SolverOptions;
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
+use crate::simplex::phase_basis::{PhaseBasis, PhaseInput};
 use crate::tolerances::*;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 // Cancellation checked via SolverOptions::cancel_requested.
@@ -73,7 +74,8 @@ pub(super) fn two_phase_dual_simplex_scaled(
             let mut basis = warm.basis.clone();
 
             // Singular basis falls through to cold start.
-            if let Ok(mut basis_mgr) = LuBasis::new_with_options(a, &basis, options) {
+            let mut phase = PhaseBasis::new(a);
+            if let Ok(basis_mgr) = phase.fresh(&basis, options) {
                 // x_B = B^{-1} b_new
                 let mut x_b_sv = SparseVec::from_dense(b);
                 basis_mgr.ftran(&mut x_b_sv);
@@ -88,7 +90,7 @@ pub(super) fn two_phase_dual_simplex_scaled(
                 if !super::has_lb_violation(&x_b, options.primal_tol) {
                     let mut total_iters: usize = 0;
                     let outcome = dual_simplex_core(
-                        a,
+                        &mut phase,
                         &mut x_b,
                         c,
                         b,
@@ -143,8 +145,9 @@ fn cold_start_dual(
     let c_perturbed: Vec<f64> = c.iter().map(|&v| v.max(0.0)).collect();
 
     let mut total_iters: usize = 0;
+    let mut phase = PhaseBasis::new(a);
     let phase1_outcome = dual_simplex_core(
-        a,
+        &mut phase,
         &mut x_b,
         &c_perturbed,
         b,
@@ -188,7 +191,7 @@ fn cold_start_dual(
 
     let mut pricing = SteepestEdgePricing::new(sf.n_total);
     let phase2_outcome = super::revised_simplex_core(
-        a,
+        &mut phase,
         &mut x_b,
         c,
         b,
@@ -212,7 +215,9 @@ fn cold_start_dual(
     // original-space `ray_certificate` payload (see `unbounded_ray` module doc).
     let (phase2_outcome, ray_witness) = match phase2_outcome {
         SimplexOutcome::Unbounded => {
-            match lp_unbounded_ray_witness(a, &basis, c, m, sf.n_total, sf.n_total, options) {
+            match lp_unbounded_ray_witness(
+                &mut phase, &basis, c, m, sf.n_total, sf.n_total, options,
+            ) {
                 Some(w) => (SimplexOutcome::Unbounded, Some(w)),
                 None => (SimplexOutcome::Stalled(basic_obj(c, &basis, &x_b)), None),
             }
@@ -240,8 +245,8 @@ fn cold_start_dual(
 
 /// Dual simplex core. Caller must establish dual feasibility (warm-start or
 /// cost perturbation) before invocation.
-pub(super) fn dual_simplex_core(
-    a: &CscMatrix,
+pub(super) fn dual_simplex_core<'m>(
+    input: impl PhaseInput<'m>,
     x_b: &mut [f64],
     c: &[f64],
     b_rhs: &[f64],
@@ -253,7 +258,10 @@ pub(super) fn dual_simplex_core(
 ) -> SimplexOutcome {
     let max_iter = usize::MAX; // timeout is the real guard
 
-    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
+    let basis_mgr = match phase.fresh(basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::SingularBasis { .. }) => {
             return SimplexOutcome::SingularBasis;
@@ -275,7 +283,7 @@ pub(super) fn dual_simplex_core(
     let mut reduced_costs = compute_reduced_costs(
         a,
         c,
-        &mut basis_mgr,
+        basis_mgr,
         &is_basic,
         n_price,
         m,
@@ -289,7 +297,7 @@ pub(super) fn dual_simplex_core(
     let mut alpha_dense = vec![0.0f64; m];
     let mut trace = IterTrace::new("dual-legacy");
 
-    for _iter in 0..max_iter {
+    for _ in 0..max_iter {
         if let Err(stop) = super::standard_form::begin_iteration(options, iter_count_out, || {
             basic_obj(c, basis, x_b)
         }) {
@@ -306,21 +314,14 @@ pub(super) fn dual_simplex_core(
             // fresh exact x_b before declaring victory (bug-hunt P1).
             None => {
                 return super::dual_common::mint_optimal_after_fresh_reverify(
-                    a,
-                    x_b,
-                    c,
-                    b_rhs,
-                    basis,
-                    &mut basis_mgr,
-                    m,
-                    options,
+                    a, x_b, c, b_rhs, basis, basis_mgr, m, options,
                 )
             }
             Some(p) => p,
         };
 
         // BTRAN: ρ = B^{-T} e_p
-        btran_unit_into(&mut basis_mgr, leaving_row, &mut rho_dense);
+        btran_unit_into(basis_mgr, leaving_row, &mut rho_dense);
 
         // PRICE: trow[j] = ρ^T a_j  (non-basic columns)
         for j in 0..n_price {
@@ -344,12 +345,11 @@ pub(super) fn dual_simplex_core(
 
         // FTRAN: α = B^{-1} a_q
         let (col_rows, col_vals) = a.column(entering_col);
-        ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut alpha_dense);
+        ftran_column_into(basis_mgr, col_rows, col_vals, &mut alpha_dense);
 
         let pivot_element = alpha_dense[leaving_row];
-        if pivot_element.abs() < PIVOT_TOL {
-            // Unstable pivot: refactor and recompute reduced costs.
-            if let Err(reason) = basis_mgr.refactor_if_needed_timed(a, basis, options.deadline) {
+        if !pivot_element.is_finite() || pivot_element.abs() < PIVOT_TOL {
+            if let Err(reason) = refresh_unstable_pivot(basis_mgr, a, basis, options) {
                 if reason.is_singular_or_numerical() {
                     return SimplexOutcome::SingularBasis;
                 }
@@ -359,7 +359,7 @@ pub(super) fn dual_simplex_core(
             reduced_costs = compute_reduced_costs(
                 a,
                 c,
-                &mut basis_mgr,
+                basis_mgr,
                 &is_basic,
                 n_price,
                 m,
@@ -431,7 +431,7 @@ pub(super) fn dual_simplex_core(
 
         basis[leaving_row] = entering_col;
 
-        if basis_mgr_needs_refactor_approx(_iter) {
+        if basis_mgr.needs_refactor() {
             if let Err(reason) = basis_mgr.refactor_if_needed_timed(a, basis, options.deadline) {
                 if reason.is_singular_or_numerical() {
                     return SimplexOutcome::SingularBasis;
@@ -442,7 +442,7 @@ pub(super) fn dual_simplex_core(
             reduced_costs = compute_reduced_costs(
                 a,
                 c,
-                &mut basis_mgr,
+                basis_mgr,
                 &is_basic,
                 n_price,
                 m,
@@ -456,11 +456,21 @@ pub(super) fn dual_simplex_core(
     SimplexOutcome::Timeout(obj)
 }
 
-/// Throttle reduced-cost recomputation (every 50 iters) — separate from the
-/// LuBasis-internal refactor check since recomputation has extra cost.
-#[inline]
-fn basis_mgr_needs_refactor_approx(iter: usize) -> bool {
-    iter % 50 == 49
+/// A fresh factor would repeat exactly the same candidate. Only an eta
+/// chain can benefit from a rebuild, even below the regular threshold.
+fn refresh_unstable_pivot(
+    basis_mgr: &mut LuBasis,
+    a: &CscMatrix,
+    basis: &[usize],
+    options: &SolverOptions,
+) -> Result<(), RefactorFailureReason> {
+    if options.external_stop_requested() {
+        return Err(RefactorFailureReason::DeadlineExceeded);
+    }
+    if basis_mgr.is_fresh_factor_for(basis) {
+        return Err(RefactorFailureReason::NumericalError);
+    }
+    basis_mgr.force_refactor_timed(a, basis, options.deadline)
 }
 
 /// θ = min_{j: trow[j] > ε} r_j / trow[j].  None ⇒ dual unbounded.
@@ -506,6 +516,139 @@ mod tests {
     use crate::test_kkt::{assert_kkt_optimal_with, dfeas_rel_bound, pfeas_abs, EPS_KKT};
     use crate::tolerances::PIVOT_TOL;
     use otspot_num::sparse::CscMatrix;
+
+    #[test]
+    fn unstable_pivot_forces_refresh_before_regular_eta_limit() {
+        use crate::basis::{BasisManager, LuBasis};
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1., 2.], 1, 2).unwrap();
+        let mut lu = LuBasis::new(&a, &[0], 2).unwrap();
+        lu.update(1, 0, &otspot_num::sparse::SparseVec::from_dense(&[2.]))
+            .unwrap();
+        assert!(!lu.needs_refactor());
+        super::refresh_unstable_pivot(&mut lu, &a, &[1], &SolverOptions::default()).unwrap();
+        assert!(lu.is_fresh_factor_for(&[1]));
+        let mut b = [6.];
+        lu.ftran_dense(&mut b);
+        assert_eq!(b, [3.]);
+        let stopped = SolverOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            super::refresh_unstable_pivot(&mut lu, &a, &[1], &stopped),
+            Err(crate::basis::RefactorFailureReason::DeadlineExceeded)
+        ));
+    }
+
+    #[test]
+    fn unstable_duplicate_column_does_not_repeat_a_fresh_basis() {
+        // B = [[1,1],[0,M]], a_q = B[:,1]. Exact FTRAN pivot is zero.
+        // BTRAN drops -1/M, making row pricing report a spurious 1.
+        let scale = 2.0 / crate::tolerances::ZERO_TOL;
+        let a = CscMatrix::from_triplets(
+            &[0, 0, 1, 0, 1],
+            &[0, 1, 1, 2, 2],
+            &[1.0, 1.0, scale, 1.0, scale],
+            2,
+            3,
+        )
+        .unwrap();
+        let mut x = [-1.0, 1.0];
+        let mut basis = [0, 1];
+        let mut iters = 0;
+        let options = SolverOptions {
+            max_iters: Some(4),
+            ..Default::default()
+        };
+        let result = super::dual_simplex_core(
+            &a,
+            &mut x,
+            &[0.0; 3],
+            &[0.0, scale],
+            &mut basis,
+            2,
+            3,
+            &options,
+            &mut iters,
+        );
+        assert_eq!(iters, 1, "must not retry an unchanged fresh LU");
+        assert!(matches!(result, super::SimplexOutcome::SingularBasis));
+        assert_eq!(x, [-1.0, 1.0]);
+        assert_eq!(basis, [0, 1]);
+    }
+
+    #[test]
+    fn warm_basis_reuses_lu_for_both_dual_methods() {
+        use crate::basis::INITIAL_FACTORS;
+        use crate::problem::ConstraintType;
+        let a = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
+        let lp = LpProblem::new_general(
+            vec![1.0],
+            a,
+            vec![3.0],
+            vec![ConstraintType::Le],
+            vec![(0.0, f64::INFINITY)],
+            None,
+        )
+        .unwrap();
+        let mut counts = Vec::new();
+        for method in [SimplexMethod::Dual, SimplexMethod::DualAdvanced] {
+            let opts = SolverOptions {
+                simplex_method: method,
+                presolve: false,
+                warm_start: Some(crate::options::WarmStartBasis {
+                    basis: vec![1],
+                    x_b: vec![],
+                }),
+                ..Default::default()
+            };
+            INITIAL_FACTORS.set(0);
+            let result = solve_with(&lp, &opts);
+            assert_eq!(result.status, SolveStatus::Optimal);
+            assert_eq!(result.solution, [0.0]);
+            counts.push(INITIAL_FACTORS.get());
+        }
+        assert_eq!(counts, [1, 1]);
+    }
+
+    #[test]
+    fn bounded_warm_and_crash_keep_the_verified_factor() {
+        use crate::basis::INITIAL_FACTORS;
+        use crate::options::WarmStartBasis;
+        use crate::problem::ConstraintType;
+        // min x, 0 <= x <= 5, with x <= 2 (slack basis) or x = 2 (crash).
+        let mut counts = Vec::new();
+        for (kind, warm_start, expected) in [
+            (
+                ConstraintType::Le,
+                Some(WarmStartBasis {
+                    basis: vec![1],
+                    x_b: Vec::new(),
+                }),
+                0.0,
+            ),
+            (ConstraintType::Eq, None, 2.0),
+        ] {
+            let a = CscMatrix::from_triplets(&[0], &[0], &[1.0], 1, 1).unwrap();
+            let lp =
+                LpProblem::new_general(vec![1.0], a, vec![2.0], vec![kind], vec![(0.0, 5.0)], None)
+                    .unwrap();
+            let opts = SolverOptions {
+                simplex_method: SimplexMethod::DualAdvanced,
+                presolve: false,
+                use_lp_crash_basis: true,
+                warm_start,
+                ..Default::default()
+            };
+            INITIAL_FACTORS.set(0);
+            let result = solve_with(&lp, &opts);
+            assert_eq!(result.status, SolveStatus::Optimal);
+            assert_eq!(result.solution, [expected]);
+            assert_eq!(result.objective, expected);
+            counts.push(INITIAL_FACTORS.get());
+        }
+        assert_eq!(counts, [1, 1]);
+    }
 
     struct EtaRejectGuard(bool);
 

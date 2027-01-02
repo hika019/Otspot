@@ -12,6 +12,7 @@ use crate::basis::{BasisManager, LuBasis};
 use crate::options::{DualPricing, SolverOptions};
 use crate::presolve::LpScalingResult;
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
+use crate::simplex::phase_basis::{PhaseBasis, PhaseInput};
 use bounded_core::extract::bounded_obj;
 use bounded_core::BoundedDualState;
 use otspot_num::sparse::{CscMatrix, SparseVec};
@@ -289,8 +290,8 @@ fn test_force_bound_violation() -> bool {
     FORCE_BOUND_VIOLATION_ON_CALL.with(std::cell::Cell::get) == Some(n)
 }
 
-fn reconcile_bounded_terminal_state(
-    a: &CscMatrix,
+fn reconcile_bounded_terminal_state<'m>(
+    input: impl PhaseInput<'m>,
     b: &[f64],
     c: &[f64],
     ubs: &[f64],
@@ -301,6 +302,9 @@ fn reconcile_bounded_terminal_state(
     if test_force_bound_violation() {
         return BoundedTerminalReconcile::BoundViolation;
     }
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
     let mut rhs = b.to_vec();
     for (j, &at_ub) in state.at_upper.iter().enumerate() {
         if state.is_basic[j] || !at_ub {
@@ -316,7 +320,7 @@ fn reconcile_bounded_terminal_state(
         }
     }
 
-    let mut basis_mgr = match LuBasis::new_with_options(a, &state.basis, options) {
+    let basis_mgr = match phase.fresh(&state.basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::DeadlineExceeded) => {
             return BoundedTerminalReconcile::Timeout(bounded_obj_from_state(c, ubs, state));
@@ -353,29 +357,28 @@ fn make_leaving_strategy(pricing: DualPricing, m: usize) -> Box<dyn DualLeavingS
     }
 }
 
-/// Returns `true` when the given warm basis is dual-feasible under cost vector `c`,
-/// i.e. all reduced costs r_j = c_j − y^T a_j ≥ −dual_tol for non-basic j.
-///
-/// A basis optimal for LP1 may be dual-infeasible if only `c` changes (not `b`).
-/// Passing a dual-infeasible basis to the dual simplex causes it to exit as
-/// "Optimal" (no lb-violations in x_B) with a wrong objective value.
-fn warm_basis_is_dual_feasible(
-    a: &otspot_num::sparse::CscMatrix,
+fn feasible_warm_costs(
+    a: &CscMatrix,
     c: &[f64],
     basis_mgr: &mut LuBasis,
     basis: &[usize],
     is_basic: &[bool],
-    n_price: usize,
-    m: usize,
-    dual_tol: f64,
-    threads: usize,
-) -> bool {
+    options: &SolverOptions,
+) -> Option<Vec<f64>> {
     let rc = super::dual_common::compute_reduced_costs(
-        a, c, basis_mgr, is_basic, n_price, m, basis, threads,
+        a,
+        c,
+        basis_mgr,
+        is_basic,
+        is_basic.len(),
+        basis.len(),
+        basis,
+        options.effective_threads(),
     );
     rc.iter()
         .enumerate()
-        .all(|(j, &r)| is_basic[j] || r >= -dual_tol)
+        .all(|(j, &r)| is_basic[j] || r >= -options.dual_tol)
+        .then_some(rc)
 }
 
 /// Dual Simplex強化版エントリポイント
@@ -443,8 +446,9 @@ pub(crate) fn solve_dual_advanced(
             };
             let mut basis = warm.basis.clone();
 
-            match LuBasis::new_with_options(&a, &basis, options) {
-                Ok(mut basis_mgr) => {
+            let mut phase = PhaseBasis::new(&a);
+            match phase.fresh(&basis, options) {
+                Ok(basis_mgr) => {
                     // x_B = B^{-1} b_new (FTRANで計算)
                     let mut x_b_sv = SparseVec::from_dense(&b);
                     basis_mgr.ftran(&mut x_b_sv);
@@ -461,24 +465,14 @@ pub(crate) fn solve_dual_advanced(
                         }
                         v
                     };
-                    if !warm_basis_is_dual_feasible(
-                        &a,
-                        &c,
-                        &mut basis_mgr,
-                        &basis,
-                        &is_basic,
-                        sf.n_total,
-                        m,
-                        options.dual_tol,
-                        options.effective_threads(),
-                    ) {
-                        // dual infeasible under new c → cold start
-                        bump_legacy_warm_start_dual_infeasible_fallback();
-                    } else {
+                    if let Some(rc) =
+                        feasible_warm_costs(&a, &c, basis_mgr, &basis, &is_basic, options)
+                    {
                         let mut leaving = make_leaving_strategy(options.dual_pricing, m);
                         let mut total_iters: usize = 0;
                         let outcome = core::dual_simplex_core_advanced(
-                            &a,
+                            &mut phase,
+                            Some((is_basic, rc)),
                             &mut x_b,
                             &c,
                             &b,
@@ -500,6 +494,7 @@ pub(crate) fn solve_dual_advanced(
                         bump_legacy_warm_start_accepted();
                         return result;
                     }
+                    bump_legacy_warm_start_dual_infeasible_fallback();
                 }
                 Err(_) => {
                     // 基底が特異 → cold-startにフォールバック
@@ -1475,7 +1470,7 @@ mod tests {
     /// immediately as Optimal with obj=0 (WRONG). With the guard, falls through to
     /// cold start → obj=-3 (correct).
     ///
-    /// no-op proof: if `warm_basis_is_dual_feasible` always returns `true` (guard
+    /// no-op proof: if `feasible_warm_costs` always returns `Some` (guard
     /// is a no-op), the dual simplex warm-start uses the dual-infeasible basis and
     /// returns obj≈0 instead of -3 → assertion fails.
     #[test]

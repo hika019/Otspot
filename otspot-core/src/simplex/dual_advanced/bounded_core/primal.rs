@@ -1,16 +1,17 @@
 //! Primal simplex phases for bounded standard form.
 
-use super::extract::bounded_obj;
+use super::super::bounded_obj_from_state;
 use super::iterate::ftran_column;
 use super::leaving::{
     bland_entering, select_leaving_bland_bounded, select_leaving_bounded, BoundedLeave,
 };
 use super::pricing::{partial_price_entering, PartialPrice};
 use super::BoundedDualState;
-use crate::basis::{BasisManager, LuBasis};
+use crate::basis::BasisManager;
 use crate::options::SolverOptions;
+use crate::simplex::phase_basis::PhaseInput;
 use crate::tolerances::PIVOT_TOL;
-use otspot_num::sparse::{CscMatrix, SparseVec};
+use otspot_num::sparse::SparseVec;
 use otspot_num::SolverError;
 
 use super::super::super::dual_common::{
@@ -121,10 +122,10 @@ fn check_plateau_stop_conditions(
 /// solution and dual variables from the terminal state.
 /// `ubs` must match the Ruiz-scaling space of `a` and `c` (pass
 /// `&bsf.upper_bounds` for unscaled, or scaled bounds from `scale_upper_bounds`).
-pub(crate) fn phase2_primal_bounded(
+pub(crate) fn phase2_primal_bounded<'m>(
     bsf: &BoundedStandardForm,
     mut state: BoundedDualState,
-    a: &CscMatrix,
+    input: impl PhaseInput<'m>,
     c: &[f64],
     options: &SolverOptions,
     iters: &mut usize,
@@ -133,21 +134,16 @@ pub(crate) fn phase2_primal_bounded(
     let m = bsf.m;
     let n_total = bsf.n_total;
 
-    let timeout_obj = |state: &BoundedDualState| {
-        SimplexOutcome::Timeout(bounded_obj(
-            c,
-            &state.basis,
-            &state.x_b,
-            &state.at_upper,
-            &state.is_basic,
-            ubs,
-        ))
-    };
+    let timeout_obj =
+        |st: &BoundedDualState| SimplexOutcome::Timeout(bounded_obj_from_state(c, ubs, st));
     if options.external_stop_requested() {
         return (timeout_obj(&state), state);
     }
 
-    let mut basis_mgr = match LuBasis::new_with_options(a, &state.basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
+    let basis_mgr = match phase.fresh(&state.basis, options) {
         Ok(bm) => bm,
         Err(SolverError::DeadlineExceeded) => return (timeout_obj(&state), state),
         Err(_) => return (SimplexOutcome::SingularBasis, state),
@@ -168,14 +164,7 @@ pub(crate) fn phase2_primal_bounded(
     let force_bland = primal_force_bland();
     let mut iters_since_progress: usize = 0;
     let mut iters_since_obj_progress: usize = 0;
-    let mut best_obj: f64 = bounded_obj(
-        c,
-        &state.basis,
-        &state.x_b,
-        &state.at_upper,
-        &state.is_basic,
-        ubs,
-    );
+    let mut best_obj: f64 = bounded_obj_from_state(c, ubs, &state);
     let mut bland_mode = force_bland;
 
     loop {
@@ -188,21 +177,12 @@ pub(crate) fn phase2_primal_bounded(
             &mut best_obj,
             &mut iters_since_obj_progress,
             giveup_obj_trigger,
-            || {
-                bounded_obj(
-                    c,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs,
-                )
-            },
+            || bounded_obj_from_state(c, ubs, &state),
         ) {
             return (outcome, state);
         }
 
-        compute_dual_vars_into(c, &mut basis_mgr, &state.basis, &mut y);
+        compute_dual_vars_into(c, basis_mgr, &state.basis, &mut y);
 
         let q = if bland_mode {
             match bland_entering(
@@ -216,14 +196,7 @@ pub(crate) fn phase2_primal_bounded(
             ) {
                 Some(j) => j,
                 None => {
-                    let obj = bounded_obj(
-                        c,
-                        &state.basis,
-                        &state.x_b,
-                        &state.at_upper,
-                        &state.is_basic,
-                        ubs,
-                    );
+                    let obj = bounded_obj_from_state(c, ubs, &state);
                     return (SimplexOutcome::Optimal(obj, y), state);
                 }
             }
@@ -246,14 +219,7 @@ pub(crate) fn phase2_primal_bounded(
                 PartialPrice::Deadline => return (timeout_obj(&state), state),
                 PartialPrice::Optimal { next_start } => {
                     state.price_start = next_start;
-                    let obj = bounded_obj(
-                        c,
-                        &state.basis,
-                        &state.x_b,
-                        &state.at_upper,
-                        &state.is_basic,
-                        ubs,
-                    );
+                    let obj = bounded_obj_from_state(c, ubs, &state);
                     return (SimplexOutcome::Optimal(obj, y), state);
                 }
                 PartialPrice::Entering {
@@ -269,20 +235,10 @@ pub(crate) fn phase2_primal_bounded(
         let from_ub = state.at_upper[q];
         let dir = if from_ub { -1.0f64 } else { 1.0 };
 
-        ftran_column(a, &mut basis_mgr, q, m, &mut alpha);
+        ftran_column(a, basis_mgr, q, m, &mut alpha);
 
         if options.external_stop_requested() {
-            return (
-                SimplexOutcome::Timeout(bounded_obj(
-                    c,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs,
-                )),
-                state,
-            );
+            return (timeout_obj(&state), state);
         }
 
         let ub_q = ubs[q];
@@ -328,17 +284,7 @@ pub(crate) fn phase2_primal_bounded(
                     return if reason.is_singular_or_numerical() {
                         (SimplexOutcome::SingularBasis, state)
                     } else {
-                        (
-                            SimplexOutcome::Timeout(bounded_obj(
-                                c,
-                                &state.basis,
-                                &state.x_b,
-                                &state.at_upper,
-                                &state.is_basic,
-                                ubs,
-                            )),
-                            state,
-                        )
+                        (timeout_obj(&state), state)
                     };
                 }
                 continue;
@@ -399,17 +345,7 @@ pub(crate) fn phase2_primal_bounded(
                 return if reason.is_singular_or_numerical() {
                     (SimplexOutcome::SingularBasis, state)
                 } else {
-                    (
-                        SimplexOutcome::Timeout(bounded_obj(
-                            c,
-                            &state.basis,
-                            &state.x_b,
-                            &state.at_upper,
-                            &state.is_basic,
-                            ubs,
-                        )),
-                        state,
-                    )
+                    (timeout_obj(&state), state)
                 };
             }
         }
@@ -517,8 +453,8 @@ pub(super) fn obj_plateau_should_bail(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn primal_simplex_aug(
-    a_aug: &CscMatrix,
+pub(super) fn primal_simplex_aug<'m>(
+    input: impl PhaseInput<'m>,
     c_aug: &[f64],
     ubs_aug: &[f64],
     n_struct: usize,
@@ -535,21 +471,16 @@ pub(super) fn primal_simplex_aug(
     debug_assert_eq!(c_aug.len(), n_aug);
     debug_assert!(n_struct <= n_aug);
 
-    let timeout_obj = |st: &BoundedDualState| {
-        SimplexOutcome::Timeout(bounded_obj(
-            c_aug,
-            &st.basis,
-            &st.x_b,
-            &st.at_upper,
-            &st.is_basic,
-            ubs_aug,
-        ))
-    };
+    let timeout_obj =
+        |st: &BoundedDualState| SimplexOutcome::Timeout(bounded_obj_from_state(c_aug, ubs_aug, st));
     if options.external_stop_requested() {
         return timeout_obj(state);
     }
 
-    let mut basis_mgr = match LuBasis::new_with_options(a_aug, &state.basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a_aug = phase.matrix;
+    let basis_mgr = match phase.fresh(&state.basis, options) {
         Ok(bm) => bm,
         Err(SolverError::DeadlineExceeded) => return timeout_obj(state),
         Err(_) => return SimplexOutcome::SingularBasis,
@@ -567,14 +498,7 @@ pub(super) fn primal_simplex_aug(
     let force_bland = primal_force_bland();
     let mut iters_since_progress: usize = 0;
     let mut iters_since_obj_progress: usize = 0;
-    let mut best_obj: f64 = bounded_obj(
-        c_aug,
-        &state.basis,
-        &state.x_b,
-        &state.at_upper,
-        &state.is_basic,
-        ubs_aug,
-    );
+    let mut best_obj: f64 = bounded_obj_from_state(c_aug, ubs_aug, state);
     let mut bland_mode = force_bland;
 
     loop {
@@ -587,21 +511,12 @@ pub(super) fn primal_simplex_aug(
             &mut best_obj,
             &mut iters_since_obj_progress,
             giveup_obj_trigger,
-            || {
-                bounded_obj(
-                    c_aug,
-                    &state.basis,
-                    &state.x_b,
-                    &state.at_upper,
-                    &state.is_basic,
-                    ubs_aug,
-                )
-            },
+            || bounded_obj_from_state(c_aug, ubs_aug, state),
         ) {
             return outcome;
         }
 
-        compute_dual_vars_into(c_aug, &mut basis_mgr, &state.basis, &mut y);
+        compute_dual_vars_into(c_aug, basis_mgr, &state.basis, &mut y);
 
         let q = if bland_mode {
             match bland_entering(
@@ -615,14 +530,7 @@ pub(super) fn primal_simplex_aug(
             ) {
                 Some(j) => j,
                 None => {
-                    let obj = bounded_obj(
-                        c_aug,
-                        &state.basis,
-                        &state.x_b,
-                        &state.at_upper,
-                        &state.is_basic,
-                        ubs_aug,
-                    );
+                    let obj = bounded_obj_from_state(c_aug, ubs_aug, state);
                     return SimplexOutcome::Optimal(obj, y);
                 }
             }
@@ -649,14 +557,7 @@ pub(super) fn primal_simplex_aug(
                 PartialPrice::Deadline => return timeout_obj(state),
                 PartialPrice::Optimal { next_start } => {
                     state.price_start = next_start;
-                    let obj = bounded_obj(
-                        c_aug,
-                        &state.basis,
-                        &state.x_b,
-                        &state.at_upper,
-                        &state.is_basic,
-                        ubs_aug,
-                    );
+                    let obj = bounded_obj_from_state(c_aug, ubs_aug, state);
                     return SimplexOutcome::Optimal(obj, y);
                 }
                 PartialPrice::Entering {
@@ -672,7 +573,7 @@ pub(super) fn primal_simplex_aug(
         let from_ub = state.at_upper[q];
         let dir = if from_ub { -1.0f64 } else { 1.0 };
 
-        ftran_column(a_aug, &mut basis_mgr, q, m, &mut alpha);
+        ftran_column(a_aug, basis_mgr, q, m, &mut alpha);
 
         let ub_q = ubs_aug[q];
         let leave = if bland_mode {

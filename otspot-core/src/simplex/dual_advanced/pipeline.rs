@@ -14,6 +14,7 @@ use super::{
 use super::{extract_dual_info, extract_solution, SimplexOutcome, StandardForm};
 use crate::options::{SolverOptions, WarmStartBasis};
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
+use crate::simplex::phase_basis::PhaseBasis;
 use otspot_num::sparse::CscMatrix;
 use std::sync::atomic::Ordering;
 
@@ -47,27 +48,25 @@ fn honest_stall_result(
     }
 }
 
+pub(super) struct AugmentedStart {
+    pub(super) matrix: CscMatrix,
+    pub(super) factor: Option<crate::basis::LuBasis>,
+    pub(super) art_col_of_row: Vec<Option<usize>>,
+    pub(super) ubs: Vec<f64>,
+    pub(super) state: BoundedDualState,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_phase1_then_phase2<F>(
+pub(super) fn run_phase1_then_phase2(
     bsf: &BoundedStandardForm,
     problem: &LpProblem,
     options: &SolverOptions,
-    state_factory: F,
+    start: AugmentedStart,
     b: &[f64],
     c: &[f64],
     row_scale: &[f64],
     col_scale: &[f64],
-) -> Option<SolverResult>
-where
-    F: FnOnce() -> (
-        CscMatrix,
-        Vec<Option<usize>>,
-        Vec<f64>,
-        Vec<usize>,
-        Vec<bool>,
-        Vec<f64>,
-    ),
-{
+) -> Option<SolverResult> {
     fn mark_eq_ub_path(mut r: SolverResult) -> SolverResult {
         r.stats.bounded_eq_ub_path = true;
         r
@@ -80,26 +79,27 @@ where
         mark_eq_ub_path(honest_stall_result(objective, solution, iters, options))
     };
 
-    let (a_aug, art_col_of_row, mut ubs_aug, basis, is_basic, mut x_b) = state_factory();
-    let n_aug = a_aug.ncols();
-    maybe_perturb_initial_xb(&mut x_b);
-    let mut state = BoundedDualState {
-        basis,
-        at_upper: vec![false; n_aug],
-        x_b,
-        is_basic,
-        iterations: 0,
-        price_start: 0,
+    let AugmentedStart {
+        matrix,
+        factor,
+        art_col_of_row,
+        ubs: mut ubs_aug,
+        mut state,
+    } = start;
+    let n_aug = matrix.ncols();
+    let mut phase = PhaseBasis {
+        matrix: &matrix,
+        factor,
     };
+    maybe_perturb_initial_xb(&mut state.x_b);
 
-    // Phase I: minimise sum of artificials. Structural cost = 0.
     let mut c_p1 = vec![0.0f64; n_aug];
     for col in art_col_of_row.iter().flatten() {
         c_p1[*col] = 1.0;
     }
     let mut iters: usize = 0;
     let p1_out = bounded_primal_phase1(
-        &a_aug,
+        &mut phase,
         &c_p1,
         &ubs_aug,
         bsf.n_total,
@@ -121,7 +121,7 @@ where
         }
         SimplexOutcome::Optimal(_, _) => {
             let art_sum = match reconcile_bounded_terminal_state(
-                &a_aug, b, &c_p1, &ubs_aug, &mut state, options,
+                &mut phase, b, &c_p1, &ubs_aug, &mut state, options,
             ) {
                 BoundedTerminalReconcile::Optimal(obj) => obj,
                 BoundedTerminalReconcile::Timeout(_) => {
@@ -155,7 +155,7 @@ where
     let mut c_p2 = vec![0.0f64; n_aug];
     c_p2[..bsf.n_total].copy_from_slice(c);
     let p2_out = bounded_primal_phase2_aug(
-        &a_aug,
+        &mut phase,
         &c_p2,
         &ubs_aug,
         bsf.n_total,
@@ -167,7 +167,7 @@ where
     match p2_out {
         SimplexOutcome::Optimal(_, y) => {
             let obj = match reconcile_bounded_terminal_state(
-                &a_aug, b, &c_p2, &ubs_aug, &mut state, options,
+                &mut phase, b, &c_p2, &ubs_aug, &mut state, options,
             ) {
                 BoundedTerminalReconcile::Optimal(obj) => obj,
                 BoundedTerminalReconcile::Timeout(obj) => {
@@ -237,7 +237,7 @@ pub(super) fn finish_bounded(
     dual_out: BoundedOutcome,
     dual_state: BoundedDualState,
     bsf: &BoundedStandardForm,
-    a: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
     c: &[f64],
     row_scale: &[f64],
@@ -266,11 +266,12 @@ pub(super) fn finish_bounded(
         BoundedOutcome::SingularBasis => Some(SolverResult::numerical_error()),
         BoundedOutcome::Optimal => {
             let (p2_out, mut p2_state) =
-                phase2_primal_bounded(bsf, dual_state, a, c, options, total_iters, ubs);
+                phase2_primal_bounded(bsf, dual_state, &mut *phase, c, options, total_iters, ubs);
             let p2_out = match p2_out {
                 SimplexOutcome::Optimal(_, y) => {
                     let pre_reconcile_x_b = p2_state.x_b.clone();
-                    match reconcile_bounded_terminal_state(a, b, c, ubs, &mut p2_state, options) {
+                    match reconcile_bounded_terminal_state(phase, b, c, ubs, &mut p2_state, options)
+                    {
                         BoundedTerminalReconcile::Optimal(obj) => SimplexOutcome::Optimal(obj, y),
                         BoundedTerminalReconcile::Timeout(obj) => SimplexOutcome::Timeout(obj),
                         BoundedTerminalReconcile::BoundViolation => {
@@ -393,8 +394,10 @@ pub(super) fn cold_start_advanced(
     let mut leaving = make_leaving_strategy(options.dual_pricing, m);
 
     let mut total_iters: usize = 0;
+    let mut phase = PhaseBasis::new(a);
     let phase1_outcome = super::core::dual_simplex_core_advanced(
-        a,
+        &mut phase,
+        None,
         &mut x_b,
         &c_perturbed,
         b,
@@ -442,7 +445,7 @@ pub(super) fn cold_start_advanced(
     use super::super::pricing::SteepestEdgePricing;
     let mut pricing = SteepestEdgePricing::new(sf.n_total);
     let phase2_outcome = super::super::revised_simplex_core(
-        a,
+        &mut phase,
         &mut x_b,
         c,
         b,
@@ -467,7 +470,7 @@ pub(super) fn cold_start_advanced(
     // verified witness additionally mints the original-space `ray_certificate`
     // payload (see `unbounded_ray` module doc).
     let (phase2_outcome, ray_witness) = if matches!(phase2_outcome, SimplexOutcome::Unbounded) {
-        match lp_unbounded_ray_witness(a, &basis, c, m, sf.n_total, sf.n_total, options) {
+        match lp_unbounded_ray_witness(&mut phase, &basis, c, m, sf.n_total, sf.n_total, options) {
             Some(w) if !test_force_ray_unverified() => (SimplexOutcome::Unbounded, Some(w)),
             _ => (SimplexOutcome::Stalled(basic_obj(c, &basis, &x_b)), None),
         }
