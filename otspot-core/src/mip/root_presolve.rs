@@ -1536,6 +1536,9 @@ pub(crate) fn verify_original_solution(orig: &MilpProblem, x: &[f64], int_feas_t
     }
     for i in 0..orig.lp.num_constraints {
         let tol = ROOT_PRESOLVE_VERIFY_ABS_TOL + ROOT_PRESOLVE_VERIFY_REL_TOL * scale[i];
+        if !lhs[i].is_finite() || !tol.is_finite() {
+            return false;
+        }
         let d = lhs[i] - orig.lp.b[i];
         let ok = match orig.lp.constraint_types[i] {
             ConstraintType::Le => d <= tol,
@@ -1552,6 +1555,20 @@ pub(crate) fn verify_original_solution(orig: &MilpProblem, x: &[f64], int_feas_t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postsolve_rejects_nonfinite_activity_and_scale() {
+        let p = build_milp(
+            vec![0.],
+            &[(0, 0, 1e308)],
+            1,
+            vec![0.],
+            vec![ConstraintType::Le],
+            vec![(0., 2.)],
+            vec![0],
+        );
+        assert!(!verify_original_solution(&p, &[2.], 1e-6));
+    }
 
     fn build_milp(
         c: Vec<f64>,

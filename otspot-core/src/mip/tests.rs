@@ -5632,7 +5632,7 @@ fn try_rins_incumbent_improvement_resets_separation_dry_streak() {
 /// becomes 2 instead of 0) — confirmed by temporarily removing it and
 /// rerunning.
 #[test]
-fn strong_branch_iter_share_is_enforced() {
+fn indexed_strong_branch_iter_share_is_enforced() {
     use std::cell::Cell;
     use std::collections::HashMap;
 
@@ -5673,7 +5673,6 @@ fn strong_branch_iter_share_is_enforced() {
         ..MipConfig::default()
     };
     let node_bounds = [(0.0, 5.0)];
-    let mask = [true];
     let integer_vars = [0usize];
     let j_to_k: HashMap<usize, usize> = HashMap::from([(0usize, 0usize)]);
     let sol = [0.5];
@@ -5695,7 +5694,6 @@ fn strong_branch_iter_share_is_enforced() {
         &node_bounds,
         &sol,
         0.0,
-        &mask,
         &integer_vars,
         &j_to_k,
         &opts(),
@@ -5728,7 +5726,6 @@ fn strong_branch_iter_share_is_enforced() {
         &node_bounds,
         &sol,
         0.0,
-        &mask,
         &integer_vars,
         &j_to_k,
         &opts(),
@@ -6375,5 +6372,162 @@ fn integer_ray_continuous_thirds_admit_exact_points() {
         };
         let r = solve_milp(&milp(lp.clone(), vec![1]), &opts(), &cfg);
         assert_eq!(r.status, SolveStatus::Unbounded);
+    }
+}
+
+#[test]
+fn neighborhood_search_does_not_repeat_root_probe_or_pump() {
+    let problem = fp_sentinel_problem();
+    let cfg = MipConfig {
+        root_presolve: false,
+        cuts: false,
+        tree_cuts: false,
+        symmetry: false,
+        rins_enabled: false,
+        rens_enabled: false,
+        local_branching_enabled: false,
+        max_lp_iters: Some(super::heuristics::SUB_MIP_MAX_LP_ITERS),
+        ..MipConfig::default()
+    };
+    super::heuristics::clear_recorded_sub_mip_configs();
+    let (r, stats) = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg, None);
+    super::heuristics::clear_recorded_sub_mip_configs();
+    // Objective equals minus the row activity. Items 0 and 3 attain capacity 7.
+    assert_eq!(r.status, SolveStatus::Optimal);
+    assert!((r.objective + 7.).abs() < EPS);
+    assert!(stats.nodes_processed > 0);
+    assert!(!stats.fp_incumbent_found);
+    assert_eq!((stats.fp_us, stats.root_probing_us), (0, 0));
+}
+
+#[test]
+fn sparse_integer_columns_preserve_the_enumerated_optimum() {
+    use crate::options::MipBranching;
+    // 2x + 2y + z <= 3.5, x,y binary, z in [0,1].
+    // The best of the four binary choices is x=0,y=1,z=1.
+    let lp = build_lp(
+        vec![-2., -1., -3.],
+        &[0, 0, 0],
+        &[0, 1, 2],
+        &[2., 1., 2.],
+        1,
+        vec![3.5],
+        vec![ConstraintType::Le],
+        vec![(0., 1.); 3],
+    );
+    let p = milp(lp, vec![0, 2]);
+    for branching in [MipBranching::MostFractional, MipBranching::Reliability] {
+        for threads in [1, 2] {
+            let cfg = MipConfig {
+                branching,
+                cuts: false,
+                tree_cuts: false,
+                symmetry: false,
+                root_presolve: false,
+                ..Default::default()
+            };
+            let options = SolverOptions { threads, ..opts() };
+            let (r, _) = solve_milp_with_stats(&p, &options, &cfg);
+            assert_eq!(r.status, SolveStatus::Optimal);
+            assert!((r.objective + 4.).abs() < EPS);
+            for (v, want) in r.solution.iter().zip([0., 1., 1.]) {
+                assert!((v - want).abs() < EPS);
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_feasibility_requires_a_full_relaxation_point() {
+    struct Truncated;
+    impl super::Relaxation for Truncated {
+        fn num_vars(&self) -> usize {
+            2
+        }
+        fn integer_vars(&self) -> &[usize] {
+            &[1]
+        }
+        fn root_bounds(&self) -> &[(f64, f64)] {
+            &[(0., 1.), (1., 1.)]
+        }
+        fn solve(&self, _: &[(f64, f64)], _: &SolverOptions) -> SolverResult {
+            SolverResult {
+                status: SolveStatus::Optimal,
+                solution: vec![0.],
+                objective: 0.,
+                ..Default::default()
+            }
+        }
+    }
+    let (r, _) = super::solve_mip_with_stats(&Truncated, &opts(), &MipConfig::default());
+    assert_eq!(r.status, SolveStatus::MaxIterations);
+    assert!(r.solution.is_empty());
+}
+
+#[test]
+fn neighborhood_root_probes_remaining_binary_implications() {
+    let problem = milp(
+        build_lp(
+            vec![-1., 0.],
+            &[0, 0, 1, 1],
+            &[0, 1, 0, 1],
+            &[1., 1., 1., -1.],
+            2,
+            vec![1., 0.],
+            vec![ConstraintType::Le; 2],
+            vec![(0., 1.); 2],
+        ),
+        vec![0, 1],
+    );
+    let cfg = MipConfig {
+        max_lp_iters: Some(super::heuristics::SUB_MIP_MAX_LP_ITERS),
+        ..MipConfig::default()
+    };
+    super::heuristics::clear_recorded_sub_mip_configs();
+    let (result, stats) = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg, None);
+    super::heuristics::clear_recorded_sub_mip_configs();
+    // x=1 would require y=0 and y=1. The unprobed relaxation admits x=y=1/2.
+    assert_eq!(result.status, SolveStatus::Optimal);
+    assert_eq!(result.objective, 0.);
+    assert_eq!(stats.root_lp_bound, 0.);
+    assert_eq!(stats.nodes_processed, 1);
+    assert_eq!(stats.fp_us, 0);
+}
+
+#[test]
+fn neighborhood_inherits_only_feasible_incumbents() {
+    let problem = milp(
+        build_lp(
+            vec![-1., -1.],
+            &[0, 0],
+            &[0, 1],
+            &[1., 1.],
+            1,
+            vec![1.5],
+            vec![ConstraintType::Le],
+            vec![(0., 1.); 2],
+        ),
+        vec![0, 1],
+    );
+    let cfg = super::heuristics::neighborhood_config(
+        &MipConfig::default(),
+        1,
+        super::heuristics::SUB_MIP_MAX_LP_ITERS,
+    );
+    let solve = |point: &[f64]| {
+        super::heuristics::clear_recorded_sub_mip_configs();
+        let r = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg, Some(point));
+        super::heuristics::clear_recorded_sub_mip_configs();
+        r
+    };
+    // The integer optimum is one item. The fractional root packs 1.5.
+    let (result, stats) = solve(&[1., 0.]);
+    assert_eq!(result.status, SolveStatus::SuboptimalSolution);
+    assert_eq!(result.objective, -1.);
+    assert_eq!(stats.incumbent_updates, 1);
+    assert!(!stats.fp_incumbent_found);
+    for invalid in [&[0.][..], &[f64::NAN; 2], &[1.; 2], &[0.2, 0.]] {
+        let (rejected, _) = solve(invalid);
+        assert!(rejected.solution.is_empty());
     }
 }

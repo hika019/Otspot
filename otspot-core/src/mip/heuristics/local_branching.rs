@@ -124,47 +124,14 @@ fn local_branching_with_k(
     }
 
     let sub_lp = augment_with_local_branching_cut(&problem.lp, &binaries, x_inc, k);
-    // MilpProblem::new only rejects an integer-var index >= lp.num_vars; the cut
-    // only appends a row, so num_vars is unchanged and `problem.integer_vars`
-    // (already valid for `problem`) remains valid for `sub_lp`.
-    let sub_problem = MilpProblem::new(sub_lp, problem.integer_vars.clone())
-        .expect("row-only augmentation preserves num_vars; integer_vars already validated");
-
-    let sub_timeout = LOCAL_BRANCHING_MAX_TIME_SECS;
-
-    let mut sub_cfg = cfg.clone();
-    sub_cfg.max_nodes = LOCAL_BRANCHING_NODE_LIMIT;
-    sub_cfg.max_lp_iters = Some(max_lp_iters);
-    sub_cfg.rins_enabled = false;
-    sub_cfg.rens_enabled = false;
-    sub_cfg.local_branching_enabled = false;
-    // The sub-MIP searches a Hamming-ball neighborhood already restricted by
-    // the local-branching cut; recursive tree-cut separation, symmetry-
-    // breaking, and root cut generation pay the parent search's per-node/
-    // per-root overhead again for no corresponding benefit here (Phase
-    // 1a/1c: freed iteration budget is reallocated to the parent tree
-    // search via `mip::effort`).
-    sub_cfg.tree_cuts = false;
-    sub_cfg.symmetry = false;
-    sub_cfg.cuts = false;
-    // Root structural presolve would run the reduce/postsolve machinery
-    // again per sub-MIP call for a neighborhood search already boxed by
-    // fixings — same overhead-avoidance policy as the three above.
-    sub_cfg.root_presolve = false;
-
-    let mut sub_opts = parent_opts.clone();
-    sub_opts.deadline = Some(super::sub_mip_deadline(deadline, sub_timeout));
-    sub_opts.timeout_secs = None;
-    sub_opts.warm_start = None;
-    sub_opts.warm_start_qp = None;
-    sub_opts.warm_start_lp = None;
-    sub_opts.known_optimal_obj = None;
-    sub_opts.presolve = true;
-    sub_opts.use_lp_crash_basis = true;
-    sub_opts.recover_warm_start_basis = false;
-    sub_opts.threads = 1;
-
-    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg);
+    let sub_problem = MilpProblem {
+        lp: sub_lp,
+        integer_vars: problem.integer_vars.clone(),
+    };
+    let sub_cfg = super::neighborhood_config(cfg, LOCAL_BRANCHING_NODE_LIMIT, max_lp_iters);
+    let sub_opts =
+        super::neighborhood_options(parent_opts, deadline, LOCAL_BRANCHING_MAX_TIME_SECS);
+    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg, Some(x_inc));
     let sub_mip_nodes = sub_stats.nodes_processed as u64;
     let sub_mip_iters = crate::mip::effort::total_simplex_iters(&sub_stats);
     (
@@ -176,14 +143,7 @@ fn local_branching_with_k(
 
 /// Append the local-branching Hamming-distance row to a copy of `lp`.
 ///
-/// Every row/col index pushed into the rebuilt matrix is bounds-checked by
-/// construction (existing `lp.a` triplets plus `new_row = lp.num_constraints`
-/// and `binaries` indices, which are `< lp.num_vars` because they are drawn
-/// from `problem.integer_vars`, itself validated `< lp.num_vars` by
-/// `MilpProblem::new` on the original problem), and every value is finite
-/// (existing `lp.a` values plus literal `±1.0`). The rebuild therefore cannot
-/// fail for a well-formed `lp`, so this returns the value directly rather
-/// than an `Option`.
+/// The new row follows every existing row in each CSC column.
 fn augment_with_local_branching_cut(
     lp: &LpProblem,
     binaries: &[usize],
@@ -192,40 +152,31 @@ fn augment_with_local_branching_cut(
 ) -> LpProblem {
     let new_row = lp.num_constraints;
 
-    // Existing nonzeros (CSC → triplets).
-    let col_ptr = lp.a.col_ptr();
-    let row_ind = lp.a.row_ind();
-    let values = lp.a.values();
-    let mut rows = Vec::with_capacity(values.len() + binaries.len());
-    let mut cols = Vec::with_capacity(values.len() + binaries.len());
-    let mut vals = Vec::with_capacity(values.len() + binaries.len());
-    for col in 0..lp.a.ncols() {
-        for idx in col_ptr[col]..col_ptr[col + 1] {
-            rows.push(row_ind[idx]);
-            cols.push(col);
-            vals.push(values[idx]);
-        }
-    }
-
-    // Local-branching row: +1 for S0 (inc=0), −1 for S1 (inc=1); rhs = k − |S1|.
+    let mut coeff = vec![0.; lp.num_vars];
     let mut s1_count = 0usize;
     for &j in binaries {
         if x_inc[j].round() >= 0.5 {
-            // inc = 1 → coefficient −1
-            rows.push(new_row);
-            cols.push(j);
-            vals.push(-1.0);
+            coeff[j] -= 1.;
             s1_count += 1;
         } else {
-            // inc = 0 → coefficient +1
-            rows.push(new_row);
-            cols.push(j);
-            vals.push(1.0);
+            coeff[j] += 1.;
         }
     }
-
-    let a = CscMatrix::from_triplets(&rows, &cols, &vals, lp.num_constraints + 1, lp.num_vars)
-        .expect("all row/col indices in-bounds and all values finite by construction (see fn doc)");
+    let mut ptr = Vec::with_capacity(lp.num_vars + 1);
+    let mut rows = Vec::with_capacity(lp.a.values().len() + binaries.len());
+    let mut vals = Vec::with_capacity(rows.capacity());
+    ptr.push(0);
+    for (col, a) in coeff.into_iter().enumerate() {
+        let (rs, vs) = lp.a.column(col);
+        rows.extend_from_slice(rs);
+        vals.extend_from_slice(vs);
+        if a != 0. {
+            rows.push(new_row);
+            vals.push(a);
+        }
+        ptr.push(rows.len());
+    }
+    let a = CscMatrix::from_raw_parts(new_row + 1, lp.num_vars, ptr, rows, vals);
 
     let mut b = lp.b.clone();
     b.push(k as f64 - s1_count as f64);
@@ -918,5 +869,30 @@ mod tests {
             "incumbent row activity must be -|S1| = -2; got {}",
             ax[new_row]
         );
+    }
+
+    #[test]
+    fn sparse_hamming_row_matches_enumeration_and_preserves_empty_columns() {
+        let a = CscMatrix::from_triplets(&[0, 1, 1], &[0, 0, 3], &[2., -1., 3.], 2, 4).unwrap();
+        let mut lp = LpProblem::new_general(
+            vec![0.; 4],
+            a,
+            vec![2., 1.],
+            vec![ConstraintType::Le, ConstraintType::Ge],
+            vec![(0., 1.); 4],
+            None,
+        )
+        .unwrap();
+        lp.obj_offset = 17.;
+        let cut = augment_with_local_branching_cut(&lp, &[0, 2, 3], &[1., 0., 0., 1.], 1);
+        assert_eq!(cut.obj_offset, 17.);
+        assert_eq!(cut.a.col_ptr(), &[0, 3, 3, 4, 6]);
+        for bits in 0u32..16 {
+            let x: Vec<_> = (0..4).map(|j| f64::from((bits >> j) & 1)).collect();
+            let activity = cut.a.mat_vec_mul(&x).unwrap();
+            assert_eq!(activity[..2], [2. * x[0], -x[0] + 3. * x[3]]);
+            let distance = ((bits ^ 0b1001) & 0b1101).count_ones();
+            assert_eq!(activity[2] <= cut.b[2], distance <= 1);
+        }
     }
 }

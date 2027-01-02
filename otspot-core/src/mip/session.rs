@@ -49,11 +49,11 @@ pub(super) fn solve_miqp_tree(
 ) -> (SolverResult, MipStats) {
     use super::{prepare_search_inputs, run_search, stop_reason};
 
-    let inputs = match prepare_search_inputs(problem, options) {
+    let inputs = match prepare_search_inputs(problem, options, cfg) {
         Ok(inputs) => inputs,
         Err(early_return) => return *early_return,
     };
-    let (shared, _, _, root, _, stats) = &inputs;
+    let (shared, _, root, _, stats) = &inputs;
     if stop_reason(shared, cfg, 0, 0).is_some() || super::problem::fixed_box(root) {
         return run_search(Session::new(problem), inputs, cfg, mask, None);
     }

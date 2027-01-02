@@ -76,7 +76,7 @@ pub(crate) fn run_rens(
         return (None, 0, 0);
     };
 
-    let mut sub_bounds = problem.lp.bounds.clone();
+    let mut sub_lp = problem.lp.clone();
     let mut n_fractional = 0usize;
     for &j in &problem.integer_vars {
         if j >= x_lp.len() {
@@ -90,7 +90,7 @@ pub(crate) fn run_rens(
             if rounded < lb || rounded > ub {
                 return (None, 0, 0);
             }
-            sub_bounds[j] = (rounded, rounded);
+            sub_lp.bounds[j] = (rounded, rounded);
         } else {
             // Fractional: restrict to {floor, ceil} ∩ original box.
             let lo = v.floor().max(problem.lp.bounds[j].0);
@@ -98,7 +98,7 @@ pub(crate) fn run_rens(
             if lo > hi {
                 return (None, 0, 0);
             }
-            sub_bounds[j] = (lo, hi);
+            sub_lp.bounds[j] = (lo, hi);
             n_fractional += 1;
         }
     }
@@ -109,49 +109,13 @@ pub(crate) fn run_rens(
         return (None, 0, 0);
     }
 
-    let sub_timeout = RENS_MAX_TIME_SECS;
-
-    let mut sub_lp = problem.lp.clone();
-    sub_lp.bounds = sub_bounds;
-    // MilpProblem::new only rejects an integer-var index >= lp.num_vars;
-    // only `bounds` was mutated above, so `problem.integer_vars` (already valid
-    // for `problem` by construction) remains valid for `sub_lp`.
-    let sub_problem = MilpProblem::new(sub_lp, problem.integer_vars.clone())
-        .expect("bounds-only mutation preserves num_vars; integer_vars already validated");
-
-    let mut sub_cfg = cfg.clone();
-    sub_cfg.max_nodes = RENS_NODE_LIMIT;
-    sub_cfg.max_lp_iters = Some(max_lp_iters);
-    sub_cfg.rins_enabled = false;
-    sub_cfg.rens_enabled = false;
-    sub_cfg.local_branching_enabled = false;
-    // The sub-MIP searches a {floor, ceil} box around the LP point, already
-    // a tiny neighborhood; recursive tree-cut separation, symmetry-breaking,
-    // and root cut generation pay the parent search's per-node/per-root
-    // overhead again for no corresponding benefit here (Phase 1a/1c: freed
-    // iteration budget is reallocated to the parent tree search via
-    // `mip::effort`).
-    sub_cfg.tree_cuts = false;
-    sub_cfg.symmetry = false;
-    sub_cfg.cuts = false;
-    // Root structural presolve would run the reduce/postsolve machinery
-    // again per sub-MIP call for a neighborhood search already boxed by
-    // fixings — same overhead-avoidance policy as the three above.
-    sub_cfg.root_presolve = false;
-
-    let mut sub_opts = parent_opts.clone();
-    sub_opts.deadline = Some(super::sub_mip_deadline(deadline, sub_timeout));
-    sub_opts.timeout_secs = None;
-    sub_opts.warm_start = None;
-    sub_opts.warm_start_qp = None;
-    sub_opts.warm_start_lp = None;
-    sub_opts.known_optimal_obj = None;
-    sub_opts.presolve = true;
-    sub_opts.use_lp_crash_basis = true;
-    sub_opts.recover_warm_start_basis = false;
-    sub_opts.threads = 1;
-
-    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg);
+    let sub_problem = MilpProblem {
+        lp: sub_lp,
+        integer_vars: problem.integer_vars.clone(),
+    };
+    let sub_cfg = super::neighborhood_config(cfg, RENS_NODE_LIMIT, max_lp_iters);
+    let sub_opts = super::neighborhood_options(parent_opts, deadline, RENS_MAX_TIME_SECS);
+    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg, None);
     let sub_mip_nodes = sub_stats.nodes_processed as u64;
     let sub_mip_iters = crate::mip::effort::total_simplex_iters(&sub_stats);
     (
@@ -179,7 +143,6 @@ fn remaining_budget(deadline: &Option<Instant>) -> f64 {
 mod tests {
     use super::*;
     use crate::mip::branch::is_integer_feasible;
-    use crate::mip::integer_mask;
     use crate::problem::{ConstraintType, LpProblem};
     use otspot_num::sparse::CscMatrix;
 
@@ -209,15 +172,14 @@ mod tests {
     /// A no-op RENS (always `None`) makes `.expect(...)` fail. Returning the raw
     /// fractional LP point would fail the integer-feasibility assertion.
     #[test]
-    fn rens_yields_incumbent_root_lp_lacks() {
+    fn rens_yields_incumbent_for_fractional_integer_columns() {
         let problem = knap2([-1.0, -1.0], 1.0);
         let cfg = MipConfig::default();
         let x_lp = vec![0.5, 0.5];
 
         // Precondition: the LP point itself is not integer-feasible.
-        let mask = integer_mask(2, &problem.integer_vars);
         assert!(
-            !is_integer_feasible(&x_lp, &mask, cfg.integer_feas_tol),
+            !is_integer_feasible(&x_lp, &problem.integer_vars, cfg.integer_feas_tol),
             "test premise: x_lp must be fractional"
         );
 
@@ -231,7 +193,7 @@ mod tests {
         );
         let res = res.expect("RENS must produce a feasible incumbent from a fractional LP point");
         assert!(
-            is_integer_feasible(&res.solution, &mask, cfg.integer_feas_tol),
+            is_integer_feasible(&res.solution, &problem.integer_vars, cfg.integer_feas_tol),
             "RENS solution must be integer-feasible: {:?}",
             res.solution
         );

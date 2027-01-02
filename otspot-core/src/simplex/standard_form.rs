@@ -565,15 +565,8 @@ pub(crate) struct BoundedStandardForm {
 /// variables keep their upper bound in `upper_bounds[j]`.
 #[cfg(test)]
 pub(crate) fn build_bounded_standard_form(problem: &LpProblem) -> BoundedStandardForm {
-    build_bounded_standard_form_with_deadline(problem, None)
+    build_bounded_standard_form_with_deadline_and_tol(problem, None, PIVOT_TOL)
         .expect("build_bounded_standard_form without deadline must not time out")
-}
-
-pub(crate) fn build_bounded_standard_form_with_deadline(
-    problem: &LpProblem,
-    deadline: Option<std::time::Instant>,
-) -> Option<BoundedStandardForm> {
-    build_bounded_standard_form_with_deadline_and_tol(problem, deadline, PIVOT_TOL)
 }
 
 pub(crate) fn build_bounded_standard_form_with_deadline_and_tol(

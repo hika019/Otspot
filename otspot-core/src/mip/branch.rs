@@ -1,7 +1,13 @@
 //! Integer branching for MILP/MIQP branch-and-bound.
 
-use crate::options::MipBranching;
-use crate::problem::frontier::Interval;
+use super::{
+    control, effort, node::layout_changes, solve_relaxation_with_scaling_retry, MipStats,
+    Relaxation,
+};
+use crate::options::{MipConfig, SolverOptions, WarmStartBasis};
+use crate::problem::{frontier::Interval, SolveStatus};
+use std::collections::HashMap;
+use std::time::Instant;
 
 /// Minimum observation count before a variable uses pseudocosts instead of
 /// strong branching.
@@ -143,28 +149,25 @@ pub(crate) fn is_integer(v: f64, tol: f64) -> bool {
 }
 
 /// `true` when every integer-constrained component of `x` is integral within `tol`.
-pub(crate) fn is_integer_feasible(x: &[f64], integer_mask: &[bool], tol: f64) -> bool {
-    debug_assert_eq!(x.len(), integer_mask.len(), "x / mask length mismatch");
-    integer_mask
-        .iter()
-        .zip(x.iter())
-        .all(|(&is_int, &v)| !is_int || is_integer(v, tol))
+pub(crate) fn is_integer_feasible(x: &[f64], integer_vars: &[usize], tol: f64) -> bool {
+    integer_vars.iter().all(|&j| is_integer(x[j], tol))
 }
 
-/// Select the branching variable using `MostFractional` only.
-///
-/// For `Reliability`, use [`select_branching_variable_reliability`] instead.
-pub(crate) fn select_branching_variable(
-    x: &[f64],
-    integer_mask: &[bool],
-    tol: f64,
-    strategy: MipBranching,
-) -> Option<usize> {
-    debug_assert_eq!(x.len(), integer_mask.len(), "x / mask length mismatch");
-    match strategy {
-        MipBranching::MostFractional => select_most_fractional(x, integer_mask, tol),
-        MipBranching::Reliability => select_most_fractional(x, integer_mask, tol),
+/// Keep a small, stable prefix without sorting all candidates.
+pub(super) fn top_fractional<const N: usize>(
+    candidates: impl Iterator<Item = (usize, f64)>,
+) -> impl Iterator<Item = usize> {
+    let mut best = [None; N];
+    for candidate in candidates {
+        if let Some(i) = best
+            .iter()
+            .position(|slot| slot.is_none_or(|(_, frac)| candidate.1 > frac))
+        {
+            best[i..].rotate_right(1);
+            best[i] = Some(candidate);
+        }
     }
+    best.into_iter().flatten().map(|(j, _)| j)
 }
 
 /// Select the branching variable using pseudocost / reliability logic.
@@ -180,20 +183,14 @@ pub(crate) fn select_branching_variable(
 ///   unreliable variables, keyed by variable index `j`.
 pub(crate) fn select_branching_variable_reliability(
     x: &[f64],
-    integer_mask: &[bool],
     integer_vars: &[usize],
     tol: f64,
     pc: &PseudocostState,
     strong_scores: Option<&std::collections::HashMap<usize, f64>>,
 ) -> Option<usize> {
-    debug_assert_eq!(x.len(), integer_mask.len());
-
     let mut best: Option<(usize, f64)> = None;
 
     for (k, &j) in integer_vars.iter().enumerate() {
-        if !integer_mask[j] {
-            continue;
-        }
         let frac = fractionality(x[j]);
         if frac <= tol {
             continue;
@@ -224,46 +221,29 @@ pub(crate) fn select_branching_variable_reliability(
 /// sorted by decreasing fractionality.
 pub(crate) fn strong_branch_candidates(
     x: &[f64],
-    integer_mask: &[bool],
     integer_vars: &[usize],
     tol: f64,
     pc: &PseudocostState,
 ) -> Vec<usize> {
-    let mut candidates: Vec<(usize, f64)> = integer_vars
-        .iter()
-        .enumerate()
-        .filter_map(|(k, &j)| {
-            if !integer_mask[j] {
-                return None;
-            }
-            let frac = fractionality(x[j]);
-            if frac <= tol || pc.is_reliable(k) {
-                return None;
-            }
-            Some((j, frac))
-        })
-        .collect();
-
-    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    candidates.truncate(MAX_STRONG_BRANCH_CANDIDATES);
-    candidates.into_iter().map(|(j, _)| j).collect()
+    let candidates = integer_vars.iter().enumerate().filter_map(|(k, &j)| {
+        let frac = fractionality(x[j]);
+        (frac > tol && !pc.is_reliable(k)).then_some((j, frac))
+    });
+    top_fractional::<MAX_STRONG_BRANCH_CANDIDATES>(candidates).collect()
 }
 
 /// Most-fractional rule: pick the integer variable whose value is closest to a
 /// half-integer. Ties break to the smallest index for determinism.
-fn select_most_fractional(x: &[f64], integer_mask: &[bool], tol: f64) -> Option<usize> {
+pub(super) fn select_most_fractional(x: &[f64], integer_vars: &[usize], tol: f64) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
-    for (j, &is_int) in integer_mask.iter().enumerate() {
-        if !is_int {
-            continue;
-        }
+    for &j in integer_vars {
         let frac = fractionality(x[j]);
         if frac <= tol {
             continue;
         }
         let better = match best {
             None => true,
-            Some((_, bf)) => frac > bf,
+            Some((prev, bf)) => frac > bf || (frac == bf && j < prev),
         };
         if better {
             best = Some((j, frac));
@@ -322,19 +302,16 @@ fn integer_cut((lb, ub): Interval) -> Option<(f64, f64)> {
 /// Select the widest interval admitting an exact, nonempty integer split.
 pub(crate) fn widest_splittable_integer(
     bounds: &[(f64, f64)],
-    integer_mask: &[bool],
+    integer_vars: &[usize],
 ) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
-    for (j, &is_int) in integer_mask.iter().enumerate() {
-        if !is_int {
-            continue;
-        }
+    for &j in integer_vars {
         let (lb, ub) = bounds[j];
         if integer_cut((lb, ub)).is_none() {
             continue;
         }
         let width = ub - lb;
-        if best.is_none_or(|(_, bw)| width > bw) {
+        if best.is_none_or(|(prev, bw)| width > bw || (width == bw && j < prev)) {
             best = Some((j, width));
         }
     }
@@ -347,9 +324,194 @@ pub(super) fn split_integer_box(bounds: &[Interval], j: usize) -> (Cut<'_>, Cut<
     cuts(bounds, j, k, next)
 }
 
+/// Solve candidate LPs for strong branching and return per-variable scores.
+///
+/// For each candidate variable `j`, solves down and up child LPs, records the
+/// objective improvements as pseudocost observations, and returns the combined
+/// branching score keyed by `j`.  Candidates that fail to solve to Optimal are
+/// skipped (no pseudocost update, no score entry).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn measure_strong_branch_scores<R: Relaxation>(
+    problem: &R,
+    parent_bounds: &[(f64, f64)],
+    parent_sol: &[f64],
+    parent_obj: f64,
+    candidates: &[usize],
+    j_to_k: &HashMap<usize, usize>,
+    shared: &SolverOptions,
+    parent_warm_start: Option<&WarmStartBasis>,
+    pc: &mut PseudocostState,
+    stats: &mut MipStats,
+) -> HashMap<usize, f64> {
+    let mut scores = HashMap::new();
+    stats.strong_branch_calls += 1;
+    stats.strong_branch_candidates += candidates.len();
+    let mut sb_opts = shared.clone();
+    sb_opts.warm_start = parent_warm_start.cloned();
+    if problem.can_skip_repeated_lp_scaling() {
+        sb_opts.use_ruiz_scaling = false;
+    }
+    let mut trial = Vec::new();
+    if trial.try_reserve_exact(parent_bounds.len()).is_err() {
+        return scores;
+    }
+    trial.extend_from_slice(parent_bounds);
+    for &j in candidates {
+        if control::stopped(shared).is_some() {
+            break;
+        }
+        let v = parent_sol[j];
+        let (down_bounds, up_bounds) = branch_bounds(parent_bounds, j, v);
+        if !contains_integer(down_bounds[j]) || !contains_integer(up_bounds[j]) {
+            continue;
+        }
+        let mut solve_child = |bound| {
+            trial[j] = bound;
+            // A newly finite bound changes the standard-form column layout.
+            let cold = layout_changes(parent_bounds[j], bound);
+            let basis = if cold {
+                sb_opts.warm_start.take()
+            } else {
+                None
+            };
+            let res = solve_relaxation_with_scaling_retry(problem, &trial, &sb_opts, &sb_opts);
+            if cold {
+                sb_opts.warm_start = basis;
+            }
+            res
+        };
+        let t0 = Instant::now();
+        let r_down = solve_child(down_bounds[j]);
+        let r_up = if let Some(status) = control::stopped(shared) {
+            control::stopped_result(status)
+        } else {
+            stats.strong_branch_lp_solves += 1;
+            solve_child(up_bounds[j])
+        };
+        trial[j] = parent_bounds[j];
+        stats.strong_branch_lp_solves += 1;
+        stats.strong_branch_us = stats
+            .strong_branch_us
+            .saturating_add(t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        stats.strong_branch_iters = stats
+            .strong_branch_iters
+            .saturating_add(r_down.iterations as u64)
+            .saturating_add(r_up.iterations as u64);
+
+        let down_ok = matches!(
+            r_down.status,
+            SolveStatus::Optimal | SolveStatus::Infeasible
+        );
+        let up_ok = matches!(r_up.status, SolveStatus::Optimal | SolveStatus::Infeasible);
+
+        if !down_ok || !up_ok {
+            continue;
+        }
+
+        let d_down = if r_down.status == SolveStatus::Infeasible {
+            f64::INFINITY
+        } else {
+            (r_down.objective - parent_obj).max(0.0)
+        };
+        let d_up = if r_up.status == SolveStatus::Infeasible {
+            f64::INFINITY
+        } else {
+            (r_up.objective - parent_obj).max(0.0)
+        };
+
+        // `j` is drawn from `candidates`, which `strong_branch_candidates` builds
+        // by iterating the same `integer_vars` slice that `j_to_k` was built
+        // from (`j_to_k = integer_vars.iter().enumerate().map(|(k, &j)| (j, k))`),
+        // so `j` is always a key of `j_to_k`.
+        let &k = j_to_k
+            .get(&j)
+            .expect("j is drawn from integer_vars, which built j_to_k");
+        let f_down = v - v.floor();
+        let f_up = v.ceil() - v;
+        if d_down.is_finite() && f_down > 1e-12 {
+            pc.record_down(k, d_down / f_down);
+        }
+        if d_up.is_finite() && f_up > 1e-12 {
+            pc.record_up(k, d_up / f_up);
+        }
+
+        let score = pseudocost_score(d_down, d_up);
+        scores.insert(j, score);
+    }
+    scores
+}
+
+/// Select the variable to branch on for an Optimal relaxation solution.
+///
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_branch_var<R: Relaxation>(
+    problem: &R,
+    node_bounds: &[(f64, f64)],
+    sol: &[f64],
+    obj: f64,
+    integer_vars: &[usize],
+    j_to_k: &HashMap<usize, usize>,
+    shared: &SolverOptions,
+    cfg: &MipConfig,
+    parent_warm_start: Option<&WarmStartBasis>,
+    pc: &mut PseudocostState,
+    stats: &mut MipStats,
+    use_reliability: bool,
+) -> usize {
+    if use_reliability {
+        let sb_cands = if !shared.external_stop_requested() && effort::may_run_strong_branch(stats)
+        {
+            strong_branch_candidates(sol, integer_vars, cfg.integer_feas_tol, pc)
+        } else {
+            Vec::new()
+        };
+        let strong_scores = if !sb_cands.is_empty() {
+            measure_strong_branch_scores(
+                problem,
+                node_bounds,
+                sol,
+                obj,
+                &sb_cands,
+                j_to_k,
+                shared,
+                parent_warm_start,
+                pc,
+                stats,
+            )
+        } else {
+            HashMap::new()
+        };
+        select_branching_variable_reliability(
+            sol,
+            integer_vars,
+            cfg.integer_feas_tol,
+            pc,
+            Some(&strong_scores),
+        )
+        .expect("non-integer-feasible Optimal relaxation has a fractional integer var")
+    } else {
+        select_most_fractional(sol, integer_vars, cfg.integer_feas_tol)
+            .expect("non-integer-feasible Optimal relaxation has a fractional integer var")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::MipBranching;
+
+    #[test]
+    fn fractional_prefix_preserves_equal_scores_after_insertion() {
+        let candidates = [(3, 0.25), (1, 0.25), (6, 0.25), (7, 0.5)];
+        assert_eq!(
+            top_fractional::<2>(candidates.into_iter()).collect::<Vec<_>>(),
+            [7, 3]
+        );
+        assert_eq!(
+            top_fractional::<3>(candidates.into_iter()).collect::<Vec<_>>(),
+            [7, 3, 1]
+        );
+    }
 
     #[test]
     fn fractionality_measures_distance_to_nearest_integer() {
@@ -368,41 +530,31 @@ mod tests {
     }
 
     #[test]
-    fn integer_feasible_ignores_continuous_components() {
+    fn indexed_integer_feasible_ignores_continuous_components() {
         let x = vec![1.5, 0.3];
-        assert!(!is_integer_feasible(&x, &[true, false], 1e-6));
+        assert!(!is_integer_feasible(&x, &[0], 1e-6));
         let x2 = vec![1.0, 0.3];
-        assert!(is_integer_feasible(&x2, &[true, false], 1e-6));
+        assert!(is_integer_feasible(&x2, &[0], 1e-6));
     }
 
     #[test]
-    fn select_picks_most_fractional_then_lowest_index() {
+    fn indexed_select_picks_most_fractional_then_lowest_index() {
         let x = vec![1.2, 1.5, 2.5];
-        let j =
-            select_branching_variable(&x, &[true, true, true], 1e-6, MipBranching::MostFractional)
-                .unwrap();
+        let j = select_most_fractional(&x, &[0, 1, 2], 1e-6).unwrap();
         assert_eq!(j, 1);
     }
 
     #[test]
-    fn select_skips_continuous_and_integral_vars() {
+    fn indexed_select_skips_continuous_and_integral_vars() {
         let x = vec![0.5, 3.0, 2.4];
-        let j =
-            select_branching_variable(&x, &[false, true, true], 1e-6, MipBranching::MostFractional)
-                .unwrap();
+        let j = select_most_fractional(&x, &[1, 2], 1e-6).unwrap();
         assert_eq!(j, 2);
     }
 
     #[test]
-    fn select_returns_none_when_all_integral() {
+    fn indexed_select_returns_none_when_all_integral() {
         let x = vec![1.0, 2.0, 3.0];
-        assert!(select_branching_variable(
-            &x,
-            &[true, true, true],
-            1e-6,
-            MipBranching::MostFractional
-        )
-        .is_none());
+        assert!(select_most_fractional(&x, &[0, 1, 2], 1e-6).is_none());
     }
 
     #[test]
@@ -430,18 +582,15 @@ mod tests {
     }
 
     #[test]
-    fn widest_splittable_integer_picks_widest_nonsingleton() {
+    fn indexed_widest_splittable_integer_picks_widest_nonsingleton() {
         let bounds = vec![(0.0, 1.0), (3.0, 3.0), (0.0, 4.0)];
-        assert_eq!(
-            widest_splittable_integer(&bounds, &[true, true, true]),
-            Some(2)
-        );
+        assert_eq!(widest_splittable_integer(&bounds, &[0, 1, 2]), Some(2));
     }
 
     #[test]
-    fn widest_splittable_integer_skips_continuous_and_singletons() {
+    fn indexed_widest_splittable_integer_skips_continuous_and_singletons() {
         let bounds = vec![(0.0, 10.0), (2.0, 2.0)];
-        assert!(widest_splittable_integer(&bounds, &[false, true]).is_none());
+        assert!(widest_splittable_integer(&bounds, &[1]).is_none());
     }
 
     #[test]
@@ -534,11 +683,10 @@ mod tests {
     }
 
     #[test]
-    fn select_reliability_picks_best_score() {
+    fn indexed_select_reliability_picks_best_score() {
         // 3 integer variables; var 0 has pseudocost; var 1 has strong score;
         // var 2 falls back to default.
         let x = vec![0.5, 0.5, 0.5];
-        let mask = vec![true, true, true];
         let ivars = vec![0, 1, 2];
         let mut pc = PseudocostState::new(3);
         // Give var 0 a high pseudocost so it should win.
@@ -549,28 +697,26 @@ mod tests {
         // vars 1 and 2 are unreliable (no data); score falls to heuristic default.
         let mut ss = std::collections::HashMap::new();
         ss.insert(1usize, 0.1); // low strong-branch score for var 1
-        let j = select_branching_variable_reliability(&x, &mask, &ivars, 1e-6, &pc, Some(&ss));
+        let j = select_branching_variable_reliability(&x, &ivars, 1e-6, &pc, Some(&ss));
         assert_eq!(j, Some(0), "var 0 with high pseudocost should win");
     }
 
     #[test]
-    fn select_reliability_returns_none_when_all_integral() {
+    fn indexed_select_reliability_returns_none_when_all_integral() {
         let x = vec![1.0, 2.0];
-        let mask = vec![true, true];
         let ivars = vec![0, 1];
         let pc = PseudocostState::new(2);
-        let j = select_branching_variable_reliability(&x, &mask, &ivars, 1e-6, &pc, None);
+        let j = select_branching_variable_reliability(&x, &ivars, 1e-6, &pc, None);
         assert!(j.is_none());
     }
 
     #[test]
-    fn strong_branch_candidates_limits_to_max_and_skips_reliable() {
+    fn indexed_strong_branch_candidates_limits_to_max_and_skips_reliable() {
         let n = MAX_STRONG_BRANCH_CANDIDATES + 5;
         let x: Vec<f64> = (0..n).map(|i| 0.1 + 0.03 * i as f64).collect();
-        let mask = vec![true; n];
         let ivars: Vec<usize> = (0..n).collect();
         let pc = PseudocostState::new(n);
-        let cands = strong_branch_candidates(&x, &mask, &ivars, 1e-6, &pc);
+        let cands = strong_branch_candidates(&x, &ivars, 1e-6, &pc);
         assert!(
             cands.len() <= MAX_STRONG_BRANCH_CANDIDATES,
             "len={}",
@@ -579,9 +725,8 @@ mod tests {
     }
 
     #[test]
-    fn strong_branch_candidates_skips_reliable_vars() {
+    fn indexed_strong_branch_candidates_skips_reliable_vars() {
         let x = vec![0.5, 0.5];
-        let mask = vec![true, true];
         let ivars = vec![0, 1];
         let mut pc = PseudocostState::new(2);
         // Make var 0 reliable.
@@ -589,7 +734,7 @@ mod tests {
             pc.record_up(0, 1.0);
             pc.record_down(0, 1.0);
         }
-        let cands = strong_branch_candidates(&x, &mask, &ivars, 1e-6, &pc);
+        let cands = strong_branch_candidates(&x, &ivars, 1e-6, &pc);
         assert!(!cands.contains(&0), "reliable var 0 must be excluded");
         assert!(cands.contains(&1), "unreliable var 1 must be included");
     }
@@ -703,7 +848,7 @@ mod integer_cover {
     use super::*;
 
     #[test]
-    fn integer_cover_excludes_singleton_and_unrepresentable_cuts() {
+    fn indexed_integer_cover_excludes_singleton_and_unrepresentable_cuts() {
         let huge = 2f64.powi(53);
         for bounds in [
             (0.2, 1.2),
@@ -712,7 +857,7 @@ mod integer_cover {
             (-huge - 4., -huge),
         ] {
             assert_eq!(
-                widest_splittable_integer(&[bounds], &[true]),
+                widest_splittable_integer(&[bounds], &[0]),
                 None,
                 "{bounds:?}"
             );
@@ -720,7 +865,7 @@ mod integer_cover {
     }
 
     #[test]
-    fn integer_cover_matches_enumerated_points() {
+    fn indexed_integer_cover_matches_enumerated_points() {
         for lo in -12..12 {
             for hi in lo + 1..=14 {
                 let bounds = [(lo as f64 / 4., hi as f64 / 4.)];
@@ -728,7 +873,7 @@ mod integer_cover {
                     .map(f64::from)
                     .filter(|&v| bounds[0].0 <= v && v <= bounds[0].1)
                     .collect();
-                let split = widest_splittable_integer(&bounds, &[true]);
+                let split = widest_splittable_integer(&bounds, &[0]);
                 assert_eq!(split.is_some(), points.len() >= 2, "{bounds:?}");
                 if let Some(j) = split {
                     let (a, b) = split_integer_box(&bounds, j);

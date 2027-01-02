@@ -249,7 +249,9 @@ impl SharedPool {
     }
 
     fn add_nodes_processed(&self, n: usize) {
-        self.nodes_processed.fetch_add(n, Ordering::Relaxed);
+        if n != 0 {
+            self.nodes_processed.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     fn into_queue(self) -> NodeQueue {
@@ -285,7 +287,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
     options: &SolverOptions,
     cfg: &MipConfig,
     mask: Vec<bool>,
-    initial_incumbent: Option<SolverResult>,
+    seed: impl Into<super::SearchSeed>,
     threads: usize,
 ) -> (SolverResult, MipStats) {
     debug_assert!(threads >= 2, "the serial driver handles threads < 2");
@@ -293,8 +295,8 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         cfg.max_lp_iters.is_none(),
         "a deterministic iteration budget requires the serial driver"
     );
-    let (mut shared_opts, integer_vars, j_to_k, root_bounds, prop_rows, mut stats) =
-        match prepare_search_inputs(problem, options) {
+    let (mut shared_opts, j_to_k, root_bounds, prop_rows, mut stats) =
+        match prepare_search_inputs(problem, options, cfg) {
             Ok(v) => v,
             Err(early_return) => return *early_return,
         };
@@ -309,20 +311,23 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
     let abort = Arc::new(AtomicBool::new(false));
     shared_opts.extra_cancel_flags.push(Arc::clone(&abort));
 
+    let seed = seed.into();
     let ctx = SearchCtx {
         cfg,
         shared: &shared_opts,
         mask: &mask,
-        integer_vars: &integer_vars,
+        integer_vars: problem.integer_vars(),
         j_to_k: &j_to_k,
         deadline: shared_opts.deadline,
         root_bounds: problem.root_bounds(),
+        root_lp: Mutex::new(seed.root),
+        neighborhood: false,
         use_reliability: cfg.branching == MipBranching::Reliability,
         prop_rows: prop_rows.as_ref(),
     };
 
     let incumbent = Arc::new(SharedIncumbent::new());
-    if let Some(inc) = initial_incumbent {
+    if let Some(inc) = seed.incumbent {
         if incumbent.consider(&inc) {
             stats.incumbent_updates += 1;
             stats.fp_incumbent_found = true;
@@ -330,7 +335,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
     }
     let pool = SharedPool::new(threads);
     pool.push(MipNode::root(root_bounds, f64::NEG_INFINITY));
-    let pseudocosts = Mutex::new(PseudocostState::new(integer_vars.len()));
+    let pseudocosts = Mutex::new(PseudocostState::new(ctx.pseudocost_count()));
 
     let joined = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -405,8 +410,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         outcome.absorb(worker_outcome);
     }
 
-    let mut state = MipState::shared(Arc::clone(&incumbent));
-    state.sync_shared();
+    let state = MipState::shared(incumbent);
     finalize_mip_result(
         problem,
         &shared_opts,
@@ -450,7 +454,7 @@ fn run_worker<R: Relaxation>(
 ) -> (MipStats, SearchOutcome) {
     let _stop_on_exit = StopOnExit(pool);
     let worker = super::session::Session::new(problem);
-    let n_int = ctx.integer_vars.len();
+    let n_int = ctx.pseudocost_count();
     // Worker-private conflict store — a performance choice, not a soundness
     // one. A clause records the bound tightenings of a node whose *relaxation*
     // was infeasible, and that relaxation never saw a cutoff: it is a pure
@@ -482,13 +486,15 @@ fn run_worker<R: Relaxation>(
             },
         };
         s.state.sync_shared();
-        if ctx.use_reliability && since_pc_sync == 0 {
-            let mut guard = lock(pseudocosts);
-            guard.add_delta(&s.pc, &pc_baseline);
-            s.pc.clone_from(&guard);
-            pc_baseline.clone_from(&guard);
+        if ctx.use_reliability {
+            if since_pc_sync == 0 {
+                let mut guard = lock(pseudocosts);
+                guard.add_delta(&s.pc, &pc_baseline);
+                s.pc.clone_from(&guard);
+                pc_baseline.clone_from(&guard);
+            }
+            since_pc_sync = (since_pc_sync + 1) % PSEUDOCOST_SYNC_INTERVAL;
         }
-        since_pc_sync = (since_pc_sync + 1) % PSEUDOCOST_SYNC_INTERVAL;
 
         let before = s.stats.nodes_processed;
         let control = run_node(&worker, node, ctx, &mut s, pool.nodes_processed());
@@ -920,7 +926,7 @@ mod tests {
     /// the pool short by exactly the dive stack's contents and fails the
     /// equality.
     #[test]
-    fn a_stopped_worker_returns_every_node_it_still_holds() {
+    fn stopped_most_fractional_worker_returns_every_remaining_node() {
         use super::super::queue::DIVE_FREQUENCY_NO_INCUMBENT;
         use super::super::{integer_mask, prepare_search_inputs, SearchCtx};
         use crate::options::MipBranching;
@@ -990,18 +996,20 @@ mod tests {
             ..MipConfig::default()
         };
         let options = SolverOptions::default();
-        let (shared_opts, integer_vars, j_to_k, root_bounds, prop_rows, _) =
-            prepare_search_inputs(&problem, &options).expect("integer vars present");
+        let (shared_opts, j_to_k, root_bounds, prop_rows, _) =
+            prepare_search_inputs(&problem, &options, &cfg).expect("integer vars present");
         let mask = integer_mask(problem.num_vars(), problem.integer_vars());
         let j_to_k: HashMap<usize, usize> = j_to_k;
         let ctx = SearchCtx {
             cfg: &cfg,
             shared: &shared_opts,
             mask: &mask,
-            integer_vars: &integer_vars,
+            integer_vars: problem.integer_vars(),
             j_to_k: &j_to_k,
             deadline: shared_opts.deadline,
             root_bounds: &root_bounds,
+            root_lp: Mutex::new(None),
+            neighborhood: false,
             use_reliability: false,
             prop_rows: prop_rows.as_ref(),
         };
@@ -1013,7 +1021,7 @@ mod tests {
             f64::NEG_INFINITY,
         ));
         let incumbent = Arc::new(SharedIncumbent::new());
-        let pseudocosts = Mutex::new(PseudocostState::new(integer_vars.len()));
+        let pseudocosts = Mutex::new(PseudocostState::new(ctx.pseudocost_count()));
 
         let (stats, outcome) = run_worker(&problem, &ctx, &pool, &incumbent, &pseudocosts);
         assert!(

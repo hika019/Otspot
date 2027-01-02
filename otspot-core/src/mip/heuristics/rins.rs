@@ -68,8 +68,7 @@ pub(crate) fn run_rins(
         return (None, 0, 0);
     };
 
-    let mut sub_bounds = problem.lp.bounds.clone();
-    let mut n_fixed = 0usize;
+    let mut sub_lp = None;
     for &j in &problem.integer_vars {
         if j >= x_lp.len() || j >= x_inc.len() {
             continue;
@@ -77,40 +76,21 @@ pub(crate) fn run_rins(
         let lp_rounded = x_lp[j].round();
         let inc_rounded = x_inc[j].round();
         if (lp_rounded - inc_rounded).abs() < 0.5 {
-            sub_bounds[j] = (inc_rounded, inc_rounded);
-            n_fixed += 1;
+            sub_lp.get_or_insert_with(|| problem.lp.clone()).bounds[j] = (inc_rounded, inc_rounded);
         }
     }
 
-    if n_fixed == 0 {
+    let Some(sub_lp) = sub_lp else {
         return (None, 0, 0);
-    }
+    };
 
-    let sub_timeout = RINS_MAX_TIME_SECS;
-
-    let mut sub_lp = problem.lp.clone();
-    sub_lp.bounds = sub_bounds;
-    // MilpProblem::new only rejects an integer-var index >= lp.num_vars;
-    // only `bounds` was mutated above, so `problem.integer_vars` (already valid
-    // for `problem` by construction) remains valid for `sub_lp`.
-    let sub_problem = MilpProblem::new(sub_lp, problem.integer_vars.clone())
-        .expect("bounds-only mutation preserves num_vars; integer_vars already validated");
-
+    let sub_problem = MilpProblem {
+        lp: sub_lp,
+        integer_vars: problem.integer_vars.clone(),
+    };
     let sub_cfg = rins_sub_mip_config(cfg, max_lp_iters);
-
-    let mut sub_opts = parent_opts.clone();
-    sub_opts.deadline = Some(super::sub_mip_deadline(deadline, sub_timeout));
-    sub_opts.timeout_secs = None;
-    sub_opts.warm_start = None;
-    sub_opts.warm_start_qp = None;
-    sub_opts.warm_start_lp = None;
-    sub_opts.known_optimal_obj = None;
-    sub_opts.presolve = true;
-    sub_opts.use_lp_crash_basis = true;
-    sub_opts.recover_warm_start_basis = false;
-    sub_opts.threads = 1;
-
-    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg);
+    let sub_opts = super::neighborhood_options(parent_opts, deadline, RINS_MAX_TIME_SECS);
+    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg, Some(x_inc));
     let sub_mip_nodes = sub_stats.nodes_processed as u64;
     let sub_mip_iters = crate::mip::effort::total_simplex_iters(&sub_stats);
     (
@@ -135,27 +115,7 @@ fn remaining_budget(deadline: &Option<Instant>) -> f64 {
 }
 
 fn rins_sub_mip_config(cfg: &MipConfig, max_lp_iters: u64) -> MipConfig {
-    let mut sub_cfg = cfg.clone();
-    sub_cfg.max_nodes = RINS_NODE_LIMIT;
-    sub_cfg.max_lp_iters = Some(max_lp_iters);
-    sub_cfg.rins_enabled = false;
-    sub_cfg.rens_enabled = false;
-    sub_cfg.local_branching_enabled = false;
-    // The sub-MIP searches a neighborhood RINS already restricted sharply
-    // (variables fixed by LP/incumbent agreement); recursive tree-cut
-    // separation, symmetry-breaking, and root cut generation pay the parent
-    // search's per-node/per-root overhead again for a search space that is
-    // already small, so all three are pure overhead here (Phase 1a/1c:
-    // freed iteration budget is reallocated to the parent tree search via
-    // `mip::effort`).
-    sub_cfg.tree_cuts = false;
-    sub_cfg.symmetry = false;
-    sub_cfg.cuts = false;
-    // Root structural presolve would run the reduce/postsolve machinery
-    // again per sub-MIP call for a neighborhood search already boxed by
-    // fixings — same overhead-avoidance policy as the three above.
-    sub_cfg.root_presolve = false;
-    sub_cfg
+    super::neighborhood_config(cfg, RINS_NODE_LIMIT, max_lp_iters)
 }
 
 #[cfg(test)]

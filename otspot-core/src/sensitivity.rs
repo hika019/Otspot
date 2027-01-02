@@ -7,9 +7,7 @@
 
 use crate::basis::{BasisManager, LuBasis};
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
-use crate::simplex::{
-    build_bounded_standard_form_with_deadline, build_standard_form, extract_solution, StandardForm,
-};
+use crate::simplex::{build_standard_form, extract_solution, StandardForm};
 
 /// Numerical threshold for the ratio test in sensitivity ranging.
 const RATIO_TOL: f64 = 1e-10;
@@ -35,55 +33,46 @@ fn legacy_basis_from_warm_start(
     sf: &StandardForm,
     solution: &[f64],
     basis: &[usize],
-) -> Option<Vec<usize>> {
-    if solution.len() != problem.num_vars {
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let expanded = basis.len() == sf.m;
+    if !expanded && basis.len() != problem.num_constraints {
         return None;
     }
-    if basis.iter().any(|&c| c >= sf.n_total) {
-        return None;
+
+    // Each boxed variable adds one final row and one final slack column.
+    let extra = sf.m.checked_sub(basis.len())?;
+    let n_input_cols = sf.n_total.checked_sub(extra)?;
+    let mut row_of = vec![usize::MAX; sf.n_total];
+    for (row, &col) in basis.iter().enumerate() {
+        if col >= n_input_cols || row_of[col] != usize::MAX {
+            return None;
+        }
+        row_of[col] = row;
     }
-    if basis.len() == sf.m {
-        return Some(basis.to_vec()); // already legacy form (e.g. no finite UBs)
-    }
-    let bsf = build_bounded_standard_form_with_deadline(problem, None)?;
-    if basis.len() != bsf.m {
-        return None;
-    }
-    let n_shifted = bsf.n_shifted;
-    let ub_cols: Vec<usize> = (0..n_shifted)
-        .filter(|&j| bsf.upper_bounds[j].is_finite())
-        .collect();
-    if bsf.m + ub_cols.len() != sf.m {
-        return None;
-    }
-    let mut col_to_orig = vec![usize::MAX; n_shifted];
-    for (orig, info) in bsf.orig_var_info.iter().enumerate() {
-        for &(col, _) in &info.new_vars {
-            if col < n_shifted {
-                col_to_orig[col] = orig;
+    let mut legacy = Vec::with_capacity(sf.m);
+    legacy.extend_from_slice(basis);
+    if !expanded {
+        for (orig, &(lb, ub)) in problem.bounds.iter().enumerate() {
+            if !lb.is_finite() || !ub.is_finite() {
+                continue;
             }
+            if !(ub - lb).is_finite() {
+                return None;
+            }
+            let j = sf.orig_var_info[orig].new_vars[0].0;
+            let at_upper = (ub - solution[orig]).abs() <= BOUND_ACTIVE_TOL;
+            let slack = n_input_cols + (legacy.len() - basis.len());
+            // A degenerate basic variable at its upper bound needs a basic slack.
+            let col = if at_upper && row_of[j] == usize::MAX {
+                j
+            } else {
+                slack
+            };
+            row_of[col] = legacy.len();
+            legacy.push(col);
         }
     }
-    let mut legacy = basis.to_vec();
-    for (k, &j) in ub_cols.iter().enumerate() {
-        let slack_col = bsf.n_total + k; // UB slacks are appended after bounded columns
-        let orig = col_to_orig[j];
-        let at_upper = orig != usize::MAX && {
-            let (_, ub) = problem.bounds[orig];
-            ub.is_finite() && (ub - solution[orig]).abs() <= BOUND_ACTIVE_TOL
-        };
-        // The structural column j is the UB-row basic only when j is non-basic at
-        // its upper bound. If j is already basic (e.g. degenerate basic-at-upper),
-        // the UB row's basic variable is its slack (zero-valued, degenerate), so
-        // pushing j would duplicate a basis column and make B singular.
-        let j_already_basic = basis.contains(&j);
-        legacy.push(if at_upper && !j_already_basic {
-            j
-        } else {
-            slack_col
-        });
-    }
-    Some(legacy)
+    (legacy.len() == sf.m).then_some((legacy, row_of))
 }
 
 /// LP sensitivity analysis result.
@@ -122,21 +111,19 @@ pub fn compute_sensitivity(
     }
     let ws = result.warm_start_basis.as_ref()?;
 
-    let sf = build_standard_form(problem);
-    let m_ext = sf.m;
-    let n_total = sf.n_total;
     let m_orig = problem.num_constraints;
     let n_orig = problem.num_vars;
     if result.solution.len() != n_orig || result.reduced_costs.len() != n_orig {
         return None;
     }
 
+    let sf = build_standard_form(problem);
+    let m_ext = sf.m;
+    let n_total = sf.n_total;
     // The default bounded path returns a basis over BoundedStandardForm rows;
     // translate it into this UB-row-expanded form (no-op when already legacy).
-    let basis = legacy_basis_from_warm_start(problem, &sf, &result.solution, &ws.basis)?;
-    if basis.len() != m_ext || basis.iter().any(|&c| c >= n_total) {
-        return None;
-    }
+    let (basis, basis_row_map) =
+        legacy_basis_from_warm_start(problem, &sf, &result.solution, &ws.basis)?;
 
     // Build LU factorization of the basis matrix B.
     let mut bm = LuBasis::new_timed(&sf.a, &basis, 0, None).ok()?;
@@ -150,7 +137,6 @@ pub fn compute_sensitivity(
     let col_scale = vec![1.0_f64; n_total];
     let recon = extract_solution(&sf, &basis, &x_b, &col_scale);
     if recon.len() != n_orig
-        || result.solution.len() != n_orig
         || recon
             .iter()
             .zip(result.solution.iter())
@@ -159,22 +145,13 @@ pub fn compute_sensitivity(
         return None;
     }
 
-    // is_basic[col] and basis_row_map[col] → row index.
-    let mut is_basic = vec![false; n_total];
-    let mut basis_row_map = vec![usize::MAX; n_total];
-    for (row, &col) in basis.iter().enumerate() {
-        is_basic[col] = true;
-        basis_row_map[col] = row;
-    }
-
-    // Standard-form dual: y_sf = B^{-T} c_sf_B.
     let mut y_sf: Vec<f64> = basis.iter().map(|&col| sf.c[col]).collect();
     bm.btran_dense(&mut y_sf);
 
     // Reduced costs for non-basic columns: c̄_sf[k] = c_sf[k] - y_sf^T a_sf_k.
     let mut c_bar = vec![0.0_f64; n_total];
     for k in 0..n_total {
-        if is_basic[k] {
+        if basis_row_map[k] != usize::MAX {
             continue;
         }
         let mut ya = 0.0;
@@ -248,7 +225,10 @@ pub fn compute_sensitivity(
 
         let info = &sf.orig_var_info[j];
 
-        let basic_entry = info.new_vars.iter().find(|&&(col, _)| is_basic[col]);
+        let basic_entry = info
+            .new_vars
+            .iter()
+            .find(|&&(col, _)| basis_row_map[col] != usize::MAX);
 
         let (delta_down, delta_up) = if let Some(&(basic_col, sign_j)) = basic_entry {
             let p = basis_row_map[basic_col];
@@ -261,7 +241,7 @@ pub fn compute_sensitivity(
             let mut delta_down = f64::INFINITY;
 
             for k in 0..n_total {
-                if is_basic[k] {
+                if basis_row_map[k] != usize::MAX {
                     continue;
                 }
                 // η_k = π_p^T a_sf_k.
@@ -932,5 +912,46 @@ mod tests {
             compute_sensitivity(&lp, &short_rc).is_none(),
             "short reduced_costs must not be treated as zero"
         );
+    }
+
+    #[test]
+    fn expand_boxed_basis_after_free_and_upper_only_columns() {
+        // min -y-2z-q, x=2, z+q<=8. At z=5 the basic q=3 can move to -1 or 8.
+        let a = CscMatrix::from_triplets(&[0, 1, 1], &[0, 2, 3], &[1.; 3], 2, 4).unwrap();
+        let lp = LpProblem::new_general(
+            vec![0., -1., -2., -1.],
+            a,
+            vec![2., 8.],
+            vec![ConstraintType::Eq, ConstraintType::Le],
+            vec![
+                (f64::NEG_INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, 9.),
+                (2., 5.),
+                (-1., 8.),
+            ],
+            None,
+        )
+        .unwrap();
+        // Column order x+, x-, 9-y, z-2, q+1, row slack, upper slacks z and q.
+        let result = SolverResult {
+            status: SolveStatus::Optimal,
+            solution: vec![2., 9., 5., 3.],
+            objective: -22.,
+            reduced_costs: vec![0., -1., -1., 0.],
+            warm_start_basis: Some(crate::options::WarmStartBasis {
+                basis: vec![0, 4],
+                x_b: vec![2., 4.],
+            }),
+            ..Default::default()
+        };
+        let sf = build_standard_form(&lp);
+        let (basis, rows) =
+            legacy_basis_from_warm_start(&lp, &sf, &result.solution, &[0, 4]).unwrap();
+        assert_eq!(basis, [0, 4, 3, 7]);
+        assert_eq!(rows[3], 2);
+        assert!(legacy_basis_from_warm_start(&lp, &sf, &result.solution, &[0, 7]).is_none());
+        assert!(legacy_basis_from_warm_start(&lp, &sf, &result.solution, &[0, 0]).is_none());
+        let ranged = compute_sensitivity(&lp, &result).unwrap();
+        assert_eq!(ranged.rhs_ranges[1], (4., 5.));
     }
 }

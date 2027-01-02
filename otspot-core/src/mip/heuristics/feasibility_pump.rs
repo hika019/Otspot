@@ -6,9 +6,9 @@
 //! continuous solution toward the rounded target. Convergence (x_lp ≈ x_int)
 //! yields a feasible integer point.
 
-use crate::mip::branch::{fractionality, is_integer_feasible};
+use crate::mip::branch::{fractionality, is_integer_feasible, top_fractional};
 use crate::mip::control::solve_lp as solve_lp_with;
-use crate::mip::integer_mask;
+use crate::mip::SearchSeed;
 use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, LpProblem, SolveStatus, SolverResult};
 use crate::tolerances::PIVOT_TOL;
@@ -27,91 +27,122 @@ const PERTURB_FLIP_COUNT: usize = 3;
 /// Values within this distance of their floor are considered "rounded down".
 const HALF_INTEGER_THRESHOLD: f64 = 0.5;
 
-/// Run the feasibility pump heuristic on a MILP LP relaxation.
-///
-/// Returns an integer-feasible `SolverResult` (objective evaluated under the
-/// original `lp.c`) if the pump converges within [`MAX_FP_ITER`] iterations,
-/// or `None` on failure. A `None` return is benign — the caller proceeds with
-/// pure branch-and-bound.
-///
-/// Before accepting a rounded candidate as an incumbent the solution is validated
-/// against the original variable bounds and linear constraints. A rounded value
-/// can violate a bound when the LP solution sits within `integer_feas_tol` of an
-/// integer that lies outside the feasible region (e.g. UB = 0.9999999, rounded
-/// to 1.0). Seeding B&B with such a point would yield an out-of-bounds optimal.
-///
-/// Sentinel: removing the `integer_vars.is_empty()` guard causes a vacuously
-/// integer-feasible LP root to be returned for pure-LP problems → callers
-/// observe a spurious incumbent (`fp_incumbent_found = true`) → FAILS.
+/// Keep the certified relaxation separate from the integer incumbent.
 pub(crate) fn run_feasibility_pump(
     lp: &LpProblem,
     integer_vars: &[usize],
     integer_feas_tol: f64,
     opts: &SolverOptions,
-) -> Option<SolverResult> {
+) -> SearchSeed {
     if integer_vars.is_empty() {
-        return None;
+        return SearchSeed::default();
     }
 
-    let n = lp.num_vars;
-    let mask = integer_mask(n, integer_vars);
-
-    let root = solve_lp_with(lp, opts);
-    if !matches!(root.status, SolveStatus::Optimal) || root.solution.is_empty() {
-        return None;
+    // Keep one column layout for the root, projections and B&B children.
+    let mut options = SolverOptions {
+        presolve: false,
+        use_lp_crash_basis: false,
+        recover_warm_start_basis: true,
+        warm_start: None,
+        warm_start_lp: None,
+        ..opts.clone()
+    };
+    let root = solve_lp_with(lp, &options);
+    if !matches!(root.status, SolveStatus::Optimal) || root.solution.len() != lp.num_vars {
+        return SearchSeed::default();
     }
 
-    if is_integer_feasible(&root.solution, &mask, integer_feas_tol) {
-        let x_rounded = round_integer_vars(&root.solution, &mask);
-        return repair_with_fixed_integers(lp, integer_vars, &x_rounded, opts);
+    let incumbent = project(lp, integer_vars, integer_feas_tol, &root, &mut options)
+        .and_then(|x| repair_with_fixed_integers(lp, integer_vars, &x, opts));
+    SearchSeed {
+        incumbent,
+        root: Some(root),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROJECTION_CALLS: std::cell::RefCell<Vec<(f64,bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn project(
+    lp: &LpProblem,
+    integer_vars: &[usize],
+    tol: f64,
+    root: &SolverResult,
+    opts: &mut SolverOptions,
+) -> Option<Vec<f64>> {
+    let mut x_int = vec![0.; lp.num_vars];
+    round_integer_vars(&mut x_int, &root.solution, integer_vars);
+    if is_integer_feasible(&root.solution, integer_vars, tol) {
+        return Some(x_int);
     }
 
-    let mut x_lp = root.solution;
-    let mut x_int = round_integer_vars(&x_lp, &mask);
-    let mut prev_x_int: Option<Vec<f64>> = None;
-    let mut stall_count = 0usize;
-
+    let mut fp_lp = lp.clone();
+    fp_lp.c.fill(0.);
+    opts.warm_start = root.warm_start_basis.clone();
+    let mut projection: Option<Vec<f64>> = None;
+    let mut previous = Vec::with_capacity(integer_vars.len());
+    let mut stall_count = 0;
     for _ in 0..MAX_FP_ITER {
-        let fp_cost = signed_fp_cost(&x_lp, &x_int, &mask, n);
-        let mut fp_lp = lp.clone();
-        fp_lp.c = fp_cost;
-
-        let fp_res = solve_lp_with(&fp_lp, opts);
-        if !matches!(fp_res.status, SolveStatus::Optimal) || fp_res.solution.is_empty() {
-            break;
+        if crate::mip::control::stopped(opts).is_some() {
+            return None;
         }
-
-        x_lp = fp_res.solution;
-
-        if is_integer_feasible(&x_lp, &mask, integer_feas_tol) {
-            let x_rounded = round_integer_vars(&x_lp, &mask);
-            return repair_with_fixed_integers(lp, integer_vars, &x_rounded, opts);
+        let x_lp: &[f64] = projection.as_deref().unwrap_or(&root.solution);
+        let mut changed = projection.is_none();
+        for &j in integer_vars {
+            let diff = x_lp[j] - x_int[j];
+            let cost = if diff > 0. {
+                1.
+            } else if diff < 0. {
+                -1.
+            } else {
+                0.
+            };
+            changed |= fp_lp.c[j] != cost;
+            fp_lp.c[j] = cost;
         }
-
-        let new_x_int = round_integer_vars(&x_lp, &mask);
-        let stalled = prev_x_int
-            .as_ref()
-            .is_some_and(|p| integers_same(p, &new_x_int, &mask));
+        // Repeated objectives preserve the optimum. Still advance the stall counter.
+        if changed {
+            #[cfg(test)]
+            PROJECTION_CALLS.with(|calls| {
+                calls
+                    .borrow_mut()
+                    .push((fp_lp.c[integer_vars[0]], opts.warm_start.is_some()))
+            });
+            let fp_res = solve_lp_with(&fp_lp, opts);
+            if fp_res.status != SolveStatus::Optimal || fp_res.solution.len() != lp.num_vars {
+                return None;
+            }
+            opts.warm_start = fp_res.warm_start_basis;
+            projection = Some(fp_res.solution);
+        }
+        let x_lp = projection.as_deref()?;
+        round_integer_vars(&mut x_int, x_lp, integer_vars);
+        if is_integer_feasible(x_lp, integer_vars, tol) {
+            return Some(x_int);
+        }
+        let stalled = !previous.is_empty()
+            && integer_vars
+                .iter()
+                .zip(&previous)
+                .all(|(&j, &v)| x_int[j] == v);
         stall_count = if stalled { stall_count + 1 } else { 0 };
-
-        x_int = if stall_count >= STALL_THRESHOLD {
+        previous.clear();
+        previous.extend(integer_vars.iter().map(|&j| x_int[j]));
+        if stall_count >= STALL_THRESHOLD {
             stall_count = 0;
-            perturb(&new_x_int, &x_lp, &mask, PERTURB_FLIP_COUNT)
-        } else {
-            new_x_int.clone()
-        };
-        prev_x_int = Some(new_x_int);
+            perturb(&mut x_int, x_lp, integer_vars, PERTURB_FLIP_COUNT);
+        }
     }
-
     None
 }
 
-/// Round integer-constrained components to the nearest integer; leave others unchanged.
-fn round_integer_vars(x: &[f64], mask: &[bool]) -> Vec<f64> {
-    x.iter()
-        .zip(mask.iter())
-        .map(|(&xi, &is_int)| if is_int { xi.round() } else { xi })
-        .collect()
+fn round_integer_vars(target: &mut [f64], source: &[f64], integer_vars: &[usize]) {
+    for &j in integer_vars {
+        target[j] = source[j].round();
+    }
 }
 
 /// Optimize the continuous variables under the original objective after fixing
@@ -124,90 +155,61 @@ fn repair_with_fixed_integers(
     x_int: &[f64],
     opts: &SolverOptions,
 ) -> Option<SolverResult> {
-    let mut repaired_lp = lp.clone();
-    for &j in integer_vars {
-        let xj = x_int[j];
-        let (lb, ub) = lp.bounds[j];
-        if !xj.is_finite() || xj < lb || xj > ub {
-            return None;
-        }
-        repaired_lp.bounds[j] = (xj, xj);
-    }
-
-    let repaired = solve_lp_with(&repaired_lp, opts);
-    if !matches!(repaired.status, SolveStatus::Optimal) || repaired.solution.is_empty() {
+    if crate::mip::control::stopped(opts).is_some() {
         return None;
     }
-
-    let mut x = repaired.solution;
-    for &j in integer_vars {
-        x[j] = x_int[j];
-    }
-    let b_ok = validate_against_bounds(&x, &lp.bounds);
-    let c_ok = validate_against_constraints(&x, &lp.a, &lp.b, &lp.constraint_types);
-    if b_ok && c_ok {
-        Some(make_result(&lp.c, lp.obj_offset, x))
+    let x = if integer_vars.len() == lp.num_vars
+        && integer_vars.iter().enumerate().all(|(j, &i)| i == j)
+    {
+        x_int.to_vec()
+    } else {
+        let mut repaired_lp = lp.clone();
+        for &j in integer_vars {
+            let xj = x_int[j];
+            let (lb, ub) = lp.bounds[j];
+            if !xj.is_finite() || xj < lb || xj > ub {
+                return None;
+            }
+            repaired_lp.bounds[j] = (xj, xj);
+        }
+        // Fixing variables can change the basis layout.
+        let repair_opts = SolverOptions {
+            warm_start: None,
+            warm_start_lp: None,
+            recover_warm_start_basis: false,
+            ..opts.clone()
+        };
+        let repaired = solve_lp_with(&repaired_lp, &repair_opts);
+        if repaired.status != SolveStatus::Optimal || repaired.solution.len() != lp.num_vars {
+            return None;
+        }
+        let mut x = repaired.solution;
+        for &j in integer_vars {
+            x[j] = x_int[j];
+        }
+        x
+    };
+    if validate_against_bounds(&x, &lp.bounds)
+        && validate_against_constraints(&x, &lp.a, &lp.b, &lp.constraint_types)
+    {
+        let result = make_result(&lp.c, lp.obj_offset, x);
+        result.objective.is_finite().then_some(result)
     } else {
         None
     }
 }
 
-/// Build the signed FP objective coefficient vector.
-///
-/// For integer variable `j`:
-/// - `+1` if `x_lp[j] > x_int[j]`: minimising pushes `x_j` down toward `x_int[j]`
-/// - `-1` if `x_lp[j] < x_int[j]`: minimising pushes `x_j` up toward `x_int[j]`
-/// - `0` if already equal
-///
-/// Continuous variables receive `0`.
-fn signed_fp_cost(x_lp: &[f64], x_int: &[f64], mask: &[bool], n: usize) -> Vec<f64> {
-    let mut cost = vec![0.0; n];
-    for j in 0..n {
-        if !mask[j] {
-            continue;
-        }
-        let diff = x_lp[j] - x_int[j];
-        cost[j] = if diff > 0.0 {
-            1.0
-        } else if diff < 0.0 {
-            -1.0
+/// Flip the rounding direction of the most fractional integer columns.
+fn perturb(x_int: &mut [f64], x_lp: &[f64], integer_vars: &[usize], flip_count: usize) {
+    let candidates = integer_vars.iter().map(|&j| (j, fractionality(x_lp[j])));
+    for j in top_fractional::<PERTURB_FLIP_COUNT>(candidates).take(flip_count) {
+        let floor = x_lp[j].floor();
+        x_int[j] = if (x_int[j] - floor).abs() < HALF_INTEGER_THRESHOLD {
+            x_lp[j].ceil()
         } else {
-            0.0
+            floor
         };
     }
-    cost
-}
-
-/// True when the integer components of `a` and `b` are the same rounded value.
-fn integers_same(a: &[f64], b: &[f64], mask: &[bool]) -> bool {
-    a.iter()
-        .zip(b.iter())
-        .zip(mask.iter())
-        .all(|((&ai, &bi), &is_int)| !is_int || (ai - bi).abs() < HALF_INTEGER_THRESHOLD)
-}
-
-/// Perturb `x_int` by flipping the rounding direction of the `flip_count`
-/// most-fractional integer variables. Returns the perturbed rounded point.
-fn perturb(x_int: &[f64], x_lp: &[f64], mask: &[bool], flip_count: usize) -> Vec<f64> {
-    let mut frac_vars: Vec<(usize, f64)> = mask
-        .iter()
-        .enumerate()
-        .filter(|(_, &is_int)| is_int)
-        .map(|(j, _)| (j, fractionality(x_lp[j])))
-        .collect();
-    frac_vars.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut result = x_int.to_vec();
-    for &(j, _) in frac_vars.iter().take(flip_count) {
-        let floor_val = x_lp[j].floor();
-        let ceil_val = x_lp[j].ceil();
-        result[j] = if (result[j] - floor_val).abs() < HALF_INTEGER_THRESHOLD {
-            ceil_val
-        } else {
-            floor_val
-        };
-    }
-    result
 }
 
 /// Returns `true` if every component of `x` satisfies its variable bound.
@@ -218,7 +220,7 @@ fn perturb(x_int: &[f64], x_lp: &[f64], mask: &[bool], flip_count: usize) -> Vec
 fn validate_against_bounds(x: &[f64], bounds: &[(f64, f64)]) -> bool {
     x.iter()
         .zip(bounds.iter())
-        .all(|(&xi, &(lb, ub))| lb <= xi && xi <= ub)
+        .all(|(&xi, &(lb, ub))| xi.is_finite() && lb <= xi && xi <= ub)
 }
 
 /// Returns `true` if `x` satisfies all linear constraints within [`PIVOT_TOL`].
@@ -238,10 +240,13 @@ fn validate_against_constraints(
     ax.iter()
         .zip(b.iter())
         .zip(constraint_types.iter())
-        .all(|((&ax_i, &b_i), &ct)| match ct {
-            ConstraintType::Le => ax_i <= b_i + PIVOT_TOL,
-            ConstraintType::Ge => ax_i >= b_i - PIVOT_TOL,
-            ConstraintType::Eq => (ax_i - b_i).abs() <= PIVOT_TOL,
+        .all(|((&ax_i, &b_i), &ct)| {
+            ax_i.is_finite()
+                && match ct {
+                    ConstraintType::Le => ax_i <= b_i + PIVOT_TOL,
+                    ConstraintType::Ge => ax_i >= b_i - PIVOT_TOL,
+                    ConstraintType::Eq => (ax_i - b_i).abs() <= PIVOT_TOL,
+                }
         })
 }
 
@@ -259,9 +264,30 @@ fn make_result(c: &[f64], obj_offset: f64, x: Vec<f64>) -> SolverResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pump_rejects_nonfinite_activity_even_on_one_sided_rows() {
+        let a = CscMatrix::from_triplets(&[0], &[0], &[-1e308], 1, 1).unwrap();
+        assert!(!validate_against_constraints(
+            &[2.],
+            &a,
+            &[0.],
+            &[ConstraintType::Le]
+        ));
+    }
+
     use crate::options::SolverOptions;
     use crate::problem::{ConstraintType, LpProblem};
     use otspot_num::sparse::CscMatrix;
+
+    fn pump_incumbent(
+        lp: &LpProblem,
+        vars: &[usize],
+        tol: f64,
+        options: &SolverOptions,
+    ) -> Option<SolverResult> {
+        run_feasibility_pump(lp, vars, tol, options).incumbent
+    }
 
     fn opts() -> SolverOptions {
         SolverOptions {
@@ -289,17 +315,17 @@ mod tests {
     /// vacuously integer-feasible LP root (empty mask ⇒ all vars pass the check)
     /// to be returned as `Some(_)` → FAILS.
     #[test]
-    fn fp_skips_empty_integer_vars() {
+    fn seeded_fp_skips_empty_integer_vars() {
         let lp = single_constraint_lp(vec![1.0, 1.0], &[1.0, 1.0], 5.0, vec![(0.0, 3.0); 2]);
-        assert!(run_feasibility_pump(&lp, &[], 1e-6, &opts()).is_none());
+        assert!(pump_incumbent(&lp, &[], 1e-6, &opts()).is_none());
     }
 
     /// FP returns the LP solution directly when it is already integer feasible.
     #[test]
-    fn fp_returns_integral_lp_root_immediately() {
+    fn seeded_fp_returns_integral_lp_root_immediately() {
         // min x s.t. x <= 3, x in [0,5] integer. LP root: x=0 (integer).
         let lp = single_constraint_lp(vec![1.0], &[1.0], 3.0, vec![(0.0, 5.0)]);
-        let r = run_feasibility_pump(&lp, &[0], 1e-6, &opts()).expect("integer root → Some");
+        let r = pump_incumbent(&lp, &[0], 1e-6, &opts()).expect("integer root → Some");
         assert!((r.solution[0] - 0.0).abs() < 1e-6, "sol={}", r.solution[0]);
     }
 
@@ -308,7 +334,7 @@ mod tests {
     /// Sentinel: removing the FP iteration loop causes `run_feasibility_pump` to
     /// return `None` → assertion fails.
     #[test]
-    fn fp_converges_binary_knapsack_one_iter() {
+    fn seeded_fp_converges_binary_knapsack_one_iter() {
         // min -(3x0+5x1+2x2+4x3) s.t. 3x0+5x1+2x2+4x3 <= 7, x in {0,1}^4
         let lp = single_constraint_lp(
             vec![-3.0, -5.0, -2.0, -4.0],
@@ -316,7 +342,7 @@ mod tests {
             7.0,
             vec![(0.0, 1.0); 4],
         );
-        let r = run_feasibility_pump(&lp, &[0, 1, 2, 3], 1e-6, &opts()).expect("FP must converge");
+        let r = pump_incumbent(&lp, &[0, 1, 2, 3], 1e-6, &opts()).expect("FP must converge");
         let frac: f64 = r.solution.iter().map(|&v| (v - v.round()).abs()).sum();
         assert!(frac < 1e-6, "solution not integer: {:?}", r.solution);
         let obj_recheck: f64 = [-3.0f64, -5.0, -2.0, -4.0]
@@ -329,7 +355,7 @@ mod tests {
 
     /// Perturbation path is reachable and doesn't panic (coverage guard).
     #[test]
-    fn fp_stall_perturbation_does_not_panic() {
+    fn seeded_fp_stall_perturbation_does_not_panic() {
         // x in [0.4, 0.6] integer — LP always returns ~0.5, rounds but never converges.
         let a = CscMatrix::from_triplets(&[0, 1], &[0, 0], &[1.0, -1.0], 2, 1).unwrap();
         let lp = LpProblem::new_general(
@@ -341,7 +367,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let result = run_feasibility_pump(&lp, &[0], 1e-6, &opts());
+        let result = pump_incumbent(&lp, &[0], 1e-6, &opts());
         assert!(
             result.is_none(),
             "expected None for integer-infeasible problem, got Some"
@@ -358,12 +384,12 @@ mod tests {
     /// Sentinel: removing `round_integer_vars` leaves solution = near_one ≈ 0.9999999
     /// and obj = 0.9999999 ≠ 1.0 → FAIL.
     #[test]
-    fn fp_incumbent_uses_rounded_objective_valid_bounds() {
+    fn seeded_fp_incumbent_uses_rounded_objective_valid_bounds() {
         let near_one = 1.0 - 1e-7;
         // min x s.t. x ≤ 1.5, x ∈ [near_one, 1.5] integer.
         // LP optimal: x = near_one (lb active). Rounded to 1.0, within bounds.
         let lp = single_constraint_lp(vec![1.0], &[1.0], 1.5, vec![(near_one, 1.5)]);
-        let r = run_feasibility_pump(&lp, &[0], 1e-6, &opts())
+        let r = pump_incumbent(&lp, &[0], 1e-6, &opts())
             .expect("LP root integer-feasible within tol, rounded in bounds → Some");
         assert!(
             (r.solution[0] - 1.0).abs() < 1e-9,
@@ -387,14 +413,14 @@ mod tests {
     /// incumbent, causing `run_feasibility_pump` to return `Some` with solution[0] = 1.0
     /// even though 1.0 violates the original bound → FAIL.
     #[test]
-    fn fp_rejects_rounded_incumbent_violating_bounds() {
+    fn seeded_fp_rejects_rounded_incumbent_violating_bounds() {
         let near_ub = 1.0 - 1e-7;
         // min -x  s.t. x ≤ near_ub,  x ∈ [0, near_ub]  (integer)
         // LP root: x = near_ub (maximises x within LP).
         // is_integer_feasible: |near_ub − 1| = 1e-7 ≤ 1e-6 → true.
         // round(near_ub) = 1.0,  but 1.0 > near_ub = UB → validation rejects.
         let lp = single_constraint_lp(vec![-1.0], &[1.0], near_ub, vec![(0.0, near_ub)]);
-        let result = run_feasibility_pump(&lp, &[0], 1e-6, &opts());
+        let result = pump_incumbent(&lp, &[0], 1e-6, &opts());
         assert!(
             result.is_none(),
             "FP must reject rounded incumbent that violates UB={}; \
@@ -452,11 +478,11 @@ mod tests {
     ///
     /// Sentinel: removing `+ obj_offset` from `make_result` causes objective = 0.0 ≠ 7.0 → FAIL.
     #[test]
-    fn test_milp_feasibility_pump_includes_obj_offset() {
+    fn seeded_test_milp_feasibility_pump_includes_obj_offset() {
         // min x  s.t. x <= 3,  x in [0, 5]  integer.  LP root: x=0 (already integer).
         let mut lp = single_constraint_lp(vec![1.0], &[1.0], 3.0, vec![(0.0, 5.0)]);
         lp.obj_offset = 7.0;
-        let r = run_feasibility_pump(&lp, &[0], 1e-6, &opts())
+        let r = pump_incumbent(&lp, &[0], 1e-6, &opts())
             .expect("LP root is integer-feasible → FP must return Some");
         assert!(
             (r.objective - 7.0).abs() < 1e-9,
@@ -470,14 +496,14 @@ mod tests {
     /// Sentinel: a no-op `perturb` (returning `x_int` unchanged) leaves the flipped
     /// variable at its original rounded value → assertion fails.
     #[test]
-    fn perturb_flips_most_fractional_variable() {
+    fn indexed_perturb_flips_most_fractional_variable() {
         // x_int = [1, 0], x_lp = [0.4, 0.7]
         // fractionality: j=0 → 0.4; j=1 → 0.3  (j=0 most fractional)
         // j=0: result[0]=1, floor(0.4)=0; |1-0|=1 ≥ 0.5 → flip to floor → 0
         let x_int = vec![1.0, 0.0];
         let x_lp = vec![0.4, 0.7];
-        let mask = vec![true, true];
-        let result = perturb(&x_int, &x_lp, &mask, 1);
+        let mut result = x_int;
+        perturb(&mut result, &x_lp, &[0, 1], 1);
         assert!(
             (result[0] - 0.0).abs() < 1e-9,
             "most-fractional var should flip 1→0; got {}",
@@ -488,5 +514,46 @@ mod tests {
             "unflipped var should remain 0; got {}",
             result[1],
         );
+    }
+
+    #[test]
+    fn fixed_integer_shortcut_rejects_invalid_or_cancelled_points() {
+        let lp = single_constraint_lp(vec![1., 1.], &[1., 1.], 1., vec![(0., f64::INFINITY); 2]);
+        let vars = [0, 1];
+        for x in [[0., f64::NAN], [1., f64::INFINITY], [-1., 0.], [1., 1.]] {
+            assert!(repair_with_fixed_integers(&lp, &vars, &x, &opts()).is_none());
+        }
+        let ok = [1., 0.];
+        let feasible = repair_with_fixed_integers(&lp, &vars, &ok, &opts()).unwrap();
+        assert_eq!(feasible.objective, 1.);
+        let expired = SolverOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..opts()
+        };
+        assert!(repair_with_fixed_integers(&lp, &vars, &ok, &expired).is_none());
+    }
+
+    #[test]
+    fn unchanged_projections_reuse_the_optimum_until_perturbation() {
+        let lp = LpProblem::new_general(
+            vec![1.],
+            CscMatrix::identity(1),
+            vec![0.5],
+            vec![ConstraintType::Eq],
+            vec![(0., 1.)],
+            None,
+        )
+        .unwrap();
+        PROJECTION_CALLS.with(|calls| calls.borrow_mut().clear());
+        let seed = run_feasibility_pump(&lp, &[0], 1e-6, &opts());
+        assert!(seed.incumbent.is_none());
+        assert_eq!(seed.root.unwrap().solution, [0.5]);
+        // The unique relaxation rounds to 1. Five perturbations flip its target to 0.
+        let calls = PROJECTION_CALLS.take();
+        assert_eq!(
+            calls.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+            [-1., 1., -1., 1., -1., 1., -1., 1., -1., 1., -1.]
+        );
+        assert!(calls.iter().any(|&(_, warm)| warm));
     }
 }

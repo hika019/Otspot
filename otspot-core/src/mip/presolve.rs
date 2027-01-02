@@ -1062,7 +1062,7 @@ fn tighten_integer_bounds(lp: &LpProblem, integer_mask: &[bool]) -> Option<Vec<(
     .ok()
 }
 
-/// Indices of binary variables (integer, lb=0, ub=1) among `integer_vars`.
+/// First eligible binary variables in integer-column order.
 fn binary_var_indices(integer_vars: &[usize], bounds: &[(f64, f64)]) -> Vec<usize> {
     integer_vars
         .iter()
@@ -1072,7 +1072,42 @@ fn binary_var_indices(integer_vars: &[usize], bounds: &[(f64, f64)]) -> Vec<usiz
                 && (bounds[j].0 - 0.0).abs() < ZERO_TOL
                 && (bounds[j].1 - 1.0).abs() < ZERO_TOL
         })
+        .take(MAX_PROBE_CANDIDATES)
         .collect()
+}
+
+/// A restricted box can create binary implications absent from the parent.
+/// Probe only the binaries left after ordinary propagation, using the same rows.
+pub(super) fn probe_neighborhood(
+    rows: &LinearRows,
+    b: &[f64],
+    types: &[ConstraintType],
+    mut bounds: Vec<(f64, f64)>,
+    integer_vars: &[usize],
+    mask: &[bool],
+    control: SolveControl<'_>,
+) -> Result<Vec<(f64, f64)>, NodePropStop> {
+    let candidates = binary_var_indices(integer_vars, &bounds);
+    if candidates.is_empty() {
+        return Ok(bounds);
+    }
+    let changed =
+        probing_pass(
+            &mut bounds,
+            mask,
+            &candidates,
+            control,
+            |trial| match node_propagation_pass(&rows.rows, types, b, trial, mask, control) {
+                NodePass::Tightened(_) => Ok(true),
+                NodePass::Infeasible => Ok(false),
+                NodePass::Interrupted => Err(NodePropStop::Interrupted),
+            },
+        )?;
+    if changed.is_empty() {
+        Ok(bounds)
+    } else {
+        tighten_bounds_at_node(rows, b, types, &bounds, mask, control)
+    }
 }
 
 /// One probing pass over `candidates` (binary variable indices).
@@ -1083,22 +1118,19 @@ fn binary_var_indices(integer_vars: &[usize], bounds: &[(f64, f64)]) -> Vec<usiz
 /// - Bounds tightened under **both** fixings are applied unconditionally.
 /// - If one fixing is infeasible, `x_j` is fixed to the opposite value.
 ///
-/// Returns `None` on global infeasibility; otherwise returns indices of
-/// variables whose bounds changed.
+/// A failed trial excludes one binary value. A stop excludes neither.
 fn probing_pass(
-    rows: &[Vec<(usize, f64)>],
-    constraint_types: &[ConstraintType],
-    b: &[f64],
     bounds: &mut [(f64, f64)],
     integer_mask: &[bool],
     candidates: &[usize],
     control: SolveControl<'_>,
-) -> Option<Vec<usize>> {
+    propagate: impl Fn(&mut [(f64, f64)]) -> Result<bool, NodePropStop>,
+) -> Result<Vec<usize>, NodePropStop> {
     let mut changed = Vec::new();
 
     for &j in candidates {
         if control.check().is_err() {
-            break;
+            return Err(NodePropStop::Interrupted);
         }
         let (orig_lb, orig_ub) = bounds[j];
         if (orig_ub - orig_lb).abs() < ZERO_TOL {
@@ -1108,24 +1140,26 @@ fn probing_pass(
         let bounds0: Option<Vec<(f64, f64)>> = {
             let mut b0 = bounds.to_vec();
             b0[j] = (0.0, 0.0);
-            propagation_pass(rows, constraint_types, b, &mut b0, integer_mask).map(|_| b0)
+            propagate(&mut b0)?.then_some(b0)
         };
 
         let bounds1: Option<Vec<(f64, f64)>> = {
             let mut b1 = bounds.to_vec();
             b1[j] = (1.0, 1.0);
-            propagation_pass(rows, constraint_types, b, &mut b1, integer_mask).map(|_| b1)
+            propagate(&mut b1)?.then_some(b1)
         };
 
         match (bounds0, bounds1) {
-            (None, None) => return None,
+            (None, None) => return Err(NodePropStop::Infeasible),
             (None, Some(_)) => {
                 // x_j = 0 infeasible → fix x_j = 1.
                 if (bounds[j].0 - 1.0).abs() > ZERO_TOL || (bounds[j].1 - 1.0).abs() > ZERO_TOL {
                     bounds[j] = (1.0, 1.0);
                     changed.push(j);
                 }
-                propagation_pass(rows, constraint_types, b, bounds, integer_mask)?;
+                if !propagate(bounds)? {
+                    return Err(NodePropStop::Infeasible);
+                }
             }
             (Some(_), None) => {
                 // x_j = 1 infeasible → fix x_j = 0.
@@ -1133,7 +1167,9 @@ fn probing_pass(
                     bounds[j] = (0.0, 0.0);
                     changed.push(j);
                 }
-                propagation_pass(rows, constraint_types, b, bounds, integer_mask)?;
+                if !propagate(bounds)? {
+                    return Err(NodePropStop::Infeasible);
+                }
             }
             (Some(b0), Some(b1)) => {
                 // Global bound tightening from probing: in any feasible solution x_j is
@@ -1151,7 +1187,8 @@ fn probing_pass(
                     let new_lb = b0[k].0.min(b1[k].0).max(bounds[k].0);
                     let new_ub = b0[k].1.max(b1[k].1).min(bounds[k].1);
                     let (new_lb, new_ub) =
-                        canonicalize_tightened_bounds(new_lb, new_ub, integer_mask[k])?;
+                        canonicalize_tightened_bounds(new_lb, new_ub, integer_mask[k])
+                            .ok_or(NodePropStop::Infeasible)?;
                     if (new_lb - bounds[k].0).abs() > ZERO_TOL
                         || (new_ub - bounds[k].1).abs() > ZERO_TOL
                     {
@@ -1163,7 +1200,7 @@ fn probing_pass(
         }
     }
 
-    Some(changed)
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -1238,21 +1275,23 @@ pub(super) fn probe_with_control(
 
     // Probing loop.
     let mut candidates = binary_var_indices(integer_vars, &bounds_vec);
-    candidates.truncate(MAX_PROBE_CANDIDATES);
     run_fixpoint(MAX_PRESOLVE_ROUNDS, control, |_| {
         if candidates.is_empty() {
             return Ok::<_, ()>(false);
         }
-        let changed = probing_pass(
-            &rows,
-            constraint_types,
-            b,
+        let changed = match probing_pass(
             &mut bounds_vec,
             &integer_mask,
             &candidates,
             control,
-        )
-        .ok_or(())?;
+            |trial| {
+                Ok(propagation_pass(&rows, constraint_types, b, trial, &integer_mask).is_some())
+            },
+        ) {
+            Ok(changed) => changed,
+            Err(NodePropStop::Interrupted) => return Ok(false),
+            Err(NodePropStop::Infeasible) => return Err(()),
+        };
         summary.tightened_by_probing += changed.len();
 
         if changed.is_empty() {
@@ -1293,6 +1332,30 @@ pub(super) fn probe_with_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighborhood_probe_cancellation_stops_inside_trial_pass() {
+        let flag = test_arm_cancel_after_rows(2);
+        let a = CscMatrix::from_triplets(&[0, 1, 2], &[0, 0, 0], &[1.; 3], 3, 1).unwrap();
+        let rows = LinearRows::build(1, &a, 3);
+        let stopped = probe_neighborhood(
+            &rows,
+            &[1.; 3],
+            &[ConstraintType::Le; 3],
+            vec![(0., 1.)],
+            &[0],
+            &[true],
+            SolveControl {
+                deadline: None,
+                cancel: Some(&flag),
+            },
+        );
+        let examined = test_node_rows_examined();
+        test_reset_node_prop_counters();
+        assert_eq!(stopped, Err(NodePropStop::Interrupted));
+        assert_eq!(examined, 2);
+    }
+
     use crate::problem::{ConstraintType, LpProblem};
     use otspot_num::sparse::CscMatrix;
 
