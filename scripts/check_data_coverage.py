@@ -64,6 +64,8 @@ class Dataset(NamedTuple):
 # Explicit single-source-of-truth suite catalog aligned with generators/downloaders.
 # origin: "official" | "official_gen" | "synthetic"
 DATASETS: list[Dataset] = [
+    Dataset("cblib_socp", "data/baseline_objectives/cblib_socp.csv",
+            [".cbf"], "official", min_required=22, group="conic"),
     # QP official
     Dataset("maros_meszaros", "data/baseline_objectives/maros_meszaros.csv",
             [".QPS"], "official", min_required=138, group="qp"),

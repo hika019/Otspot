@@ -420,6 +420,7 @@ fn build_many_soc_socp(num_blocks: usize) -> (ConicProblem, f64) {
         cone: ConeSpec {
             l: 0,
             soc: vec![3; num_blocks],
+            extra: vec![],
         },
     };
     (problem, -(num_blocks as f64))
@@ -519,6 +520,7 @@ fn build_banded_mid_soc_socp() -> ConicProblem {
         cone: ConeSpec {
             l: 0,
             soc: vec![d; k],
+            extra: vec![],
         },
     }
 }
@@ -621,7 +623,11 @@ fn build_single_huge_soc_socp(d: usize) -> (ConicProblem, f64) {
         b,
         g,
         h,
-        cone: ConeSpec { l: 0, soc: vec![d] },
+        cone: ConeSpec {
+            l: 0,
+            soc: vec![d],
+            extra: vec![],
+        },
     };
     (problem, -1.0)
 }
@@ -763,6 +769,7 @@ fn build_misocp_with_many_blocks(num_blocks: usize) -> (MisocpProblem, f64) {
         cone: ConeSpec {
             l: 1,
             soc: vec![3; num_blocks],
+            extra: vec![],
         },
     };
     let prob = MisocpProblem {

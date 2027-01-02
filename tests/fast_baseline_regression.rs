@@ -29,17 +29,9 @@
 //! CI is unaffected either way; a local `--profile default` run with `data/`
 //! absent must fail loudly, not report a false green.
 //!
-//! The conic leg deliberately does NOT read `data/cblib_socp`: CI's
-//! integration job only fetches the `--ci-subset` of `download_all_bench_data.sh`
-//! (109 `lp_problems` + 138 `maros_meszaros`, covering the LP/QP legs above),
-//! and CBLIB is a separate, manually-run `scripts/cblib_download.sh` that is
-//! never part of that subset or its `bench-data-v3` cache — a `data/cblib_socp`
-//! hard-require here would panic on every CI run. Instead it solves small
-//! synthetic SOCPs with a closed-form (Cauchy–Schwarz) optimum through the
-//! same `solve_socp` production entry point, so it needs no data files and
-//! runs everywhere; the real CBLIB corpus (`data/cblib_socp`,
-//! `cbf_cblib_integration.rs`, `cbf_feasibility.rs`) remains the full-corpus
-//! conic regression, checked at bench checkpoints, not by this file.
+//! The conic leg solves small synthetic SOCPs with a closed-form
+//! Cauchy–Schwarz optimum. The CI subset also supplies CBLIB instances
+//! for cbf_cblib_integration.rs and cbf_feasibility.rs.
 
 use otspot_core::conic::{solve_socp, ConeSpec, ConicOptions, ConicProblem};
 use otspot_core::options::SolverOptions;
@@ -219,6 +211,7 @@ fn unit_ball_socp(c: &[f64]) -> (ConicProblem, f64) {
         cone: ConeSpec {
             l: 0,
             soc: vec![k + 1],
+            extra: vec![],
         },
     };
     let norm_c = c.iter().map(|v| v * v).sum::<f64>().sqrt();

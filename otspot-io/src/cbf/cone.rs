@@ -25,6 +25,8 @@ pub(super) enum ConeKind {
     Soc,
     /// `QR`: rotated second-order cone.
     SocRotated,
+    Exp,
+    Psd(usize),
 }
 
 /// A contiguous block of `size` variables/rows assigned to `kind`.
@@ -40,6 +42,8 @@ fn parse_cone_token(tok: &str, size: usize) -> Result<ConeKind, CbfError> {
         "L+" => Ok(ConeKind::Lpos),
         "L-" => Ok(ConeKind::Lneg),
         "L=" => Ok(ConeKind::Lzero),
+        "EXP" if size == 3 => Ok(ConeKind::Exp),
+        "EXP" => Err(CbfError::ParseError("EXP must have size 3".into())),
         "Q" => {
             if size < SOC_MIN_DIM {
                 return Err(CbfError::ParseError(format!(
@@ -57,7 +61,7 @@ fn parse_cone_token(tok: &str, size: usize) -> Result<ConeKind, CbfError> {
             Ok(ConeKind::SocRotated)
         }
         other => Err(CbfError::Unsupported(format!(
-            "cone type '{other}' is not supported (only F, L+, L-, L=, Q, QR)"
+            "cone type '{other}' is not supported (only F, L+, L-, L=, Q, QR, EXP)"
         ))),
     }
 }

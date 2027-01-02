@@ -40,7 +40,11 @@ fn tiny_socp_hand_optimum() {
         b: vec![1.0],
         g,
         h: vec![0.0, 0.0],
-        cone: ConeSpec { l: 0, soc: vec![2] },
+        cone: ConeSpec {
+            l: 0,
+            soc: vec![2],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Optimal, "res={res:?}");
@@ -104,7 +108,11 @@ fn lp_as_socp_matches_simplex() {
             b: vec![],
             g,
             h,
-            cone: ConeSpec { l: m, soc: vec![] },
+            cone: ConeSpec {
+                l: m,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let res = solve_socp(&prob, &ConicOptions::default());
         assert_eq!(
@@ -334,7 +342,11 @@ fn unbounded_lp_detected() {
         b: vec![],
         g,
         h: vec![0.0],
-        cone: ConeSpec { l: 1, soc: vec![] },
+        cone: ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Unbounded, "{res:?}");
@@ -350,7 +362,11 @@ fn infeasible_lp_detected() {
         b: vec![],
         g,
         h: vec![-1.0, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Infeasible, "{res:?}");
@@ -377,7 +393,11 @@ fn cancel_race_during_unscale_window_prefers_timeout_over_infeasible() {
         b: vec![],
         g,
         h: vec![-1.0, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let opts = ConicOptions {
@@ -408,7 +428,11 @@ fn misocp_ball_integer_optimum() {
         b: vec![],
         g,
         h: vec![r, 0.0, 0.0],
-        cone: ConeSpec { l: 0, soc: vec![3] },
+        cone: ConeSpec {
+            l: 0,
+            soc: vec![3],
+            extra: vec![],
+        },
     };
     let prob = MisocpProblem {
         base,
@@ -511,6 +535,7 @@ fn bench_conic_suite() {
             cone: ConeSpec {
                 l: 0,
                 soc: vec![n + 1],
+                extra: vec![],
             },
         };
         let t0 = Instant::now();
@@ -958,7 +983,11 @@ fn unbounded_certificate_is_improving_ray() {
         b: vec![],
         g,
         h: vec![0.0],
-        cone: ConeSpec { l: 1, soc: vec![] },
+        cone: ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Unbounded);
@@ -978,7 +1007,11 @@ fn infeasible_certificate_is_farkas() {
         b: vec![],
         g,
         h: vec![-1.0, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Infeasible);
@@ -1013,7 +1046,11 @@ fn half_int_lp() -> MisocpProblem {
         b: vec![],
         g,
         h: vec![-0.5],
-        cone: ConeSpec { l: 1, soc: vec![] },
+        cone: ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     MisocpProblem {
         base,
@@ -1032,7 +1069,11 @@ fn infeasible_int_lp() -> MisocpProblem {
         b: vec![],
         g,
         h: vec![-1.0, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     MisocpProblem {
         base,
@@ -1224,7 +1265,11 @@ fn cancel_race_before_misocp_unbounded_return_prefers_timeout() {
         b: vec![],
         g: csc(&[vec![-1.0, 0.0]], 1, n),
         h: vec![0.0],
-        cone: ConeSpec { l: 1, soc: vec![] },
+        cone: ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let prob = MisocpProblem {
         base,
@@ -1293,7 +1338,11 @@ fn misocp_rounds_and_rechecks_integer_incumbent() {
         b: vec![],
         g: CscMatrix::from_triplets(&[0, 1], &[0, 0], &[1.0, -1.0], 2, 1).unwrap(),
         h: vec![0.999_999_5, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let prob = MisocpProblem {
         base,
@@ -1346,6 +1395,7 @@ fn misocp_mid_search_deadline_keeps_incumbent() {
         cone: ConeSpec {
             l: 0,
             soc: vec![n + 1],
+            extra: vec![],
         },
     };
     let prob = MisocpProblem {
@@ -1408,7 +1458,11 @@ fn misocp_unbounded_relaxation_before_integer_fixing_does_not_certify_unbounded(
         b: vec![],
         g: csc(&[vec![1.0, 0.0], vec![-1.0, 0.0], vec![0.0, -1.0]], 3, n),
         h: vec![0.5, -0.5, 0.0],
-        cone: ConeSpec { l: 3, soc: vec![] },
+        cone: ConeSpec {
+            l: 3,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let prob = MisocpProblem {
         base,
@@ -1498,7 +1552,11 @@ fn socp_degenerate_fixed_var_infeasible_gets_certificate() {
         b: vec![],
         g,
         h: vec![-0.5, 0.0, 0.0],
-        cone: ConeSpec { l: 3, soc: vec![] },
+        cone: ConeSpec {
+            l: 3,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Infeasible, "{res:?}");
@@ -1529,7 +1587,11 @@ fn socp_fixed_var_soc_infeasible_gets_certificate() {
         b: vec![],
         g,
         h,
-        cone: ConeSpec { l: 4, soc: vec![3] },
+        cone: ConeSpec {
+            l: 4,
+            soc: vec![3],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Infeasible, "{res:?}");
@@ -1539,7 +1601,11 @@ fn socp_fixed_var_soc_infeasible_gets_certificate() {
 
 #[test]
 fn cone_membership_check_covers_all_branches() {
-    let blk = super::cone::Blocks::new(&ConeSpec { l: 2, soc: vec![3] });
+    let blk = super::cone::Blocks::new(&ConeSpec {
+        l: 2,
+        soc: vec![3],
+        extra: vec![],
+    });
     let tol = 1e-9;
     // Interior point: inside.
     assert!(super::cone::in_cone(&blk, &[1.0, 2.0, 2.0, 1.0, 1.0], tol));
@@ -1563,7 +1629,11 @@ fn cone_membership_check_covers_all_branches() {
 /// sentinel: 各比較を `<` 形に戻すと NaN slack が素通りし FAIL。
 #[test]
 fn cone_membership_rejects_non_finite_slack() {
-    let blk = super::cone::Blocks::new(&ConeSpec { l: 2, soc: vec![3] });
+    let blk = super::cone::Blocks::new(&ConeSpec {
+        l: 2,
+        soc: vec![3],
+        extra: vec![],
+    });
     let tol = 1e-9;
     // Orthant component NaN。
     assert!(!super::cone::in_cone(
@@ -1614,7 +1684,11 @@ fn box_lp(v: f64) -> ConicProblem {
         b: vec![],
         g,
         h: vec![v, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     }
 }
 
@@ -1661,7 +1735,11 @@ fn misocp_fixed_integer_at_large_scale_solves() {
         b: vec![],
         g,
         h: vec![2.0 * v],
-        cone: ConeSpec { l: 1, soc: vec![] },
+        cone: ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let mp = MisocpProblem {
         base,
@@ -1693,7 +1771,11 @@ fn socp_large_scale_true_infeasible_gets_certificate() {
             b: vec![],
             g,
             h: vec![v, -(v + margin)],
-            cone: ConeSpec { l: 2, soc: vec![] },
+            cone: ConeSpec {
+                l: 2,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let res = solve_socp(&prob, &ConicOptions::default());
         assert_eq!(
@@ -1720,6 +1802,7 @@ fn nt_scaling_block_diagonal_invariants() {
     let cone_spec = ConeSpec {
         l: 2,
         soc: vec![3, 4],
+        extra: vec![],
     };
     let blk = Blocks::new(&cone_spec);
     // Strictly interior points: orthant coordinates > 0, SOC blocks with
@@ -1820,13 +1903,21 @@ fn assert_nt_invariants(cone_spec: &ConeSpec, s: &[f64], z: &[f64]) {
 fn nt_scaling_invariants_edge_configs() {
     // Orthant-only: no SOC blocks, purely diagonal scaling.
     assert_nt_invariants(
-        &ConeSpec { l: 3, soc: vec![] },
+        &ConeSpec {
+            l: 3,
+            soc: vec![],
+            extra: vec![],
+        },
         &[2.0, 0.5, 7.0],
         &[1.0, 4.0, 0.25],
     );
     // SOC-only: no orthant part.
     assert_nt_invariants(
-        &ConeSpec { l: 0, soc: vec![3] },
+        &ConeSpec {
+            l: 0,
+            soc: vec![3],
+            extra: vec![],
+        },
         &[3.0, 1.0, 0.5],
         &[2.0, 0.4, 0.3],
     );
@@ -1835,6 +1926,7 @@ fn nt_scaling_invariants_edge_configs() {
         &ConeSpec {
             l: 0,
             soc: vec![1, 1],
+            extra: vec![],
         },
         &[4.0, 0.5],
         &[1.0, 2.0],
@@ -1844,12 +1936,21 @@ fn nt_scaling_invariants_edge_configs() {
         &ConeSpec {
             l: 1,
             soc: vec![2, 1, 3],
+            extra: vec![],
         },
         &[3.0, 2.0, 1.0, 5.0, 2.5, 0.5, 1.0],
         &[0.5, 1.5, 0.5, 0.25, 1.0, 0.2, 0.3],
     );
     // Empty cone (m = 0): all operators act on the empty vector.
-    assert_nt_invariants(&ConeSpec { l: 0, soc: vec![] }, &[], &[]);
+    assert_nt_invariants(
+        &ConeSpec {
+            l: 0,
+            soc: vec![],
+            extra: vec![],
+        },
+        &[],
+        &[],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,7 +2052,11 @@ fn nt_scaling_soc_matches_independent_dense_oracle() {
             let z = random_interior_soc_point(&mut rng, d);
             let (w_dense, winv_dense) = oracle_nt_dense(&s, &z);
 
-            let cone_spec = ConeSpec { l: 0, soc: vec![d] };
+            let cone_spec = ConeSpec {
+                l: 0,
+                soc: vec![d],
+                extra: vec![],
+            };
             let blk = Blocks::new(&cone_spec);
             let sc = cone::nt_scaling(&blk, &s, &z);
 
@@ -2022,7 +2127,11 @@ fn nt_scaling_soc_w_squared_matches_quadratic_representation() {
             let w: Vec<f64> = wbar.iter().map(|x| x * eta).collect();
             let det_w = jdet(&w);
 
-            let cone_spec = ConeSpec { l: 0, soc: vec![d] };
+            let cone_spec = ConeSpec {
+                l: 0,
+                soc: vec![d],
+                extra: vec![],
+            };
             let blk = Blocks::new(&cone_spec);
             let sc = cone::nt_scaling(&blk, &s, &z);
 
@@ -2147,7 +2256,11 @@ fn nt_scaling_soc_w_is_self_adjoint() {
         let mut rng = Lcg(31 + d as u64);
         let s = random_interior_soc_point(&mut rng, d);
         let z = random_interior_soc_point(&mut rng, d);
-        let cone_spec = ConeSpec { l: 0, soc: vec![d] };
+        let cone_spec = ConeSpec {
+            l: 0,
+            soc: vec![d],
+            extra: vec![],
+        };
         let blk = Blocks::new(&cone_spec);
         let sc = cone::nt_scaling(&blk, &s, &z);
 
@@ -2197,7 +2310,11 @@ fn nt_scaling_huge_single_soc_block_stays_linear_time() {
     let mut rng = Lcg(424_242);
     let s = random_interior_soc_point(&mut rng, D);
     let z = random_interior_soc_point(&mut rng, D);
-    let cone_spec = ConeSpec { l: 0, soc: vec![D] };
+    let cone_spec = ConeSpec {
+        l: 0,
+        soc: vec![D],
+        extra: vec![],
+    };
     let blk = Blocks::new(&cone_spec);
     let v: Vec<f64> = (0..D).map(|i| ((i % 7) as f64) - 3.0).collect();
 
@@ -2235,7 +2352,11 @@ fn empty_cone_equality_only_socp() {
         b: vec![3.0, 4.0],
         g: CscMatrix::from_triplets(&[], &[], &[], 0, 2).unwrap(),
         h: vec![],
-        cone: ConeSpec { l: 0, soc: vec![] },
+        cone: ConeSpec {
+            l: 0,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&prob, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Optimal, "res={res:?}");
@@ -3227,7 +3348,11 @@ fn conic_kkt_direction_matches_dense_schur_oracle() {
             name: "orthant_p1",
             a: csc(&[vec![1.0, 1.0]], 1, 2),
             g: csc(&[vec![-1.0, 0.0], vec![0.0, -1.0]], 2, 2),
-            cone: ConeSpec { l: 2, soc: vec![] },
+            cone: ConeSpec {
+                l: 2,
+                soc: vec![],
+                extra: vec![],
+            },
             x: vec![0.3, 0.4],
             y: vec![0.1],
             s: vec![0.5, 0.6],
@@ -3245,7 +3370,11 @@ fn conic_kkt_direction_matches_dense_schur_oracle() {
                 3,
                 3,
             ),
-            cone: ConeSpec { l: 0, soc: vec![3] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![3],
+                extra: vec![],
+            },
             x: vec![0.2, 0.1, -0.05],
             y: vec![],
             s: vec![1.0, 0.2, -0.1],
@@ -3270,6 +3399,7 @@ fn conic_kkt_direction_matches_dense_schur_oracle() {
             cone: ConeSpec {
                 l: 2,
                 soc: vec![3, 2],
+                extra: vec![],
             },
             x: vec![0.3, -0.2, 0.15, 0.1, -0.05, 0.4, 0.2],
             y: vec![0.05],
@@ -3320,6 +3450,7 @@ fn conic_kkt_direction_matches_dense_schur_oracle() {
             cone: ConeSpec {
                 l,
                 soc: soc_dims.to_vec(),
+                extra: vec![],
             },
             x,
             y,
@@ -3360,7 +3491,11 @@ fn conic_kkt_direction_matches_dense_schur_oracle() {
             name: "single_large_soc_border",
             a,
             g,
-            cone: ConeSpec { l, soc: vec![d] },
+            cone: ConeSpec {
+                l,
+                soc: vec![d],
+                extra: vec![],
+            },
             x,
             y,
             s,
@@ -3570,7 +3705,11 @@ fn conic_solve_matches_dense_schur_oracle_full_solve() {
                 b: vec![1.0],
                 g: csc(&[vec![-1.0, 0.0], vec![0.0, -1.0]], 2, 2),
                 h: vec![0.0, 0.0],
-                cone: ConeSpec { l: 0, soc: vec![2] },
+                cone: ConeSpec {
+                    l: 0,
+                    soc: vec![2],
+                    extra: vec![],
+                },
             },
         ),
         (
@@ -3590,7 +3729,11 @@ fn conic_solve_matches_dense_schur_oracle_full_solve() {
                     2,
                 ),
                 h: vec![0.0, 3.0, 0.0, 3.0],
-                cone: ConeSpec { l: 4, soc: vec![] },
+                cone: ConeSpec {
+                    l: 4,
+                    soc: vec![],
+                    extra: vec![],
+                },
             },
         ),
     ];
@@ -3613,7 +3756,11 @@ fn conic_solve_matches_dense_schur_oracle_full_solve() {
                 b,
                 g,
                 h,
-                cone: ConeSpec { l: 0, soc: vec![3] },
+                cone: ConeSpec {
+                    l: 0,
+                    soc: vec![3],
+                    extra: vec![],
+                },
             },
         ));
     }
@@ -3734,7 +3881,11 @@ fn conic_border_l_fill_stays_linear() {
     let z = random_interior_soc_point(&mut rng, D);
     let x = vec![0.0; n];
     let y = vec![0.0; p];
-    let cone_spec = ConeSpec { l: 0, soc: vec![D] };
+    let cone_spec = ConeSpec {
+        l: 0,
+        soc: vec![D],
+        extra: vec![],
+    };
     let blk = Blocks::new(&cone_spec);
 
     let aty = kkt::spmtv(&a, &y);
@@ -3809,7 +3960,11 @@ fn conic_kkt_ordering_strategies_direction_equivalence() {
             .flat_map(|_| random_interior_soc_point(&mut rng, d))
             .collect();
 
-        let cone_spec = ConeSpec { l, soc: vec![d; k] };
+        let cone_spec = ConeSpec {
+            l,
+            soc: vec![d; k],
+            extra: vec![],
+        };
         let blk = Blocks::new(&cone_spec);
 
         let aty = kkt::spmtv(&a, &y);
@@ -4675,7 +4830,11 @@ fn valid_box_socp() -> ConicProblem {
         b: vec![],
         g,
         h: vec![1.0, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     }
 }
 
@@ -4750,7 +4909,11 @@ fn conic_problem_validate_rejects_wrong_a_ncols_even_when_p_is_zero() {
         b: vec![],
         g,
         h: vec![1.0, 1.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     assert!(prob.validate().is_err(), "0x0 A with n=2 must be rejected");
     // End-to-end: must classify as NotSupported, not panic.
@@ -4825,7 +4988,11 @@ fn solve_socp_canonicalizes_non_optimal_objective() {
         b: vec![],
         g,
         h: vec![-1.0, 0.0], // x0 <= -1 and x0 >= 0.
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&infeasible, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Infeasible, "{res:?}");
@@ -4838,7 +5005,11 @@ fn solve_socp_canonicalizes_non_optimal_objective() {
         b: vec![],
         g,
         h: vec![0.0], // x0 >= 0, min -x0 => unbounded below.
-        cone: ConeSpec { l: 1, soc: vec![] },
+        cone: ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let res = solve_socp(&unbounded, &ConicOptions::default());
     assert_eq!(res.status, SolveStatus::Unbounded, "{res:?}");
@@ -4877,6 +5048,7 @@ fn solve_socp_preserves_real_iterate_objective_when_inconclusive() {
         cone: ConeSpec {
             l: 0,
             soc: vec![n + 1],
+            extra: vec![],
         },
     };
     let opts = ConicOptions {
@@ -4910,7 +5082,11 @@ fn valid_int_lp() -> MisocpProblem {
         b: vec![],
         g,
         h: vec![5.0, 0.0],
-        cone: ConeSpec { l: 2, soc: vec![] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     MisocpProblem {
         base,
@@ -5330,7 +5506,11 @@ fn solve_socp_checks_deadline_before_equilibration() {
         b: vec![],
         g,
         h,
-        cone: ConeSpec { l: n, soc: vec![] },
+        cone: ConeSpec {
+            l: n,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     // Already expired: one second in the past.
     let opts = ConicOptions {
@@ -5371,7 +5551,11 @@ fn solve_socp_checks_cancel_flag_before_equilibration() {
         b: vec![],
         g,
         h,
-        cone: ConeSpec { l: n, soc: vec![] },
+        cone: ConeSpec {
+            l: n,
+            soc: vec![],
+            extra: vec![],
+        },
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let opts = ConicOptions {
@@ -5420,7 +5604,11 @@ mod solve_socp_x_length_invariant {
             b: vec![],
             g: CscMatrix::new(0, n),
             h: vec![],
-            cone: ConeSpec { l: 0, soc: vec![] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let res = solve_socp(&prob, &ConicOptions::default());
         assert!(
@@ -5446,7 +5634,11 @@ mod solve_socp_x_length_invariant {
             b: vec![],
             g,
             h: vec![-1.0, 0.0],
-            cone: ConeSpec { l: 2, soc: vec![] },
+            cone: ConeSpec {
+                l: 2,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let res = solve_socp(&prob, &ConicOptions::default());
         assert_eq!(res.status, SolveStatus::Infeasible, "{res:?}");
@@ -5469,7 +5661,11 @@ mod solve_socp_x_length_invariant {
             b: vec![1.0],
             g,
             h: vec![0.0, 0.0],
-            cone: ConeSpec { l: 0, soc: vec![2] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![2],
+                extra: vec![],
+            },
         };
         let opts = ConicOptions {
             deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
@@ -5505,7 +5701,11 @@ mod solve_socp_x_length_invariant {
             b: vec![1.0],
             g,
             h: vec![0.0, 0.0],
-            cone: ConeSpec { l: 0, soc: vec![2] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![2],
+                extra: vec![],
+            },
         };
         let _guard = ipm::ForceTimeoutGuard::new(1);
         let res = solve_socp(&prob, &ConicOptions::default());
@@ -5550,7 +5750,11 @@ mod solve_misocp_x_length_invariant {
             b: vec![],
             g: empty_mat(0, 1),
             h: vec![],
-            cone: ConeSpec { l: 0, soc: vec![] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let prob = MisocpProblem {
             base,
@@ -5583,7 +5787,11 @@ mod solve_misocp_x_length_invariant {
             b: vec![],
             g: csc(&[vec![-1.0, 0.0]], 1, n),
             h: vec![0.0],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let prob = MisocpProblem {
             base,
@@ -5964,7 +6172,11 @@ fn solve_qp_problem_as_qcqp_with_expired_deadline_skips_conic_build_cost() {
 fn max_step_soc_root_is_scale_and_dimension_invariant() {
     for k in [-300, 0, 300] {
         for d in [2usize, 400] {
-            let blk = cone::Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+            let blk = cone::Blocks::new(&ConeSpec {
+                l: 0,
+                soc: vec![d],
+                extra: vec![],
+            });
             let mut w = vec![0.0; d];
             let mut dw = vec![0.0; d];
             w[0] = 2f64.powi(k);
@@ -5984,7 +6196,11 @@ fn max_step_soc_root_is_scale_and_dimension_invariant() {
 /// and non-finite directions fail closed instead of returning `cap`.
 #[test]
 fn max_step_on_or_outside_soc_boundary_is_exact() {
-    let blk = cone::Blocks::new(&ConeSpec { l: 0, soc: vec![2] });
+    let blk = cone::Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![2],
+        extra: vec![],
+    });
     // On the boundary, decreasing: f(t) = -4t - 4t^2 -> first exit 0.
     assert_eq!(cone::max_step(&blk, &[1.0, 1.0], &[0.0, 2.0], 1e16), 0.0);
     // On the boundary, escaping back in: f(t) = 4t - 4t^2 -> first exit 1.
@@ -6091,7 +6307,11 @@ fn jdet_propagates_non_finite_inputs() {
 fn nt_scaling_extreme_scale_pairs_are_exact_range_safe() {
     use super::cone::{self, Blocks};
 
-    let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![2] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 1,
+        soc: vec![2],
+        extra: vec![],
+    });
     let p = |k: i32| 2f64.powi(k);
 
     // Orthant pair 2^300 / 2^-300 (true w = 2^300; naive ratio 2^600 under
@@ -6159,7 +6379,11 @@ fn nt_scaling_extreme_scale_pairs_are_exact_range_safe() {
 #[test]
 fn nt_scaling_near_boundary_dot_is_compensated() {
     use super::cone::{self, Blocks};
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![3],
+        extra: vec![],
+    });
     let s = vec![
         1.0,
         -f64::from_bits((0x3FE << 52) | 0x0FDFFFAD467AAD), // -0x1.fdfffad467aadp-1
@@ -6213,7 +6437,11 @@ fn nt_scaling_near_boundary_dot_is_compensated() {
 #[test]
 fn jdiv_extreme_scale_blocks_are_scale_safe() {
     use super::cone::{self, Blocks};
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![3],
+        extra: vec![],
+    });
     let a = 2f64.powi(400);
     let lam = vec![a, 0.5 * a, 0.0];
     let v = vec![2f64.powi(-300), 2f64.powi(-300), 0.0];
@@ -6262,7 +6490,11 @@ fn jdiv_extreme_scale_blocks_are_scale_safe() {
 fn border_values_sqrt2_factor_applied_last() {
     use super::cone::{self, Blocks};
     let d = 256usize; // dense-node dimension; border is always-on either way
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![d],
+        extra: vec![],
+    });
     let mut s = vec![0.0; d];
     let mut z = vec![0.0; d];
     s[0] = f64::MAX; // frexp exponent 1024
@@ -6328,6 +6560,7 @@ fn expired_deadline_orders_identity_and_stays_healthy() {
     let blk = Blocks::new(&ConeSpec {
         l,
         soc: soc_dims.to_vec(),
+        extra: vec![],
     });
     let expired = Some(Instant::now() - Duration::from_secs(1));
     let mut caches = kkt::build_kkt_caches(&a, &g, &blk, n, p, expired);
@@ -6415,7 +6648,11 @@ fn conic_kkt_direction_accurate_for_soc_near_boundary() {
         let neg_e: Vec<f64> = e.iter().map(|v| -v).collect();
         let z = soc_point_near_boundary(1.0, a_z, &neg_e);
 
-        let cone = ConeSpec { l: 0, soc: vec![d] };
+        let cone = ConeSpec {
+            l: 0,
+            soc: vec![d],
+            extra: vec![],
+        };
         let blk = Blocks::new(&cone);
         let sc = cone::nt_scaling(&blk, &s, &z);
         let lambda = sc.apply_winv(&blk, &s);
@@ -6491,6 +6728,7 @@ fn nt_scaling_finite_for_interior_soc_with_cancelling_jdet() {
         let blk = Blocks::new(&ConeSpec {
             l: 0,
             soc: vec![27],
+            extra: vec![],
         });
         let sc = cone::nt_scaling(&blk, &s, &z);
         let ws = sc.apply_winv(&blk, &s);
@@ -6539,7 +6777,11 @@ fn bisect_soc_step(w: &[f64], dw: &[f64], hi: f64) -> f64 {
 #[test]
 fn max_step_near_boundary_direction_does_not_overshoot_true_root() {
     use super::cone::{self, Blocks};
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![3],
+        extra: vec![],
+    });
     let w = [1.0, 0.0, 0.0];
     let dw = [-1e-8, 1.0246950765959598e-8, 0.0];
     let got = cone::max_step(&blk, &w, &dw, 1e16);
@@ -6560,7 +6802,11 @@ fn max_step_near_boundary_direction_does_not_overshoot_true_root() {
 #[test]
 fn max_step_from_boundary_or_outside_is_exact() {
     use super::cone::{self, Blocks};
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![3] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![3],
+        extra: vec![],
+    });
     let cap = 1e16;
     let outside = [1.0, 1.0 + 1e-8, 0.0];
     assert!(cone::jdet(&outside) < 0.0);
@@ -6607,7 +6853,11 @@ fn max_step_from_boundary_or_outside_is_exact() {
 #[test]
 fn max_step_matches_bisection_oracle_randomized() {
     use super::cone::{self, Blocks};
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![5] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![5],
+        extra: vec![],
+    });
     let mut rng = Lcg(2024);
     let mut tiny_aa = 0usize;
     for case in 0..300usize {
@@ -6648,7 +6898,11 @@ fn max_step_matches_bisection_oracle_randomized() {
 #[test]
 fn max_step_small_curvature_returns_quadratic_root_not_cap() {
     use super::cone::{self, Blocks};
-    let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![2] });
+    let blk = Blocks::new(&ConeSpec {
+        l: 0,
+        soc: vec![2],
+        extra: vec![],
+    });
     // (kw, kd): w = (2^kw, 0), dw = (0, 1e-8 * 2^kd) -> true root
     // 1e8 * 2^(kw - kd), always representable and below the cap used.
     for (kw, kd) in [
@@ -6695,7 +6949,11 @@ fn fraction_to_boundary_update_keeps_cone_interior() {
     let mut rng = Lcg(0x153F_2C1E);
     for case in 0..600usize {
         let d = 2 + case % 6;
-        let blk = Blocks::new(&ConeSpec { l: 0, soc: vec![d] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 0,
+            soc: vec![d],
+            extra: vec![],
+        });
         let scale = 2f64.powi((rng.next_f(0.0, 1.0) * 601.0) as i32 - 300);
         let a = 1.0 + rng.next_f(0.0, 11.0);
         let mut e: Vec<f64> = (1..d).map(|_| rng.next_f(-1.0, 1.0)).collect();

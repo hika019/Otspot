@@ -475,7 +475,11 @@ pub fn to_conic(qp: &QcqpProblem) -> Result<(ConicProblem, usize, bool), String>
     let m = h.len();
     let g = CscMatrix::from_triplets(&gt.rows, &gt.cols, &gt.vals, m, nvar)
         .map_err(|e| format!("G build: {e:?}"))?;
-    let cone = ConeSpec { l: ml, soc };
+    let cone = ConeSpec {
+        l: ml,
+        soc,
+        extra: vec![],
+    };
     let prob = ConicProblem {
         c,
         a,
@@ -1142,7 +1146,11 @@ pub(crate) fn qp_problem_to_conic(src: &QpProblem) -> Result<(ConicProblem, usiz
     let m = h.len();
     let g = CscMatrix::from_triplets(&gt.rows, &gt.cols, &gt.vals, m, nvar)
         .map_err(|e| format!("G build: {e:?}"))?;
-    let cone = ConeSpec { l: ml, soc };
+    let cone = ConeSpec {
+        l: ml,
+        soc,
+        extra: vec![],
+    };
     let prob = ConicProblem {
         c,
         a,

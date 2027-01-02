@@ -208,7 +208,7 @@ Otspot を Hans Mittelmann の [Large Second-Order Cone benchmark](https://plato
 | firL2Linfalph | 122M | OOM (>14 GB cap) | 27 | f | 25 |
 | **solved** | | **4/18** | 18/18 | 11/18 | 18/18 |
 
-Otspot は `chainsing-50000` 3 問（回転錐、約 100 万 nonzeros）を 5〜7s で解く一方、ECOS は 3 問とも失敗する。大規模で密なヤコビアンを持つ `fir`/`db`/`beam30`/`dsNRL` 系（600 万〜1.22 億 nonzeros）は timeout するかメモリを使い果たす。対応する錐種は `F`/`L±`/`L=`/`Q`/`QR` と分枝限定による MISOCP。`EXP` と PSD 錐は非対応として拒否する。
+Otspot は `chainsing-50000` 3 問（回転錐、約 100 万 nonzeros）を 5〜7s で解く一方、ECOS は 3 問とも失敗する。大規模で密なヤコビアンを持つ `fir`/`db`/`beam30`/`dsNRL` 系（600 万〜1.22 億 nonzeros）は timeout するかメモリを使い果たす。CBF 読み込みと求解は `F`/`L±`/`L=`/`Q`/`QR`、指数錐（`EXP`）、半正定値行列（`PSDVAR`、`PSDCON`）に対応し、整数変数は分枝限定法で扱う。`y exp(x/y) ≤ t` には `Model::add_exp_cone(x, y, t)`、半正定値制約には下三角を行順で渡す `Model::add_psd(n, lower)` を使う。低レベルの `ConeSpec` の初期化には `extra` が必要になった。SOCP では `..Default::default()` を指定できる。
 
 SOCP には専用の `bench_parallel.sh` ハーネスがまだない（同スクリプトは `.mps`/`.qps`/`.qplib` のみ対応）。`solve_cbf` example を外部 timeout で直接実行し、問題ごとに結果ファイルへ出力する。**必ず逐次実行する（jobs=1）**（理由は上記のメモリ要件のとおり）。`timeout` の終了コードは直接取得する（`solve_cbf` を `grep` にパイプしてから `$?` を読むと、パイプの `$?` は grep の終了コードになり 124 の timeout を取りこぼす）:
 

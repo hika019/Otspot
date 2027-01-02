@@ -80,7 +80,7 @@ pub(crate) mod test_kkt;
 // --- re-export: ユーザーが最も使う型を最短パスで ---
 pub use conic::{
     solve_miqcp, solve_miqcp_with_context, solve_misocp, solve_misocp_with_context, solve_qcqp,
-    solve_qcqp_with_context, solve_socp, solve_socp_with_context, BbOptions, ConeSpec,
+    solve_qcqp_with_context, solve_socp, solve_socp_with_context, BbOptions, ConeBlock, ConeSpec,
     ConicOptions, ConicProblem, ConicResult, MisocpProblem, MisocpResult, QcqpProblem, QcqpResult,
     QuadConstraint,
 };

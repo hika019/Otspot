@@ -11,7 +11,11 @@ fn qcqp_ball_original_gap_and_complementarity() {
         b: vec![],
         g: csc(&[vec![0.0], vec![0.0], vec![-1.0]], 3, 1),
         h: vec![t * (radius_sq + 0.5), t * (radius_sq - 0.5), 0.0],
-        cone: ConeSpec { l: 0, soc: vec![3] },
+        cone: ConeSpec {
+            l: 0,
+            soc: vec![3],
+            extra: vec![],
+        },
     };
     let opts = ConicOptions {
         tol: 1e-6,
@@ -54,7 +58,11 @@ fn socp_portfolio_original_gap_and_complementarity() {
             3,
         ),
         h: vec![0.0; 5],
-        cone: ConeSpec { l: 2, soc: vec![3] },
+        cone: ConeSpec {
+            l: 2,
+            soc: vec![3],
+            extra: vec![],
+        },
     };
     let opts = ConicOptions {
         tol: 1e-6,

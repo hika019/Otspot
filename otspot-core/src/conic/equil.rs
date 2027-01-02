@@ -3,7 +3,7 @@
 //! Iteratively rescales `A`/`G` rows, the shared columns, and the objective,
 //! giving the scaled problem the same optimum/status (`x = D x'`, see
 //! [`Equilibrator::unscale_result`]) but far better-conditioned magnitudes.
-//! Cone membership is preserved because each SOC block uses a single positive
+//! Cone membership is preserved because each SOC, EXP or PSD block uses a single positive
 //! row scalar (`e_g` block-constant, checked by
 //! `equil_soc_block_scale_is_constant`; `s in K <=> alpha s in K`); orthant
 //! and equality rows scale independently.
@@ -35,7 +35,7 @@ const EQUIL_EPS: f64 = 1e-6;
 /// Row/column/cost scale factors for a [`ConicProblem`]. `d` scales
 /// variables/columns (shared by `A`, `G`, `c`); `e_a` scales `A`'s `p` rows
 /// independently; `e_g` scales `G`'s `m` rows *block-respecting*: every row
-/// within a given second-order cone carries the exact same `e_g` value
+/// within a given nonlinear cone carries the exact same `e_g` value
 /// (orthant rows scale independently). `sigma_c` is a scalar objective
 /// normalisation. Every entry is strictly positive.
 pub(super) struct Equilibrator {
@@ -92,7 +92,7 @@ impl Equilibrator {
     /// need not (and must not) drive row/col scaling here.
     ///
     /// `A`'s `p` rows are independent; `G`'s orthant rows are independent but
-    /// every second-order-cone block shares one scalar across its rows (the
+    /// every nonlinear cone block shares one scalar across its rows (the
     /// cone-preservation invariant).
     fn row_sweep(&mut self, problem: &ConicProblem, blk: &Blocks) {
         let n = problem.n();
@@ -133,8 +133,13 @@ impl Equilibrator {
                     self.e_g[i] /= row_norms[i].max(EQUIL_EPS).sqrt();
                 }
             }
-            for (bi, &off) in blk.soc_offsets().iter().enumerate() {
-                let d_soc = blk.soc[bi];
+            for (off, d_soc) in blk
+                .soc_offsets()
+                .iter()
+                .copied()
+                .zip(blk.soc.iter().copied())
+                .chain(blk.extra.iter().map(|(r, _)| (r.start, r.len())))
+            {
                 let mut block_norm = 0.0f64;
                 for row in off..off + d_soc {
                     if row_norms[row] > block_norm {
@@ -389,7 +394,7 @@ pub(super) fn verify_infeas_cert(problem: &ConicProblem, y: &[f64], z: &[f64], t
         return false;
     }
     let zs: Vec<f64> = z.iter().map(|v| v / zn).collect();
-    super::cone::in_cone(&blk, &zs, tol)
+    super::cone::check_cone(&blk, &zs, tol, true)
 }
 
 /// Independent re-verification of an improving-ray (dual-infeasibility /
@@ -478,6 +483,7 @@ mod tests {
             cone: ConeSpec {
                 l: 2,
                 soc: vec![3, 4],
+                extra: vec![],
             },
         }
     }
@@ -632,7 +638,11 @@ mod tests {
             b: vec![1.0],
             g,
             h: vec![0.0, 0.0],
-            cone: ConeSpec { l: 0, soc: vec![2] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![2],
+                extra: vec![],
+            },
         };
         let opts = ConicOptions::default();
         let raw = super::super::ipm::solve(&prob, &opts, true);
@@ -683,7 +693,11 @@ mod tests {
             b: vec![3.0, 4.0],
             g,
             h: vec![0.0, 0.0, 0.0],
-            cone: ConeSpec { l: 0, soc: vec![3] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![3],
+                extra: vec![],
+            },
         };
         let t = [1e-5, 1.0, 1e5];
         // x = T x_tilde: c1 = T c0, A1 = A0 T, G1 = G0 T (column-scale by t[j]);
@@ -775,7 +789,11 @@ mod tests {
             b: vec![],
             g,
             h: vec![2e4, r, 0.0, 0.0],
-            cone: ConeSpec { l: 1, soc: vec![3] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![3],
+                extra: vec![],
+            },
         };
         let mp = MisocpProblem {
             base,

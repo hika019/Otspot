@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4008 testcases, 45 ignored
+# totals: 4018 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -56,6 +56,10 @@ otspot-core	conic::context_bridge_tests::projected_socp_zero_work_skips_ldl_rese
 otspot-core	conic::context_bridge_tests::socp_context_charges_and_releases_parent_ldl_memory	active
 otspot-core	conic::context_bridge_tests::socp_context_projects_remaining_time_across_clock_origins	active
 otspot-core	conic::context_bridge_tests::socp_worker_is_reserved_before_any_iteration_and_released	active
+otspot-core	conic::dense_cone::tests::dense_scaling_maps_dual_to_primal	active
+otspot-core	conic::dense_cone::tests::dense_triangle_respects_the_parent_memory_lease	active
+otspot-core	conic::dense_cone::tests::exposed_exponential_face_and_dual_are_distinct	active
+otspot-core	conic::dense_cone::tests::original_certificate_checks_dual_membership_even_with_zero_gap	active
 otspot-core	conic::equil::tests::equil_matches_unscaled_solve_on_well_conditioned_problem	active
 otspot-core	conic::equil::tests::equil_preserves_cone_spec	active
 otspot-core	conic::equil::tests::equil_recovers_optimum_under_extreme_column_scaling	active
@@ -2658,11 +2662,15 @@ otspot-io	cbf::tests::duplicate_objbcoord_section_is_error	active
 otspot-io	cbf::tests::duplicate_objsense_section_is_error	active
 otspot-io	cbf::tests::duplicate_var_section_is_error	active
 otspot-io	cbf::tests::duplicate_ver_section_is_error	active
+otspot-io	cbf::tests::exponential_epigraph_of_one	active
+otspot-io	cbf::tests::exponential_variable_domain_log_two	active
 otspot-io	cbf::tests::huge_cone_size_allocation_is_error	active
 otspot-io	cbf::tests::int_section_builds_misocp_with_expected_integer_optimum	active
 otspot-io	cbf::tests::int_variable_bound_derived_from_negative_coefficient_rows	active
 otspot-io	cbf::tests::int_variable_bound_tightened_by_multiple_single_var_rows	active
 otspot-io	cbf::tests::int_variable_with_no_finite_bound_is_unsupported_error	active
+otspot-io	cbf::tests::integer_product_cone_keeps_both_blocks_in_children	active
+otspot-io	cbf::tests::invalid_dense_block_layouts_are_rejected	active
 otspot-io	cbf::tests::l_minus_con_block_upper_bound	active
 otspot-io	cbf::tests::l_minus_var_block_matches_hand_optimum	active
 otspot-io	cbf::tests::l_zero_var_block_fixes_variable_via_equality	active
@@ -2675,9 +2683,8 @@ otspot-io	cbf::tests::non_finite_float_is_error	active
 otspot-io	cbf::tests::non_finite_objacoord_is_error	active
 otspot-io	cbf::tests::non_finite_objbcoord_is_error	active
 otspot-io	cbf::tests::objacoord_var_out_of_range_is_error	active
-otspot-io	cbf::tests::objfcoord_section_is_unsupported_error	active
-otspot-io	cbf::tests::psdcon_section_is_unsupported_error	active
-otspot-io	cbf::tests::psdvar_section_is_unsupported_error	active
+otspot-io	cbf::tests::psd_constraint_schur_bound	active
+otspot-io	cbf::tests::psd_variable_trace_pairing	active
 otspot-io	cbf::tests::q1_cone_accepted_var_and_con_matches_hand_optimum	active
 otspot-io	cbf::tests::q_cone_size_zero_is_error	active
 otspot-io	cbf::tests::qr2_cone_accepted_matches_hand_optimum	active
@@ -2690,7 +2697,6 @@ otspot-io	cbf::tests::sentinel_mid_range_var_total_rejected_before_reserve	activ
 otspot-io	cbf::tests::sentinel_var_total_one_over_cap_is_error	active
 otspot-io	cbf::tests::soc_cone_con_block_matches_hand_optimum	active
 otspot-io	cbf::tests::unknown_section_keyword_is_error	active
-otspot-io	cbf::tests::unsupported_cone_token_exp_is_error	active
 otspot-io	cbf::tests::unsupported_ver_is_error	active
 otspot-io	cbf::tests::variable_domain_soc_matches_hand_optimum	active
 otspot-io	mps::parser::tests::build_lp_problem_accepts_valueless_bound_types	active
@@ -2971,6 +2977,8 @@ otspot-io::bug_repro	test_hs268_dual_residual_diagnose	active
 otspot-io::bug_repro	test_ipm_hs21_cmp_full_solver	active
 otspot-io::bug_repro	test_scsd6_equality_constraints	active
 otspot-io::bug_repro	test_ubh1_q_psd_diagnose	active
+otspot-io::cbf_cblib_integration	cblib_extended_cones_match_clarabel	active
+otspot-io::cbf_cblib_integration	cblib_integer_exp_matches_minlplib_and_fixed_trusses_match_clarabel	active
 otspot-io::cbf_cblib_integration	cblib_socp_files_parse_and_validate	active
 otspot-io::israel_objective_mismatch	parse_fidelity_matches_raw_qps	active
 otspot-io::israel_objective_mismatch	presolve_objective_invariance	active
@@ -3000,9 +3008,11 @@ otspot-model	model::conic_bridge_sparse_builder_tests::vstack_csc_matches_hand_c
 otspot-model	model::conic_dsl_tests::clamped_model_uses_the_budget_for_spatial_search	active
 otspot-model	model::conic_dsl_tests::conic_unrepresentable_timeout_is_not_an_unlimited_solve	active
 otspot-model	model::conic_dsl_tests::fixed_var_qcqp_bridges_to_equality_row_not_infeasible_ineq_pair	active
+otspot-model	model::conic_dsl_tests::invalid_psd_dimensions_and_foreign_terms_fail	active
 otspot-model	model::conic_dsl_tests::miqcp_disk_constraint_routes_to_conic_branch_and_bound	active
 otspot-model	model::conic_dsl_tests::miqcp_zero_timeout_returns_timeout_error	active
 otspot-model	model::conic_dsl_tests::misocp_zero_timeout_returns_timeout_error	active
+otspot-model	model::conic_dsl_tests::mixed_cones_use_original_matrix_coefficients	active
 otspot-model	model::conic_dsl_tests::qcqp_disk_constraint_routes_to_conic_solver	active
 otspot-model	model::conic_dsl_tests::soc_norm_min_on_line	active
 otspot-model	model::conic_dsl_tests::soc_with_all_linear_constraint_kinds_and_finite_bounds	active

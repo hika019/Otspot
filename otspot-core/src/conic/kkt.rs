@@ -349,6 +349,15 @@ fn build_skeleton(a: &CscMatrix, g: &CscMatrix, blk: &Blocks, n: usize, p: usize
         }
         border_count += 1;
     });
+    for (range, _) in &blk.extra {
+        let start = n_e + p + range.start;
+        for col in start..n_e + p + range.end {
+            for row in start..=col {
+                col_entries[col].push((row, 0., Some(SlotTag::Border(border_count))));
+                border_count += 1;
+            }
+        }
+    }
     // `aux_v` corners: static `-1`.
     for idx in 0..blk.soc.len() {
         let col = n_e + p + m + idx;
@@ -1335,7 +1344,11 @@ mod tests {
 
     #[test]
     fn failed_directions_exhaust_each_rung_once_and_respect_stops() {
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
         let mut caches = build_kkt_caches(
             &CscMatrix::new(0, 1),
@@ -1436,7 +1449,11 @@ mod tests {
         // 3 cones (d = 256 each — dense-node territory where faer's own
         // ordering misplaces auxiliaries) plus a 3-column core, one row.
         let dims = vec![256usize, 256, 256];
-        let blk = Blocks::new(&ConeSpec { l: 0, soc: dims });
+        let blk = Blocks::new(&ConeSpec {
+            l: 0,
+            soc: dims,
+            extra: vec![],
+        });
         let m = blk.dim(); // 768
         let n = 3usize;
         let p = 1usize;
@@ -1500,7 +1517,11 @@ mod tests {
     /// reject it.  The former last-resort path returned that unhealthy factor.
     #[test]
     fn factorize_with_retry_rejects_terminal_unhealthy_factor() {
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        });
         let sc = cone::nt_scaling(&blk, &[f64::MIN_POSITIVE], &[f64::MAX]);
         let a = CscMatrix::new(0, 0);
         let g = CscMatrix::new(1, 0);
@@ -1516,7 +1537,11 @@ mod tests {
     #[test]
     fn conic_ldl_rejects_full_parent_and_zero_child() {
         // K = [-1] has the exact solution x = -1 for rhs = 1.
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
         for busy in [false, true] {
             let cap = otspot_num::linalg::kkt_solver::DEFAULT_MEMORY_BUDGET_BYTES;
@@ -1562,7 +1587,11 @@ mod tests {
     #[test]
     fn conic_ldl_keeps_one_verified_solve_available_under_parent_pressure() {
         use otspot_num::{ScopeBudget, SolveContext};
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
         for equilibrate in [false, true] {
             let parent = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(
@@ -1607,7 +1636,11 @@ mod tests {
     fn equilibrated_verification_refusal_preserves_memory_failure() {
         // Make the retained verification copy larger than temporary factorization scratch.
         const N: usize = 128;
-        let blk = Blocks::new(&ConeSpec { l: N, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: N,
+            soc: vec![],
+            extra: vec![],
+        });
         // The tiny orthant pivot requires equilibration even with DD.
         let sc = cone::nt_scaling(&blk, &[1e-30; N], &[1.; N]);
         let cfg = KktConfig {
@@ -1639,7 +1672,11 @@ mod tests {
 
     #[test]
     fn equilibrated_ldl_charges_retained_factor_until_drop() {
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
         let parent = otspot_num::SolveContext::default();
         let mut caches = build_kkt_caches_in_context(
@@ -1679,7 +1716,11 @@ mod tests {
 
     #[test]
     fn conic_factor_limit_reports_memory_without_numerical_retries() {
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![],
+            extra: vec![],
+        });
         let sc = cone::nt_scaling(&blk, &[1.], &[1.]);
         for dd_ldl in [false, true] {
             let mut caches = build_kkt_caches(
@@ -1825,6 +1866,7 @@ mod tests {
             let blk = Blocks::new(&ConeSpec {
                 l,
                 soc: soc.clone(),
+                extra: vec![],
             });
             let a = rand_csc(&mut rng, p, n, 0.5);
             let g = rand_csc(&mut rng, m, n, 0.2);
@@ -1951,7 +1993,11 @@ mod tests {
     ) -> (CscMatrix, CscMatrix, usize, Blocks) {
         let m: usize = soc.iter().sum();
         let n = (m / 2).max(2);
-        let blk = Blocks::new(&ConeSpec { l: 0, soc });
+        let blk = Blocks::new(&ConeSpec {
+            l: 0,
+            soc,
+            extra: vec![],
+        });
         let a = CscMatrix::from_triplets(&[], &[], &[], 0, n).unwrap();
         let g = structured_g(rng, &blk.soc, n, banded);
         (a, g, n, blk)
@@ -1983,7 +2029,11 @@ mod tests {
             (0, vec![2, 2, 2, 6], 10, 2),
         ] {
             let m = l + soc.iter().sum::<usize>();
-            let blk = Blocks::new(&ConeSpec { l, soc });
+            let blk = Blocks::new(&ConeSpec {
+                l,
+                soc,
+                extra: vec![],
+            });
             let a = rand_csc(&mut rng, p, n, 0.5);
             let g = rand_csc(&mut rng, m, n, 0.4);
             let base = build_skeleton(&a, &g, &blk, n, p);
@@ -2049,6 +2099,7 @@ mod tests {
         let blk = Blocks::new(&ConeSpec {
             l: 0,
             soc: vec![d; k],
+            extra: vec![],
         });
         let a = CscMatrix::from_triplets(&[], &[], &[], 0, n).unwrap();
         let (mut r, mut c, mut v) = (vec![], vec![], vec![]);
@@ -2161,7 +2212,11 @@ mod tests {
             (3, vec![], 5, 1),
         ] {
             let m = l + soc.iter().sum::<usize>();
-            let blk = Blocks::new(&ConeSpec { l, soc });
+            let blk = Blocks::new(&ConeSpec {
+                l,
+                soc,
+                extra: vec![],
+            });
             let a = rand_csc(&mut rng, p, n, 0.5);
             let g = rand_csc(&mut rng, m, n, 0.4);
             let base = build_skeleton(&a, &g, &blk, n, p);
@@ -2438,6 +2493,7 @@ mod tests {
         let blk = Blocks::new(&ConeSpec {
             l: 3,
             soc: vec![3, 5, 2],
+            extra: vec![],
         });
         let (n, p) = (7, 2);
         let a = rand_csc(&mut rng, p, n, 0.8);
@@ -2513,7 +2569,11 @@ mod tests {
                 c * x[4] - x[7],
             ]
         }
-        let blk = Blocks::new(&ConeSpec { l: 1, soc: vec![3] });
+        let blk = Blocks::new(&ConeSpec {
+            l: 1,
+            soc: vec![3],
+            extra: vec![],
+        });
         let a = CscMatrix::from_triplets(&[0], &[0], &[1.], 1, 1).unwrap();
         let g = CscMatrix::from_triplets(&[0], &[0], &[1.], 4, 1).unwrap();
         let mut caches = build_kkt_caches(&a, &g, &blk, 1, 1, None);

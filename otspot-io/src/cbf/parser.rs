@@ -9,16 +9,8 @@ const MIN_CBF_VERSION: u32 = 1;
 /// Newest CBF version this parser accepts.
 const MAX_CBF_VERSION: u32 = 3;
 
-const UNSUPPORTED_SECTIONS: &[&str] = &[
-    "PSDVAR",
-    "PSDCON",
-    "OBJFCOORD",
-    "FCOORD",
-    "HCOORD",
-    "DCOORD",
-    "POWCONES",
-    "POW*CONES",
-];
+const UNSUPPORTED_SECTIONS: &[&str] = &["POWCONES", "POW*CONES"];
+use super::psd::Matrices;
 
 /// Parsed CBF file content, prior to conversion into a solver-facing problem.
 pub(super) struct RawCbf {
@@ -58,6 +50,9 @@ pub(super) fn parse_token_stream(mut ts: TokenStream) -> Result<RawCbf, CbfError
     let mut b_coord: Vec<(usize, f64)> = Vec::new();
     let mut b_seen: HashSet<usize> = HashSet::new();
 
+    let (mut matrices, mut constraints): (Option<Matrices>, Option<Matrices>) = (None, None);
+    let mut matrix_entries = HashSet::new();
+    let (mut f, mut h, mut obj_f, mut d) = (vec![], vec![], vec![], vec![]);
     while let Some(kw) = ts.next_token() {
         match kw.as_str() {
             "VER" => {
@@ -118,6 +113,46 @@ pub(super) fn parse_token_stream(mut ts: TokenStream) -> Result<RawCbf, CbfError
                 m = total;
                 con_blocks = blocks;
                 con_seen = true;
+            }
+            "PSDVAR" | "PSDCON" => {
+                let slot = if kw == "PSDVAR" {
+                    &mut matrices
+                } else {
+                    &mut constraints
+                };
+                if slot.replace(Matrices::read(&mut ts)?).is_some() {
+                    return Err(CbfError::ParseError(format!("duplicate {kw}")));
+                }
+            }
+            "FCOORD" | "OBJFCOORD" | "HCOORD" | "DCOORD" => {
+                let vars = matches!(kw.as_str(), "FCOORD" | "OBJFCOORD");
+                let blocks = if vars { &matrices } else { &constraints };
+                let blocks = blocks
+                    .as_ref()
+                    .ok_or_else(|| CbfError::ParseError(format!("missing PSD domain for {kw}")))?;
+                for _ in 0..ts.read_usize()? {
+                    let row = if kw == "FCOORD" {
+                        Some(ts.read_index_0based(m, "FCOORD row")?)
+                    } else {
+                        None
+                    };
+                    let k = blocks.read_block(&mut ts)?;
+                    let col = if kw == "HCOORD" {
+                        Some(ts.read_index_0based(n, "HCOORD variable")?)
+                    } else {
+                        None
+                    };
+                    let (idx, v) = blocks.entry(&mut ts, k)?;
+                    if !matrix_entries.insert((vars, idx, row.or(col))) {
+                        return Err(CbfError::ParseError(format!("duplicate {kw} coordinate")));
+                    }
+                    match (vars, row, col) {
+                        (true, Some(i), _) => f.push((i, idx, v)),
+                        (true, None, _) => obj_f.push((idx, v)),
+                        (false, _, Some(j)) => h.push((idx, j, v)),
+                        (false, _, None) => d.push((idx, v)),
+                    }
+                }
             }
             "OBJACOORD" => {
                 let k = ts.read_usize()?;
@@ -188,10 +223,20 @@ pub(super) fn parse_token_stream(mut ts: TokenStream) -> Result<RawCbf, CbfError
     let _version = version.ok_or_else(|| CbfError::ParseError("missing VER section".into()))?;
     let maximize =
         maximize.ok_or_else(|| CbfError::ParseError("missing OBJSENSE section".into()))?;
-    if !var_seen {
+    if !var_seen && matrices.is_none() {
         return Err(CbfError::ParseError("missing VAR section".into()));
     }
 
+    if let Some(blocks) = matrices {
+        obj_a.extend(obj_f.into_iter().map(|(i, v)| (n + i, v)));
+        a_coord.extend(f.into_iter().map(|(i, j, v)| (i, n + j, v)));
+        blocks.append(&mut n, &mut var_blocks)?;
+    }
+    if let Some(blocks) = constraints {
+        b_coord.extend(d.into_iter().map(|(i, v)| (m + i, v)));
+        a_coord.extend(h.into_iter().map(|(i, j, v)| (m + i, j, v)));
+        blocks.append(&mut m, &mut con_blocks)?;
+    }
     Ok(RawCbf {
         maximize,
         n,

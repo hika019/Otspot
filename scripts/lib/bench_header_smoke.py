@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Lightweight header-smoke checker for benchmark MPS / QPS / QPLIB files.
+"""Lightweight header-smoke checker for benchmark MPS / QPS / QPLIB / CBF files.
 
 Scope & guarantee boundary:
   This script performs a fast **header smoke check** only (O(1) I/O per file,
   stopping as soon as the header card is verified). It catches empty files,
   truncated/HTML error stubs, binary/compressed files, missing or malformed
-  headers, and leading non-comment garbage before NAME.
+  headers, and leading non-comment garbage before the header.
 
   It does NOT prove full syntactic or semantic validity of the problem body
   (e.g. corrupted COLUMNS/RHS/QUADOBJ lines, missing ENDATA, or duplicate row
   names). For full parse verification, run the Rust parser in ``otspot-io``
   (e.g. ``cargo test`` or ``scripts/bench_parallel.sh``).
 
-Format rules (aligned with ``otspot-io/src/{mps,qps,qplib}/parser.rs``):
+Format rules (aligned with ``otspot-io/src/{mps,qps,qplib,cbf}/parser.rs``):
   - ``mps``: skips blank lines and ``*`` comment lines (trimmed). Does NOT skip
     ``$`` lines (``mps/parser.rs`` treats ``$`` as non-comment). First
     non-comment, non-blank line must start at column 1 with ``NAME`` (token
@@ -25,6 +25,8 @@ Format rules (aligned with ``otspot-io/src/{mps,qps,qplib}/parser.rs``):
   - ``qplib``: skips ``%`` and ``!`` comment lines, strips inline ``#``
     comments, and verifies token 1 (non-empty problem name) and token 2 (3-char
     ASCII alphabetic type code such as ``QCL`` / ``DCL`` / ``CCQ``).
+  - ``cbf``: skips blank lines and ``#`` comment lines, then requires ``VER``
+    as the first token.
   - All formats strip trailing ``\\r`` and ``\\n`` (CRLF-safe) and reject
     compressed/binary files (e.g. gzip magic ``\\x1f\\x8b`` or invalid UTF-8)
     because ``otspot-io`` reads plain text only.
@@ -45,6 +47,7 @@ DEFAULT_EXTS: dict[str, tuple[str, ...]] = {
     "mps": (".mps",),
     "qps": (".QPS", ".qps"),
     "qplib": (".qplib",),
+    "cbf": (".cbf",),
 }
 
 GZIP_MAGIC = b"\x1f\x8b"
@@ -132,14 +135,31 @@ def _check_qplib_file(path: Path) -> str | None:
     return None
 
 
+def _check_cbf_file(path: Path) -> str | None:
+    with path.open("rb") as fh:
+        for line_num, raw in enumerate(fh, start=1):
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                return f"line {line_num}: non-UTF-8 / binary content"
+            if not line or line.startswith("#"):
+                continue
+            if line.split(maxsplit=1)[0] == "VER":
+                return None
+            return f"line {line_num}: expected VER header (got: {line[:40]!r})"
+    return "no VER header found (empty or comments only)"
+
+
 def check_file(path: Path, fmt: str) -> str | None:
-    """Check a single file header for *fmt* ('mps', 'qps', or 'qplib')."""
+    """Check a single file header for *fmt* ('mps', 'qps', 'qplib', or 'cbf')."""
     if fmt == "mps":
         return _check_mps_or_qps_file(path, allow_col1_dollar_comment=False)
     if fmt == "qps":
         return _check_mps_or_qps_file(path, allow_col1_dollar_comment=True)
     if fmt == "qplib":
         return _check_qplib_file(path)
+    if fmt == "cbf":
+        return _check_cbf_file(path)
     raise ValueError(f"unsupported format: {fmt}")
 
 
@@ -178,13 +198,13 @@ def sweep_directory(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Header smoke checker for MPS / QPS / QPLIB benchmark directories."
+        description="Header smoke checker for MPS / QPS / QPLIB / CBF benchmark directories."
     )
     parser.add_argument(
         "--format",
         required=True,
         choices=sorted(DEFAULT_EXTS.keys()),
-        help="File format grammar to apply (mps, qps, or qplib).",
+        help="File format grammar to apply (mps, qps, qplib, or cbf).",
     )
     parser.add_argument(
         "--dir",

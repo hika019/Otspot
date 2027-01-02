@@ -1085,87 +1085,20 @@ F 1
 }
 
 #[test]
-fn psdvar_section_is_unsupported_error() {
-    assert_unsupported_contains(
-        "\
-VER
-3
-
-OBJSENSE
-MIN
-
-VAR
-1 1
-F 1
-
-PSDVAR
-1
-2
-",
-        "CBF section 'PSDVAR' is not supported",
-    );
-}
-
-#[test]
-fn psdcon_section_is_unsupported_error() {
-    assert_unsupported_contains(
-        "\
-VER
-3
-
-OBJSENSE
-MIN
-
-VAR
-1 1
-F 1
-
-PSDCON
-1
-2
-",
-        "CBF section 'PSDCON' is not supported",
-    );
-}
-
-#[test]
-fn objfcoord_section_is_unsupported_error() {
-    assert_unsupported_contains(
-        "\
-VER
-3
-
-OBJSENSE
-MIN
-
-VAR
-1 1
-F 1
-
-OBJFCOORD
-1
-0 0 0 1.0
-",
-        "CBF section 'OBJFCOORD' is not supported",
-    );
-}
-
-#[test]
-fn unsupported_cone_token_exp_is_error() {
-    assert_unsupported_contains(
-        "\
-VER
-3
-
-OBJSENSE
-MIN
-
-VAR
-3 1
-EXP 3
-",
-        "cone type 'EXP' is not supported",
-    );
+fn invalid_dense_block_layouts_are_rejected() {
+    for spec in [
+        "VAR 2 1 EXP 2",
+        "VAR 1 1 F 1 PSDCON 1 0",
+        "PSDVAR 1 2 OBJFCOORD 1 0 0 1 2",
+        "VAR 1 1 F 1 HCOORD 0",
+        "PSDCON 1 18446744073709551615",
+        "PSDVAR 1 2 OBJFCOORD 2 0 1 0 1 0 1 0 1",
+    ] {
+        assert!(matches!(
+            parse_cbf_str(&format!("VER 3 OBJSENSE MIN {spec}")),
+            Err(CbfError::ParseError(_))
+        ));
+    }
 }
 
 #[test]
@@ -1513,4 +1446,44 @@ F {NEAR_MAX_REAL_CBLIB_VARS}
     );
     let problem = unwrap_socp(parse_cbf_str(&cbf).expect("near-real-max VAR total must parse"));
     assert_eq!(problem.c.len(), NEAR_MAX_REAL_CBLIB_VARS);
+}
+
+fn assert_conic_optimum(text: &str, expected: f64) {
+    let p = unwrap_socp(parse_cbf_str(text).unwrap());
+    let r = solve_socp(&p, &ConicOptions::default());
+    assert_eq!(r.status, SolveStatus::Optimal, "{r:?}");
+    assert!((r.objective - expected).abs() < TOL, "{r:?}");
+}
+
+#[test]
+fn exponential_epigraph_of_one() {
+    // (t, 1, 1) in CBF EXP means t >= exp(1).
+    assert_conic_optimum("VER 2 OBJSENSE MIN VAR 1 1 F 1 CON 3 1 EXP 3 OBJACOORD 1 0 1 ACOORD 1 0 0 1 BCOORD 2 1 1 2 1", std::f64::consts::E);
+}
+
+#[test]
+fn exponential_variable_domain_log_two() {
+    assert_conic_optimum("VER 2 OBJSENSE MAX VAR 3 1 EXP 3 CON 2 1 L= 2 OBJACOORD 1 2 1 ACOORD 2 0 0 1 1 1 1 BCOORD 2 0 -2 1 -1", -std::f64::consts::LN_2);
+}
+
+#[test]
+fn psd_constraint_schur_bound() {
+    // [[t, 2], [2, 1]] PSD iff t >= 4.
+    assert_conic_optimum("VER 1 OBJSENSE MIN VAR 1 1 F 1 PSDCON 1 2 OBJACOORD 1 0 1 HCOORD 1 0 0 0 0 1 DCOORD 2 0 1 0 2 0 1 1 1",4.);
+}
+
+#[test]
+fn psd_variable_trace_pairing() {
+    // Maximise 2 X_01 at trace 1. The optimum is X=11'/2.
+    assert_conic_optimum("VER 1 OBJSENSE MAX PSDVAR 1 2 CON 1 1 L= 1 OBJFCOORD 1 0 1 0 1 FCOORD 2 0 0 0 0 1 0 0 1 1 1 BCOORD 1 0 -1",-1.);
+}
+
+#[test]
+fn integer_product_cone_keeps_both_blocks_in_children() {
+    // Minimize integer t with t >= e and [[t,1],[1,1]] PSD.
+    let p=unwrap_misocp(parse_cbf_str("VER 2 OBJSENSE MIN VAR 1 1 L+ 1 INT 1 0 CON 4 2 EXP 3 L+ 1 PSDCON 1 2 OBJACOORD 1 0 1 ACOORD 2 0 0 1 3 0 -1 BCOORD 3 1 1 2 1 3 4 HCOORD 1 0 0 0 0 1 DCOORD 2 0 1 0 1 0 1 1 1").unwrap());
+    let result = solve_misocp(&p, &ConicOptions::default(), &BbOptions::default());
+    assert_eq!(result.status, SolveStatus::Optimal, "{result:?}");
+    assert_eq!(result.x, vec![3.]);
+    assert!(result.nodes > 1);
 }
