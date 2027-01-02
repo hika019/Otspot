@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4006 testcases, 45 ignored
+# totals: 4007 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -3235,6 +3235,7 @@ otspot-num	linalg::kkt_solver::tests::kkt_solver_works_as_trait_object	active
 otspot-num	linalg::kkt_solver::tests::max_l_nnz_from_budget_conversion	active
 otspot-num	linalg::kkt_solver::tests::memory_budget_returns_static_default	active
 otspot-num	linalg::ldl::deadline_tests::interrupted_psd_probe_cannot_claim_negative_curvature	active
+otspot-num	linalg::ldl::deadline_tests::psd_probe_avoids_dense_fill_from_a_star_center	active
 otspot-num	linalg::ldl::deadline_tests::psd_shortcuts_recheck_stop_before_reporting	active
 otspot-num	linalg::ldl::deadline_tests::scoped_ldl_checks_clock_during_supernodal_work	active
 otspot-num	linalg::ldl::deadline_tests::scoped_ldl_solves_across_panels_and_sparse_supernodes	active

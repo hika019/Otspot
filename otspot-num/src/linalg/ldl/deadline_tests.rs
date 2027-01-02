@@ -97,3 +97,25 @@ fn psd_shortcuts_recheck_stop_before_reporting() {
         );
     }
 }
+
+#[test]
+fn psd_probe_avoids_dense_fill_from_a_star_center() {
+    let n = 512;
+    let mut rows = vec![0];
+    let mut cols = vec![0];
+    let mut vals = vec![n as f64];
+    for j in 1..n {
+        rows.extend([0, j]);
+        cols.extend([j, j]);
+        vals.extend([1., 1.]);
+    }
+    let mut q = CscMatrix::from_triplets(&rows, &cols, &vals, n, n).unwrap();
+    // Eliminating the leaves gives an identity block and scalar q00 - (n - 1).
+    // The leaves stay independent, so there is no structural fill.
+    let (_, symbolic) = psd_plan(q.clone(), &|| false).unwrap();
+    assert_eq!(symbolic.len_val(), 2 * n - 1);
+    for (offset, expected) in [(1., true), (0., true), (-1., false)] {
+        q.values[0] = (n - 1) as f64 + offset;
+        assert_eq!(is_q_psd_by_cholesky(&q), expected);
+    }
+}

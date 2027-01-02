@@ -403,6 +403,41 @@ pub(crate) fn is_q_psd_by_cholesky_probe(
     is_q_psd_by_cholesky_impl(q, shift_factor, zeropivot_conservative, &|| false).unwrap()
 }
 
+/// A symmetric permutation preserves inertia. Try AMD only when supernodal
+/// storage exceeds even the two triangles of Q, and keep the smaller plan.
+fn psd_plan(
+    q: CscMatrix,
+    stop: &impl Fn() -> bool,
+) -> Result<(CscMatrix, SymbolicCholesky<usize>), LdlError> {
+    if stop() {
+        return Err(LdlError::DeadlineExceeded);
+    }
+    let natural = build_symbolic_hl(csc_upper_to_faer_upper(&q))?;
+    if matches!(natural.raw(), SymbolicCholeskyRaw::Supernodal(_))
+        && natural.len_val() > q.values.len().saturating_mul(2)
+    {
+        if stop() {
+            return Err(LdlError::DeadlineExceeded);
+        }
+        let n = q.ncols;
+        let perm = amd_with_deadline(n, &q.col_ptr, &q.row_ind, None);
+        if stop() {
+            return Err(LdlError::DeadlineExceeded);
+        }
+        let (cols, rows, values) = permute_sym_upper(n, &q.col_ptr, &q.row_ind, &q.values, &perm);
+        let ordered = CscMatrix::from_raw_parts(n, n, cols, rows, values);
+        if stop() {
+            return Err(LdlError::DeadlineExceeded);
+        }
+        if let Ok(trial) = build_symbolic_hl(csc_upper_to_faer_upper(&ordered)) {
+            if trial.len_val() < natural.len_val() {
+                return Ok((ordered, trial));
+            }
+        }
+    }
+    Ok((q, natural))
+}
+
 /// `is_q_psd_by_cholesky` の実装本体。production と test probe で共有する。
 /// 直接呼ばないこと (production は constants 固定の wrapper 経由)。
 fn is_q_psd_by_cholesky_impl(
@@ -450,11 +485,12 @@ fn is_q_psd_by_cholesky_impl(
     // |Q|_max=0 (Q=0 は既に上で early-return) ガードに shift_factor·eps の最小値も設ける。
     let shift = (shift_factor * fp_threshold).max(shift_factor * f64::EPSILON);
     let q_shifted = upper_tri_with_diag_shift(&q_upper, shift);
-    let a_upper = csc_upper_to_faer_upper(&q_shifted);
-    let symbolic = match build_symbolic_hl(a_upper) {
+    let (q_shifted, symbolic) = match psd_plan(q_shifted, stop) {
         Ok(s) => s,
+        Err(LdlError::DeadlineExceeded) => return None,
         Err(_) => return Some(false),
     };
+    let a_upper = csc_upper_to_faer_upper(&q_shifted);
 
     // 正則化なし (delta=0, epsilon=0) で LDL^T を試みる
     let reg: LdltRegularization<f64> = LdltRegularization::default();
