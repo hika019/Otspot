@@ -27,6 +27,11 @@ runs:
     - name: Prepare CI subset
       shell: bash
       run: bash scripts/download_all_bench_data.sh --ci-subset
+    - name: Prepare CBLIB cone fixtures
+      shell: bash
+      run: |
+        bash scripts/cblib_download.sh
+        bash scripts/download_all_bench_data.sh --check cblib_socp
     - name: Prepare NEOS
       if: inputs.tier-2 == 'true'
       shell: bash

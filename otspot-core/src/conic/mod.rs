@@ -1,9 +1,10 @@
 //! Conic optimization (SOCP/QCQP, incl. mixed-integer). [`solve_socp`] solves
 //! the standard primal form `min c^T x  s.t.  A x = b,  G x + s = h, s in K`,
-//! with cone `K = R_+^l x Q_{m_1} x ... x Q_{m_k}` (`Q_m = {(t,u): ||u|| <= t}`)
-//! — rows ordered `l` orthant rows then each SOC block (`cone.soc`).
+//! with rows ordered as in [`ConeSpec`].
 
 mod cone;
+mod dense_cone;
+pub use dense_cone::ConeBlock;
 mod equil;
 mod ipm;
 mod kkt;
@@ -80,28 +81,45 @@ fn test_maybe_cancel_after_ipm_solve(opts: &ConicOptions) {
     }
 }
 
-/// Cone specification: nonnegative orthant of dimension `l`, then SOCs with dims in `soc`.
+/// Cone specification: nonnegative orthant of dimension `l`, then `soc`, then `extra`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConeSpec {
     /// Dimension of the leading nonnegative orthant `R_+^l`.
     pub l: usize,
     /// Dimensions of the second-order cones (each `>= 1`).
     pub soc: Vec<usize>,
+    /// Exponential and semidefinite blocks in row order.
+    pub extra: Vec<ConeBlock>,
 }
 
 impl ConeSpec {
     /// Total dimension of the cone (number of conic rows).
     pub fn dim(&self) -> usize {
-        self.l + self.soc.iter().sum::<usize>()
+        self.checked_dim().unwrap_or(usize::MAX)
     }
 
-    /// Barrier degree `nu = l + (number of second-order cones)`.
+    fn checked_dim(&self) -> Option<usize> {
+        let n = self
+            .soc
+            .iter()
+            .copied()
+            .try_fold(self.l, usize::checked_add)?;
+        self.extra
+            .iter()
+            .try_fold(n, |n, c| n.checked_add(c.dim()?))
+    }
+
+    /// Barrier degree, counting three per EXP and the matrix order per PSD.
     pub fn degree(&self) -> usize {
-        self.l + self.soc.len()
+        self.extra
+            .iter()
+            .fold(self.l.saturating_add(self.soc.len()), |n, c| {
+                n.saturating_add(c.degree())
+            })
     }
 }
 
-/// A second-order cone program in standard conic form.
+/// A conic program in standard conic form.
 #[derive(Debug, Clone)]
 pub struct ConicProblem {
     /// Objective coefficients (length `n`).
@@ -150,7 +168,7 @@ impl ConicProblem {
         if self.g.nrows() != self.m() {
             return Err("G row count != h length".into());
         }
-        if self.cone.dim() != self.m() {
+        if self.cone.checked_dim() != Some(self.m()) {
             return Err("cone dim != m".into());
         }
         for &d in &self.cone.soc {
@@ -186,7 +204,7 @@ pub struct ConicResult {
     pub x: Vec<f64>,
     /// Equality dual `y` (length `p`).
     pub y: Vec<f64>,
-    /// Conic dual `z` (length `m`), lies in the dual cone (self-dual here).
+    /// Conic dual `z` (length `m`), lies in the dual cone.
     pub z: Vec<f64>,
     /// Conic slack `s = h - G x` (length `m`), lies in `K`.
     pub s: Vec<f64>,
@@ -335,7 +353,7 @@ impl ConicOptions {
     }
 }
 
-/// Solve a second-order cone program in standard form.
+/// Solve a conic program in standard form.
 ///
 /// Equilibrates the data first (cone-block-respecting Ruiz scaling) so the
 /// IPM sees well-conditioned magnitudes, then maps the
@@ -512,7 +530,11 @@ mod context_bridge_tests {
             b: vec![],
             g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
             h: vec![-1.],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         }
     }
 
@@ -599,7 +621,11 @@ mod context_bridge_tests {
             b: vec![],
             g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
             h: vec![-1.],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let result = solve_socp_with_context(&problem, &ConicOptions::default(), &parent);
         assert!(parent.memory_peak_bytes() > 0);
@@ -620,7 +646,11 @@ mod context_bridge_tests {
             b: vec![],
             g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
             h: vec![-1.],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let parent = SolveContext::default();
         let options = ConicOptions::default();
@@ -639,7 +669,11 @@ mod context_bridge_tests {
             b: vec![],
             g: CscMatrix::from_triplets(&[0], &[0], &[-1.], 1, 1).unwrap(),
             h: vec![-1.],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let parent = SolveContext::root(ScopeBudget::new().with_memory_limit_bytes(0));
         let result = solve_socp_with_context(&problem, &ConicOptions::default(), &parent);

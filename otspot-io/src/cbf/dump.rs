@@ -66,6 +66,10 @@ pub enum SlotKind {
     /// rotation; the verifier's inverse rotation `(u,v) =
     /// ((h0+h1)/sqrt2, (h0-h1)/sqrt2)` matches it bit-for-bit).
     Qr,
+    /// Exponential block in CBF order.
+    Exp,
+    /// Matrix block in svec coordinates.
+    Psd,
 }
 
 /// One slot of the file-layout `s`/`z` vectors.
@@ -314,6 +318,8 @@ pub fn write_dump(dir: &Path, req: &DumpRequest<'_>) -> std::io::Result<DumpResi
             SlotKind::Free => "F",
             SlotKind::Q => "Q",
             SlotKind::Qr => "QR",
+            SlotKind::Exp => "EXP",
+            SlotKind::Psd => "PSD",
         };
         let src = |v: SlotValue| match v {
             SlotValue::X(j) => format!("[\"x\",{j}]"),

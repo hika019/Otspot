@@ -1434,7 +1434,11 @@ fn build_relax(static_: &StaticRelax, lb: &[f64], ub: &[f64]) -> ConicProblem {
         b: static_.b.clone(),
         g,
         h,
-        cone: ConeSpec { l: m, soc: vec![] },
+        cone: ConeSpec {
+            l: m,
+            soc: vec![],
+            extra: vec![],
+        },
     }
 }
 
@@ -3764,7 +3768,11 @@ mod tests {
             b: vec![],
             g,
             h: vec![0.0],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let res = solve_relax_lp(&relax, &ConicOptions::default(), None, f64::INFINITY).result;
         assert_eq!(
@@ -5061,7 +5069,11 @@ mod tests {
             b: qp.b_eq.clone(),
             g,
             h,
-            cone: ConeSpec { l: m, soc: vec![] },
+            cone: ConeSpec {
+                l: m,
+                soc: vec![],
+                extra: vec![],
+            },
         }
     }
 

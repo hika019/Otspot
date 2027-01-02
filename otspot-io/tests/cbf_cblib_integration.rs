@@ -3,7 +3,7 @@
 //!
 //! Data is gitignored and downloaded out-of-band; the test skips gracefully
 //! when the directory is absent or empty. Files using cone types outside this
-//! bridge's scope (e.g. the exponential cone `EXP`) are expected to fail with
+//! bridge's scope (e.g. power cones) are expected to fail with
 //! `CbfError::Unsupported` — that is not a parser bug, so it is counted rather
 //! than treated as a failure. Any other error (`ParseError`/`IoError`) is a
 //! real regression and fails the test loudly.
@@ -68,6 +68,45 @@ fn cblib_socp_files_parse_and_validate() {
     );
     eprintln!(
         "[cbf-cblib] {count_total} files: {count_socp} SOCP, {count_misocp} MISOCP, \
-         {count_unsupported} unsupported (e.g. EXP cone)"
+         {count_unsupported} unsupported (e.g. power cone)"
     );
+}
+
+#[test]
+fn cblib_extended_cones_match_clarabel() {
+    use otspot_core::{
+        conic::{solve_socp, ConicOptions},
+        problem::SolveStatus,
+    };
+    // Independent CVXPY formulation with Clarabel at 1e-10 on the root relaxations.
+    let options = ConicOptions {
+        tol: 1e-6,
+        ..Default::default()
+    };
+    let mut failed = vec![];
+    for (name, oracle) in [
+        ("2x3_3bars", 0.16447104811987864),
+        ("2x4_3bars", 0.5582272642723257),
+        ("2x5_3bars", 1.3954952868371204),
+        ("syn10m", -2003.455817598636),
+        ("syn15m", -1682.9380028205958),
+        ("syn20m", -2970.6753558337086),
+    ] {
+        let CbfProblem::Misocp { problem, .. } =
+            parse_cbf(&cblib_dir().join(format!("{name}.cbf"))).unwrap()
+        else {
+            panic!("{name}: missing integer variables")
+        };
+        let r = solve_socp(&problem.base, &options);
+        eprintln!(
+            "{name} {:?} {} {} {:?}",
+            r.status, r.objective, r.iterations, r.residuals
+        );
+        if !(r.status == SolveStatus::Optimal
+            && (r.objective - oracle).abs() <= options.tol * r.objective.abs().max(1.))
+        {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }

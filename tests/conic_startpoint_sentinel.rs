@@ -57,6 +57,7 @@ fn ball_box(k: usize, u: f64, r: f64) -> (ConicProblem, f64) {
         cone: ConeSpec {
             l: m_orth,
             soc: vec![k + 1],
+            extra: vec![],
         },
     };
     let xi = u.min(r / (k as f64).sqrt());

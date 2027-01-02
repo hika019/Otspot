@@ -68,17 +68,20 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() / a.abs().max(b.abs()).max(1.) <= tol
 }
 
-fn in_cone(blk: &Blocks, v: &[f64], tol: f64) -> bool {
+fn in_cone(blk: &Blocks, v: &[f64], tol: f64, dual: bool) -> bool {
     if !v.iter().all(|a| a.is_finite()) || v[..blk.l].iter().any(|&a| a < -tol) {
         return false;
     }
-    blk.soc_offsets().iter().zip(&blk.soc).all(|(&off, &len)| {
-        let tail = v[off + 1..off + len]
-            .iter()
-            .copied()
-            .fold(0_f64, f64::hypot);
-        tail <= v[off] || close(tail, v[off], tol)
-    })
+    blk.extra
+        .iter()
+        .all(|(r, k)| k.contains(&v[r.clone()], dual, tol))
+        && blk.soc_offsets().iter().zip(&blk.soc).all(|(&off, &len)| {
+            let tail = v[off + 1..off + len]
+                .iter()
+                .copied()
+                .fold(0_f64, f64::hypot);
+            tail <= v[off] || close(tail, v[off], tol)
+        })
 }
 
 fn residual(matrix: &CscMatrix, rhs: &[f64], x: &[f64]) -> Vec<f64> {
@@ -113,9 +116,9 @@ pub(super) fn primal_feasible(
         return false;
     }
     let slack = residual(&problem.g, &problem.h, x);
-    in_cone(blk, &slack, tol)
+    in_cone(blk, &slack, tol, false)
         && reported.is_none_or(|s| {
-            in_cone(blk, s, tol) && slack.iter().zip(s).all(|(&r, &si)| close(r, si, tol))
+            in_cone(blk, s, tol, false) && slack.iter().zip(s).all(|(&r, &si)| close(r, si, tol))
         })
 }
 
@@ -129,7 +132,7 @@ pub(super) fn verified(
     tol: f64,
 ) -> bool {
     if !primal_feasible(problem, blk, x, Some(s), tol)
-        || !in_cone(blk, z, tol)
+        || !in_cone(blk, z, tol, true)
         || !y.iter().all(|a| a.is_finite())
     {
         return false;
@@ -172,6 +175,9 @@ pub(super) fn verified(
     for (&off, &len) in blk.soc_offsets().iter().zip(&blk.soc) {
         comp.add(dot(&s[off..off + len], &z[off..off + len]).abs());
     }
+    for (r, _) in &blk.extra {
+        comp.add(dot(&s[r.clone()], &z[r.clone()]).abs());
+    }
     comp.value() / scale <= tol
 }
 
@@ -195,7 +201,11 @@ mod tests {
             b: vec![0.],
             g: CscMatrix::new(1, 5),
             h: vec![1.],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let blk = Blocks::new(&problem.cone);
         let check = |p: &ConicProblem| verified(p, &blk, &[1.; 5], &[0.], &[0.], &[1.], 1e-6);
@@ -211,7 +221,11 @@ mod tests {
             b: vec![],
             g: CscMatrix::from_raw_parts(1, 1, vec![0, 1], vec![0], vec![-1.]),
             h: vec![-bound],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         }
     }
 

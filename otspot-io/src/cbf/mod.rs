@@ -4,15 +4,15 @@
 //! second-order-cone programs as a sequence of sections. This parser accepts
 //! `VER` 1-3 and the sections `OBJSENSE`, `VAR`, `INT`, `CON`, `OBJACOORD`,
 //! `OBJBCOORD`, `ACOORD`, `BCOORD`, with cone types `F`, `L+`, `L-`, `L=`,
-//! `Q`, `QR`. Semidefinite sections (`PSDVAR`, `PSDCON`, `OBJFCOORD`,
-//! `FCOORD`, `HCOORD`, `DCOORD`) and parametric/exponential cones
-//! (`POWCONES`, `POW*CONES`, `EXP`) are explicitly rejected rather than
-//! silently ignored.
+//! `Q`, `QR`, `EXP`. Matrix sections `PSDVAR`, `PSDCON`, `OBJFCOORD`,
+//! `FCOORD`, `HCOORD` and `DCOORD` use lower triangular svec coordinates.
+//! Matrix variables and constraints follow scalar ones in the expanded model.
 
 mod bridge;
 mod cone;
 pub mod dump;
 mod parser;
+mod psd;
 mod token_stream;
 
 use std::io::BufRead;
@@ -30,8 +30,7 @@ pub enum CbfError {
     IoError(std::io::Error),
     /// Malformed content (bad token, out-of-range index, size mismatch, ...).
     ParseError(String),
-    /// A recognized but unsupported section or cone type (e.g. `PSDVAR`,
-    /// `EXP`, an unrecognized `VER`).
+    /// A recognized but unsupported section or cone type (e.g. power cones, an unrecognized `VER`).
     Unsupported(String),
 }
 

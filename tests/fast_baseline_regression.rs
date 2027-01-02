@@ -219,6 +219,7 @@ fn unit_ball_socp(c: &[f64]) -> (ConicProblem, f64) {
         cone: ConeSpec {
             l: 0,
             soc: vec![k + 1],
+            extra: vec![],
         },
     };
     let norm_c = c.iter().map(|v| v * v).sum::<f64>().sqrt();

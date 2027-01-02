@@ -25,7 +25,7 @@
 #           lp_problems_canary, lp_problems_unbounded, maros_meszaros, mpc_qp,
 #           osqp_bench, osqp_bench_extra, osqp_bench_illscaled, qp_dense_a,
 #           qp_infeasible, qp_unbounded, qplib, qplib_nonconvex,
-#           qplib_nonconvex_official, qplib_unsupported, miplib_small, miplib_2017
+#           qplib_nonconvex_official, qplib_unsupported, miplib_small, miplib_2017, cblib_socp
 #
 # 終了コード (--check 系):
 #   0 = 対象 suite の dir 件数 / manifest / header smoke / coverage がすべて正常
@@ -89,6 +89,7 @@ VALID_SUITES=(
   "${ALL_QP_SUITES[@]}"
   miplib_small
   miplib_2017
+  cblib_socp
 )
 
 usage() {
@@ -389,6 +390,7 @@ check_one_suite_dir() {
     qplib_nonconvex_official) check_dir data/qplib_nonconvex_official 4 4 .qplib ;;
     qplib_unsupported)        check_dir data/qplib_unsupported 6 6 .qplib ;;
     miplib_small)             check_dir data/miplib_small 20 20 .mps ;;
+    cblib_socp)               check_dir data/cblib_socp 22 22 .cbf ;;
     miplib_2017)              check_dir data/miplib_2017 1 1 .mps ;;
     *)
       echo "[error] internal: unhandled suite '$suite'" >&2
@@ -413,6 +415,12 @@ smoke_one_suite() {
       ;;
     qp_dense_a|qp_infeasible|qp_unbounded|qplib|qplib_nonconvex|qplib_nonconvex_official|qplib_unsupported)
       smoke_qplib "data/$suite"
+      ;;
+    cblib_socp)
+      local file
+      for file in "data/$suite/"*.cbf; do
+        awk 'NF && $1 !~ /^#/ { ok=($1=="VER"); exit } END { exit !ok }' "$file" || return 1
+      done
       ;;
     miplib_small|miplib_2017)
       smoke_mps "data/$suite"

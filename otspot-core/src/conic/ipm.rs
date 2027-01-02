@@ -219,6 +219,10 @@ pub(super) fn solve_in_context(
     let mut verified_infeas_cert: Option<(Vec<f64>, Vec<f64>)> = None;
     let mut verified_primal_ray: Option<Vec<f64>> = None;
 
+    let _dense = match blk.reserve_dense(&memory) {
+        Ok(lease) => lease,
+        Err(status) => return failed(problem, status),
+    };
     let mut kkt_caches =
         kkt::build_kkt_caches_in_context(&problem.a, &problem.g, &blk, n, p, opts.deadline, memory);
     let kkt_cfg = KktConfig::default();
@@ -234,6 +238,7 @@ pub(super) fn solve_in_context(
         balance,
     )
     .unwrap_or_else(|| (vec![0.; n], vec![0.; p], e.clone(), e.clone()));
+    blk.start_dense(&mut s, &mut z);
 
     if kkt_caches.exhausted() {
         return failed(problem, SolveStatus::ResourceExhausted);
@@ -321,7 +326,7 @@ pub(super) fn solve_in_context(
             let zn = norm2(&z);
             if farkas_val >= opts.tol * val_mag && ray_res <= opts.tol * ray_mag && zn > 0.0 {
                 let zs: Vec<f64> = z.iter().map(|v| v / zn).collect();
-                if cone::in_cone(&blk, &zs, opts.tol) {
+                if cone::check_cone(&blk, &zs, opts.tol, true) {
                     // 証明受理直前の stop check (contract: 関数 doc 参照)。
                     if should_stop_before_certificate_commit(opts) {
                         status = SolveStatus::Timeout;
@@ -368,7 +373,11 @@ pub(super) fn solve_in_context(
         }
 
         // NT scaling.
-        let sc = cone::nt_scaling(&blk, &s, &z);
+        let mut sc = cone::nt_scaling(&blk, &s, &z);
+        if !sc.scale_dense(&blk, &s, &z) {
+            status = SolveStatus::NumericalError;
+            break;
+        }
         let lambda = sc.apply_winv(&blk, &s);
 
         // ---- affine direction (r_c = -lambda) ----
@@ -382,56 +391,25 @@ pub(super) fn solve_in_context(
             opts.deadline,
             &kkt_cfg,
             |factor| {
-                let (_dx_a, _dy_a, dz_a, ds_a) = kkt::solve_dir(
-                    &factor,
-                    &problem.g,
-                    &sc,
-                    &blk,
-                    n,
-                    p,
-                    m,
-                    &rx,
-                    &ry,
-                    &rz,
-                    &rc_aff,
-                    kkt_solve_deadline(opts),
-                )?;
-                // affine step length
-                let a_s = cone::max_step(&blk, &s, &ds_a, 1e16);
-                let a_z = cone::max_step(&blk, &z, &dz_a, 1e16);
-                let alpha_aff = a_s.min(a_z).min(1.0);
-                let mut s_aff = vec![0.0; m];
-                let mut z_aff = vec![0.0; m];
-                for i in 0..m {
-                    s_aff[i] = s[i] + alpha_aff * ds_a[i];
-                    z_aff[i] = z[i] + alpha_aff * dz_a[i];
-                }
-                let mu_aff = dot(&s_aff, &z_aff) / nu;
-                let sigma = if mu > 0.0 { (mu_aff / mu).powi(3) } else { 0.0 };
-
-                // ---- corrector ----
-                let dsw = sc.apply_winv(&blk, &ds_a); // W^{-1} ds
-                let dzw = sc.apply_w(&blk, &dz_a); // W dz
-                let corr = cone::jprod(&blk, &dsw, &dzw);
-                let ll = cone::jprod(&blk, &lambda, &lambda);
-                let target: Vec<f64> = (0..m)
-                    .map(|i| sigma * mu * e[i] - ll[i] - corr[i])
-                    .collect();
-                let rc = cone::jdiv(&blk, &lambda, &target);
-                kkt::solve_dir(
-                    &factor,
-                    &problem.g,
-                    &sc,
-                    &blk,
-                    n,
-                    p,
-                    m,
-                    &rx,
-                    &ry,
-                    &rz,
-                    &rc,
-                    kkt_solve_deadline(opts),
-                )
+                let direction = |rhs: &[f64]| {
+                    kkt::solve_dir(
+                        &factor,
+                        &problem.g,
+                        &sc,
+                        &blk,
+                        n,
+                        p,
+                        m,
+                        &rx,
+                        &ry,
+                        &rz,
+                        rhs,
+                        kkt_solve_deadline(opts),
+                    )
+                };
+                let (_, _, dz_a, ds_a) = direction(&rc_aff)?;
+                let rc = corrector(&blk, &sc, (&s, &z), (&ds_a, &dz_a), &lambda, &e, (mu, nu));
+                direction(&rc)
             },
         );
         let (dx, dy, dz, ds) = match directions {
@@ -442,10 +420,31 @@ pub(super) fn solve_in_context(
             }
         };
 
+        // A diverging dual iterate can still contain a sizable cost offset.
+        // Test its Newton direction as a Farkas ray before taking the step.
+        if !blk.extra.is_empty()
+            && by + hz < 0.
+            && super::equil::verify_infeas_cert(problem, &dy, &dz, opts.tol)
+        {
+            if should_stop_before_certificate_commit(opts) {
+                status = SolveStatus::Timeout;
+            } else {
+                verified_infeas_cert = Some((dy, dz));
+                status = SolveStatus::Infeasible;
+            }
+            break;
+        }
+
         // combined step length; interior-preserving contract and the alpha<=0 fail-closed path: see docs/investigations/issue153/l6/nt_range_audit.md (sentinel: fraction_to_boundary_update_keeps_cone_interior).
-        let a_s = cone::max_step(&blk, &s, &ds, 1e16);
-        let a_z = cone::max_step(&blk, &z, &dz, 1e16);
-        let alpha = (opts.step_frac * a_s.min(a_z)).min(1.0);
+        let cap = opts.step_frac.recip().min(f64::MAX);
+        let a_s = cone::fraction_step(&blk, &s, &ds, false, cap);
+        let a_z = cone::fraction_step(&blk, &z, &dz, true, cap);
+        let step = a_s.min(a_z);
+        let alpha = if step >= cap {
+            1.
+        } else {
+            opts.step_frac * step
+        };
         if !alpha.is_finite() || alpha <= 0.0 {
             status = SolveStatus::NumericalError;
             break;
@@ -499,6 +498,41 @@ pub(super) fn solve_in_context(
         primal_ray: verified_primal_ray,
         infeas_cert: verified_infeas_cert,
     }
+}
+
+fn corrector(
+    blk: &Blocks,
+    sc: &cone::Scaling,
+    (s, z): (&[f64], &[f64]),
+    (ds, dz): (&[f64], &[f64]),
+    lambda: &[f64],
+    e: &[f64],
+    (mu, nu): (f64, f64),
+) -> Vec<f64> {
+    let alpha =
+        cone::fraction_step(blk, s, ds, false, 1.).min(cone::fraction_step(blk, z, dz, true, 1.));
+    let s_aff: Vec<_> = s.iter().zip(ds).map(|(s, d)| s + alpha * d).collect();
+    let z_aff: Vec<_> = z.iter().zip(dz).map(|(z, d)| z + alpha * d).collect();
+    let mu_aff = dot(&s_aff, &z_aff) / nu;
+    let sigma = if mu > 0. { (mu_aff / mu).powi(3) } else { 0. };
+    let dsw = sc.apply_winv(blk, ds);
+    let dzw = sc.apply_w(blk, dz);
+    let corr = cone::jprod(blk, &dsw, &dzw);
+    let ll = cone::jprod(blk, lambda, lambda);
+    let target: Vec<_> = (0..s.len())
+        .map(|i| sigma * mu * e[i] - ll[i] - corr[i])
+        .collect();
+    let mut rc = cone::jdiv(blk, lambda, &target);
+    for ((r, _), scale) in blk.extra.iter().zip(&sc.extra) {
+        scale.correct(
+            &s[r.clone()],
+            &ds[r.clone()],
+            &dz[r.clone()],
+            sigma * mu,
+            &mut rc[r.clone()],
+        );
+    }
+    rc
 }
 
 /// Pushes `v` into the interior of `K` along the cone identity `e`
@@ -561,6 +595,11 @@ fn starting_point(
     deadline: Option<Instant>,
     balance: bool,
 ) -> Option<StartingPoint> {
+    // The data-driven initializer assumes an identity scaling and a shared
+    // primal/dual interior point. Dense blocks construct their central pair.
+    if !blk.extra.is_empty() {
+        return None;
+    }
     #[cfg(test)]
     if FORCE_STARTING_POINT_UNAVAILABLE.get() {
         return None;
@@ -685,7 +724,11 @@ mod tests {
             b: vec![],
             g: CscMatrix::from_triplets(&[0], &[0], &[-g], 1, 1).unwrap(),
             h: vec![-1.],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let opts = ConicOptions {
             tol: 1e-6,
@@ -714,7 +757,11 @@ mod tests {
             b: vec![],
             g: CscMatrix::from_triplets(&[0], &[0], &[-1.0], 1, 1).unwrap(),
             h: vec![0.0],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let _guard = ForceStartingPointUnavailableGuard::new();
         let result = solve(&problem, &ConicOptions::default(), true);
@@ -757,7 +804,11 @@ mod tests {
             b: vec![1.0],
             g: CscMatrix::from_triplets(&[0, 1], &[0, 1], &[-1.0, -1.0], 2, 2).unwrap(),
             h: vec![0.0, 0.0],
-            cone: ConeSpec { l: 0, soc: vec![2] },
+            cone: ConeSpec {
+                l: 0,
+                soc: vec![2],
+                extra: vec![],
+            },
         };
         let _guard = ForceExpiredKktSolveDeadlineGuard::new();
         let result = solve(&problem, &ConicOptions::default(), true);
@@ -802,7 +853,11 @@ mod tests {
             b: vec![],
             g,
             h: vec![-1.0, 0.0],
-            cone: ConeSpec { l: 2, soc: vec![] },
+            cone: ConeSpec {
+                l: 2,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let opts = CANCEL_SIGNAL.with(|flag| ConicOptions {
             cancel_flag: Some(std::sync::Arc::clone(flag)),
@@ -837,7 +892,11 @@ mod tests {
             b: vec![],
             g,
             h: vec![-1.0, 0.0],
-            cone: ConeSpec { l: 2, soc: vec![] },
+            cone: ConeSpec {
+                l: 2,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let result = solve(&problem, &ConicOptions::default(), true);
         assert_eq!(
@@ -871,7 +930,11 @@ mod tests {
             b: vec![],
             g,
             h: vec![0.0],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let opts = CANCEL_SIGNAL.with(|flag| ConicOptions {
             cancel_flag: Some(std::sync::Arc::clone(flag)),
@@ -904,7 +967,11 @@ mod tests {
             b: vec![],
             g,
             h: vec![0.0],
-            cone: ConeSpec { l: 1, soc: vec![] },
+            cone: ConeSpec {
+                l: 1,
+                soc: vec![],
+                extra: vec![],
+            },
         };
         let result = solve(&problem, &ConicOptions::default(), true);
         assert_eq!(
@@ -924,6 +991,7 @@ mod tests {
         let cone = ConeSpec {
             l: 1,
             soc: vec![3, 3],
+            extra: vec![],
         };
         let blk = Blocks::new(&cone);
         // layout: [orthant | soc0(head, tail, tail) | soc1(head, tail, tail)].
@@ -961,6 +1029,7 @@ mod tests {
         let cone = ConeSpec {
             l: 0,
             soc: vec![3, 3],
+            extra: vec![],
         };
         let blk = Blocks::new(&cone);
         // Block 0 outside by ||(3,4)|| - 0 = 5; block 1 interior (head 10).
@@ -1015,6 +1084,7 @@ mod tests {
         let blk = Blocks::new(&ConeSpec {
             l: 0,
             soc: vec![3, 3],
+            extra: vec![],
         });
         let e = cone::identity(&blk); // (1,0,0, 1,0,0)
         let mut s = vec![5.0, 1.0, 0.0, 5.0, 1.0, 0.0];
