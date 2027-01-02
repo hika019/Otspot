@@ -7,6 +7,7 @@
 
 pub(crate) mod pipeline;
 
+use crate::lp_split::SplitPolicy;
 use crate::options::SolverOptions;
 use crate::problem::{LpProblem, SolveRoute, SolveStatus, SolverResult};
 
@@ -25,17 +26,20 @@ pub fn solve_lp_with(problem: &LpProblem, options: &SolverOptions) -> SolverResu
         result.stats.route = SolveRoute::LpDirect;
         return result;
     }
-    solve_entry(problem, options, SolveRoute::LpDirect)
+    solve_entry(problem, options, SplitPolicy::Direct)
 }
 
-fn solve_entry(problem: &LpProblem, options: &SolverOptions, route: SolveRoute) -> SolverResult {
+fn solve_entry(problem: &LpProblem, options: &SolverOptions, policy: SplitPolicy) -> SolverResult {
+    let route = match policy {
+        SplitPolicy::Direct => SolveRoute::LpDirect,
+        SplitPolicy::Forwarded | SplitPolicy::Checked => SolveRoute::LpForwardedFromQp,
+    };
     let scoped = options.for_solve();
     let options = scoped.as_ref();
     // 独立連結成分分割が効くときのみ分解求解し、単一成分・ガード発動時は
     // `simplex::solve_with` をそのまま通す (lp_split の doc 参照)。直入口は
     // sensitivity の presolve=false 規約を守る (lp_split::solve_with_split)。
-    let mut result =
-        crate::lp_split::solve_with_split(problem, options, route == SolveRoute::LpDirect);
+    let mut result = crate::lp_split::solve_with_split(problem, options, policy);
     if matches!(
         result.status,
         SolveStatus::Optimal | SolveStatus::SuboptimalSolution | SolveStatus::Timeout
@@ -96,15 +100,7 @@ pub(crate) fn guard_lp_incumbent_claim(
     // 大きい行では単位項が消えて実行可能な等式を違反と見せたり、逆に本物の残差を
     // 隠したりする。status を決めるゲートには使えない。
     let zero_q = otspot_num::sparse::CscMatrix::new(problem.num_vars, problem.num_vars);
-    let view = crate::qp::ipm_solver::outcome::ProblemView {
-        q: &zero_q,
-        a: &problem.a,
-        c: &problem.c,
-        b: &problem.b,
-        bounds: &problem.bounds,
-        constraint_types: &problem.constraint_types,
-        eliminated_cols: &[],
-    };
+    let view = crate::qp::ipm_solver::outcome::ProblemView::from_lp(problem, &zero_q);
     let primal_residual = crate::qp::ipm_solver::kkt::primal_residual_rel(&view, &result.solution);
     let bound_violation =
         crate::qp::ipm_solver::kkt::bound_violation(&problem.bounds, &result.solution);
@@ -121,8 +117,14 @@ pub(crate) fn guard_lp_incumbent_claim(
 pub(crate) fn solve_lp_forwarded_from_qp(
     problem: &LpProblem,
     options: &SolverOptions,
+    split_checked: bool,
 ) -> SolverResult {
-    solve_entry(problem, options, SolveRoute::LpForwardedFromQp)
+    let policy = if split_checked {
+        SplitPolicy::Checked
+    } else {
+        SplitPolicy::Forwarded
+    };
+    solve_entry(problem, options, policy)
 }
 
 #[cfg(test)]

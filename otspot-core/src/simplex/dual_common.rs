@@ -17,6 +17,7 @@ use super::{extract_dual_info, extract_solution, SimplexOutcome, StandardForm};
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::{SolverOptions, WarmStartBasis};
 use crate::problem::{LpProblem, SolveStatus, SolverResult};
+use crate::simplex::phase_basis::PhaseInput;
 use otspot_num::linalg::parallelism::solver_thread_pool;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use rayon::prelude::*;
@@ -455,8 +456,8 @@ fn test_record_ray_pre_accept_hit() {
 /// The accepted witness carries the entering column and `d_bar = B⁻¹a_q` so the
 /// caller can map the recession direction to original space
 /// ([`crate::simplex::unbounded_ray::lp_ray_payload`]) instead of discarding it.
-pub(super) fn lp_unbounded_ray_witness(
-    a: &CscMatrix,
+pub(super) fn lp_unbounded_ray_witness<'a>(
+    input: impl PhaseInput<'a>,
     basis: &[usize],
     c: &[f64],
     m: usize,
@@ -468,7 +469,10 @@ pub(super) fn lp_unbounded_ray_witness(
     if options.external_stop_requested() {
         return None;
     }
-    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
+    let basis_mgr = match phase.fresh(basis, options) {
         Ok(bm) => bm,
         Err(_) => return None,
     };

@@ -3,12 +3,12 @@
 use super::bounded_core::{
     bump_eq_ub_dispatch_count, iterate as bounded_iterate, solve_bounded_dual, BoundedDualState,
 };
-use super::pipeline::{finish_bounded, run_phase1_then_phase2};
-use super::{fallback_profile_enabled, warm_basis_is_dual_feasible, CRASH_INFEASIBLE_FALLBACKS};
+use super::pipeline::{finish_bounded, run_phase1_then_phase2, AugmentedStart};
+use super::{fallback_profile_enabled, feasible_warm_costs, CRASH_INFEASIBLE_FALLBACKS};
 use crate::basis::{BasisManager, LuBasis};
 use crate::presolve::{LpEquilibration, LpScalingResult};
 use crate::problem::{LpProblem, SolverResult};
-use crate::tolerances::DROP_TOL;
+use crate::simplex::phase_basis::PhaseBasis;
 use otspot_num::sparse::{CscMatrix, SparseVec};
 use std::sync::atomic::Ordering;
 
@@ -53,6 +53,7 @@ pub(super) fn try_bounded(
     // total_iters is always assigned before read (warm branch overwrites before
     // passing &mut to finish_bounded; cold path overwrites before return).
     let mut total_iters: usize;
+    let mut phase = PhaseBasis::new(&a);
 
     // Warm start: reuse a previously-saved bounded-path basis when the index
     // space matches (basis.len() == bsf.m, all indices < bsf.n_total). Warm
@@ -60,7 +61,7 @@ pub(super) fn try_bounded(
     // are present, so they fall through to cold start automatically.
     if let Some(warm) = &options.warm_start {
         if warm.basis.len() == bsf.m && warm.basis.iter().all(|&idx| idx < bsf.n_total) {
-            if let Ok(mut basis_mgr) = LuBasis::new_with_options(&a, &warm.basis, options) {
+            if let Ok(basis_mgr) = phase.fresh(&warm.basis, options) {
                 let mut x_b_sv = SparseVec::from_dense(&b);
                 basis_mgr.ftran(&mut x_b_sv);
                 let x_b = x_b_sv.to_dense();
@@ -86,17 +87,15 @@ pub(super) fn try_bounded(
                     v
                 };
                 if !has_lb_violation
-                    && warm_basis_is_dual_feasible(
+                    && feasible_warm_costs(
                         &a,
                         &c,
-                        &mut basis_mgr,
+                        basis_mgr,
                         &warm.basis,
                         &is_basic_bounded,
-                        bsf.n_total,
-                        bsf.m,
-                        options.dual_tol,
-                        options.effective_threads(),
+                        options,
                     )
+                    .is_some()
                 {
                     let state = BoundedDualState {
                         basis: warm.basis.clone(),
@@ -107,13 +106,13 @@ pub(super) fn try_bounded(
                         price_start: 0,
                     };
                     let (dual_out, dual_state) =
-                        bounded_iterate(state, bsf, &a, &b, &c, options, &ubs);
+                        bounded_iterate(state, bsf, &mut phase, &b, &c, options, &ubs);
                     total_iters = dual_state.iterations;
                     let result = finish_bounded(
                         dual_out,
                         dual_state,
                         bsf,
-                        &a,
+                        &mut phase,
                         &b,
                         &c,
                         &row_scale,
@@ -134,13 +133,13 @@ pub(super) fn try_bounded(
     }
 
     // Cold start.
-    let (dual_out, dual_state) = solve_bounded_dual(bsf, &a, &b, &c, options, &ubs);
+    let (dual_out, dual_state) = solve_bounded_dual(bsf, &mut phase, &b, &c, options, &ubs);
     total_iters = dual_state.iterations;
     finish_bounded(
         dual_out,
         dual_state,
         bsf,
-        &a,
+        &mut phase,
         &b,
         &c,
         &row_scale,
@@ -170,32 +169,14 @@ fn build_a_aug_for_eq(
             n_art += 1;
         }
     }
-    let n_aug = n_total + n_art;
-
-    let mut trip_rows: Vec<usize> = Vec::with_capacity(a_scaled.nnz() + n_art);
-    let mut trip_cols: Vec<usize> = Vec::with_capacity(a_scaled.nnz() + n_art);
-    let mut trip_vals: Vec<f64> = Vec::with_capacity(a_scaled.nnz() + n_art);
-    for j in 0..n_total {
-        let (rows, vals) = a_scaled.column(j);
-        for (k, &row) in rows.iter().enumerate() {
-            let v = vals[k];
-            if v.abs() > DROP_TOL {
-                trip_rows.push(row);
-                trip_cols.push(j);
-                trip_vals.push(v);
-            }
-        }
-    }
-    for (i, col_opt) in art_col_of_row.iter().enumerate() {
-        if let Some(col) = col_opt {
-            trip_rows.push(i);
-            trip_cols.push(*col);
-            trip_vals.push(1.0);
-        }
-    }
-
-    let a_aug = CscMatrix::from_triplets(&trip_rows, &trip_cols, &trip_vals, m, n_aug)
-        .expect("augmented matrix construction must succeed (deduplicated by build)");
+    let a_aug = super::super::standard_form::append_artificials(
+        a_scaled,
+        n_art,
+        needs_artificial
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &flag)| flag.then_some(i)),
+    );
     (a_aug, art_col_of_row, n_art)
 }
 
@@ -250,32 +231,37 @@ pub(super) fn try_bounded_phase1_eq(
 
     bump_eq_ub_dispatch_count();
 
-    // Optional crash basis: replaces artificial placeholders with structural
-    // columns where a primal-feasible pivot exists. Returns identity-equivalent
-    // (basis_pre = bsf.initial_basis, needs_artificial = bsf.needs_artificial)
-    // when disabled. Crash is applied opportunistically; if x_b ≥ 0 fails after
-    // FTRAN, we fall back to identity (no recursion: re-derive on the spot).
-    let identity_state = || {
-        let (a_aug, art_col_of_row, n_art) = build_a_aug_for_eq(bsf, &a, &bsf.needs_artificial);
+    let build_start = |mut basis: Vec<usize>, needs_artificial: &[bool]| {
+        let (matrix, art_col_of_row, n_art) = build_a_aug_for_eq(bsf, &a, needs_artificial);
         let n_aug = bsf.n_total + n_art;
-        let mut ubs_aug = vec![f64::INFINITY; n_aug];
-        ubs_aug[..bsf.n_total].copy_from_slice(&ubs);
-        let mut basis: Vec<usize> = bsf.initial_basis.clone();
-        for (i, col_opt) in art_col_of_row.iter().enumerate() {
-            if let Some(col) = col_opt {
-                basis[i] = *col;
-            }
-        }
+        let mut upper = vec![f64::INFINITY; n_aug];
+        upper[..bsf.n_total].copy_from_slice(&ubs);
         let mut is_basic = vec![false; n_aug];
-        for &j in &basis {
-            is_basic[j] = true;
+        for (col, art) in basis.iter_mut().zip(&art_col_of_row) {
+            if let Some(j) = art {
+                *col = *j;
+            }
+            is_basic[*col] = true;
         }
-        let x_b = diag_basis_initial_x_b(&a_aug, &basis, &b);
-        (a_aug, art_col_of_row, ubs_aug, basis, is_basic, x_b)
+        let state = BoundedDualState {
+            basis,
+            is_basic,
+            at_upper: vec![false; n_aug],
+            x_b: Vec::new(),
+            iterations: 0,
+            price_start: 0,
+        };
+        AugmentedStart {
+            matrix,
+            factor: None,
+            art_col_of_row,
+            ubs: upper,
+            state,
+        }
     };
-
-    let (a_aug, art_col_of_row, ubs_aug, basis, is_basic, x_b) = if options.use_lp_crash_basis {
-        let (basis_pre, needs_artificial, _n_art_post) = super::super::crash::compute_crash_basis(
+    let identity_start = || build_start(bsf.initial_basis.clone(), &bsf.needs_artificial);
+    let mut start = if options.use_lp_crash_basis {
+        let (basis, needs_artificial, _) = super::super::crash::compute_crash_basis(
             &a,
             &b,
             bsf.m,
@@ -284,86 +270,44 @@ pub(super) fn try_bounded_phase1_eq(
             &bsf.needs_artificial,
             options.deadline,
         );
-        let (a_aug, art_col_of_row, n_art) = build_a_aug_for_eq(bsf, &a, &needs_artificial);
-        let n_aug = bsf.n_total + n_art;
-        let mut ubs_aug = vec![f64::INFINITY; n_aug];
-        ubs_aug[..bsf.n_total].copy_from_slice(&ubs);
-        let mut basis: Vec<usize> = basis_pre;
-        for (i, col_opt) in art_col_of_row.iter().enumerate() {
-            if let Some(col) = col_opt {
-                basis[i] = *col;
-            }
-        }
-        let mut is_basic = vec![false; n_aug];
-        for &j in &basis {
-            is_basic[j] = true;
-        }
-        // Compute x_B = B^{-1} b. Skip the FTRAN when crash made no change
-        // (basis is the slack/art identity, so x_B = b directly).
-        let needs_ftran = needs_artificial
-            .iter()
-            .zip(bsf.needs_artificial.iter())
-            .any(|(post, orig)| post != orig);
-        let x_b = if needs_ftran {
-            match LuBasis::new_with_options(&a_aug, &basis, options) {
+        let mut start = build_start(basis, &needs_artificial);
+        if needs_artificial != bsf.needs_artificial {
+            match LuBasis::new_with_options(&start.matrix, &start.state.basis, options) {
                 Ok(mut bm) => {
                     let mut sv = SparseVec::from_dense(&b);
                     bm.ftran(&mut sv);
-                    let xb = sv.to_dense();
-                    // Reject both lb (xb < 0) and ub (xb > ubs_aug[basis[i]])
-                    // violations — primal_simplex_aug starts inside the box and
-                    // cannot repair an initial UB overshoot.
-                    let infeasible = xb.iter().enumerate().any(|(i, &v)| {
-                        if v < -options.primal_tol {
-                            return true;
-                        }
-                        let ub_i = ubs_aug[basis[i]];
-                        ub_i.is_finite() && v > ub_i + options.primal_tol
-                    });
-                    if infeasible {
-                        // Crash yielded a bounded-infeasible RHS. The user
-                        // explicitly enabled crash; the legacy path (crash +
-                        // Big-M, UB rows expanded) can absorb violations the
-                        // bounded primal start cannot. Hand off rather than
-                        // silently dropping crash's iter savings.
+                    start.state.x_b = sv.to_dense();
+                    // The bounded primal Phase I cannot repair a crash basis outside the box.
+                    if start
+                        .state
+                        .x_b
+                        .iter()
+                        .zip(&start.state.basis)
+                        .any(|(&v, &j)| {
+                            let ub = start.ubs[j];
+                            v < -options.primal_tol
+                                || (ub.is_finite() && v > ub + options.primal_tol)
+                        })
+                    {
                         if fallback_profile_enabled() {
                             CRASH_INFEASIBLE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                         }
                         return None;
                     }
-                    xb
+                    start.factor = Some(bm);
                 }
                 Err(_) => {
-                    return run_phase1_then_phase2(
-                        bsf,
-                        problem,
-                        options,
-                        identity_state,
-                        &b,
-                        &c,
-                        &row_scale,
-                        &col_scale,
-                    );
+                    drop(start);
+                    start = identity_start();
                 }
             }
-        } else {
-            // Crash made no change → basis is still the slack/art identity
-            // (diagonal); use the scaled-diagonal solve, not a raw b.clone().
-            diag_basis_initial_x_b(&a_aug, &basis, &b)
-        };
-        (a_aug, art_col_of_row, ubs_aug, basis, is_basic, x_b)
+        }
+        start
     } else {
-        identity_state()
+        identity_start()
     };
-
-    run_phase1_then_phase2(
-        bsf,
-        problem,
-        options,
-        move || (a_aug, art_col_of_row, ubs_aug, basis, is_basic, x_b),
-        &b,
-        &c,
-        &row_scale,
-        &col_scale,
-    )
+    if start.factor.is_none() {
+        start.state.x_b = diag_basis_initial_x_b(&start.matrix, &start.state.basis, &b);
+    }
+    run_phase1_then_phase2(bsf, problem, options, start, &b, &c, &row_scale, &col_scale)
 }

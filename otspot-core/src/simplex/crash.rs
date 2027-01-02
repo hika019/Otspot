@@ -138,6 +138,7 @@ struct LtsfState {
 impl LtsfState {
     fn new(a: &CscMatrix, n_shifted: usize, row_covered: &[bool], col_used: &[bool]) -> Self {
         let m = a.nrows();
+        let mut row_count = vec![0usize; m];
         let mut col_active = vec![0usize; n_shifted];
         let mut max_k = 0usize;
         for j in 0..n_shifted {
@@ -146,7 +147,9 @@ impl LtsfState {
             }
             let mut cnt = 0usize;
             for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
-                if !row_covered[a.row_ind()[k]] {
+                let row = a.row_ind()[k];
+                if !row_covered[row] {
+                    row_count[row] += 1;
                     cnt += 1;
                 }
             }
@@ -166,12 +169,6 @@ impl LtsfState {
             }
         }
 
-        let mut row_count = vec![0usize; m];
-        for j in 0..n_shifted {
-            for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
-                row_count[a.row_ind()[k]] += 1;
-            }
-        }
         let mut row_ptr = vec![0usize; m + 1];
         for r in 0..m {
             row_ptr[r + 1] = row_ptr[r] + row_count[r];
@@ -179,8 +176,14 @@ impl LtsfState {
         let mut row_cols = vec![0usize; row_ptr[m]];
         let mut pos = row_ptr.clone();
         for j in 0..n_shifted {
+            if col_active[j] == 0 {
+                continue;
+            }
             for k in a.col_ptr()[j]..a.col_ptr()[j + 1] {
                 let r = a.row_ind()[k];
+                if row_covered[r] {
+                    continue;
+                }
                 row_cols[pos[r]] = j;
                 pos[r] += 1;
             }

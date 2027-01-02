@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4028 testcases, 45 ignored
+# totals: 4036 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -366,6 +366,7 @@ otspot-core	lp::tests::max_iters_is_honored_by_the_real_solver_end_to_end	active
 otspot-core	lp::tests::projected_lp_siblings_share_iteration_budget	active
 otspot-core	lp::tests::test_lp_timeout_incumbent_includes_obj_offset	active
 otspot-core	lp_split::tests::box_component_closed_form_matches_hand_computed	active
+otspot-core	lp_split::tests::independent_constraints_do_not_repartition_components	active
 otspot-core	lp_split::tests::join_table_rules	active
 otspot-core	lp_split::tests::plan_none_for_single_component	active
 otspot-core	lp_split::tests::plan_skips_empty_support_rows_and_warm_start	active
@@ -2076,6 +2077,7 @@ otspot-core	simplex::crash::tests::partial_coverage	active
 otspot-core	simplex::crash::tests::sign_match_accepted	active
 otspot-core	simplex::crash::tests::sign_mismatch_rejected	active
 otspot-core	simplex::crash::tests::small_pivot_column_rejected	active
+otspot-core	simplex::dual::tests::bounded_warm_and_crash_keep_the_verified_factor	active
 otspot-core	simplex::dual::tests::dual_simplex_core_rejects_stale_x_b_inconsistent_with_b_rhs	active
 otspot-core	simplex::dual::tests::rejected_eta_leaves_legacy_dual_state_atomic	active
 otspot-core	simplex::dual::tests::test_dual_basic_nonneg_cost	active
@@ -2085,6 +2087,9 @@ otspot-core	simplex::dual::tests::test_dual_simplex_timeout	active
 otspot-core	simplex::dual::tests::test_dual_singular_basis_not_optimal	active
 otspot-core	simplex::dual::tests::test_dual_warm_start_preserves_dual_feasibility	active
 otspot-core	simplex::dual::tests::test_dual_warm_start_rhs_change	active
+otspot-core	simplex::dual::tests::unstable_duplicate_column_does_not_repeat_a_fresh_basis	active
+otspot-core	simplex::dual::tests::unstable_pivot_forces_refresh_before_regular_eta_limit	active
+otspot-core	simplex::dual::tests::warm_basis_reuses_lu_for_both_dual_methods	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_entering_returns_smallest_improving_index	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_breaks_ties_by_smallest_index	active
 otspot-core	simplex::dual_advanced::bounded_core::tests::bland_leaving_tie_band_excludes_non_exact_near_ties	active
@@ -2166,6 +2171,7 @@ otspot-core	simplex::dual_advanced::phase1::tests::big_m_phase1_large_coeff_eq_g
 otspot-core	simplex::dual_advanced::phase1::tests::big_m_phase1_le_ge_range_feasible	active
 otspot-core	simplex::dual_advanced::phase1::tests::big_m_phase1_no_false_infeasible_when_blandmode_triggers	active
 otspot-core	simplex::dual_advanced::phase1::tests::big_m_phase1_unbounded_with_positive_art_declares_infeasible	active
+otspot-core	simplex::dual_advanced::phase1::tests::both_two_phase_pipelines_keep_the_verified_factor	active
 otspot-core	simplex::dual_advanced::phase1::tests::crash_disabled_option_collapses_to_identity	active
 otspot-core	simplex::dual_advanced::phase1::tests::crash_handles_beale_degenerate_eq	active
 otspot-core	simplex::dual_advanced::phase1::tests::crash_lu_failure_falls_back_to_identity	active
@@ -2284,6 +2290,7 @@ otspot-core	simplex::entry::tests::tolerance_does_not_override_internal_simplex_
 otspot-core	simplex::entry::tests::zero_constraint_bound_only_lp_uses_correct_bound_direction	active
 otspot-core	simplex::entry::tests::zero_cost_empty_constraint_lp_lands_on_feasible_bound	active
 otspot-core	simplex::entry::tests::zero_variable_rows_respect_constraint_type	active
+otspot-core	simplex::phase_basis::tests::phase_reuse_requires_an_exact_fresh_ordered_basis	active
 otspot-core	simplex::pricing::tests::bland_leaving_uses_smallest_column_index	active
 otspot-core	simplex::pricing::tests::devex_entering_weight_penalized_when_leaving_large	active
 otspot-core	simplex::pricing::tests::devex_leaving_weight_uses_pivot_squared	active
@@ -2329,6 +2336,7 @@ otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::no_eligib
 otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::phase1_artificial_outside_tie_band_is_noop	active
 otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::phase1_prefers_artificial_within_tie_band	active
 otspot-core	simplex::primal::ratio_test::ratio_test_feasibility_tests::picks_largest_pivot_within_window	active
+otspot-core	simplex::standard_form::direct_csc_preserves_free_split_signs_and_appends_bounds_in_order	active
 otspot-core	simplex::standard_form::local_iteration_reservation_never_bills_a_refused_pivot	active
 otspot-core	simplex::tests::b2_obj_progress_reset_fires_on_improving_objective	active
 otspot-core	simplex::tests::batch_pivot_out_cleans_uncommitted_matched_rows_sequentially	active

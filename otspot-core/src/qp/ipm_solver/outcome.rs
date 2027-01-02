@@ -164,6 +164,18 @@ pub struct ProblemView<'a> {
 }
 
 impl<'a> ProblemView<'a> {
+    pub(crate) fn from_lp(problem: &'a crate::problem::LpProblem, zero_q: &'a CscMatrix) -> Self {
+        Self {
+            q: zero_q,
+            a: &problem.a,
+            c: &problem.c,
+            b: &problem.b,
+            bounds: &problem.bounds,
+            constraint_types: &problem.constraint_types,
+            eliminated_cols: &[],
+        }
+    }
+
     /// presolve 情報なしで構築する (IPM internal / tests)。eliminated_cols = `&[]`。
     pub fn from_problem(problem: &'a crate::qp::problem::QpProblem) -> Self {
         Self {

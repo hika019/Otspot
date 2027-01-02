@@ -11,6 +11,7 @@ use super::ratio_test::select_leaving_feasibility_preserving;
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
 use crate::qp::certificate::LP_CERT_TOL;
+use crate::simplex::phase_basis::PhaseInput;
 use crate::tolerances::{PIVOT_STABILITY_THRESHOLD, PIVOT_TOL};
 use otspot_num::sparse::{CscMatrix, SparseVec};
 #[cfg(test)]
@@ -151,8 +152,8 @@ const STEP_BAIL_RATIO: usize = 10;
 /// `cleanup_target_df` restores the best certificate seen and returns once the
 /// target is met; ordinary simplex callers pass `None`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn revised_simplex_core<P: PricingStrategy>(
-    a: &CscMatrix,
+pub(crate) fn revised_simplex_core<'m, P: PricingStrategy>(
+    input: impl PhaseInput<'m>,
     x_b: &mut [f64],
     c: &[f64],
     b_rhs: &[f64],
@@ -169,7 +170,10 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
     cleanup_target_df: Option<f64>,
 ) -> SimplexOutcome {
     let max_iter = usize::MAX; // timeout is the real guard
-    let mut basis_mgr = match LuBasis::new_with_options(a, basis, options) {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a = phase.matrix;
+    let basis_mgr = match phase.fresh(basis, options) {
         Ok(bm) => bm,
         Err(otspot_num::SolverError::SingularBasis { .. }) => {
             return SimplexOutcome::SingularBasis;
@@ -264,7 +268,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
         compute_reduced_costs_into(
             a,
             c,
-            &mut basis_mgr,
+            basis_mgr,
             &is_basic,
             n_price,
             basis,
@@ -407,18 +411,9 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
 
         let entering_col = match pricing.select_entering(&rc_vec, n_price) {
             None => {
-                // Optimal (dual-feasible). Verify primal feasibility on a fresh
-                // exact x_b = B⁻¹b: a leaving row in the [−primal_tol, 0) band can
-                // leave the basis slightly infeasible. If a basic variable is still
-                // below −primal_tol (Phase II only), the declared optimum is not a
-                // true feasible vertex — return an honest Timeout incumbent rather
-                // than a false-Optimal. Phase I feasibility is reconciled by its
-                // caller.
-                // Duplicate-factorization skip (issue 140, mirrors
-                // `dual_common::mint_optimal_after_fresh_reverify`): with an
-                // empty eta file the live LU already is the exact
-                // factorization of `basis`, so the FTRAN below runs on a
-                // clean factorization without the redundant re-factorization.
+                // Even a dual-feasible basis can have a negative basic value
+                // after tolerated pivot drift. Verify against B⁻¹b using the exact
+                // ordered basis. Its fresh LU remains available to the caller.
                 if options.cancel_requested() {
                     return SimplexOutcome::Timeout(basic_obj(c, basis, x_b));
                 }
@@ -461,7 +456,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             .iter()
             .cloned()
             .fold(0.0f64, |acc, v| acc.max(v.abs()));
-        ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut d_dense);
+        ftran_column_into(basis_mgr, col_rows, col_vals, &mut d_dense);
 
         // Refactor on FTRAN corruption: |d|_∞ > 1e12 · |a_q|_∞ or inf/NaN
         // signals eta-accumulated blow-up; reset and recompute d.
@@ -491,7 +486,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                             b_rhs,
                             &basis_snapshot,
                             &mut is_basic,
-                            &mut basis_mgr,
+                            basis_mgr,
                             options,
                         ) {
                             Ok(()) => {}
@@ -514,7 +509,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                         return SimplexOutcome::Timeout(obj);
                     }
                 }
-                ftran_column_into(&mut basis_mgr, col_rows, col_vals, &mut d_dense);
+                ftran_column_into(basis_mgr, col_rows, col_vals, &mut d_dense);
                 basis_snapshot.copy_from_slice(basis);
             }
         }
@@ -599,7 +594,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
             t.note_pivot(step.abs(), step_zero_threshold);
         }
 
-        pricing.update_weights(&basis_mgr, entering_col, leaving_col, leaving_row, d);
+        pricing.update_weights(basis_mgr, entering_col, leaving_col, leaving_row, d);
 
         is_basic[leaving_col] = false;
         is_basic[entering_col] = true;
@@ -675,7 +670,7 @@ pub(crate) fn revised_simplex_core<P: PricingStrategy>(
                     b_rhs,
                     &basis_snapshot,
                     &mut is_basic,
-                    &mut basis_mgr,
+                    basis_mgr,
                     options,
                 ) {
                     Ok(()) => {}

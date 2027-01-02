@@ -3,8 +3,7 @@
 //! 変数–制約の所属関係を作る変数ハイパーグラフが非連結のとき、LP を成分ごとの
 //! 副 LP に分解し、逐次求解して結果を結合する。実行可能集合は成分の直積なので
 //! status / 目的値の結合は数学的に厳密 ([`join_components`] の結合規則表参照)。
-//! 副問題は既存入口 (presolve を含むフルパイプライン) を再帰で通り、副問題は
-//! 連結なので次の検出で必ず単一成分となり再帰は自然に停止する。
+//! 連結成分の副問題では分割検出を繰り返さず、前処理と解法選択を個別に行う。
 //!
 //! コスト: 検出 O(nnz + m + n)、副問題再構築 O(nnz)。単一成分のときも検出の
 //! O(nnz) は発生し、それ以外は従来経路と同一 (分割 overhead は発火時にも
@@ -61,20 +60,20 @@ impl SubLp {
     }
 }
 
-/// 分割済み入口。分割不发火 (単一成分・ガード発動・副構築失敗) は
-/// `simplex::solve_with` をそのまま通すので従来挙動と完全一致。
-/// `honor_user_no_presolve` は `solve_lp_with` (LP 直入口) 専用フラグ:
-/// sensitivity 規約が `presolve=false` を標準形 basis 取得の合図に使うため、
-/// 直入口では presolve=false の要求があれば分割しない。転送入口
-/// (`solve_lp_forwarded_from_qp`) は false を渡す: 内部パイプライン
-/// (`qp::lp_dispatch`) は自前の presolve 後や backend 呼び出しで常に
-/// `presolve` を落とするため、転送経路でフラグを見ると全 QPS LP が
-/// 誤って非発火になる (lp_dispatch の no_presolve 変換は basis 契約でなく
-/// 段分工順の内部表現。実測 fome21 で bail=presolve_off を確認済)。
+/// A direct no-presolve solve must retain the original basis for sensitivity.
+/// QP forwarding disables presolve internally and may still need to split.
+/// An unchanged matrix already examined upstream requires no second scan.
+#[derive(Clone, Copy)]
+pub(crate) enum SplitPolicy {
+    Direct,
+    Forwarded,
+    Checked,
+}
+
 pub(crate) fn solve_with_split(
     problem: &LpProblem,
     options: &SolverOptions,
-    honor_user_no_presolve: bool,
+    policy: SplitPolicy,
 ) -> SolverResult {
     // 求解オプション検証は本来 simplex::solve_with (simplex/entry.rs) が行うが、
     // 分割経路は行なし成分のみ (閉形式) のとき simplex を通らないため、ここで
@@ -94,17 +93,30 @@ pub(crate) fn solve_with_split(
             ..Default::default()
         };
     }
-    let Some(components) = split_plan(problem, options, honor_user_no_presolve) else {
+    if matches!(policy, SplitPolicy::Checked) {
         return solve_component(problem, options);
-    };
+    }
+    solve_partition(
+        problem,
+        options,
+        matches!(policy, SplitPolicy::Direct),
+        solve_component,
+    )
+    .unwrap_or_else(|| solve_component(problem, options))
+}
+
+/// Components retain the parent's deadline and share its work budget.
+fn solve_partition(
+    problem: &LpProblem,
+    options: &SolverOptions,
+    honor_user_no_presolve: bool,
+    solve: impl Fn(&LpProblem, &SolverOptions) -> SolverResult,
+) -> Option<SolverResult> {
+    let components = split_plan(problem, options, honor_user_no_presolve)?;
     let mut row_local = vec![usize::MAX; problem.num_constraints];
     let mut subs: Vec<SubLp> = Vec::with_capacity(components.len());
     for comp in &components {
-        let Some(sub) = build_sub_lp(problem, comp, &mut row_local) else {
-            // 副問題構築に失敗したら全体求解へ退避 (分割は最適化であり意味を変えない)。
-            return solve_component(problem, options);
-        };
-        subs.push(sub);
+        subs.push(build_sub_lp(problem, comp, &mut row_local)?);
     }
     let k = subs.len();
     let mut results: Vec<SolverResult> = Vec::with_capacity(k);
@@ -112,13 +124,13 @@ pub(crate) fn solve_with_split(
         if let Some(status) = options.stop_status() {
             let mut r = no_claim_result(status, f64::INFINITY, k, &results);
             r.stats.deadline_triggered = r.status == SolveStatus::Timeout;
-            return r;
+            return Some(r);
         }
         let result = match sub {
             SubLp::Box { cols } => solve_box_component(problem, cols),
             SubLp::Lp {
                 problem: sub_lp, ..
-            } => solve_with_split(sub_lp, options, false),
+            } => solve(sub_lp, options),
         };
         let decided_infeasible = result.status == SolveStatus::Infeasible;
         results.push(result);
@@ -127,7 +139,7 @@ pub(crate) fn solve_with_split(
             break;
         }
     }
-    join_components(problem, k, &subs, results)
+    Some(join_components(problem, k, &subs, results))
 }
 
 // Each simplex call records LU refusals locally. A sibling's refusal
@@ -164,78 +176,22 @@ fn solve_component(problem: &LpProblem, options: &SolverOptions) -> SolverResult
     result
 }
 
-/// QP 転送経路 (`qp::lp_dispatch::solve_as_lp`) 用の分割入口。
-///
-/// 単一成分・ガード発動・副構築失敗は `None` を返し、呼び出し側は通常の
-/// 非分割経路 (従来挙動と完全一致) へ進む。オプション検証は唯一の呼び出し元
-/// `solve_qp_with` (qp/mod.rs) が dispatch 前に実施済みなため、本入口では
-/// 繰り返さない (LP 直入口側の検証は `solve_with_split` が担う)。成分は
-/// `recurse` (呼び出し側の
-/// `solve_as_lp` そのもの) で解くため、成分ごとに同関数の分割検出・
-/// presolve・LP/IPM ルート選択が再適用される (副問題は連結なので検出は
-/// 2 回目以降不发火で、再帰は自然に停止する)。
-///
-/// `obj_offset` 規約: 副問題の offset は 0 (`LpProblem::new_general` は
-/// offset を受け付けない) で成分目的値は raw。結合後に元 `QpProblem.obj_offset`
-/// を [`crate::qp::lp_dispatch::add_qp_obj_offset`] で 1 回だけ加算する
-/// (lp.rs 直入口 = `solve_with_split` の内側で split し外側で 1 回加算、と
-/// 同一規約)。ルートスタンプは転送経路の `LpForwardedFromQp` に揃える
-/// (結合結果は新規構築なので `join_stats` が route を引き継がないため)。
+/// 分割を LP-IPM の選択より先に行う。副問題の目的定数はゼロで、結合後に一度加算する。
 pub(crate) fn solve_as_lp_via_split(
     problem: &crate::qp::QpProblem,
     options: &SolverOptions,
     lp: &LpProblem,
-    recurse: fn(&crate::qp::QpProblem, &SolverOptions) -> SolverResult,
+    solve: impl Fn(&LpProblem, &SolverOptions) -> SolverResult,
 ) -> Option<SolverResult> {
-    let components = split_plan(lp, options, true)?;
-    let mut row_local = vec![usize::MAX; lp.num_constraints];
-    let mut subs: Vec<SubLp> = Vec::with_capacity(components.len());
-    for comp in &components {
-        // 構築失敗は全体求解 (非分割経路) へ退避 — 分割は最適化であり意味を変えない。
-        subs.push(build_sub_lp(lp, comp, &mut row_local)?);
-    }
-    let k = subs.len();
-    let mut results: Vec<SolverResult> = Vec::with_capacity(k);
-    for sub in &subs {
-        if let Some(status) = options.stop_status() {
-            let mut r = no_claim_result(status, f64::INFINITY, k, &results);
-            r.stats.deadline_triggered = r.status == SolveStatus::Timeout;
-            return Some(r);
-        }
-        let result = match sub {
-            SubLp::Box { cols } => solve_box_component(lp, cols),
-            SubLp::Lp {
-                problem: sub_lp, ..
-            } => {
-                let sub_qp = sub_lp_as_zero_q(sub_lp)?;
-                recurse(&sub_qp, options)
-            }
-        };
-        let decided_infeasible = result.status == SolveStatus::Infeasible;
-        results.push(result);
-        if decided_infeasible {
-            break;
-        }
-    }
-    let mut joined = join_components(lp, k, &subs, results);
+    let mut joined = solve_partition(lp, options, true, solve)?;
     crate::qp::lp_dispatch::add_qp_obj_offset(&mut joined, problem.obj_offset);
     joined.stats.route = crate::problem::SolveRoute::LpForwardedFromQp;
     Some(joined)
 }
 
-/// 副 LpProblem を Q=0 の QpProblem へ変換する (`lp_dispatch` の Q 変換と同型)。
-/// 変換失敗 (次元不整合 — 構築済み副問題では起きない想定) は None で全体退避。
-fn sub_lp_as_zero_q(sub_lp: &LpProblem) -> Option<crate::qp::QpProblem> {
-    let q = CscMatrix::new(sub_lp.num_vars, sub_lp.num_vars);
-    crate::qp::QpProblem::new(
-        q,
-        sub_lp.c.clone(),
-        (*sub_lp.a).clone(),
-        sub_lp.b.clone(),
-        sub_lp.bounds.clone(),
-        sub_lp.constraint_types.clone(),
-    )
-    .ok()
+#[cfg(test)]
+thread_local! {
+    static PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// 変数ハイパーグラフの連結成分を union-find で検出する (O(nnz + m + n))。
@@ -258,7 +214,7 @@ fn split_plan(
     // (`sensitivity` モジュール doc / `compute_sensitivity` の basis 欠落条件)
     // なので分割しない。転送入口は内部パイプライン (`qp::lp_dispatch`) が
     // 段分工順上常に presolve を落とすため、ここではフラグを見ない
-    // (`honor_user_no_presolve` の doc 参照)。
+    // (`SplitPolicy` 参照)。
     if honor_user_no_presolve && !options.presolve {
         return None;
     }
@@ -266,6 +222,8 @@ fn split_plan(
     if n == 0 {
         return None;
     }
+    #[cfg(test)]
+    PARTITIONS.set(PARTITIONS.get() + 1);
     let mut uf = UnionFind::new(n);
     // 各行の最初の support 列 (usize::MAX = support 空)。同一行の support 同士を union。
     let mut row_anchor = vec![usize::MAX; problem.num_constraints];
@@ -483,18 +441,12 @@ fn join_components(
     if has_unclean(&results) {
         return worst_unclean_result(k, &results);
     }
-    if results.iter().all(|r| r.status == SolveStatus::Optimal) {
-        return point_join(problem, k, subs, &results, SolveStatus::Optimal);
-    }
-    if results.iter().all(|r| {
-        matches!(
-            r.status,
-            SolveStatus::Optimal | SolveStatus::SuboptimalSolution
-        )
-    }) {
-        return point_join(problem, k, subs, &results, SolveStatus::SuboptimalSolution);
-    }
-    worst_unclean_result(k, &results)
+    let status = if results.iter().all(|r| r.status == SolveStatus::Optimal) {
+        SolveStatus::Optimal
+    } else {
+        SolveStatus::SuboptimalSolution
+    };
+    point_join(problem, k, subs, &results, status)
 }
 
 fn point_join(
@@ -590,7 +542,10 @@ fn hard_unclean_rank(status: &SolveStatus) -> Option<u8> {
         SolveStatus::Stalled => Some(3),
         SolveStatus::MaxIterations => Some(2),
         SolveStatus::FeasiblePoint => Some(1),
-        _ => None,
+        SolveStatus::Optimal
+        | SolveStatus::SuboptimalSolution
+        | SolveStatus::Infeasible
+        | SolveStatus::Unbounded => None,
     }
 }
 
@@ -665,6 +620,45 @@ impl UnionFind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_constraints_do_not_repartition_components() {
+        use crate::problem::ConstraintType;
+        let a = CscMatrix::from_triplets(&[0, 1], &[0, 1], &[1.0, 1.0], 2, 2).unwrap();
+        let lp = LpProblem::new_general(
+            vec![2.0, 3.0],
+            a.clone(),
+            vec![1.0, 2.0],
+            vec![ConstraintType::Ge; 2],
+            vec![(0.0, f64::INFINITY); 2],
+            None,
+        )
+        .unwrap();
+        let qp = crate::qp::QpProblem::new(
+            CscMatrix::new(2, 2),
+            lp.c.clone(),
+            a,
+            lp.b.clone(),
+            lp.bounds.clone(),
+            lp.constraint_types.clone(),
+        )
+        .unwrap();
+        let mut counts = Vec::new();
+        for forwarded in [false, true] {
+            super::PARTITIONS.set(0);
+            let opts = SolverOptions::default();
+            let result = if forwarded {
+                crate::qp::lp_dispatch::solve_as_lp(&qp, &opts)
+            } else {
+                crate::lp::solve_lp_with(&lp, &opts)
+            };
+            assert_eq!(result.stats.lp_split_components, 2);
+            assert_eq!(result.status, SolveStatus::Optimal);
+            assert_eq!(result.objective, 8.0);
+            counts.push(super::PARTITIONS.get());
+        }
+        assert_eq!(counts, [1, 1]);
+    }
+
     use super::*;
 
     const INF: f64 = f64::INFINITY;

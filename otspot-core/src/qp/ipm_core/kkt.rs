@@ -39,8 +39,16 @@ pub(crate) fn norm_inf(v: &[f64]) -> f64 {
 pub(crate) fn build_extended_constraints(
     problem: &QpProblem,
 ) -> (CscMatrix, Vec<f64>, usize, usize, usize, Vec<bool>) {
-    let n = problem.num_vars;
-    let m = problem.num_constraints;
+    extended_constraints(&crate::qp::ipm_solver::outcome::ProblemView::from_problem(
+        problem,
+    ))
+}
+
+pub(super) fn extended_constraints(
+    problem: &crate::qp::ipm_solver::outcome::ProblemView<'_>,
+) -> (CscMatrix, Vec<f64>, usize, usize, usize, Vec<bool>) {
+    let n = problem.c.len();
+    let m = problem.b.len();
 
     let n_lb: usize = problem
         .bounds

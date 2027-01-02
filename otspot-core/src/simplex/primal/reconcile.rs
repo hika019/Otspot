@@ -5,6 +5,7 @@ use super::StandardForm;
 use crate::basis::{BasisManager, LuBasis};
 use crate::options::SolverOptions;
 use crate::problem::{ConstraintType, LpProblem};
+use crate::simplex::phase_basis::{PhaseBasis, PhaseInput};
 use crate::tolerances::{feas_rel_tol, PIVOT_STABILITY_THRESHOLD, PIVOT_TOL};
 use otspot_num::sparse::{CscMatrix, SparseVec};
 #[cfg(test)]
@@ -33,7 +34,7 @@ pub(super) fn diagonal_point(a: &CscMatrix, basis: &[usize], b: &[f64], out: &mu
 
 /// Crash basis: cover artificial rows with structural columns to reduce Phase I pivots.
 ///
-/// Returns `Some((crash_basis, x_b))` on success, `None` if the crash is no better
+/// Returns `Some((crash_basis, x_b, factor))` on success, `None` if the crash is no better
 /// than a cold start or the basis is singular. Returns `None` in the following cases:
 /// 1. Crash result equals `cold_basis` (no structural coverage gained)
 /// 2. LU factorization fails (crashed basis singular)
@@ -49,7 +50,7 @@ pub(super) fn try_apply_crash(
     b_scaled: &[f64],
     options: &SolverOptions,
     cold_basis: &[usize],
-) -> Option<(Vec<usize>, Vec<f64>)> {
+) -> Option<(Vec<usize>, Vec<f64>, Option<LuBasis>)> {
     use super::super::crash;
 
     // Reconstruct needs_artificial from `cold_basis[i] >= n_total`.
@@ -77,6 +78,7 @@ pub(super) fn try_apply_crash(
     // partial revert loop: 負 x_b の crashed 行を artif に戻す。
     // 復元不能な行 (= 元 cold basis に artif 候補が無い ub/slack 行) で負成分が
     // 出た場合は crash 全体を放棄 (Phase I/II が x_B >= 0 不変式を回復できないため)。
+    let mut accepted_factor = None;
     let mut x_b = vec![0.0_f64; m];
     let mut crashed_count = num_art_in - num_art_out;
     for round in 0..=CRASH_REVERT_MAX_ROUNDS {
@@ -107,6 +109,7 @@ pub(super) fn try_apply_crash(
             }
         }
         if reverts == 0 {
+            accepted_factor = Some(basis_mgr);
             break;
         }
         crashed_count = crashed_count.saturating_sub(reverts);
@@ -118,7 +121,7 @@ pub(super) fn try_apply_crash(
         }
     }
 
-    Some((basis, x_b))
+    Some((basis, x_b, accepted_factor))
 }
 
 /// Defense-in-depth feasibility check.  Per constraint, compare violation to
@@ -217,9 +220,7 @@ fn pivot_out_sequential(
             let (rows, vals) = a_ext.column(j);
             let mut d_ij = 0.0_f64;
             for (k, &row) in rows.iter().enumerate() {
-                if row < m {
-                    d_ij += z_dense[row] * vals[k];
-                }
+                d_ij += z_dense[row] * vals[k];
             }
             let abs_d = d_ij.abs();
             if abs_d > best_abs {
@@ -250,35 +251,31 @@ fn pivot_out_sequential(
     }
 }
 
-pub(crate) fn pivot_out_degenerate_artificials(
-    a_ext: &CscMatrix,
+pub(crate) fn pivot_out_degenerate_artificials<'a>(
+    input: impl PhaseInput<'a>,
     basis: &mut [usize],
     x_b: &[f64],
     sf: &StandardForm,
     options: &SolverOptions,
-) {
+) -> bool {
+    let mut input = input.phases();
+    let phase = input.as_mut();
+    let a_ext = phase.matrix;
     let m = basis.len();
 
-    // Fast pre-check: skip entirely when Phase I already removed all artificials.
-    if !basis
-        .iter()
-        .zip(x_b.iter())
-        .any(|(&col, &val)| col >= sf.n_total && val.abs() < PIVOT_TOL)
-    {
+    let degen_rows: Vec<usize> = (0..m)
+        .filter(|&i| basis[i] >= sf.n_total && x_b[i].abs() < PIVOT_TOL)
+        .collect();
+    if degen_rows.is_empty() {
         #[cfg(test)]
         super::PIVOT_CLEAN_EARLY_EXIT_COUNT.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
 
     #[cfg(test)]
     super::PIVOT_CLEAN_CLEANUP_RAN_COUNT.fetch_add(1, Ordering::Relaxed);
 
     let basis_before = basis.to_vec();
-
-    // Collect rows that have a degenerate artificial (basis[i] >= n_total, x_b[i] ≈ 0).
-    let degen_rows: Vec<usize> = (0..m)
-        .filter(|&i| basis[i] >= sf.n_total && x_b[i].abs() < PIVOT_TOL)
-        .collect();
 
     // Build is_basic mask for the current basis.
     let mut is_basic = vec![false; a_ext.ncols()];
@@ -288,33 +285,30 @@ pub(crate) fn pivot_out_degenerate_artificials(
 
     // Build per-row candidate lists in one O(nnz) pass through structural columns.
     // Each entry is (|A[r,j]|, j) for non-basic j < sf.n_total with |A[r,j]| >= PIVOT_TOL.
-    let mut row_candidates: Vec<Vec<(f64, usize)>> = vec![Vec::new(); m];
-    for j in 0..sf.n_total {
-        if is_basic[j] {
+    let mut candidate_slot = vec![None; m];
+    for (idx, &row) in degen_rows.iter().enumerate() {
+        candidate_slot[row] = Some(idx);
+    }
+    let mut row_candidates = vec![Vec::new(); degen_rows.len()];
+    for (j, &basic) in is_basic[..sf.n_total].iter().enumerate() {
+        if basic {
             continue;
         }
         let (rows, vals) = a_ext.column(j);
-        for (k, &row) in rows.iter().enumerate() {
-            if row < m {
-                let abs_v = vals[k].abs();
-                if abs_v >= PIVOT_TOL {
-                    row_candidates[row].push((abs_v, j));
+        for (&row, &value) in rows.iter().zip(vals) {
+            if let Some(slot) = candidate_slot[row] {
+                if value.abs() >= PIVOT_TOL {
+                    row_candidates[slot].push((value.abs(), j));
                 }
             }
         }
     }
-    // Sort each row's candidates descending by |A[r,j]| for numerical stability.
-    for cands in row_candidates.iter_mut() {
-        cands.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    }
-
-    // Greedy assignment: each degenerate row claims the largest-|A| unclaimed column.
-    // `claimed` tracks columns already in the basis or already assigned this round.
     let mut claimed = is_basic.clone();
     let mut matches: Vec<(usize, usize)> = Vec::with_capacity(degen_rows.len());
     let mut unmatched_rows: Vec<usize> = Vec::new();
-    for &r in &degen_rows {
-        match row_candidates[r].iter().find(|(_, j)| !claimed[*j]) {
+    for (&r, candidates) in degen_rows.iter().zip(&mut row_candidates) {
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        match candidates.iter().find(|(_, j)| !claimed[*j]) {
             Some(&(_, j)) => {
                 claimed[j] = true;
                 matches.push((r, j));
@@ -325,14 +319,14 @@ pub(crate) fn pivot_out_degenerate_artificials(
 
     if matches.is_empty() {
         // Nothing the batch can do: run sequential for all degenerate rows.
-        if let Ok(mut basis_mgr) = LuBasis::new_with_options(a_ext, basis, options) {
+        if let Ok(basis_mgr) = phase.fresh(basis, options) {
             pivot_out_sequential(
                 a_ext,
                 basis,
                 sf,
                 options,
                 &degen_rows,
-                &mut basis_mgr,
+                basis_mgr,
                 &mut is_basic,
             );
         }
@@ -342,8 +336,7 @@ pub(crate) fn pivot_out_degenerate_artificials(
         // Build B_before now for two purposes:
         //  1. Post-batch FTRAN stability check (non-singular ≠ well-conditioned).
         //  2. Sequential fallback if the stability check fails.
-        let mut b_before_opt: Option<LuBasis> =
-            LuBasis::new_with_options(a_ext, &basis_before, options).ok();
+        let mut b_before_opt = phase.fresh(&basis_before, options).ok();
 
         // Multi-level batch: each iteration commits as many matches as possible via a
         // single LU, then recurses on the remainder.  For rank-saturated LPs the second
@@ -354,6 +347,7 @@ pub(crate) fn pivot_out_degenerate_artificials(
         //  2. If singular: binary-search for the maximum non-singular prefix (O(log N) LU calls).
         //  3. Apply the committed prefix to `basis` and advance the offset.
         //  4. If committed == 0: rank saturated; stop (remaining rows have no valid pivot).
+        let mut accepted_factor = None;
         let mut match_offset = 0usize;
         'batch: loop {
             let slice = &matches[match_offset..];
@@ -370,7 +364,9 @@ pub(crate) fn pivot_out_degenerate_artificials(
             #[cfg(test)]
             super::PIVOT_OUT_BATCH_LU_COUNT.with(|c| c.set(c.get() + 1));
 
-            let committed = if LuBasis::new_with_options(a_ext, &trial_basis, options).is_ok() {
+            let committed = if let Ok(lu) = LuBasis::new_with_options(a_ext, &trial_basis, options)
+            {
+                accepted_factor = Some(lu);
                 // Full slice is non-singular: commit all.
                 slice.len()
             } else {
@@ -437,9 +433,7 @@ pub(crate) fn pivot_out_degenerate_artificials(
                 col_dense.iter_mut().for_each(|v| *v = 0.0);
                 let (rows, vals) = a_ext.column(j);
                 for (p, &row) in rows.iter().enumerate() {
-                    if row < m {
-                        col_dense[row] = vals[p];
-                    }
+                    col_dense[row] = vals[p];
                 }
                 b_lu.ftran_dense(&mut col_dense);
                 let max_abs = col_dense.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
@@ -453,88 +447,53 @@ pub(crate) fn pivot_out_degenerate_artificials(
         };
 
         if !batch_stable {
+            drop(accepted_factor);
             // Ill-conditioned batch: revert and run sequential for all degenerate rows
             // using B_before (already factorized above, reused here).
             basis.copy_from_slice(&basis_before);
             #[cfg(test)]
             super::PIVOT_OUT_SEQUENTIAL_FALLBACK_COUNT.with(|c| c.set(c.get() + 1));
-            if let Some(mut b_lu) = b_before_opt {
-                let mut seq_is_basic = vec![false; a_ext.ncols()];
-                for &col in basis.iter() {
-                    seq_is_basic[col] = true;
-                }
-                pivot_out_sequential(
-                    a_ext,
-                    basis,
-                    sf,
-                    options,
-                    &degen_rows,
-                    &mut b_lu,
-                    &mut seq_is_basic,
-                );
+            if let Some(b_lu) = b_before_opt {
+                pivot_out_sequential(a_ext, basis, sf, options, &degen_rows, b_lu, &mut is_basic);
             }
         } else {
-            // Batch stable. Run sequential BTRAN for residual rows that the batch could not
-            // commit, then for greedy-unmatched rows.
-            //
-            // `uncommitted_rows`: rows where greedy found a raw-A candidate but the multi-level
-            // batch left them uncommitted. match_offset > 0: some rows committed, remainder
-            // rank-saturated in raw-A space. match_offset == 0: all greedy matches failed the
-            // batch LU (e.g. a single candidate column already coplanar with the basis); the
-            // batch_stable short-circuit applies and sequential BTRAN is attempted for all.
-            // `unmatched_rows`: greedy found no candidate; sequential BTRAN is the only option.
-            let uncommitted_rows: Vec<usize> = if match_offset > 0 {
-                // Some rows were committed by the batch; the remainder are rank-saturated
-                // in raw-A space. Sequential BTRAN uses B⁻¹aⱼ strength and may succeed.
-                #[cfg(test)]
-                super::PIVOT_OUT_UNCOMMITTED_SEQUENTIAL_COUNT
-                    .with(|c| c.set(c.get() + matches[match_offset..].len()));
-                matches[match_offset..].iter().map(|&(r, _)| r).collect()
-            } else {
-                // match_offset == 0: no rows committed by the batch (batch_stable
-                // short-circuits). All greedy matches failed as a group (single-element
-                // slices fail immediately when the candidate column is coplanar with the
-                // existing basis). Sequential BTRAN attempts each row individually;
-                // it will find no pivot in a fully rank-saturated subspace, but the
-                // attempt is correct for partially-degenerate edge cases.
-                #[cfg(test)]
-                super::PIVOT_OUT_UNCOMMITTED_SEQUENTIAL_COUNT
-                    .with(|c| c.set(c.get() + matches.len()));
-                matches.iter().map(|&(r, _)| r).collect()
-            };
-            let has_residual = !unmatched_rows.is_empty() || !uncommitted_rows.is_empty();
-            if has_residual {
-                if let Ok(mut basis_mgr) = LuBasis::new_with_options(a_ext, basis, options) {
-                    let mut seq_is_basic = vec![false; a_ext.ncols()];
+            if accepted_factor.is_some() {
+                phase.factor = accepted_factor;
+            }
+            let remaining = &matches[match_offset..];
+            #[cfg(test)]
+            super::PIVOT_OUT_UNCOMMITTED_SEQUENTIAL_COUNT
+                .with(|c| c.set(c.get() + remaining.len()));
+            let combined_rows: Vec<_> = remaining
+                .iter()
+                .map(|&(row, _)| row)
+                .chain(unmatched_rows)
+                .collect();
+            if !combined_rows.is_empty() {
+                if let Ok(basis_mgr) = phase.fresh(basis, options) {
+                    is_basic.fill(false);
                     for &col in basis.iter() {
-                        seq_is_basic[col] = true;
+                        is_basic[col] = true;
                     }
-                    // Combine both residual groups into a single sequential call.
-                    let combined_rows: Vec<usize> = uncommitted_rows
-                        .iter()
-                        .chain(unmatched_rows.iter())
-                        .copied()
-                        .collect();
-                    if !combined_rows.is_empty() {
-                        pivot_out_sequential(
-                            a_ext,
-                            basis,
-                            sf,
-                            options,
-                            &combined_rows,
-                            &mut basis_mgr,
-                            &mut seq_is_basic,
-                        );
-                    }
+                    pivot_out_sequential(
+                        a_ext,
+                        basis,
+                        sf,
+                        options,
+                        &combined_rows,
+                        basis_mgr,
+                        &mut is_basic,
+                    );
                 }
             }
         }
     }
 
     // Final guard: revert if the resulting basis cannot be factorized.
-    if LuBasis::new_with_options(a_ext, basis, options).is_err() {
+    if phase.fresh(basis, options).is_err() {
         basis.copy_from_slice(&basis_before);
     }
+    true
 }
 
 /// Recompute x_B = B^{-1} b and y = B^{-T} c_B from a fresh LU.
@@ -554,11 +513,11 @@ pub(crate) fn reconcile_final_basis_state(
         deadline,
         ..Default::default()
     };
-    reconcile_with_options(a, b, c, basis, x_b, y, &options)
+    reconcile_with_options(&mut PhaseBasis::new(a), b, c, basis, x_b, y, &options)
 }
 
 pub(crate) fn reconcile_with_options(
-    a: &CscMatrix,
+    phase: &mut PhaseBasis<'_>,
     b: &[f64],
     c: &[f64],
     basis: &[usize],
@@ -566,7 +525,19 @@ pub(crate) fn reconcile_with_options(
     y: &mut [f64],
     options: &SolverOptions,
 ) -> Result<(), otspot_num::SolverError> {
-    let mut basis_mgr = LuBasis::new_with_options(a, basis, options)?;
+    let basis_mgr = reconcile_point(phase, b, basis, x_b, options)?;
+    compute_dual_vars_into(c, basis_mgr, basis, y);
+    Ok(())
+}
+
+pub(super) fn reconcile_point<'a>(
+    phase: &'a mut PhaseBasis<'_>,
+    b: &[f64],
+    basis: &[usize],
+    x_b: &mut [f64],
+    options: &SolverOptions,
+) -> Result<&'a mut LuBasis, otspot_num::SolverError> {
+    let basis_mgr = phase.fresh(basis, options)?;
     x_b.copy_from_slice(b);
     basis_mgr.ftran_dense(x_b);
     for value in x_b.iter_mut() {
@@ -575,8 +546,7 @@ pub(crate) fn reconcile_with_options(
         }
     }
 
-    compute_dual_vars_into(c, &mut basis_mgr, basis, y);
-    Ok(())
+    Ok(basis_mgr)
 }
 
 /// Map the standard-form basic solution back to original variables, inverting
