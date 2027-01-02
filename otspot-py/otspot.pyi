@@ -8,7 +8,7 @@ the manifest against the built module, but not against this file).
 
 from __future__ import annotations
 
-from typing import NoReturn, overload
+from typing import NoReturn, Protocol, Sequence, overload
 
 __version__: str
 
@@ -302,6 +302,23 @@ class ModelResult:
     def has_global_optimality_proof(self) -> bool: ...
     def __getitem__(self, var: Variable) -> float: ...
 
+class _Array(Protocol):
+    def __array__(self) -> object: ...
+
+_Vector = Sequence[float] | _Array
+
+class _CSC(Protocol):
+    @property
+    def format(self) -> str: ...
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+    @property
+    def indptr(self) -> _Array: ...
+    @property
+    def indices(self) -> _Array: ...
+    @property
+    def data(self) -> _Array: ...
+
 class Model:
     """NOTE: not thread-safe for concurrent access to the *same* instance --
     PyO3 pyclasses use runtime borrow checking, so e.g. two threads calling
@@ -313,6 +330,18 @@ class Model:
     """
 
     def __init__(self, name: str) -> None: ...
+    @staticmethod
+    def from_csc(
+        c: _Vector,
+        a: _CSC,
+        row_lower: _Vector,
+        row_upper: _Vector,
+        *,
+        lb: _Vector | None = ...,
+        ub: _Vector | None = ...,
+        q: _CSC | None = ...,
+        name: str = ...,
+    ) -> tuple[Model, list[Variable]]: ...
     def add_var(self, name: str, lb: float, ub: float) -> Variable: ...
     def add_int_var(self, name: str, lb: float, ub: float) -> Variable: ...
     def add_binary_var(self, name: str) -> Variable: ...

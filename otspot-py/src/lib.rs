@@ -8,6 +8,7 @@
 //! the Python `tests/test_api_manifest.py` for the parity checks.
 
 mod constraint;
+mod csc;
 mod enums;
 mod errors;
 mod expr;
