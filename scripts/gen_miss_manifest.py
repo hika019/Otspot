@@ -53,7 +53,7 @@ def classify(status: str) -> str:
         return "unchecked_reference"
     if status in SKIP_STATUSES:
         return "skip_nonconvex"
-    if status == "TIMEOUT":
+    if status in ("TIMEOUT", "TIMEOUT_OVERRUN"):
         return "timeout"
     if status == "EXTERNAL_TIMEOUT":
         return "external_timeout"
@@ -82,7 +82,7 @@ def classify(status: str) -> str:
 # The format is: {:<20} {:>6} {:>6} {:>15} {:>10.3} {}
 _STATUS_PAT = (
     r"PASS(?::Infeasible|:Unbounded)?|CHECKED\[no_ref\]"
-    r"|TIMEOUT|EXTERNAL_TIMEOUT|MAXITER|ERROR|SKIP|PARSE_ERR"
+    r"|TIMEOUT|TIMEOUT_OVERRUN|EXTERNAL_TIMEOUT|MAXITER|ERROR|SKIP|PARSE_ERR"
     r"|NONCONVEX_LOCAL|NONCONVEX_GLOBAL|NONCONVEX|SUBOPTIMAL|STALLED|FEASIBLE_POINT"
     r"|NOT_SUPPORTED"
     r"|KKT_FAIL|OBJ_MISMATCH|PFEAS_FAIL|DFEAS_FAIL"

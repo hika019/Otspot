@@ -279,7 +279,7 @@ with open(baseline_csv) as f:
 # obj_err is {:.3}% — display resolution 0.001% = 1e-5 relative; "0.000%" means < 5e-6 relative
 KNOWN_STATUSES = {
     'PASS', 'CHECKED[no_ref]', 'PASS:Infeasible', 'PASS:Unbounded',
-    'TIMEOUT', 'MAXITER', 'ERROR', 'SKIP', 'PARSE_ERR',
+    'TIMEOUT', 'TIMEOUT_OVERRUN', 'MAXITER', 'ERROR', 'SKIP', 'PARSE_ERR',
     'NONCONVEX', 'NONCONVEX_LOCAL', 'NONCONVEX_GLOBAL', 'NOT_SUPPORTED',
     'SUBOPTIMAL', 'STALLED', 'FEASIBLE_POINT', 'KKT_FAIL', 'OBJ_MISMATCH',
     'PFEAS_FAIL', 'DFEAS_FAIL', 'FAIL', 'FAIL:NumericalError', 'FAIL:Unknown',
