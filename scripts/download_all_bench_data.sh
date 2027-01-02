@@ -418,10 +418,7 @@ smoke_one_suite() {
       smoke_qplib "data/$suite"
       ;;
     cblib_socp)
-      local file
-      for file in "data/$suite/"*.cbf; do
-        awk 'NF && $1 !~ /^#/ { ok=($1=="VER"); exit } END { exit !ok }' "$file" || return 1
-      done
+      python3 "$SCRIPT_DIR/lib/bench_header_smoke.py" --format cbf --dir "data/$suite"
       ;;
     miplib_small|miplib_2017)
       smoke_mps "data/$suite"
