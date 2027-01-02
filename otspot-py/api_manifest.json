@@ -27,6 +27,7 @@
   "methods": {
     "Model": [
       { "rust": "Model::new", "python": "Model.__init__" },
+      { "rust": "(otspot-py only) Model::new + add_var + add_constraint + minimize", "python": "Model.from_csc", "note": "Build a continuous LP or QP from CSC matrices and return the model and column-ordered variable handles." },
       { "rust": "Model::add_var", "python": "Model.add_var" },
       { "rust": "Model::add_int_var", "python": "Model.add_int_var" },
       { "rust": "Model::add_binary_var", "python": "Model.add_binary_var" },

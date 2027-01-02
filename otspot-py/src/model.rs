@@ -67,6 +67,26 @@ impl PyModel {
         PyModel(Model::new(name))
     }
 
+    /// Build a continuous model and return (model, variables in column order).
+    /// Minimize c @ x + 0.5 * x @ q @ x subject to row_lower <= a @ x <= row_upper
+    /// and lb <= x <= ub. Matrices are SciPy CSC, with q supplied in full.
+    /// Variables default to [0, +inf]. Inputs are copied.
+    #[staticmethod]
+    #[pyo3(signature = (c, a, row_lower, row_upper, *, lb=None, ub=None, q=None, name="csc"))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_csc(
+        c: &Bound<'_, PyAny>,
+        a: &Bound<'_, PyAny>,
+        row_lower: &Bound<'_, PyAny>,
+        row_upper: &Bound<'_, PyAny>,
+        lb: Option<&Bound<'_, PyAny>>,
+        ub: Option<&Bound<'_, PyAny>>,
+        q: Option<&Bound<'_, PyAny>>,
+        name: &str,
+    ) -> PyResult<(Self, Vec<PyVariable>)> {
+        crate::csc::build(c, a, row_lower, row_upper, lb, ub, q, name)
+    }
+
     /// Matches `Model::add_var`.
     fn add_var(&mut self, name: &str, lb: f64, ub: f64) -> PyVariable {
         PyVariable(self.0.add_var(name, lb, ub))

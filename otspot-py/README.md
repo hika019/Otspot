@@ -5,7 +5,7 @@ Simplex) and QP (Interior Point / Mehrotra predictor-corrector) — built with
 [PyO3](https://pyo3.rs)/[maturin](https://www.maturin.rs).
 
 The Python API mirrors the Rust `otspot_model` algebraic modeling API
-symbol-for-symbol (same class/method/enum-variant names); see
+and adds a Python-specific CSC constructor. See
 [`api_manifest.json`](./api_manifest.json) for the tracked Rust<->Python
 mapping and what is intentionally out of scope.
 
@@ -81,6 +81,48 @@ b = model.add_binary_var("b")
 z = model.add_int_var("z", 0.0, 10.0)
 ```
 
+### Building sparse LP and QP models
+
+With NumPy and SciPy installed, `Model.from_csc` builds a model in one call.
+It returns the model and a list of variables named `x0`, `x1`, … in column
+order. Use the handles to read results or add further constraints.
+
+```python
+import numpy as np
+from scipy.sparse import csc_matrix
+import otspot
+
+a = csc_matrix([[1, 1], [1, 0]])
+q = csc_matrix([[4, 1], [1, 2]])
+model, (x, y) = otspot.Model.from_csc(
+    np.array([-6, -5]), a,
+    row_lower=np.array([3, -np.inf]),
+    row_upper=np.array([3, 2]),
+    ub=np.array([5, 5]),
+    q=q,
+)
+result = model.solve()
+print(result[x], result[y])  # 1, 2
+```
+
+For `a` of shape `(m, n)`, the model minimizes `c @ x + 0.5 * x @ q @ x`
+subject to `row_lower <= a @ x <= row_upper` and `lb <= x <= ub`.
+
+- Omit `q` for an LP. Supply `a` and optional `q` as SciPy CSC matrices or
+  arrays. Supply the full `(n, n)` matrix for `q`. Each stored entry contributes
+  to the product as written. Duplicate entries are summed.
+- Use one-dimensional real arrays for the length-`m` row bounds, length-`n`
+  cost vector and optional variable bounds (defaults `lb=0`, `ub=+inf`).
+  Inputs are copied. Costs and matrix entries must be finite.
+- Set equal row bounds for an equality. A finite range produces two constraints
+  in lower, upper order. Use `-np.inf` and `np.inf` for missing bounds.
+  Fully unbounded rows are omitted. Dual and slack entries follow the
+  resulting constraint order.
+
+Run `python benchmarks/build_csc.py` with an installed release wheel to
+measure construction time for 5,000 variables and 5,000 rows. The script
+reports the median of three runs, excluding data generation and solving.
+
 ### `==`/`<=`/`>=` are not overloaded on `Variable`/`Expression`
 
 Unlike some other Python modeling libraries, `x <= 5.0` does **not** build a
@@ -138,7 +180,7 @@ silently. Give each thread (or process) its own `Model`.
 
 ```bash
 maturin develop
-pip install pytest
+pip install pytest numpy scipy
 pytest tests/
 ```
 

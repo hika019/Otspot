@@ -33,7 +33,12 @@ impl ScopedLdl {
         check_ldl_stop(deadline, Some(&ctx))?;
         let symbolic = analysis?;
         let par = DEFAULT_PAR;
-        let scratch = symbolic.factorize_numeric_ldlt_scratch::<f64>(par, Default::default());
+        let scratch = match symbolic.raw() {
+            SymbolicCholeskyRaw::Supernodal(_) => panels::scratch(mat.ncols),
+            SymbolicCholeskyRaw::Simplicial(_) => {
+                symbolic.factorize_numeric_ldlt_scratch::<f64>(par, Default::default())
+            }
+        };
         let solve = symbolic.solve_in_place_scratch::<f64>(1, par);
         let Some((peak, _)) = numeric_bytes(
             0,
@@ -48,15 +53,27 @@ impl ScopedLdl {
             Err(StopReason::MemoryBudgetExceeded) => return Ok(None),
             Err(_) => return Err(LdlError::DeadlineExceeded),
         };
-        let l_values = factorize_numeric_with_deadline_check(
-            &symbolic,
-            upper,
-            None,
-            par,
-            deadline,
-            scratch,
-            Some(&ctx),
-        )?;
+        let l_values = match symbolic.raw() {
+            SymbolicCholeskyRaw::Supernodal(plan) => panels::factorize(
+                plan,
+                upper,
+                LdltRegularization {
+                    dynamic_regularization_signs: None,
+                    dynamic_regularization_delta: LDLT_REG_DELTA,
+                    dynamic_regularization_epsilon: LDLT_REG_EPSILON,
+                },
+                &|| check_ldl_stop(deadline, Some(&ctx)).is_err(),
+            ),
+            SymbolicCholeskyRaw::Simplicial(_) => factorize_numeric_with_deadline_check(
+                &symbolic,
+                upper,
+                None,
+                par,
+                deadline,
+                scratch,
+                Some(&ctx),
+            ),
+        }?;
         let factor = LdlFactorization {
             symbolic,
             l_values,
