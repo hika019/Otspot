@@ -4,7 +4,10 @@
 //! to automatically select simplicial or supernodal factorization based on matrix structure.
 //! Banded/sparse matrices (LISWET etc.) → simplicial; dense fill (AUG2D etc.) → supernodal.
 
+#[cfg(test)]
+mod deadline_tests;
 mod fill;
+mod panels;
 mod scoped;
 pub use scoped::ScopedLdl;
 mod solve;
@@ -361,8 +364,15 @@ fn upper_tri_with_diag_shift(q_upper: &CscMatrix, shift: f64) -> CscMatrix {
 /// `Q=[[0,1],[1,0]]` のような零対角 indefinite を従来は ZeroPivot 経路で PSD 誤判定
 /// していたバグの根治。
 pub fn is_q_psd_by_cholesky(q: &CscMatrix) -> bool {
+    is_q_psd_by_cholesky_with_stop(q, || false).unwrap_or(false)
+}
+
+/// Returns `None` if the caller stopped the PSD probe. An incomplete factor
+/// gives no evidence of negative curvature.
+pub fn is_q_psd_by_cholesky_with_stop(q: &CscMatrix, stop: impl Fn() -> bool) -> Option<bool> {
     PSD_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    is_q_psd_by_cholesky_impl(q, SHIFT_FACTOR, true)
+    let verdict = is_q_psd_by_cholesky_impl(q, SHIFT_FACTOR, true, &stop)?;
+    (!stop()).then_some(verdict)
 }
 
 /// Process-wide monotonic count of [`is_q_psd_by_cholesky`] invocations.
@@ -390,7 +400,7 @@ pub(crate) fn is_q_psd_by_cholesky_probe(
     shift_factor: f64,
     zeropivot_conservative: bool,
 ) -> bool {
-    is_q_psd_by_cholesky_impl(q, shift_factor, zeropivot_conservative)
+    is_q_psd_by_cholesky_impl(q, shift_factor, zeropivot_conservative, &|| false).unwrap()
 }
 
 /// `is_q_psd_by_cholesky` の実装本体。production と test probe で共有する。
@@ -399,14 +409,18 @@ fn is_q_psd_by_cholesky_impl(
     q: &CscMatrix,
     shift_factor: f64,
     zeropivot_conservative: bool,
-) -> bool {
+    stop: &impl Fn() -> bool,
+) -> Option<bool> {
+    if stop() {
+        return None;
+    }
     let n = q.nrows;
     if n == 0 {
-        return true;
+        return Some(true);
     }
     // Q が全ゼロなら PSD (LP ケース)
     if q.values.iter().all(|&v| v == 0.0) {
-        return true;
+        return Some(true);
     }
     // Q の全対角が非負かどうかを先にチェック (必要条件; 失敗したら即 false)
     // これは O(nnz) の安価な pre-check。
@@ -423,7 +437,7 @@ fn is_q_psd_by_cholesky_impl(
         }
     }
     if !all_diag_nonneg {
-        return false;
+        return Some(false);
     }
 
     // Q を上三角化、対角を shift だけ持ち上げて factorize。
@@ -439,17 +453,18 @@ fn is_q_psd_by_cholesky_impl(
     let a_upper = csc_upper_to_faer_upper(&q_shifted);
     let symbolic = match build_symbolic_hl(a_upper) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => return Some(false),
     };
 
     // 正則化なし (delta=0, epsilon=0) で LDL^T を試みる
     let reg: LdltRegularization<f64> = LdltRegularization::default();
 
-    let l_nnz = symbolic.len_val();
-    let mut l_values = vec![0.0f64; l_nnz];
-
-    match symbolic.raw() {
+    if stop() {
+        return None;
+    }
+    let verdict = match symbolic.raw() {
         SymbolicCholeskyRaw::Simplicial(simp_sym) => {
+            let mut l_values = vec![0.0f64; symbolic.len_val()];
             // Simplicial 経路: D 対角は col_ptr[j] 位置に格納されている。
             let scratch_ldlt =
                 simplicial::factorize_simplicial_numeric_ldlt_scratch::<usize, f64>(n);
@@ -475,34 +490,11 @@ fn is_q_psd_by_cholesky_impl(
             }
         }
         SymbolicCholeskyRaw::Supernodal(sn_sym) => {
-            // Supernodal 経路: 高レベル API (SymbolicCholesky::factorize_numeric_ldlt) で
-            // Side::Upper を渡して因子化する。高レベル API は内部で Upper→Lower 変換を
-            // 行い supernodal::factorize_supernodal_numeric_ldlt に Lower を渡す。
-            //
-            // D 対角の読み出し:
-            // 各スーパーノード s について SupernodalLdltRef::supernode(s).val() は
-            // (s_nrows × s_ncols) の MatRef。val()[(j, j)] = D[s_start + j]。
-            let scratch =
-                symbolic.factorize_numeric_ldlt_scratch::<f64>(faer::Par::Seq, Default::default());
-            let mut mem = MemBuffer::new(scratch);
-            let stack = MemStack::new(&mut mem);
-
-            let result = symbolic.factorize_numeric_ldlt(
-                &mut l_values,
-                a_upper,
-                faer::Side::Upper,
-                reg,
-                faer::Par::Seq,
-                stack,
-                Default::default(),
-            );
-
-            // ZeroPivot: production は conservative に false (= indefinite 扱い)。
-            // probe で `zeropivot_conservative=false` を流すと true を返す。
-            if matches!(result, Err(LdltError::ZeroPivot { .. })) {
-                return !zeropivot_conservative;
-            }
-
+            let l_values = match panels::factorize(sn_sym, a_upper, reg, stop) {
+                Ok(values) => values,
+                Err(LdlError::DeadlineExceeded) => return None,
+                Err(_) => return Some(!zeropivot_conservative),
+            };
             let ldlt_ref = supernodal::SupernodalLdltRef::<usize, f64>::new(sn_sym, &l_values);
             let n_sn = sn_sym.n_supernodes();
             let sn_begin = sn_sym.supernode_begin();
@@ -518,7 +510,8 @@ fn is_q_psd_by_cholesky_impl(
 
             !has_negative_d
         }
-    }
+    };
+    Some(verdict)
 }
 
 pub use super::ldl_psd::{is_csc_symmetric, is_q_certified_psd};
