@@ -2,7 +2,7 @@
 # Regenerate after adding/removing/ignoring any test: python3 scripts/lib/check_new_ignore_attrs.py --update
 # config: profile=release features=parallel target=host-default
 # tools: nextest=0.9.137 rustc=1.95.0  (diagnostic only; not compared)
-# totals: 4038 testcases, 45 ignored
+# totals: 4045 testcases, 45 ignored
 # columns: <binary-id> \t <test-name> \t <ignored|active>
 # 'ignored' is the cfg-evaluated result for the config above;
 # regenerating under a different profile/feature/target will diff.
@@ -518,6 +518,7 @@ otspot-core	mip::heuristics::capped_sub_mip_max_lp_iters_tests::zero_remaining_s
 otspot-core	mip::heuristics::feasibility_pump::tests::fixed_integer_shortcut_rejects_invalid_or_cancelled_points	active
 otspot-core	mip::heuristics::feasibility_pump::tests::fp_repairs_continuous_objective_variable_before_adoption	active
 otspot-core	mip::heuristics::feasibility_pump::tests::indexed_perturb_flips_most_fractional_variable	active
+otspot-core	mip::heuristics::feasibility_pump::tests::pump_rejects_nonfinite_activity_even_on_one_sided_rows	active
 otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_converges_binary_knapsack_one_iter	active
 otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_incumbent_uses_rounded_objective_valid_bounds	active
 otspot-core	mip::heuristics::feasibility_pump::tests::seeded_fp_rejects_rounded_incumbent_violating_bounds	active
@@ -584,6 +585,7 @@ otspot-core	mip::heuristics::rins::tests::rins_sub_mip_max_lp_iters_is_capped_by
 otspot-core	mip::heuristics::rins::tests::rins_sub_mip_max_lp_iters_is_flat_cap_when_share_budget_is_ample	active
 otspot-core	mip::heuristics::tests::claimed_status_objective_is_recomputed_for_original	active
 otspot-core	mip::heuristics::tests::claimed_statuses_are_still_feasibility_gated	active
+otspot-core	mip::heuristics::tests::neighborhood_rejects_nonfinite_activity_after_cancellation	active
 otspot-core	mip::heuristics::tests::nonclaiming_statuses_are_rejected_even_when_feasible	active
 otspot-core	mip::heuristics::tests::timeout_sub_mip_result_is_usable_when_solution_is_original_feasible	active
 otspot-core	mip::heuristics::tests::timeout_sub_mip_result_recomputes_stale_objective	active
@@ -637,6 +639,7 @@ otspot-core	mip::presolve::tests::integer_ub_is_floored_from_le_constraint	activ
 otspot-core	mip::presolve::tests::multi_pass_terminates	active
 otspot-core	mip::presolve::tests::multi_pass_tightens_chain_that_single_pass_misses	active
 otspot-core	mip::presolve::tests::negative_coeff_le_tightens_lb	active
+otspot-core	mip::presolve::tests::neighborhood_probe_cancellation_stops_inside_trial_pass	active
 otspot-core	mip::presolve::tests::no_constraints_unchanged	active
 otspot-core	mip::presolve::tests::oversized_distinct_pending_switches_to_full_scan_mid_round	active
 otspot-core	mip::presolve::tests::pending_frontier_flushes_mid_round_on_fanout_shape	active
@@ -662,6 +665,7 @@ otspot-core	mip::problem::tests::fixed_point_dim_mismatch_q_returns_numerical_er
 otspot-core	mip::problem::tests::fixed_point_empty_box_infeasible	active
 otspot-core	mip::problem::tests::fixed_point_evaluates_objective_exactly	active
 otspot-core	mip::problem::tests::fixed_point_infeasible_constraint	active
+otspot-core	mip::problem::tests::fixed_point_reports_nonfinite_activity_as_numerical_error	active
 otspot-core	mip::problem::tests::fixed_point_returns_none_when_a_var_is_free	active
 otspot-core	mip::problem::tests::indefinite_q_is_not_convex	active
 otspot-core	mip::problem::tests::is_convex_detects_indefinite_n1001	active
@@ -698,6 +702,7 @@ otspot-core	mip::root_presolve::tests::fully_pinned_reduction_reconstructs_the_o
 otspot-core	mip::root_presolve::tests::genuine_forcing_rows_still_force_endpoints	active
 otspot-core	mip::root_presolve::tests::infinite_bound_column_is_never_pinned	active
 otspot-core	mip::root_presolve::tests::merge_uses_live_entries_after_pinned_column	active
+otspot-core	mip::root_presolve::tests::postsolve_rejects_nonfinite_activity_and_scale	active
 otspot-core	mip::root_presolve::tests::postsolve_verify_is_linear_in_variable_count	active
 otspot-core	mip::root_presolve::tests::publish_scrubs_reduced_coordinate_payloads	active
 otspot-core	mip::root_presolve::tests::redundant_large_magnitude_row_does_not_force_endpoints	active
@@ -780,6 +785,8 @@ otspot-core	mip::tests::miqp_nonconvex_q_rejected	active
 otspot-core	mip::tests::miqp_propagation_data_exposed_only_for_linear_rows	active
 otspot-core	mip::tests::miqp_propagation_on_off_certify_same_optimum	active
 otspot-core	mip::tests::miqp_trivial_integer_root	active
+otspot-core	mip::tests::neighborhood_inherits_only_feasible_incumbents	active
+otspot-core	mip::tests::neighborhood_root_probes_remaining_binary_implications	active
 otspot-core	mip::tests::neighborhood_search_does_not_repeat_root_probe_or_pump	active
 otspot-core	mip::tests::no_incumbent_budget_exhausted_is_maxiterations_not_infeasible	active
 otspot-core	mip::tests::no_incumbent_deadline_is_timeout_not_infeasible	active

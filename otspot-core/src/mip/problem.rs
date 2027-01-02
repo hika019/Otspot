@@ -361,6 +361,9 @@ pub(super) fn solve_fixed_point(qp: &QpProblem, bounds: &[(f64, f64)]) -> Option
                 } else {
                     0.0
                 };
+            if !lhs_k.is_finite() {
+                return Some(SolverResult::numerical_error());
+            }
             let feasible = match ct {
                 ConstraintType::Le => lhs_k <= b_k + FIXED_POINT_FEAS_TOL,
                 ConstraintType::Ge => lhs_k >= b_k - FIXED_POINT_FEAS_TOL,
@@ -379,9 +382,13 @@ pub(super) fn solve_fixed_point(qp: &QpProblem, bounds: &[(f64, f64)]) -> Option
     };
     let quad: f64 = 0.5 * x.iter().zip(&qx).map(|(xi, qxi)| xi * qxi).sum::<f64>();
     let lin: f64 = qp.c.iter().zip(&x).map(|(ci, xi)| ci * xi).sum::<f64>();
+    let objective = quad + lin + qp.obj_offset;
+    if !objective.is_finite() {
+        return Some(SolverResult::numerical_error());
+    }
     Some(SolverResult {
         status: SolveStatus::Optimal,
-        objective: quad + lin + qp.obj_offset,
+        objective,
         solution: x,
         ..Default::default()
     })
@@ -390,6 +397,18 @@ pub(super) fn solve_fixed_point(qp: &QpProblem, bounds: &[(f64, f64)]) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_point_reports_nonfinite_activity_as_numerical_error() {
+        let a = CscMatrix::from_triplets(&[0], &[0], &[-1e308], 1, 1).unwrap();
+        let qp =
+            QpProblem::new_all_le(qp_diag(&[1.]).q, vec![0.], a, vec![0.], vec![(0., 2.)]).unwrap();
+        assert_eq!(
+            solve_fixed_point(&qp, &[(2., 2.)]).unwrap().status,
+            SolveStatus::NumericalError
+        );
+    }
+
     use crate::problem::ConstraintType;
     use otspot_num::sparse::CscMatrix;
 

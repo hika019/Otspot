@@ -389,6 +389,7 @@ fn pump_relaxation_is_reused_once_in_serial_and_parallel_search() {
         let seed = SearchSeed {
             incumbent: None,
             root: Some(incumbent()),
+            ..Default::default()
         };
         let (result, stats) =
             solve_mip_dispatch(&p, &opts, &MipConfig::default(), vec![true], seed);

@@ -6390,7 +6390,7 @@ fn neighborhood_search_does_not_repeat_root_probe_or_pump() {
         ..MipConfig::default()
     };
     super::heuristics::clear_recorded_sub_mip_configs();
-    let (r, stats) = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg);
+    let (r, stats) = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg, None);
     super::heuristics::clear_recorded_sub_mip_configs();
     // Objective equals minus the row activity. Items 0 and 3 attain capacity 7.
     assert_eq!(r.status, SolveStatus::Optimal);
@@ -6462,4 +6462,72 @@ fn indexed_feasibility_requires_a_full_relaxation_point() {
     let (r, _) = super::solve_mip_with_stats(&Truncated, &opts(), &MipConfig::default());
     assert_eq!(r.status, SolveStatus::MaxIterations);
     assert!(r.solution.is_empty());
+}
+
+#[test]
+fn neighborhood_root_probes_remaining_binary_implications() {
+    let problem = milp(
+        build_lp(
+            vec![-1., 0.],
+            &[0, 0, 1, 1],
+            &[0, 1, 0, 1],
+            &[1., 1., 1., -1.],
+            2,
+            vec![1., 0.],
+            vec![ConstraintType::Le; 2],
+            vec![(0., 1.); 2],
+        ),
+        vec![0, 1],
+    );
+    let cfg = MipConfig {
+        max_lp_iters: Some(super::heuristics::SUB_MIP_MAX_LP_ITERS),
+        ..MipConfig::default()
+    };
+    super::heuristics::clear_recorded_sub_mip_configs();
+    let (result, stats) = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg, None);
+    super::heuristics::clear_recorded_sub_mip_configs();
+    // x=1 would require y=0 and y=1. The unprobed relaxation admits x=y=1/2.
+    assert_eq!(result.status, SolveStatus::Optimal);
+    assert_eq!(result.objective, 0.);
+    assert_eq!(stats.root_lp_bound, 0.);
+    assert_eq!(stats.nodes_processed, 1);
+    assert_eq!(stats.fp_us, 0);
+}
+
+#[test]
+fn neighborhood_inherits_only_feasible_incumbents() {
+    let problem = milp(
+        build_lp(
+            vec![-1., -1.],
+            &[0, 0],
+            &[0, 1],
+            &[1., 1.],
+            1,
+            vec![1.5],
+            vec![ConstraintType::Le],
+            vec![(0., 1.); 2],
+        ),
+        vec![0, 1],
+    );
+    let cfg = super::heuristics::neighborhood_config(
+        &MipConfig::default(),
+        1,
+        super::heuristics::SUB_MIP_MAX_LP_ITERS,
+    );
+    let solve = |point: &[f64]| {
+        super::heuristics::clear_recorded_sub_mip_configs();
+        let r = super::heuristics::solve_sub_milp(&problem, &opts(), &cfg, Some(point));
+        super::heuristics::clear_recorded_sub_mip_configs();
+        r
+    };
+    // The integer optimum is one item. The fractional root packs 1.5.
+    let (result, stats) = solve(&[1., 0.]);
+    assert_eq!(result.status, SolveStatus::SuboptimalSolution);
+    assert_eq!(result.objective, -1.);
+    assert_eq!(stats.incumbent_updates, 1);
+    assert!(!stats.fp_incumbent_found);
+    for invalid in [&[0.][..], &[f64::NAN; 2], &[1.; 2], &[0.2, 0.]] {
+        let (rejected, _) = solve(invalid);
+        assert!(rejected.solution.is_empty());
+    }
 }

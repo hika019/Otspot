@@ -321,6 +321,7 @@ pub(crate) fn solve_mip_parallel<R: Relaxation + Sync>(
         deadline: shared_opts.deadline,
         root_bounds: problem.root_bounds(),
         root_lp: Mutex::new(seed.root),
+        neighborhood: false,
         use_reliability: cfg.branching == MipBranching::Reliability,
         prop_rows: prop_rows.as_ref(),
     };
@@ -1008,6 +1009,7 @@ mod tests {
             deadline: shared_opts.deadline,
             root_bounds: &root_bounds,
             root_lp: Mutex::new(None),
+            neighborhood: false,
             use_reliability: false,
             prop_rows: prop_rows.as_ref(),
         };

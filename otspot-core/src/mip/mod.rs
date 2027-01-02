@@ -719,6 +719,7 @@ pub(crate) struct SearchCtx<'a> {
     deadline: Option<Instant>,
     root_bounds: &'a [(f64, f64)],
     root_lp: Mutex<Option<SolverResult>>,
+    neighborhood: bool,
     use_reliability: bool,
     /// Row lists for per-node bound propagation, built once per solve by
     /// [`prepare_search_inputs`] and borrowed by every node (`None` when the
@@ -1084,6 +1085,21 @@ fn propagate_node_bounds<R: Relaxation>(
                 ctx.mask,
                 control,
             )
+            .and_then(|bounds| {
+                if ctx.neighborhood && node.depth == 0 {
+                    presolve::probe_neighborhood(
+                        rows,
+                        prop_b,
+                        prop_ct,
+                        bounds,
+                        ctx.integer_vars,
+                        ctx.mask,
+                        control,
+                    )
+                } else {
+                    Ok(bounds)
+                }
+            })
             .map(Some)
         }
         _ => Ok(None),
@@ -1368,13 +1384,14 @@ fn prepare_search_inputs<R: Relaxation>(
 pub(crate) struct SearchSeed {
     incumbent: Option<SolverResult>,
     root: Option<SolverResult>,
+    neighborhood: bool,
 }
 
 impl From<Option<SolverResult>> for SearchSeed {
     fn from(incumbent: Option<SolverResult>) -> Self {
         Self {
             incumbent,
-            root: None,
+            ..Default::default()
         }
     }
 }
@@ -1441,6 +1458,7 @@ fn run_search<R: Relaxation>(
         deadline: shared.deadline,
         root_bounds: problem.root_bounds(),
         root_lp: Mutex::new(seed.root),
+        neighborhood: seed.neighborhood,
         use_reliability: cfg.branching == MipBranching::Reliability,
         prop_rows: prop_rows.as_ref(),
     };
@@ -1454,7 +1472,7 @@ fn run_search<R: Relaxation>(
     if let Some(inc) = seed.incumbent {
         if s.state.consider(&inc) {
             s.stats.incumbent_updates += 1;
-            s.stats.fp_incumbent_found = true;
+            s.stats.fp_incumbent_found = !seed.neighborhood;
         }
     }
     s.q.push(MipNode::root(root_bounds, f64::NEG_INFINITY));

@@ -115,7 +115,7 @@ pub(crate) fn run_rens(
     };
     let sub_cfg = super::neighborhood_config(cfg, RENS_NODE_LIMIT, max_lp_iters);
     let sub_opts = super::neighborhood_options(parent_opts, deadline, RENS_MAX_TIME_SECS);
-    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg);
+    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg, None);
     let sub_mip_nodes = sub_stats.nodes_processed as u64;
     let sub_mip_iters = crate::mip::effort::total_simplex_iters(&sub_stats);
     (

@@ -148,6 +148,9 @@ fn is_original_mip_feasible(problem: &MilpProblem, x: &[f64], tol: f64) -> bool 
         .zip(problem.lp.b.iter())
         .zip(problem.lp.constraint_types.iter())
     {
+        if !lhs.is_finite() {
+            return false;
+        }
         match sense {
             ConstraintType::Le if lhs > rhs + tol => return false,
             ConstraintType::Ge if lhs < rhs - tol => return false,
@@ -170,7 +173,11 @@ fn original_mip_objective(problem: &MilpProblem, x: &[f64]) -> Option<f64> {
     objective.is_finite().then_some(objective)
 }
 
-fn neighborhood_config(cfg: &MipConfig, max_nodes: usize, max_lp_iters: u64) -> MipConfig {
+pub(super) fn neighborhood_config(
+    cfg: &MipConfig,
+    max_nodes: usize,
+    max_lp_iters: u64,
+) -> MipConfig {
     MipConfig {
         max_nodes,
         max_lp_iters: Some(max_lp_iters),
@@ -216,11 +223,13 @@ thread_local! {
 }
 
 /// Neighborhoods inherit a validated model and a bounded search budget.
-/// Node propagation remains active, but root probing and the pump belong to the parent.
+/// Recheck the parent incumbent against the restricted model. Only binary
+/// implications left after node propagation need a probing pass.
 pub(crate) fn solve_sub_milp(
     problem: &MilpProblem,
     options: &SolverOptions,
     cfg: &MipConfig,
+    parent_incumbent: Option<&[f64]>,
 ) -> (SolverResult, MipStats) {
     #[cfg(test)]
     {
@@ -233,7 +242,38 @@ pub(crate) fn solve_sub_milp(
     if let Some(status) = super::control::stopped(options) {
         return (super::control::stopped_result(status), MipStats::default());
     }
-    super::solve_mip_with_stats(problem, options, cfg)
+    let incumbent = parent_incumbent.and_then(|x| {
+        if x.len() != problem.lp.num_vars {
+            return None;
+        }
+        let mut solution = x.to_vec();
+        for &j in &problem.integer_vars {
+            solution[j] = solution[j].round();
+            let (lb, ub) = problem.lp.bounds[j];
+            if (x[j] - solution[j]).abs() > cfg.integer_feas_tol
+                || solution[j] < lb
+                || solution[j] > ub
+            {
+                return None;
+            }
+        }
+        usable_sub_mip_result_for_original(
+            problem,
+            SolverResult {
+                status: SolveStatus::SuboptimalSolution,
+                solution,
+                ..Default::default()
+            },
+            cfg.integer_feas_tol,
+        )
+    });
+    let seed = super::SearchSeed {
+        incumbent,
+        neighborhood: true,
+        ..Default::default()
+    };
+    let mask = super::integer_mask(problem.lp.num_vars, &problem.integer_vars);
+    super::solve_mip_core(problem, options, cfg, mask, seed)
 }
 
 #[cfg(test)]
@@ -325,6 +365,24 @@ mod capped_sub_mip_max_lp_iters_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighborhood_rejects_nonfinite_activity_after_cancellation() {
+        // The exact activity is 2e307; f64 accumulates +inf and -inf.
+        let a = CscMatrix::from_triplets(&[0, 0], &[0, 1], &[1e308, -9e307], 1, 2).unwrap();
+        let lp = LpProblem::new_general(
+            vec![0.; 2],
+            a,
+            vec![0.],
+            vec![ConstraintType::Le],
+            vec![(0., 2.); 2],
+            None,
+        )
+        .unwrap();
+        let model = MilpProblem::new(lp, vec![0, 1]).unwrap();
+        assert!(!is_original_mip_feasible(&model, &[2., 2.], 1e-6));
+    }
+
     use crate::problem::LpProblem;
     use otspot_num::sparse::CscMatrix;
 

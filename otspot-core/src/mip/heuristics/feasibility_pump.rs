@@ -57,6 +57,7 @@ pub(crate) fn run_feasibility_pump(
     SearchSeed {
         incumbent,
         root: Some(root),
+        ..Default::default()
     }
 }
 
@@ -239,10 +240,13 @@ fn validate_against_constraints(
     ax.iter()
         .zip(b.iter())
         .zip(constraint_types.iter())
-        .all(|((&ax_i, &b_i), &ct)| match ct {
-            ConstraintType::Le => ax_i <= b_i + PIVOT_TOL,
-            ConstraintType::Ge => ax_i >= b_i - PIVOT_TOL,
-            ConstraintType::Eq => (ax_i - b_i).abs() <= PIVOT_TOL,
+        .all(|((&ax_i, &b_i), &ct)| {
+            ax_i.is_finite()
+                && match ct {
+                    ConstraintType::Le => ax_i <= b_i + PIVOT_TOL,
+                    ConstraintType::Ge => ax_i >= b_i - PIVOT_TOL,
+                    ConstraintType::Eq => (ax_i - b_i).abs() <= PIVOT_TOL,
+                }
         })
 }
 
@@ -260,6 +264,18 @@ fn make_result(c: &[f64], obj_offset: f64, x: Vec<f64>) -> SolverResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pump_rejects_nonfinite_activity_even_on_one_sided_rows() {
+        let a = CscMatrix::from_triplets(&[0], &[0], &[-1e308], 1, 1).unwrap();
+        assert!(!validate_against_constraints(
+            &[2.],
+            &a,
+            &[0.],
+            &[ConstraintType::Le]
+        ));
+    }
+
     use crate::options::SolverOptions;
     use crate::problem::{ConstraintType, LpProblem};
     use otspot_num::sparse::CscMatrix;

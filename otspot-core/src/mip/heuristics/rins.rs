@@ -90,7 +90,7 @@ pub(crate) fn run_rins(
     };
     let sub_cfg = rins_sub_mip_config(cfg, max_lp_iters);
     let sub_opts = super::neighborhood_options(parent_opts, deadline, RINS_MAX_TIME_SECS);
-    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg);
+    let (result, sub_stats) = super::solve_sub_milp(&sub_problem, &sub_opts, &sub_cfg, Some(x_inc));
     let sub_mip_nodes = sub_stats.nodes_processed as u64;
     let sub_mip_iters = crate::mip::effort::total_simplex_iters(&sub_stats);
     (
